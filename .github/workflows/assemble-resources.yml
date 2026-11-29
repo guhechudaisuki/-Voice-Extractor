@@ -47,7 +47,7 @@ jobs:
           repository = os.environ['GITHUB_REPOSITORY']
           def fetch(index):
               name = f'{prefix}{index:03d}'
-              subprocess.run(['gh', 'release', 'download', 'v3.0', '--repo', repository,
+              subprocess.run(['gh', 'release', 'download', 'v1.0', '--repo', repository,
                               '--pattern', name], check=True)
               return Path(name)
           with ThreadPoolExecutor(max_workers=8) as pool:
@@ -108,10 +108,10 @@ jobs:
                           raise ValueError(f'Unexpected resource file: {name}')
                   if not {name.casefold() for name in required}.issubset(seen):
                       raise ValueError('Resource ZIP is missing required runtime files or licenses')
-          subprocess.run(['gh', 'release', 'upload', 'v3.0', str(destination), '--repo', repository,
+          subprocess.run(['gh', 'release', 'upload', 'v1.0', str(destination), '--repo', repository,
                           '--clobber'], check=True)
           print(f'Published {destination}: {destination.stat().st_size} bytes, SHA256 {expected}')
           for part in parts:
-              subprocess.run(['gh', 'release', 'delete-asset', 'v3.0', part.name,
+              subprocess.run(['gh', 'release', 'delete-asset', 'v1.0', part.name,
                               '--repo', repository, '--yes'], check=True)
           PY

@@ -61,7 +61,7 @@ def download(url: str, destination: Path, reporter, expected_hash: str = '') -> 
     destination.parent.mkdir(parents=True, exist_ok=True)
     partial = destination.with_suffix(destination.suffix + '.part')
     try:
-        request = urllib.request.Request(url, headers={'User-Agent': 'VoiceExtractor/3.0'})
+        request = urllib.request.Request(url, headers={'User-Agent': 'VoiceExtractor/1.0'})
         with urllib.request.urlopen(request, timeout=90) as response, partial.open('wb') as output:
             size = int(response.headers.get('Content-Length') or 0)
             received = 0

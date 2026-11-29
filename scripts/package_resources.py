@@ -11,7 +11,7 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-URL = 'https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v3.0/VoiceExtractor_resources.zip'
+URL = 'https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.0/VoiceExtractor_resources.zip'
 EXCLUDED_DIRECTORIES = {'__pycache__', 'bin', 'obj', 'tests', 'test', 'evaluation', 'docs', 'examples'}
 RUNTIME_SUFFIXES = {'.py', '.json', '.yaml', '.yml', '.txt', '.csv', '.html', '.css', '.js',
                     '.svg', '.png', '.ico', '.typed', '.dll', '.pyd', '.so'}

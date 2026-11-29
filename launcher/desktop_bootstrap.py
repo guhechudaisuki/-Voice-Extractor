@@ -19,7 +19,7 @@ from launcher.portable_resources import (copy_if_missing, ensure_program_files,
     ensure_source_dependencies, install_embedded_python, portable_environment, program_ready)
 
 
-APP_VERSION = "3.0"
+APP_VERSION = "1.0"
 APP_NAME = "Voice Extractor"
 CACHE_SCHEMA_VERSION = 2
 GLOBAL_SETTINGS = (
@@ -149,7 +149,7 @@ COMPONENTS = (
     ),
     ComponentSpec(
         "wavlm_model",
-        "WavLM 声纹模型（强化版）",
+        "WavLM 声纹模型",
         "model/speaker/wavlm-base-plus-sv",
         "direct",
         386,
@@ -164,8 +164,8 @@ COMPONENTS = (
             ),
             DirectFile(
                 "pytorch_model.bin",
-                "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v3.0/wavlm_reinforced_pytorch_model.bin",
-                "0fde81fc23bdf3944f9167156fab1852025159d4414aa98bb22e58071bb39586",
+                "https://huggingface.co/microsoft/wavlm-base-plus-sv/resolve/feb593a6c23c1cc3d9510425c29b0a14d2b07b1e/pytorch_model.bin?download=true",
+                "e906bce2fa42fb497a1d1a9ecf81548adb7e03b12a5644e32d2f42f0d6500fad",
             ),
         ),
         check_file="pytorch_model.bin",
@@ -268,7 +268,7 @@ COMPONENTS = (
         80,
         (DirectFile(
             "anime_speaker_char_ecapa.onnx",
-            "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v3.0/anime_speaker_char_ecapa.onnx",
+            "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.0/anime_speaker_char_ecapa.onnx",
             "d4e0ce7d55501fbb1a71d18ae7d3146d6fbd2d5aee8369d3171a82418f44d3a8",
         ),),
         check_file="anime_speaker_char_ecapa.onnx",
@@ -282,7 +282,7 @@ COMPONENTS = (
         80,
         (DirectFile(
             "anime_speaker_va_ecapa.onnx",
-            "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v3.0/anime_speaker_va_ecapa.onnx",
+            "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.0/anime_speaker_va_ecapa.onnx",
             "9d2d285e55cb5eb4ba09fe703119cfec4ae715ba3ba4df89a97cfec606e3d986",
         ),),
         check_file="anime_speaker_va_ecapa.onnx",
