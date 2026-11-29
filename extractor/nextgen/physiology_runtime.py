@@ -35,18 +35,31 @@ def _read_interval(path, start, end, sample_rate):
 
 
 class PhysiologyProbe:
-    def __init__(self, stem, raw, source_hash, cache_root=None, *, enabled=True):
+    def __init__(self, stem, raw, source_hash, cache_root=None, *, enabled=True,
+                 stem_waveform=None, raw_waveform=None, raw_hash=None):
         self.stem, self.raw = Path(stem), Path(raw)
         persist = os.environ.get('VOICE_EXTRACT_PERSIST_CACHE') == '1'
         self.cache_root = Path(cache_root) if cache_root is not None and enabled and persist else None
         self.store = None
         self.sample_rate = 16000
-        self.inputs = {"stem_sha256": source_hash, "raw_sha256": file_digest(self.raw)}
+        self.inputs = {"stem_sha256": source_hash, "raw_sha256": raw_hash or file_digest(self.raw)}
         code = [Path(__file__), Path(__file__).with_name("physiology.py")]
         self.version = hashlib.sha256("".join(file_digest(p) for p in code).encode()).hexdigest()
         self.source_key = hashlib.sha256(json.dumps(self.inputs, sort_keys=True).encode()).hexdigest()
         self.memory = {}
         self.decoded = {}
+        if stem_waveform is not None:
+            self.decoded[self.stem] = (
+                stem_waveform.detach().cpu().numpy().astype(np.float64, copy=False)
+                if hasattr(stem_waveform, "detach")
+                else np.asarray(stem_waveform, dtype=np.float64)
+            )
+        if raw_waveform is not None:
+            self.decoded[self.raw] = (
+                raw_waveform.detach().cpu().numpy().astype(np.float64, copy=False)
+                if hasattr(raw_waveform, "detach")
+                else np.asarray(raw_waveform, dtype=np.float64)
+            )
         self.hits = self.computed = self.unavailable = self.cache_write_errors = 0
         if self.cache_root:
             try:

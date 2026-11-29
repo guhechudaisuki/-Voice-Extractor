@@ -13,7 +13,6 @@ import zipfile
 from launcher.training_material import (export_package, partial_keep_segments,
                                         reviewable, validated_rows, training_text,
                                         prepare_training_audio, write_training_manifests, export_language)
-from launcher.training_workspace import Workspace
 from extractor.recall import MIN_TARGET_SECONDS
 
 
@@ -22,24 +21,34 @@ def _list_text(text: str) -> str:
     return ' '.join(text.replace('|', '／').splitlines()).strip()
 
 
-def _partial_clip_text(row: dict, review: dict, keep: tuple[float, float]) -> str:
+def _partial_clip_text(row: dict, review: dict, keep: tuple[float, float],
+                       raw_keep: tuple[float, float] | None = None) -> str:
     """Use explicit crop text or complete, genuinely timed ASR units only.
 
     Missing text keeps the WAV available for transcription; it must never
     invent a training label from duration ratios or translated subtitles.
     """
+    candidates = (keep, raw_keep) if raw_keep is not None else (keep,)
     for item in review.get('partial_texts') or ():
-        if (isinstance(item, dict) and item.get('start') == keep[0]
-                and item.get('end') == keep[1] and item.get('text')):
-            return _list_text(str(item['text']))
+        if not isinstance(item, dict) or not item.get('text'):
+            continue
+        item_start, item_end = item.get('start'), item.get('end')
+        for cand in candidates:
+            if (item_start == cand[0] and item_end == cand[1]) or (
+                isinstance(item_start, (int, float)) and isinstance(item_end, (int, float))
+                and abs(float(item_start) - cand[0]) <= 0.05 and abs(float(item_end) - cand[1]) <= 0.05
+            ):
+                return _list_text(str(item['text']))
     explicit = str(review.get("partial_text") or "").strip()
     if explicit:
         keeps = partial_keep_segments(row,review)
         if len(keeps)==1:
             return _list_text(explicit)
         parts = explicit.replace('；；','\n').replace(';;','\n').splitlines()
-        if len(parts)==len(keeps) and keep in keeps:
-            return _list_text(parts[keeps.index(keep)])
+        if len(parts)==len(keeps):
+            for cand in candidates:
+                if cand in keeps:
+                    return _list_text(parts[keeps.index(cand)])
     abs_start = float(row.get("start") or 0) + float(keep[0])
     abs_end = float(row.get("start") or 0) + float(keep[1])
     full = (_list_text(str(review['revised_text'])) if review.get('revised_text') is not None
@@ -195,11 +204,10 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
     selected = [row for row in rows if reviews.get(str(row[0]), {}).get('label') in {'correct', 'partial'}]
     if not selected and not include_material:
         raise ValueError('没有标记为目标匹配的片段')
-    workspace = Workspace()
     records = []
     skipped = {'skipped_empty_text': [], 'skipped_quality': [], 'duplicate_ordinals': [], 'skipped_partial': []}
-    try:
-        temporary = workspace.root
+    with tempfile.TemporaryDirectory(prefix='voice_export_') as tmp_dir:
+        temporary = Path(tmp_dir)
         archive_path = temporary / 'reviewed.zip'
         if include_material:
             # Training material is a portable, complete annotation history.
@@ -227,6 +235,7 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                         if cropped:
                             from extractor.word_boundaries import partial_word_bounds
                             from launcher.training_material import partial_intervals
+                            raw_keep = keep
                             keep,word_audit = partial_word_bounds(row,keep,partial_intervals(row,review))
                             suffix = '' if piece_index == 1 else f'_{piece_index:02d}'
                             piece = temporary / f'partial_{ordinal:06d}{suffix}.wav'
@@ -236,7 +245,7 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                                 skipped['skipped_partial'].append(ordinal)
                                 continue
                             audio, relative = piece, f'partial/{piece.name}'
-                            text = _partial_clip_text(row, review, keep)
+                            text = _partial_clip_text(row, review, keep, raw_keep=raw_keep)
                         qc = _quality(row, audio, cropped=cropped)
                         grade = qc.get('quality_grade')
                         grade = grade if grade in grades else 'Unknown'
@@ -291,8 +300,6 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                           ('valid_count', 'total_duration_seconds', 'slicer_opt_path', 'metadata_path')})
             for key in ('slicer_opt_path', 'metadata_path'):
                 stats[key] = f'{destination}!/{stats[key]}'
-    finally:
-        workspace.close()
     return len(records) if not include_material else sum(reviews.get(str(row[0]), {}).get('label') == 'correct' for row in rows)
 
 

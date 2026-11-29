@@ -14,46 +14,30 @@ def _configured_path(name: str) -> Path | None:
     return Path(value).expanduser().resolve()
 
 
-def _gpt_root(workspace: Path) -> Path:
-    """Find the nearest installation alongside the tool or its parent folders."""
-    workspace = workspace.resolve()
-    installation = "GPT-SoVITS-v2pro-20250604"
-    for directory in (workspace, *workspace.parents):
-        for path in (directory / installation, directory / "GPT-sovits" / installation):
-            if path.is_dir():
-                return path
-    return workspace / installation
-
-
 def _asset_root() -> Path:
-    """Locate shared assets for a tool installed below the project root."""
-
-    for candidate in (TOOL_ROOT, *TOOL_ROOT.parents):
-        if (
-            ((candidate / "model").exists() or (candidate / "models").exists())
-            and _gpt_root(candidate).is_dir()
-        ):
-            return candidate
-    return TOOL_ROOT
+    """Locate local assets inside the current installation directory only."""
+    if (TOOL_ROOT / "resource").is_dir():
+        return (TOOL_ROOT / "resource").resolve()
+    return TOOL_ROOT.resolve()
 
 
-ASSET_ROOT = _configured_path("VOICE_EXTRACT_ASSET_ROOT") or _asset_root()
+_INSTALL_ROOT = _configured_path("VOICE_EXTRACT_INSTALL_ROOT")
+ASSET_ROOT = (
+    _configured_path("VOICE_EXTRACT_ASSET_ROOT")
+    or ((_INSTALL_ROOT / "resource") if _INSTALL_ROOT and (_INSTALL_ROOT / "resource").is_dir() else _asset_root())
+)
 CACHE_ROOT = _configured_path("VOICE_EXTRACT_CACHE_ROOT") or ASSET_ROOT / "cache"
 MODEL_ROOT = _configured_path("VOICE_EXTRACT_MODEL_ROOT") or ASSET_ROOT / "model"
-WORKSPACE_ROOT = ASSET_ROOT.parent
-GPT_ROOT = (
-    _configured_path("VOICE_EXTRACT_GPT_ROOT")
-    or _gpt_root(TOOL_ROOT)
-)
-_INSTALL_ROOT = _configured_path("VOICE_EXTRACT_INSTALL_ROOT")
-GPT_RUNTIME = (_INSTALL_ROOT / "resource" / "python") if _INSTALL_ROOT else GPT_ROOT / "runtime"
-FFMPEG = _configured_path("VOICE_EXTRACT_FFMPEG") or GPT_RUNTIME / "ffmpeg.exe"
-FFPROBE = _configured_path("VOICE_EXTRACT_FFPROBE") or GPT_RUNTIME / "ffprobe.exe"
+WORKSPACE_ROOT = _INSTALL_ROOT or ASSET_ROOT.parent
+GPT_ROOT = _configured_path("VOICE_EXTRACT_GPT_ROOT") or ASSET_ROOT
+GPT_RUNTIME = ASSET_ROOT / "python"
+FFMPEG = _configured_path("VOICE_EXTRACT_FFMPEG") or ASSET_ROOT / "tools" / "ffmpeg.exe"
+FFPROBE = _configured_path("VOICE_EXTRACT_FFPROBE") or ASSET_ROOT / "tools" / "ffprobe.exe"
 
-UVR_ROOT = _configured_path("VOICE_EXTRACT_UVR_ROOT") or GPT_ROOT / "tools" / "uvr5"
+UVR_ROOT = _configured_path("VOICE_EXTRACT_UVR_ROOT") or ASSET_ROOT / "dependencies" / "uvr5"
 UVR_MODEL = (
     _configured_path("VOICE_EXTRACT_UVR_MODEL")
-    or UVR_ROOT / "uvr5_weights" / "HP2_all_vocals.pth"
+    or ASSET_ROOT / "models" / "uvr5" / "HP2_all_vocals.pth"
 )
 
 ASR_MODELS = (
@@ -69,7 +53,7 @@ PUNC_MODEL = _configured_path("VOICE_EXTRACT_PUNC_MODEL") or PUNC_MODEL
 
 SV_CODE = (
     _configured_path("VOICE_EXTRACT_SV_CODE")
-    or GPT_ROOT / "GPT_SoVITS" / "eres2net"
+    or ASSET_ROOT / "dependencies" / "eres2net"
 )
 SV_MODEL = (
     _configured_path("VOICE_EXTRACT_SV_MODEL")

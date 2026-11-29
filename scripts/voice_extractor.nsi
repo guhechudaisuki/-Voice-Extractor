@@ -19,7 +19,7 @@ Var CudaRadio
 Var Arguments
 Var Option
 
-Name "Voice-Extractor1.0"
+Name "Voice Extractor 3.0"
 OutFile "${OUTPUT_FILE}"
 InstallDir "$LOCALAPPDATA\Programs\Voice-Extractor"
 InstallDirRegKey HKCU "Software\Voice-Extractor" "InstallDir"
@@ -27,14 +27,14 @@ BrandingText "Voice Extractor"
 InstType "标准安装"
 InstType /CUSTOMSTRING=自定义安装
 ShowInstDetails show
-VIProductVersion "1.0.0.0"
-VIAddVersionKey /LANG=2052 "ProductName" "Voice-Extractor1.0"
+VIProductVersion "3.0.0.0"
+VIAddVersionKey /LANG=2052 "ProductName" "Voice Extractor"
 VIAddVersionKey /LANG=2052 "FileDescription" "Voice Extractor 安装程序"
-VIAddVersionKey /LANG=2052 "FileVersion" "1.0.0.0"
+VIAddVersionKey /LANG=2052 "FileVersion" "3.0.0.0"
 VIAddVersionKey /LANG=2052 "LegalCopyright" "Voice Extractor contributors"
 
 !define MUI_ABORTWARNING
-!define MUI_WELCOMEPAGE_TEXT "安装向导将完成程序、Python、计算依赖和模型的安装。$\r$\n$\r$\n您可以选择安装位置、安装组件、CPU 或 NVIDIA GPU 环境，以及快捷方式。缺失文件会在安装过程中下载，请保持联网。$\r$\n$\r$\n已有强化模型与提取结果会保留。"
+!define MUI_WELCOMEPAGE_TEXT "安装向导将完成程序、Python、计算依赖和模型的安装。$\r$\n$\r$\n您可以选择安装位置、安装组件、CPU 或 NVIDIA GPU 环境，以及快捷方式。缺失文件会在安装过程中下载，请保持联网。$\r$\n$\r$\n已有模型与提取结果会保留。"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "${PROJECT_ROOT}\LICENSE"
 !insertmacro MUI_PAGE_COMPONENTS
@@ -63,8 +63,8 @@ Section "程序和内置声纹模型（必选）" Main
     files_ready:
     WriteUninstaller "$INSTDIR\Uninstall.exe"
     WriteRegStr HKCU "Software\Voice-Extractor" "InstallDir" "$INSTDIR"
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Voice-Extractor" "DisplayName" "Voice-Extractor1.0"
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Voice-Extractor" "DisplayVersion" "1.0"
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Voice-Extractor" "DisplayName" "Voice Extractor"
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Voice-Extractor" "DisplayVersion" "3.0"
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Voice-Extractor" "Publisher" "Voice Extractor contributors"
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Voice-Extractor" "InstallLocation" "$INSTDIR"
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Voice-Extractor" "DisplayIcon" "$INSTDIR\VoiceExtractor.exe"
@@ -94,7 +94,7 @@ Section "-完成环境安装与验证"
     SetOutPath "$INSTDIR"
     configure_runtime:
         DetailPrint "正在安装并验证运行环境和全部模型，请勿关闭安装器。"
-        nsExec::ExecToLog /TIMEOUT=1200000 '"$PLUGINSDIR\bootstrap-python\python.exe" -u "$INSTDIR\resource\setup\nsis_setup.py" --root "$INSTDIR" --runtime $RuntimeMode --models $ModelMode --device $Device'
+        nsExec::ExecToLog '"$PLUGINSDIR\bootstrap-python\python.exe" -u "$INSTDIR\resource\setup\nsis_setup.py" --root "$INSTDIR" --runtime $RuntimeMode --models $ModelMode --device $Device'
         Pop $0
         ${If} $0 != 0
             MessageBox MB_RETRYCANCEL|MB_ICONSTOP "安装未完成。请查看上方详细信息或 $INSTDIR\logs\installer.log。$\r$\n$\r$\n修复网络或依赖问题后可重试，已完成的下载会复用。更改安装选项请取消并重新运行安装器。" /SD IDCANCEL IDRETRY configure_runtime

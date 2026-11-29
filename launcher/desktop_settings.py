@@ -1,0 +1,111 @@
+"""Unified atomic Desktop settings store honoring VOICE_EXTRACT_DATA_ROOT."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import tempfile
+
+DEFAULT_SETTINGS: dict[str, object] = {
+    "auto_next_on_rate": True,
+    "blind_mode": True,
+    "speaker_threshold": 0.68,
+    "silence_min_seconds": 0.20,
+    "silence_max_seconds": 0.85,
+    "use_overlap_detector": True,
+    "use_singing_detector": True,
+    "branch_validation": False,
+    "export_all_sentences": False,
+    "export_video_clips": False,
+    "export_sample_rate": 16000,
+    "cleanup_work": False,
+}
+
+
+def settings_path() -> Path:
+    env_root = os.environ.get("VOICE_EXTRACT_DATA_ROOT")
+    if env_root:
+        base = Path(env_root)
+    else:
+        app_root = Path(__file__).resolve().parent.parent
+        base = (app_root / "resource") if (app_root / "resource").is_dir() else app_root
+    return base / "voice_extractor_settings.json"
+
+
+def _clamp_float(value: object, low: float, high: float, default: float) -> float:
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    if num != num:  # NaN
+        return default
+    return max(low, min(high, num))
+
+
+def sanitize_settings(raw: dict | None) -> dict[str, object]:
+    merged = dict(DEFAULT_SETTINGS)
+    if isinstance(raw, dict):
+        merged.update(raw)
+    threshold = _clamp_float(merged.get("speaker_threshold"), 0.50, 0.90, 0.68)
+    s_min = _clamp_float(merged.get("silence_min_seconds"), 0.0, 3.0, 0.20)
+    s_max = _clamp_float(merged.get("silence_max_seconds"), 0.0, 3.0, 0.85)
+    if s_max < s_min:
+        s_max = s_min
+    try:
+        rate = int(merged.get("export_sample_rate", 16000))
+    except (TypeError, ValueError):
+        rate = 16000
+    if rate not in {16000, 24000, 32000, 44100, 48000}:
+        rate = 16000
+    return {
+        "auto_next_on_rate": bool(merged.get("auto_next_on_rate", True)),
+        "blind_mode": bool(merged.get("blind_mode", True)),
+        "speaker_threshold": round(threshold, 2),
+        "silence_min_seconds": round(s_min, 2),
+        "silence_max_seconds": round(s_max, 2),
+        "use_overlap_detector": bool(merged.get("use_overlap_detector", True)),
+        "use_singing_detector": bool(merged.get("use_singing_detector", True)),
+        "branch_validation": bool(merged.get("branch_validation", False)),
+        "export_all_sentences": bool(merged.get("export_all_sentences", False)),
+        "export_video_clips": bool(merged.get("export_video_clips", False)),
+        "export_sample_rate": rate,
+        "cleanup_work": bool(merged.get("cleanup_work", False)),
+    }
+
+
+def load_settings() -> dict[str, object]:
+    path = settings_path()
+    legacy = path.parent.parent / "voice_extractor_settings.json" if path.parent.name == "resource" else None
+    if not path.is_file() and legacy is not None and legacy.is_file():
+        try:
+            data = json.loads(legacy.read_text(encoding="utf-8"))
+            cleaned = sanitize_settings(data if isinstance(data, dict) else None)
+            save_settings(cleaned)
+            legacy.unlink(missing_ok=True)
+            return cleaned
+        except (OSError, ValueError):
+            pass
+    if not path.is_file():
+        return dict(DEFAULT_SETTINGS)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return dict(DEFAULT_SETTINGS)
+    return sanitize_settings(data if isinstance(data, dict) else None)
+
+
+def save_settings(values: dict[str, object]) -> Path:
+    path = settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    clean = sanitize_settings(values)
+    descriptor, tmp_name = tempfile.mkstemp(prefix=".settings_", suffix=".tmp", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(clean, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        tmp_path.replace(path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+    return path

@@ -68,7 +68,14 @@ def install(root: Path, runtime: str, models: str, device: str) -> None:
                 run([str(python), '-m', 'pip', 'install', '--no-input', '--no-warn-script-location',
                      f'torch==2.0.0+{device}', f'torchaudio==2.0.1+{device}',
                      '--index-url', f'https://download.pytorch.org/whl/{device}'])
-                packages = [value for value in bootstrap.MODULE_PACKAGES.values() if value]
+                packages = []
+                for name, value in bootstrap.MODULE_PACKAGES.items():
+                    if not value:
+                        continue
+                    if name == 'onnxruntime':
+                        packages.append('onnxruntime-gpu>=1.16,<1.19' if device == 'cu118' else 'onnxruntime>=1.16,<1.19')
+                    else:
+                        packages.append(value)
                 run([str(python), '-m', 'pip', 'install', '--no-input', '--no-warn-script-location',
                      '--constraint', str(constraints), 'setuptools<71', 'matplotlib<3.10', *packages])
             elif not python.is_file():
@@ -119,8 +126,8 @@ def install(root: Path, runtime: str, models: str, device: str) -> None:
             environment.update(context.backend_environment())
             run([str(ffmpeg), '-version'])
             run([str(ffprobe), '-version'])
-            run([str(python), '-c', 'import extractor.pipeline; import launcher.model_reinforcement; '
-                 'import launcher.webui_server; from extractor.config import ensure_local_assets; '
+            run([str(python), '-c', 'import extractor.pipeline; import launcher.desktop_review_tab; '
+                 'import launcher.corpus_worker; from extractor.config import ensure_local_assets; '
                  'ensure_local_assets(); print("Backend imports and installed assets OK")'])
             settings = {
                 'version': bootstrap.APP_VERSION, 'cache_schema': bootstrap.CACHE_SCHEMA_VERSION,

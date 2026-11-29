@@ -1866,7 +1866,7 @@ class DualSpeakerVerifier:
             hop_seconds=hop_seconds,
         )
         if self.secondary is None:
-            raise RuntimeError("CAM++ 澹扮汗妯″瀷灏氭湭鍒濆鍖栭€氶亾")
+            raise RuntimeError("CAM++ 声纹模型尚未初始化通道")
         secondary_threshold = max(0.56, min(0.62, threshold - 0.12))
         secondary = self.secondary.verify_waveform(
             waveform,

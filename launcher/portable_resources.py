@@ -22,7 +22,7 @@ def portable_environment(root: Path) -> dict[str, str]:
     return {
         'VOICE_EXTRACT_INSTALL_ROOT': str(root),
         'VOICE_EXTRACT_SOURCE_ROOT': str(resource),
-        'VOICE_EXTRACT_DATA_ROOT': str(root),
+        'VOICE_EXTRACT_DATA_ROOT': str(resource),
         'VOICE_EXTRACT_ASSET_ROOT': str(resource),
         'VOICE_EXTRACT_MODEL_ROOT': str(resource / 'model'),
         'VOICE_EXTRACT_CACHE_ROOT': str(cache),
@@ -98,13 +98,19 @@ def extract_checked(archive: Path, destination: Path) -> None:
                     or (item.external_attr >> 16) & 0o170000 == 0o120000):
                 raise RuntimeError('运行文件压缩包包含非法路径')
             paths.append((item, target))
+        written = 0
+        limit = 2 * 1024**3
         for item, target in paths:
             if item.is_dir():
                 target.mkdir(parents=True, exist_ok=True)
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
             with package.open(item) as source, target.open('wb') as output:
-                shutil.copyfileobj(source, output)
+                while block := source.read(1024 * 1024):
+                    written += len(block)
+                    if written > limit:
+                        raise RuntimeError('运行文件解压大小超过限制')
+                    output.write(block)
 
 
 def program_ready(resource: Path) -> bool:
@@ -179,7 +185,8 @@ def ensure_program_files(root: Path, reporter) -> Path:
         with tempfile.TemporaryDirectory(prefix='program_', dir=resource) as directory:
             staged = Path(directory)
             extract_checked(archive, staged)
-            required = ('desktop_worker.py', 'extractor/pipeline.py', 'launcher/model_reinforcement.py',
+            required = ('desktop_worker.py', 'extractor/pipeline.py', 'launcher/voice_extractor_desktop.py',
+                        'launcher/desktop_theme.py', 'launcher/desktop_settings.py',
                         'tools/ffmpeg.exe', 'tools/ffprobe.exe', 'dependencies/uvr5/vr.py',
                         'dependencies/eres2net/ERes2NetV2.py', *REQUIRED_MODEL_FILES)
             if not all((staged / name).is_file() for name in required):
@@ -198,10 +205,79 @@ def ensure_program_files(root: Path, reporter) -> Path:
             temporary.replace(marker)
     finally:
         archive.unlink(missing_ok=True)
-    readme = resource / 'README.md'
-    if readme.is_file():
-        shutil.copy2(readme, root / 'README.md')
     return resource
+
+
+def _is_within_root(path: Path, root: Path) -> bool:
+    try:
+        return path.expanduser().resolve().is_relative_to(root.expanduser().resolve())
+    except (OSError, ValueError):
+        return False
+
+
+def resolve_frozen_python(root: Path | None = None) -> tuple[Path, Path, dict[str, str], str]:
+    """Resolve the active Python interpreter, resource dir, env, and sys.path preamble strictly inside EXE folder."""
+    install_root = Path(root).resolve() if root is not None else Path(sys.executable).resolve().parent
+    resource = install_root / 'resource'
+    environment = {**os.environ, **portable_environment(install_root)}
+    python_candidates: list[Path] = []
+    settings: dict = {}
+    for cfg in (resource / 'voice_extractor_installation.json', install_root / 'voice_extractor_installation.json'):
+        if cfg.is_file():
+            try:
+                loaded = json.loads(cfg.read_text(encoding='utf-8'))
+                if isinstance(loaded, dict):
+                    settings = loaded
+                    break
+            except (OSError, ValueError):
+                pass
+    if settings.get('python'):
+        configured_py = Path(str(settings['python'])).expanduser()
+        if _is_within_root(configured_py, install_root):
+            python_candidates.append(configured_py)
+    python_candidates.extend((
+        resource / 'python' / 'python.exe',
+        install_root / 'python' / 'python.exe',
+        install_root / 'runtime' / 'python.exe',
+        resource / 'runtime' / 'python.exe',
+    ))
+    python_exe = next(
+        (p.resolve() for p in python_candidates if p.is_file() and _is_within_root(p, install_root)),
+        resource / 'python' / 'python.exe',
+    )
+
+    sys_paths = [
+        str(resource),
+        str(resource / 'launcher'),
+        str(resource / 'vendor'),
+        str(resource / 'python_packages'),
+        str(resource / 'dependencies'),
+    ]
+    environment['PYTHONPATH'] = os.pathsep.join(sys_paths)
+    environment.setdefault('VOICE_EXTRACT_WAVLM_MODEL', str(resource / 'model/speaker/wavlm-base-plus-sv'))
+    environment.setdefault('VOICE_EXTRACT_CLASSIFIER_V2_MODEL', str(resource / 'models/anime_t3/classifier_v2.pt'))
+    sv_cfg = Path(str(settings['sv_code'])).expanduser() if settings.get('sv_code') else None
+    if sv_cfg and sv_cfg.is_dir() and _is_within_root(sv_cfg, install_root):
+        environment['VOICE_EXTRACT_SV_CODE'] = str(sv_cfg)
+    else:
+        environment.setdefault('VOICE_EXTRACT_SV_CODE', str(resource / 'dependencies/eres2net'))
+    uvr_cfg = Path(str(settings['uvr_code'])).expanduser() if settings.get('uvr_code') else None
+    if uvr_cfg and uvr_cfg.is_dir() and _is_within_root(uvr_cfg, install_root):
+        environment['VOICE_EXTRACT_UVR_ROOT'] = str(uvr_cfg)
+    else:
+        environment.setdefault('VOICE_EXTRACT_UVR_ROOT', str(resource / 'dependencies/uvr5'))
+    ffmpeg_cfg = Path(str(settings['ffmpeg'])).expanduser() if settings.get('ffmpeg') else None
+    if ffmpeg_cfg and ffmpeg_cfg.is_file() and _is_within_root(ffmpeg_cfg, install_root):
+        environment['VOICE_EXTRACT_FFMPEG'] = str(ffmpeg_cfg)
+    else:
+        environment.setdefault('VOICE_EXTRACT_FFMPEG', str(resource / 'tools/ffmpeg.exe'))
+    ffprobe_cfg = Path(str(settings['ffprobe'])).expanduser() if settings.get('ffprobe') else None
+    if ffprobe_cfg and ffprobe_cfg.is_file() and _is_within_root(ffprobe_cfg, install_root):
+        environment['VOICE_EXTRACT_FFPROBE'] = str(ffprobe_cfg)
+    else:
+        environment.setdefault('VOICE_EXTRACT_FFPROBE', str(resource / 'tools/ffprobe.exe'))
+    preamble = f"import sys; sys.path[:0] = {sys_paths!r}; "
+    return python_exe, resource, environment, preamble
 
 
 def install_embedded_python(root: Path, reporter) -> Path:

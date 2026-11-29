@@ -5,6 +5,7 @@ import hashlib
 import json
 import io
 import os
+import threading
 from collections import OrderedDict
 from pathlib import Path
 from zipfile import BadZipFile
@@ -13,12 +14,30 @@ import numpy as np
 from .feature_store import FeatureStore
 
 
+_DIGEST_CACHE: OrderedDict[tuple[str, int, int], str] = OrderedDict()
+_DIGEST_CACHE_MAX = 512
+_DIGEST_LOCK = threading.Lock()
+
+
 def file_digest(path: Path) -> str:
+    resolved = Path(path).resolve()
+    st = resolved.stat()
+    key = (str(resolved), st.st_size, st.st_mtime_ns)
+    with _DIGEST_LOCK:
+        cached = _DIGEST_CACHE.get(key)
+        if cached is not None:
+            _DIGEST_CACHE.move_to_end(key)
+            return cached
     digest = hashlib.sha256()
-    with Path(path).open("rb") as stream:
+    with resolved.open("rb") as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
-    return digest.hexdigest()
+    value = digest.hexdigest()
+    with _DIGEST_LOCK:
+        _DIGEST_CACHE[key] = value
+        if len(_DIGEST_CACHE) > _DIGEST_CACHE_MAX:
+            _DIGEST_CACHE.popitem(last=False)
+    return value
 
 
 def cache_key(source_sha256: str, start: float, end: float,

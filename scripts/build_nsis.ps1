@@ -99,7 +99,7 @@ if ($StageOnly) {
     [PSCustomObject]@{Stage=$stage;Payload=$payload;InstalledSizeKB=[math]::Ceiling($installedBytes / 1KB)}
     return
 }
-$output = Join-Path $dist 'Voice-Extractor1.0-Full-Setup.exe'
+$output = Join-Path $dist 'Voice-Extractor-3.0-Full-Setup.exe'
 & $MakeNsis /V3 /INPUTCHARSET UTF8 "/DPROJECT_ROOT=$root" "/DSTAGE_DIR=$stage" "/DOUTPUT_FILE=$output" "/DINSTALLED_SIZE_KB=$([math]::Ceiling($installedBytes / 1KB))" (Join-Path $PSScriptRoot 'voice_extractor.nsi')
 if ($LASTEXITCODE -ne 0) { throw 'NSIS compilation failed.' }
 $hash = (Get-FileHash -LiteralPath $output -Algorithm SHA256).Hash.ToLowerInvariant()

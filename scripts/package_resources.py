@@ -66,31 +66,49 @@ def collect_files(gpt_root: Path) -> dict[str, Path]:
         entries[name] = file
 
     tracked = subprocess.check_output(
-        ['git', 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', 'extractor', 'launcher', 'vendor'], cwd=ROOT,
+        ['git', 'ls-files', '-z', '--cached', '--', 'extractor', 'launcher', 'vendor'], cwd=ROOT,
     ).decode('utf-8').split('\0')
     for name in filter(None, tracked):
         if (ROOT / name).is_file() and runtime_file(Path(name)):
             add(ROOT / name, name, ROOT)
 
-    for source, target in ((gpt_root / 'tools/uvr5', 'dependencies/uvr5'),
-                           (gpt_root / 'GPT_SoVITS/eres2net', 'dependencies/eres2net')):
+    local_resource = ROOT.parent / 'resource' if (ROOT.parent / 'resource/dependencies/uvr5/vr.py').is_file() else (
+        ROOT / 'resource' if (ROOT / 'resource/dependencies/uvr5/vr.py').is_file() else None
+    )
+    if local_resource is not None:
+        dep_pairs = (
+            (local_resource / 'dependencies/uvr5', 'dependencies/uvr5'),
+            (local_resource / 'dependencies/eres2net', 'dependencies/eres2net'),
+        )
+        license_src = (local_resource / 'dependencies/LICENSE.GPT-SoVITS', local_resource)
+        tools_root = local_resource / 'tools'
+    else:
+        dep_pairs = (
+            (gpt_root / 'tools/uvr5', 'dependencies/uvr5'),
+            (gpt_root / 'GPT_SoVITS/eres2net', 'dependencies/eres2net'),
+        )
+        license_src = (gpt_root / 'LICENSE', gpt_root)
+        tools_root = gpt_root / 'runtime'
+
+    for source, target in dep_pairs:
         if not source.is_dir():
             raise FileNotFoundError(source)
         for file in sorted(source.rglob('*')):
             relative = file.relative_to(source)
             if file.is_file() and runtime_file(relative) and 'uvr5_weights' not in relative.parts:
                 add(file, (Path(target) / relative).as_posix(), source)
-    add(gpt_root / 'LICENSE', 'dependencies/LICENSE.GPT-SoVITS', gpt_root)
+    add(license_src[0], 'dependencies/LICENSE.GPT-SoVITS', license_src[1])
     for name in ('ffmpeg.exe', 'ffprobe.exe'):
-        add(gpt_root / 'runtime' / name, f'tools/{name}', gpt_root)
-    for name in ('desktop_worker.py', 'extract_cli.py', 'app.py', 'README.md', 'LICENSE',
+        add(tools_root / name, f'tools/{name}', tools_root)
+    for name in ('desktop_worker.py', 'extract_cli.py', 'README.md', 'LICENSE',
                  'requirements-extra.txt'):
         add(ROOT / name, name, ROOT)
     for name in MODEL_FILES:
         file = ROOT / name
         add(file, name, ROOT)
         validate_model(file)
-    required = ('extractor/pipeline.py', 'launcher/model_reinforcement.py',
+    required = ('extractor/pipeline.py', 'launcher/voice_extractor_desktop.py',
+                'launcher/desktop_theme.py', 'launcher/desktop_settings.py',
                 'launcher/release_manifest.py', 'dependencies/uvr5/vr.py',
                 'dependencies/eres2net/ERes2NetV2.py', 'dependencies/LICENSE.GPT-SoVITS')
     for name in required:

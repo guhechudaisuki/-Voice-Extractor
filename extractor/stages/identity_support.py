@@ -6,6 +6,25 @@ from .. import pipeline_common as common
 
 class IdentitySupportMethods:
     @staticmethod
+    def _wavlm_same_speaker_floor(profile) -> float:
+        """Calibrate edge continuity from the reference speaker itself."""
+
+        embeddings = profile.embeddings
+        if embeddings.shape[0] < 2:
+            return max(0.82, float(profile.acceptance_floor))
+        pairwise = embeddings @ embeddings.T
+        mask = common.torch.triu(
+            common.torch.ones_like(pairwise, dtype=common.torch.bool), diagonal=1
+        )
+        values = pairwise[mask]
+        if values.numel() == 0:
+            return max(0.82, float(profile.acceptance_floor))
+        return max(
+            float(profile.acceptance_floor),
+            float(common.torch.quantile(values, 0.20)),
+        )
+
+    @staticmethod
     def _apply_speaker_match(
         candidate: common.CandidateSentence,
         match,
@@ -159,12 +178,11 @@ class IdentitySupportMethods:
             self._tail_scorer_cache = 'missing'
             return None
         universal = payload.get('scoring') in {'reference_cosine_v1', 'set_relational_v2'}
-        from ..model_store import active_speaker_path, file_sha256
-        from launcher.reinforcement_history import read_history
+        from ..model_store import active_speaker_path, file_sha256, read_checkpoint_metadata
         projection_path = active_speaker_path(encoder_dir)
         bound_digest = payload.get('projection_sha256')
         rank_generation = (projection_path.is_file() and not bound_digest and
-            (read_history(projection_path).get('validation_gate') or {}).get('method') == 'rank_then_global_calibration')
+            (read_checkpoint_metadata(projection_path).get('validation_gate') or {}).get('method') == 'rank_then_global_calibration')
         if ((bound_digest and bound_digest != file_sha256(projection_path))
                 or (rank_generation and not bound_digest)):
             common.LOGGER.warning('全局投影与校准版本不匹配，停用局部校准，保留独立声纹门控')
@@ -246,7 +264,11 @@ class IdentitySupportMethods:
                 blocked = (*self.options.user_excluded_spans,
                            *((s.start, s.end) for s in self._raw_blocked_spans))
                 if self._pitch_guard is not None:
-                    pitch_waveform = common.load_mono(stem, 16000)
+                    pitch_waveform = (
+                        self._episode_waveform
+                        if getattr(self, '_episode_waveform', None) is not None
+                        else common.load_mono(stem, 16000)
+                    )
                     pitch_blocks = [(span.start, span.end) for span in split_result
                                     if self._pitch_diagnostics(pitch_waveform, span).get("pitch_register_mismatch")]
                     blocked = (*blocked, *pitch_blocks)
@@ -280,18 +302,92 @@ class IdentitySupportMethods:
                 if direct_selection:
                     # The continuous decoder owns this track's selection. The
                     # explicit direct-export mode does not certify new ranges
-                    # or inherit a parent candidate's identity/ASR diagnostics.
+                    # or inherit a parent candidate's identity/ASR diagnostics,
+                    # but preserves observed acoustic similarity scores so
+                    # downstream QC grading (Gold/Silver/Review) stays accurate.
                     import math
                     selected = sorted(set(tuple(span) for span in
                         (cluster_result.diagnostics.get('accepted_spans') or ())))
                     if any(not all(math.isfinite(v) for v in (a,b)) or not 0 <= a < b
                            for a,b in selected):
                         raise ValueError('Continuous decoder returned invalid selected intervals')
+                    prior_by_span = {(round(c.start, 4), round(c.end, 4)): c for c in [*accepted_turns, *rejected]}
+                    turn_by_span = {(round(t.start, 4), round(t.end, 4)): t for t in cluster_turns}
+                    cluster_by_id = {
+                        c.cluster_id: c for c in getattr(cluster_result, 'clusters', ())
+                    }
+                    cluster_of = getattr(cluster_result, 'cluster_of', ())
+                    primary = getattr(profile, 'primary', None)
+                    suggested = float(getattr(primary, 'suggested_threshold', 0.0) or 0.0)
+                    threshold = max(self.options.speaker_threshold, suggested)
                     previous = {(c.start,c.end) for c in accepted_turns}
-                    accepted_turns[:] = [common.CandidateSentence(a,b,'',accepted=True,
-                        diagnostics={'branch_validation':False, 'timeline_selection':{
-                            'span':[a,b], 'method':'continuous_decoder',
-                            'additional_validation':'disabled'}}) for a,b in selected]
+                    materialized = []
+                    for a, b in selected:
+                        key = (round(a, 4), round(b, 4))
+                        prior = prior_by_span.get(key)
+                        overlapping_turns = [
+                            t for t in cluster_turns
+                            if min(b, t.end) > max(a, t.start)
+                        ]
+                        turn = turn_by_span.get(key)
+                        if turn is None and overlapping_turns:
+                            turn = max(overlapping_turns, key=lambda t: min(b, t.end) - max(a, t.start))
+                        score = float(getattr(prior, 'speaker_score', 0.0) or 0.0)
+                        win_min = float(getattr(prior, 'window_min_score', 0.0) or 0.0)
+                        win_p20 = float(getattr(prior, 'window_p20_score', 0.0) or 0.0)
+                        vote = float(getattr(prior, 'speaker_vote_ratio', 0.0) or 0.0)
+                        win_vote = float(getattr(prior, 'window_vote_ratio', 0.0) or 0.0)
+                        if score <= 0.0:
+                            w_scores: list[float] = []
+                            if isinstance(local, dict):
+                                for ov_turn in overlapping_turns:
+                                    t_idx = getattr(ov_turn, 'index', None)
+                                    rows = local.get(t_idx) if t_idx in local else local.get(str(t_idx))
+                                    for w in rows or ():
+                                        if not isinstance(w, dict):
+                                            continue
+                                        w_span = w.get('span')
+                                        w_prim = w.get('primary')
+                                        if (
+                                            isinstance(w_span, (list, tuple))
+                                            and len(w_span) == 2
+                                            and min(b, float(w_span[1])) - max(a, float(w_span[0])) > 0.05
+                                            and isinstance(w_prim, (int, float))
+                                            and math.isfinite(w_prim)
+                                        ):
+                                            w_scores.append(max(0.0, float(w_prim)))
+                            if w_scores:
+                                w_scores.sort()
+                                score = sum(w_scores) / len(w_scores)
+                                win_min = w_scores[0]
+                                win_p20 = w_scores[max(0, int(0.2 * (len(w_scores) - 1)))]
+                            elif turn is not None:
+                                fallback = float(getattr(turn, 'target_score', 0.0) or 0.0)
+                                t_idx = getattr(turn, 'index', None)
+                                if fallback <= 0.0 and isinstance(t_idx, int) and 0 <= t_idx < len(cluster_of):
+                                    cluster_obj = cluster_by_id.get(cluster_of[t_idx])
+                                    if cluster_obj is not None:
+                                        fallback = float(
+                                            getattr(cluster_obj, 'primary_target_score', 0.0)
+                                            or getattr(cluster_obj, 'target_score', 0.0)
+                                            or 0.0
+                                        )
+                                score = max(0.0, fallback)
+                                win_min = score
+                                win_p20 = score
+                        materialized.append(common.CandidateSentence(
+                            a, b, '',
+                            speaker_score=round(score, 5),
+                            window_min_score=round(win_min if win_min > 0.0 else score, 5),
+                            window_p20_score=round(win_p20 if win_p20 > 0.0 else score, 5),
+                            speaker_vote_ratio=round(vote, 5),
+                            window_vote_ratio=round(win_vote, 5),
+                            speaker_threshold=round(threshold, 5),
+                            accepted=True,
+                            diagnostics={'branch_validation':False, 'timeline_selection':{
+                                'span':[a,b], 'method':'continuous_decoder',
+                                'additional_validation':'disabled'}}))
+                    accepted_turns[:] = materialized
                     selected_keys = set(selected)
                     rejected[:] = [c for c in rejected if (c.start,c.end) not in selected_keys]
                     for candidate in rejected:

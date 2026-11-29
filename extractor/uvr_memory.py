@@ -48,5 +48,6 @@ class MemoryUVR:
         result = np.asarray(result)
         if not np.isfinite(result).all():
             raise RuntimeError('UVR5 output contains NaN/Inf')
-        # Preserve the old intermediate PCM16 quantization without a file.
-        return (result * 32768).astype(np.int16).astype(np.float32) / 32768., self.mp.param['sr']
+        # Preserve intermediate PCM16 quantization without wrap-around overflow.
+        quantized = np.clip(np.rint(result * 32768.0), -32768.0, 32767.0).astype(np.int16)
+        return quantized.astype(np.float32) / 32768.0, self.mp.param['sr']

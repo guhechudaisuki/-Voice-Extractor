@@ -1,156 +1,215 @@
+"""Desktop-only preferences and workspace maintenance tab."""
 from __future__ import annotations
 
-import json
 import os
-import subprocess
-import sys
-import webbrowser
 from pathlib import Path
+import shutil
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-BASE_DIR = Path(os.environ.get("VOICE_EXTRACT_DATA_ROOT", Path(__file__).resolve().parent.parent))
-LAUNCHER_DIR = Path(os.environ.get("VOICE_EXTRACT_SOURCE_ROOT", BASE_DIR)) / "launcher"
-SETTINGS_PATH = BASE_DIR / "voice_extractor_settings.json"
-WEBUI_SERVER_PATH = LAUNCHER_DIR / "webui_server.py"
-
-
-def load_app_settings() -> dict:
-    default_settings = {
-        "ui_mode": "desktop",
-        "webui_port": 7860,
-        "auto_next_on_rate": True,
-        "blind_mode": True,
-    }
-    if SETTINGS_PATH.exists():
-        try:
-            with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                default_settings.update(data)
-        except Exception:
-            pass
-    return default_settings
-
-
-def save_app_settings(settings: dict) -> None:
-    with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
-        json.dump(settings, f, ensure_ascii=False, indent=2)
+from launcher.desktop_settings import load_settings, save_settings, settings_path
+from launcher.desktop_theme import COLORS, FONT_UI
+from launcher.desktop_widgets import ScrollableForm
 
 
 class DesktopSettingsTab:
-    """桌面偏好设置与桌面、网页界面切换。"""
+    """桌面端默认参数与缓存维护设置。"""
 
-    def __init__(self, parent_notebook: ttk.Notebook, root: tk.Tk, close_callback=None) -> None:
+    def __init__(
+        self,
+        parent_notebook: ttk.Notebook,
+        root: tk.Tk,
+        *,
+        on_settings_saved=None,
+        work_dir_provider=None,
+        output_dir_provider=None,
+        logs_dir_provider=None,
+        is_busy_provider=None,
+    ) -> None:
         self.root = root
-        self.close_callback = close_callback or root.destroy
         self.notebook = parent_notebook
-        self.settings = load_app_settings()
+        self.on_settings_saved = on_settings_saved
+        self.work_dir_provider = work_dir_provider
+        self.output_dir_provider = output_dir_provider
+        self.logs_dir_provider = logs_dir_provider
+        self.is_busy_provider = is_busy_provider
+        self.settings = load_settings()
 
-        self.tab_frame = ttk.Frame(self.notebook, padding=16)
-        self.notebook.add(self.tab_frame, text=" ⚙️ 界面与系统设置 ")
+        self.tab_frame = ttk.Frame(self.notebook, padding=12)
+        self.notebook.add(self.tab_frame, text="  ⚙️ 偏好设置  ")
 
-        self.ui_mode_var = tk.StringVar(value=self.settings.get("ui_mode", "desktop"))
-        self.port_var = tk.IntVar(value=self.settings.get("webui_port", 7860))
-        self.blind_mode_var = tk.BooleanVar(value=self.settings.get("blind_mode", True))
-        self.auto_next_var = tk.BooleanVar(value=self.settings.get("auto_next_on_rate", True))
+        self.blind_mode_var = tk.BooleanVar(value=bool(self.settings.get("blind_mode", True)))
+        self.auto_next_var = tk.BooleanVar(value=bool(self.settings.get("auto_next_on_rate", True)))
+        self.threshold_var = tk.DoubleVar(value=float(self.settings.get("speaker_threshold", 0.68)))
+        self.silence_min_var = tk.DoubleVar(value=float(self.settings.get("silence_min_seconds", 0.20)))
+        self.silence_max_var = tk.DoubleVar(value=float(self.settings.get("silence_max_seconds", 0.85)))
+        self.export_rate_var = tk.StringVar(value=str(self.settings.get("export_sample_rate", 16000)))
+        self.branch_validation_var = tk.BooleanVar(value=bool(self.settings.get("branch_validation", False)))
+        self.cleanup_work_var = tk.BooleanVar(value=bool(self.settings.get("cleanup_work", False)))
+        self.status_var = tk.StringVar(value=f"配置文件：{settings_path()}")
 
         self._build_ui()
 
     def _build_ui(self) -> None:
-        self.tab_frame.columnconfigure(0, weight=1)
+        form = ScrollableForm(self.tab_frame, padding=18)
+        form.pack(fill="both", expand=True)
+        body = form.body
+        body.columnconfigure(0, weight=1)
 
-        header = ttk.Frame(self.tab_frame, style="Card.TFrame", padding=14)
+        header = ttk.Frame(body, style="Card.TFrame")
         header.pack(fill="x", pady=(0, 14))
-        ttk.Label(header, text="⚙️ 系统偏好与前端模式切换", font=("Segoe UI", 12, "bold")).pack(anchor="w")
+        ttk.Label(header, text="系统偏好与默认提取配置", font=(FONT_UI, 13, "bold"), background=COLORS["surface"]).pack(anchor="w")
         ttk.Label(
             header,
-            text="切换模式时将自动启动目标界面，并自动关闭当前界面。全局只有一个启动器。",
+            text="保存后立即同步到提取工作台与试听复核页，并在下次启动时自动生效。",
             style="CardText.TLabel",
-        ).pack(anchor="w", pady=(2, 0))
+        ).pack(anchor="w", pady=(3, 0))
 
-        mode_box = ttk.LabelFrame(self.tab_frame, text=" 前端呈现模式 (UI Mode) ", padding=14)
-        mode_box.pack(fill="x", pady=(0, 14))
-
-        rb_desktop = ttk.Radiobutton(
-            mode_box,
-            text="💻 Desktop 原生桌面模式 (当前已处于该模式)",
-            variable=self.ui_mode_var,
-            value="desktop",
-        )
-        rb_desktop.pack(anchor="w", pady=(0, 8))
-
-        rb_webui = ttk.Radiobutton(
-            mode_box,
-            text="🌐 WebUI 网页模式 (在浏览器中提取、试听和标注)",
-            variable=self.ui_mode_var,
-            value="webui",
-        )
-        rb_webui.pack(anchor="w", pady=(0, 12))
-
-        btn_bar = ttk.Frame(mode_box)
-        btn_bar.pack(anchor="w", pady=(4, 0))
-        ttk.Button(
-            btn_bar,
-            text="🚀 切换为 WebUI (将自动打开浏览器并关闭当前桌面窗口)",
-            style="Accent.TButton",
-            command=self.switch_to_webui_and_close,
-        ).pack(side="left")
-
-        ttk.Label(
-            mode_box,
-            text="切换后当前桌面窗口会自动关闭；在网页端点击「切回桌面版」可再切回来。",
-            style="CardText.TLabel",
-        ).pack(anchor="w", pady=(8, 0))
-
-        params_box = ttk.LabelFrame(self.tab_frame, text=" 标注与服务配置 ", padding=14)
-        params_box.pack(fill="x", pady=(0, 14))
-
-        port_row = ttk.Frame(params_box)
-        port_row.pack(fill="x", pady=(0, 8))
-        ttk.Label(port_row, text="Web 服务监听端口: ").pack(side="left")
-        ttk.Spinbox(port_row, from_=1024, to=65535, textvariable=self.port_var, width=8).pack(side="left", padx=8)
-
+        review_box = ttk.LabelFrame(body, text=" 试听与标注默认行为 ", padding=14)
+        review_box.pack(fill="x", pady=(0, 14))
         ttk.Checkbutton(
-            params_box,
-            text="默认开启盲听审查 (隐藏置信度与模型判定路由，防主观偏见)",
+            review_box,
+            text="默认开启盲听模式（隐藏声纹分与质量等级，减少主观偏见）",
             variable=self.blind_mode_var,
         ).pack(anchor="w", pady=(0, 6))
+        ttk.Checkbutton(
+            review_box,
+            text="点击标注或按 1–6 快捷键后自动跳至下一句",
+            variable=self.auto_next_var,
+        ).pack(anchor="w")
+
+        extract_box = ttk.LabelFrame(body, text=" 提取默认参数（保留纯声学 + 字幕双路引擎） ", padding=14)
+        extract_box.pack(fill="x", pady=(0, 14))
+        grid = ttk.Frame(extract_box, style="Card.TFrame")
+        grid.pack(fill="x", pady=(0, 10))
+        ttk.Label(grid, text="默认声纹阈值:", style="CardText.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Spinbox(grid, from_=0.50, to=0.90, increment=0.01, textvariable=self.threshold_var, width=8).grid(
+            row=0, column=1, padx=(6, 18)
+        )
+        ttk.Label(grid, text="静音下限 (秒):", style="CardText.TLabel").grid(row=0, column=2, sticky="w")
+        ttk.Spinbox(grid, from_=0.0, to=3.0, increment=0.05, textvariable=self.silence_min_var, width=8).grid(
+            row=0, column=3, padx=(6, 18)
+        )
+        ttk.Label(grid, text="静音上限 (秒):", style="CardText.TLabel").grid(row=0, column=4, sticky="w")
+        ttk.Spinbox(grid, from_=0.0, to=3.0, increment=0.05, textvariable=self.silence_max_var, width=8).grid(
+            row=0, column=5, padx=(6, 18)
+        )
+        ttk.Label(grid, text="默认导出采样率:", style="CardText.TLabel").grid(row=0, column=6, sticky="w")
+        ttk.Combobox(
+            grid,
+            textvariable=self.export_rate_var,
+            state="readonly",
+            values=("16000", "24000", "32000", "44100", "48000"),
+            width=8,
+        ).grid(row=0, column=7, padx=(6, 0))
 
         ttk.Checkbutton(
-            params_box,
-            text="试听标注点击后默认自动切换到下一句",
-            variable=self.auto_next_var,
+            extract_box,
+            text="默认开启双路合流追加声纹与边界检验（更严格，耗时略增）",
+            variable=self.branch_validation_var,
         ).pack(anchor="w", pady=(0, 6))
+        ttk.Checkbutton(
+            extract_box,
+            text="每次提取完成后自动清理 work/ 中间临时分块（推荐，节省磁盘空间）",
+            variable=self.cleanup_work_var,
+        ).pack(anchor="w")
 
-        action_bar = ttk.Frame(self.tab_frame)
-        action_bar.pack(fill="x", pady=(10, 0))
-        ttk.Button(action_bar, text="保存偏好", width=14, command=self.save_settings).pack(side="right")
+        maint_box = ttk.LabelFrame(body, text=" 工作目录与缓存维护 ", padding=14)
+        maint_box.pack(fill="x", pady=(0, 14))
+        btn_row = ttk.Frame(maint_box, style="Card.TFrame")
+        btn_row.pack(fill="x")
+        ttk.Button(btn_row, text="打开输出目录 (output)", command=lambda: self._open_dir(self.output_dir_provider)).pack(
+            side="left", padx=(0, 8)
+        )
+        ttk.Button(btn_row, text="打开日志目录 (logs)", command=lambda: self._open_dir(self.logs_dir_provider)).pack(
+            side="left", padx=(0, 8)
+        )
+        ttk.Button(btn_row, text="清理中间工作缓存 (work)", style="Danger.TButton", command=self._clear_work_cache).pack(
+            side="left"
+        )
 
-    def save_settings(self, silent: bool = False) -> None:
-        self.settings["ui_mode"] = self.ui_mode_var.get()
-        self.settings["webui_port"] = self.port_var.get()
-        self.settings["blind_mode"] = self.blind_mode_var.get()
-        self.settings["auto_next_on_rate"] = self.auto_next_var.get()
-        save_app_settings(self.settings)
-        if not silent:
-            messagebox.showinfo("成功", "设置已成功保存！")
+        footer = ttk.Frame(body, style="Card.TFrame")
+        footer.pack(fill="x", pady=(6, 0))
+        ttk.Label(footer, textvariable=self.status_var, style="CardMuted.TLabel").pack(side="left", anchor="w")
+        ttk.Button(footer, text="保存偏好设置", style="Accent.TButton", command=self.save).pack(side="right")
 
-    def switch_to_webui_and_close(self) -> None:
-        self.ui_mode_var.set("webui")
-        self.save_settings(silent=True)
-        port = self.port_var.get()
-        url = f"http://127.0.0.1:{port}"
-
+    def _open_dir(self, provider) -> None:
+        if not provider:
+            return
+        path = Path(provider())
+        path.mkdir(parents=True, exist_ok=True)
         try:
-            from launcher.webview_shell import start_server
-            start_server(port)
-            if not webbrowser.open(url):
-                raise RuntimeError('无法打开默认浏览器')
-        except Exception as e:
-            messagebox.showerror("启动失败", f"启动 WebUI 失败: {e}")
+            os.startfile(str(path))
+        except OSError as exc:
+            messagebox.showerror("无法打开目录", str(exc), parent=self.root)
+
+    def _clear_work_cache(self) -> None:
+        if not self.work_dir_provider:
+            return
+        if self.is_busy_provider and self.is_busy_provider():
+            messagebox.showwarning(
+                "任务运行中",
+                "当前提取任务仍在运行，请等待任务完成或先中止任务后再清理工作缓存。",
+                parent=self.root,
+            )
+            return
+        work_dir = Path(self.work_dir_provider())
+        if not work_dir.is_dir():
+            messagebox.showinfo("缓存已清空", "当前没有可清理的中间工作目录。", parent=self.root)
+            return
+        if not messagebox.askyesno(
+            "确认清理 work 缓存",
+            f"将删除 {work_dir} 内的全部历史中间音频与分块（不影响已导出的 output 结果）。继续？",
+            parent=self.root,
+        ):
+            return
+        removed = 0
+        for child in list(work_dir.iterdir()):
+            if child.name == "desktop_requests":
+                continue
+            try:
+                if child.is_dir():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
+                removed += 1
+            except OSError:
+                pass
+        (work_dir / "desktop_requests").mkdir(parents=True, exist_ok=True)
+        self.status_var.set(f"已清理 {removed} 个工作缓存项")
+        messagebox.showinfo("清理完成", f"已清理 {removed} 个工作缓存项。", parent=self.root)
+
+    def save(self, silent: bool = False) -> None:
+        try:
+            threshold = float(self.threshold_var.get())
+            s_min = float(self.silence_min_var.get())
+            s_max = float(self.silence_max_var.get())
+            rate = int(self.export_rate_var.get())
+        except (TypeError, ValueError, tk.TclError):
+            messagebox.showerror("参数无效", "声纹阈值与静音上下限必须为有效数字。", parent=self.root)
+            return
+        if not 0.50 <= threshold <= 0.90:
+            messagebox.showerror("参数无效", "声纹阈值需在 0.50 到 0.90 之间。", parent=self.root)
+            return
+        if s_min < 0 or s_max < s_min:
+            messagebox.showerror("参数无效", "静音下限不能大于静音上限。", parent=self.root)
             return
 
-        self.root.after(300, self._exit_desktop)
-
-    def _exit_desktop(self) -> None:
-        self.close_callback()
+        updated = {
+            **self.settings,
+            "blind_mode": bool(self.blind_mode_var.get()),
+            "auto_next_on_rate": bool(self.auto_next_var.get()),
+            "speaker_threshold": round(threshold, 2),
+            "silence_min_seconds": round(s_min, 2),
+            "silence_max_seconds": round(s_max, 2),
+            "export_sample_rate": rate,
+            "branch_validation": bool(self.branch_validation_var.get()),
+            "cleanup_work": bool(self.cleanup_work_var.get()),
+        }
+        saved_path = save_settings(updated)
+        self.settings = load_settings()
+        self.status_var.set(f"偏好已保存：{saved_path.name}")
+        if self.on_settings_saved:
+            self.on_settings_saved(self.settings)
+        if not silent:
+            messagebox.showinfo("保存成功", "偏好设置已保存并立即生效。", parent=self.root)

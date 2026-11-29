@@ -93,7 +93,7 @@ class ClusterAnalyzer:
     tertiary = None
     tertiary_hash = ""
     tertiary_cache = None
-    tertiary_negatives = []
+    tertiary_negatives = ()
     quaternary = None
     raw_stem = None
     raw_hash = ""
@@ -216,7 +216,9 @@ class ClusterAnalyzer:
         import torch
         from ..audio import load_mono
         if getattr(self, "_quaternary_waveform", None) is None:
-            self._quaternary_waveform = load_mono(self.stem, 16000)
+            self._quaternary_waveform = (
+                self.waveform if self.waveform is not None else load_mono(self.stem, 16000)
+            )
         clip = self._quaternary_waveform[
             max(0, round(float(start) * 16000)):round(float(end) * 16000)]
         if clip.numel() < 8000:
@@ -528,8 +530,8 @@ class ClusterAnalyzer:
             missing = [(key,a,b) for key,(a,b) in zip(anime_keys,spans) if key not in found]
             missing.sort(key=lambda item: round((item[2]-item[1])*16000))
             progress = self._prefetch_progress('动漫声纹', len(missing))
-            for first in range(0,len(missing),24):
-                batch = missing[first:first+24]
+            for first in range(0,len(missing),256):
+                batch = missing[first:first+256]
                 waves = [self.waveform[round(a*16000):round(b*16000)] for _,a,b in batch]
                 pairs = anime_batch(self.anime_encoders,waves)
                 self.anime_cache.put_many([(key,pair) for (key,_,_),pair in zip(batch,pairs) if pair is not None])
@@ -601,6 +603,8 @@ class ClusterAnalyzer:
         if self.raw_cache is None:
             return None
         a, b = canonical_interval(start, end)
+        if round(b * 16000) - max(0, round(a * 16000)) < 5600:
+            return None
         key = cache_key(self.raw_hash, a, b, self.model_hash)
         def compute():
             import torch
@@ -609,11 +613,15 @@ class ClusterAnalyzer:
                 self.raw_waveform = load_mono(self.raw_stem, 16000)
             clip = self.raw_waveform[max(0, round(a * 16000)):round(b * 16000)]
             if clip.numel() < 5600:
-                raise ValueError("原轨区间过短")
+                raise _ShortRawInterval()
             return tuple(e._embedding_from_waveform(clip).detach().cpu().numpy()
                          for e in self.encoders)
+        class _ShortRawInterval(Exception):
+            pass
         try:
             return self.raw_cache.get_or_compute(key, compute)
+        except _ShortRawInterval:
+            return None
         except (OSError, RuntimeError, ValueError):
             self.raw_cache = None  # 原轨不可读/不可对齐时整段禁用，不影响主流程
             return None
@@ -659,7 +667,9 @@ class ClusterAnalyzer:
                 root = self.cache.root.parent / "physiology"
                 self._physiology_probe = PhysiologyProbe(
                     self.stem, self.raw_stem, self.source_hash, root,
-                    enabled=getattr(self.cache, "enabled", True))
+                    enabled=getattr(self.cache, "enabled", True),
+                    stem_waveform=self.waveform, raw_waveform=self.raw_waveform,
+                    raw_hash=self.raw_hash or None)
             except (OSError, ValueError):
                 return {"available": False, "reason": "paired_audio_unavailable",
                         "reliability": 0., "artifact_confidence": 0.}

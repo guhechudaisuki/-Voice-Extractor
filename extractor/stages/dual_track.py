@@ -126,7 +126,17 @@ def merge_tracks(first, second, *, maximum_gap, maximum_seconds, blocked, rows, 
     return output,audit
 
 
-def run_tracks(value, guide, pre_singing, *, vad_tools=None):
+def _uncovered_spans(spans, covered):
+    if not covered:
+        return list(spans)
+    return [
+        s for s in spans
+        if not any(v.start <= s.start + 0.05 and v.end >= s.end - 0.05 for v in covered)
+    ]
+
+
+def run_tracks(value, guide, pre_singing, *, vad_tools=None,
+               track1_singing=None, track1_overlap=None):
     from .. import pipeline_common as common
     p = value.pipeline
     p._subtitle_guide = None
@@ -168,18 +178,32 @@ def run_tracks(value, guide, pre_singing, *, vad_tools=None):
     singing_evidence = list(pre_singing)
     overlap_evidence = []
     if clean and p.options.use_singing_detector:
-        detector = common.pooled_encoder(common.SingingDetector,p.device,common.PANNS_MODEL)
-        _,residual = detector.clean_spans(value.stem,clean,p.options.singing_threshold,
-            progress=lambda v,m:value.progress(.80,'字幕第二路：'+m))
-        singing_evidence.extend(residual)
+        if track1_singing is not None:
+            singing_evidence.extend(track1_singing)
+            new_singing_spans = _uncovered_spans(clean, value.vad)
+        else:
+            new_singing_spans = clean
+        if new_singing_spans:
+            detector = common.pooled_encoder(common.SingingDetector,p.device,common.PANNS_MODEL)
+            _,residual = detector.clean_spans(value.stem,new_singing_spans,p.options.singing_threshold,
+                progress=lambda v,m:value.progress(.72+.02*v,'字幕第二路：'+m))
+            singing_evidence.extend(residual)
     if singing_evidence:
         clean,removed = p._partition_tainted_spans(clean,singing_evidence,
             minimum_overlap_seconds=.20,waveform=value.waveform)
         track_rejected.extend(CandidateSentence(s.start,s.end,'',reject_reason='检测到有人唱歌') for s in removed)
     if clean and p.options.use_overlap_detector:
-        detector = common.pooled_encoder(common.OverlapDetector,p.device,common.OVERLAP_MODEL)
-        _,overlap_evidence = detector.clean_spans(value.stem,cue_spans,p.options.overlap_threshold,
-            padding=0.,progress=lambda v,m:value.progress(.80,'字幕第二路：'+m))
+        if track1_overlap is not None:
+            overlap_evidence.extend(track1_overlap)
+            new_overlap_spans = _uncovered_spans(cue_spans, value.vad)
+        else:
+            new_overlap_spans = cue_spans
+        if new_overlap_spans:
+            detector = common.pooled_encoder(common.OverlapDetector,p.device,common.OVERLAP_MODEL)
+            _,extra_overlap = detector.clean_spans(value.stem,new_overlap_spans,p.options.overlap_threshold,
+                padding=0.,progress=lambda v,m:value.progress(.74+.02*v,'字幕第二路：'+m),
+                waveform=value.waveform)
+            overlap_evidence.extend(extra_overlap)
     overlaps = guide.overlapping_speech_spans()
     clean,removed = p._partition_tainted_spans(clean,[*overlap_evidence,*overlaps],
         minimum_overlap_seconds=.08,waveform=value.waveform)
@@ -191,14 +215,14 @@ def run_tracks(value, guide, pre_singing, *, vad_tools=None):
     # The cue itself gets evaluated even if blind VAD missed a soft utterance.
     # Relative energy and all acoustic identity gates still reject silence.
     clean = p._merge_short_silence_same_speaker(clean,value.verifier,value.profile,value.waveform,
-        progress=lambda v,m:value.progress(.80,'字幕第二路：'+m),
+        progress=lambda v,m:value.progress(.76+.01*v,'字幕第二路：'+m),
         maximum_silence_seconds=p.options.silence_split_seconds,forbidden_joins=p._raw_blocked_spans)
     review_spans = p._split_micro_window_changes(clean,value.verifier,value.profile,value.waveform,
-        progress=lambda v,m:value.progress(.80,'字幕第二路：'+m))
+        progress=lambda v,m:value.progress(.77+.01*v,'字幕第二路：'+m))
     p._stage_audit['sentence_first'] = {'natural_sentences':len(clean),
         'confirmed_change_points':list(p._speaker_change_points),'anchors_split_preverification':False}
     second_value = replace(value,spans=clean,vad=cue_spans,rejected=track_rejected,
-        progress=lambda v,m:value.progress(.80,'字幕第二路：'+m))
+        progress=lambda v,m:value.progress(.78+.02*min(1.,max(0.,v)),'字幕第二路：'+m))
     second = ContinuousIdentityStage().run(second_value) if clean else IdentityOutput([],first.ledger)
     second_report, second_audit = p._cluster_report,p._stage_audit
     for c in second.accepted:
@@ -209,20 +233,20 @@ def run_tracks(value, guide, pre_singing, *, vad_tools=None):
     # subtitle path; they never retroactively cut the pure acoustic path.
     p._raw_blocked_spans = tuple([*physical_blocks,*singing_evidence,*overlap_evidence])
     p._speaker_change_points = tuple(sorted(set(first_changes)|set(p._speaker_change_points)))
-    rows = [r for report in (first_report,second_report) if report
-            for group in report.get('local_windows',{}).values() for r in group]
-    blocks = [(s.start,s.end) for s in p._raw_blocked_spans]
-    from ..utterance_assembly import gap_verifier
-    gap = gap_verifier(value.waveform,regions=[],sources=[*first.accepted,*second.accepted],blocked=blocks)
-    def verify_union(candidate):
-        checked = certify_exact(p,[candidate],[],value.verifier,value.profile,value.waveform,
-            value.exclusions,ledger=first.ledger,origin='dual_track_union_exact_audio')
-        if checked:
-            candidate.diagnostics['whole_sentence_protection'] = {
-                'span':[candidate.start,candidate.end],'passed':True,
-                'method':'independent_union_and_no_positive_impostor'}
-        return checked[0] if checked else None
     if getattr(p.options, 'branch_validation', True):
+        rows = [r for report in (first_report,second_report) if report
+                for group in report.get('local_windows',{}).values() for r in group]
+        blocks = [(s.start,s.end) for s in p._raw_blocked_spans]
+        from ..utterance_assembly import gap_verifier
+        gap = gap_verifier(value.waveform,regions=[],sources=[*first.accepted,*second.accepted],blocked=blocks)
+        def verify_union(candidate):
+            checked = certify_exact(p,[candidate],[],value.verifier,value.profile,value.waveform,
+                value.exclusions,ledger=first.ledger,origin='dual_track_union_exact_audio')
+            if checked:
+                candidate.diagnostics['whole_sentence_protection'] = {
+                    'span':[candidate.start,candidate.end],'passed':True,
+                    'method':'independent_union_and_no_positive_impostor'}
+            return checked[0] if checked else None
         accepted,merge_audit = merge_tracks(first.accepted,second.accepted,
             maximum_gap=p.options.silence_split_seconds,maximum_seconds=min(20.,p.options.max_sentence_seconds),
             blocked=blocks,rows=rows,changes=p._speaker_change_points,verify_union=verify_union,gap_verified=gap,
@@ -231,7 +255,7 @@ def run_tracks(value, guide, pre_singing, *, vad_tools=None):
         from .export_timeline import union_selected
         accepted,merge_audit = union_selected(first.accepted,second.accepted)
     value.rejected.extend(track_rejected)
-    p._cluster_report = first_report or {}
+    p._cluster_report = dict(first_report or second_report or {})
     p._cluster_report['tracks'] = {'track2_subtitle':second_report}
     p._stage_audit = first_audit
     p._stage_audit['tracks'] = {

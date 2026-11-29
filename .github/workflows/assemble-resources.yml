@@ -66,7 +66,7 @@ jobs:
           if digest.hexdigest() != expected:
               raise ValueError('Resource ZIP checksum mismatch')
           if artifact.endswith('.zip'):
-              root_files = {'desktop_worker.py', 'extract_cli.py', 'app.py', 'README.md',
+              root_files = {'desktop_worker.py', 'extract_cli.py', 'README.md',
                             'LICENSE', 'requirements-extra.txt'}
               code_roots = {'extractor', 'launcher', 'vendor', 'dependencies'}
               assets = {'tools/ffmpeg.exe', 'tools/ffprobe.exe',
@@ -77,7 +77,8 @@ jobs:
               suffixes = {'.py', '.json', '.yaml', '.yml', '.txt', '.csv', '.html', '.css',
                           '.js', '.svg', '.png', '.ico', '.typed', '.dll', '.pyd', '.so'}
               required = root_files | {'extractor/pipeline.py', 'launcher/release_manifest.py',
-                          'launcher/model_reinforcement.py', 'dependencies/uvr5/vr.py',
+                          'launcher/voice_extractor_desktop.py', 'launcher/desktop_theme.py',
+                          'launcher/desktop_settings.py', 'dependencies/uvr5/vr.py',
                           'dependencies/eres2net/ERes2NetV2.py', 'dependencies/LICENSE.GPT-SoVITS',
                           'tools/ffmpeg.exe', 'tools/ffprobe.exe',
                           'models/anime_t3/classifier_v2.pt',

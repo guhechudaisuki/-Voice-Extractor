@@ -49,7 +49,7 @@ MODULE_PACKAGES = {
     "torchaudio": None,
     "funasr": "funasr==1.0.27",
     "faster_whisper": "faster-whisper==1.1.1",
-    "onnxruntime": "onnxruntime>=1.16",
+    "onnxruntime": "onnxruntime-gpu>=1.16,<1.19",
     "soundfile": "soundfile>=0.12",
     "numpy": "numpy<2",
     "scipy": "scipy",
@@ -59,9 +59,6 @@ MODULE_PACKAGES = {
     "librosa": "librosa>=0.9,<0.11",
     "tqdm": "tqdm>=4.60",
     "psutil": "psutil>=5.9",
-    "fastapi": "fastapi>=0.110,<1",
-    "uvicorn": "uvicorn>=0.29,<1",
-    "multipart": "python-multipart>=0.0.9",
 }
 
 
@@ -348,7 +345,7 @@ class InstallLayout:
 
     @property
     def settings_path(self) -> Path:
-        return self.root / "voice_extractor_installation.json"
+        return self.resource / "voice_extractor_installation.json"
 
     def prepare(self) -> None:
         for path in (
@@ -395,7 +392,7 @@ class BootstrapContext:
         env["PYTHONUNBUFFERED"] = "1"
         env["HF_HUB_OFFLINE"] = "1"
         env["MODELSCOPE_CACHE"] = str(self.layout.model / "modelscope_cache")
-        env["VOICE_EXTRACT_DATA_ROOT"] = str(self.layout.root)
+        env["VOICE_EXTRACT_DATA_ROOT"] = str(self.layout.resource)
         env["VOICE_EXTRACT_ASSET_ROOT"] = str(self.layout.resource)
         env["VOICE_EXTRACT_MODEL_ROOT"] = str(self.layout.model)
         env["VOICE_EXTRACT_WORK_ROOT"] = str(self.layout.work)
@@ -458,10 +455,15 @@ def _read_json(path: Path) -> dict[str, object]:
         return {}
 
 
+def _is_within_root(path: Path, root: Path) -> bool:
+    try:
+        return path.expanduser().resolve().is_relative_to(root.expanduser().resolve())
+    except (OSError, ValueError):
+        return False
+
+
 def load_global_settings() -> dict[str, object]:
-    if getattr(sys, "frozen", False):
-        return {}
-    return _read_json(GLOBAL_SETTINGS)
+    return {}
 
 
 def save_settings(
@@ -482,31 +484,15 @@ def save_settings(
         "install_root": str(layout.root),
         "python": str(python),
         "assets": {key: str(path) for key, path in assets.items()},
-        "gpt_root": str(gpt_root) if gpt_root else "",
+        "gpt_root": "",
         "ffmpeg": str(ffmpeg) if ffmpeg else "",
         "ffprobe": str(ffprobe) if ffprobe else "",
         "uvr_code": str(uvr_code) if uvr_code else "",
         "sv_code": str(sv_code) if sv_code else "",
     }
+    layout.settings_path.parent.mkdir(parents=True, exist_ok=True)
     layout.settings_path.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    if getattr(sys, "frozen", False):
-        return
-    GLOBAL_SETTINGS.parent.mkdir(parents=True, exist_ok=True)
-    GLOBAL_SETTINGS.write_text(
-        json.dumps(
-            {
-                "version": APP_VERSION,
-                "cache_schema": CACHE_SCHEMA_VERSION,
-                "complete": True,
-                "install_root": str(layout.root),
-                "python": str(python),
-            },
-            ensure_ascii=False,
-            indent=2,
-        ),
         encoding="utf-8",
     )
 
@@ -517,23 +503,8 @@ def suggested_install_root() -> Path:
     configured = os.environ.get("VOICE_EXTRACT_INSTALL_ROOT")
     if configured:
         return Path(configured).expanduser().resolve()
-
     executable = current_executable()
-    for candidate in (executable.parent, executable.parent.parent, Path.cwd()):
-        if (
-            (candidate / "models").is_dir() or (candidate / "model").is_dir()
-        ) and (candidate / "output").exists():
-            return candidate.resolve()
-
-    settings = load_global_settings()
-    stored = settings.get("install_root")
-    if stored:
-        return Path(str(stored)).expanduser().resolve()
-    return (
-        Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
-        / "Programs"
-        / "VoiceExtractor"
-    ).resolve()
+    return executable.parent.parent.resolve()
 
 
 def _python_probe_environment(extra_paths: Iterable[Path]) -> dict[str, str]:
@@ -547,137 +518,33 @@ def _python_probe_environment(extra_paths: Iterable[Path]) -> dict[str, str]:
     return env
 
 
-def _path_from_py_launcher() -> Path | None:
-    """Resolve the Python selected by the Windows ``py`` launcher."""
-
-    launcher = shutil.which("py.exe") or shutil.which("py")
-    if not launcher:
-        return None
-    try:
-        result = subprocess.run(
-            [launcher, "-3", "-c", "import sys; print(sys.executable)"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=CREATE_NO_WINDOW,
-            timeout=15,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    for line in reversed(result.stdout.splitlines()):
-        candidate = Path(line.strip().strip('"'))
-        if candidate.is_file():
-            return candidate
-    return None
-
-
-def _registry_python_candidates() -> list[Path]:
-    candidates: list[Path] = []
-    if os.name != "nt":
-        return candidates
-    try:
-        import winreg
-
-        roots = (
-            (winreg.HKEY_CURRENT_USER, r"Software\Python\PythonCore"),
-            (winreg.HKEY_LOCAL_MACHINE, r"Software\Python\PythonCore"),
-            (
-                winreg.HKEY_LOCAL_MACHINE,
-                r"Software\WOW6432Node\Python\PythonCore",
-            ),
-        )
-        for root, key_path in roots:
-            try:
-                with winreg.OpenKey(root, key_path) as versions:
-                    subkey_count = winreg.QueryInfoKey(versions)[0]
-                    names = [
-                        winreg.EnumKey(versions, index)
-                        for index in range(subkey_count)
-                    ]
-            except OSError:
-                continue
-            for version in names:
-                try:
-                    install_key = key_path + "\\" + version + r"\InstallPath"
-                    with winreg.OpenKey(root, install_key) as install:
-                        value, _ = winreg.QueryValueEx(install, "")
-                except OSError:
-                    continue
-                candidates.append(Path(str(value)) / "python.exe")
-    except ImportError:
-        pass
-    return candidates
-
-
-def _python_candidates(preferred: Path | None = None) -> list[Path]:
-    if getattr(sys, "frozen", False):
-        python = InstallLayout(suggested_install_root()).python
-        return [python] if python.is_file() else []
-    settings = load_global_settings()
+def _python_candidates(
+    preferred: Path | None = None,
+    install_root: Path | None = None,
+) -> list[Path]:
+    """Only inspect Python runtimes located inside the EXE / installation folder."""
+    root = (install_root or suggested_install_root()).expanduser().resolve()
+    layout = InstallLayout(root)
+    settings = _read_json(layout.settings_path)
     values: list[Path] = []
     if preferred is not None:
         value = preferred.expanduser()
-        values.append(value / "python.exe" if value.is_dir() else value)
-    if not getattr(sys, "frozen", False):
-        values.append(Path(sys.executable))
+        candidate_pref = value / "python.exe" if value.is_dir() else value
+        if _is_within_root(candidate_pref, root):
+            values.append(candidate_pref)
     if settings.get("python"):
-        values.append(Path(str(settings["python"])).expanduser())
-    for name in ("VOICE_EXTRACT_PYTHON", "PYTHONHOME", "PYTHON_ROOT"):
-        configured = os.environ.get(name)
-        if configured:
-            value = Path(configured).expanduser()
-            values.append(value / "python.exe" if value.is_dir() else value)
-    for name in ("CONDA_PREFIX", "VIRTUAL_ENV"):
-        configured = os.environ.get(name)
-        if configured:
-            values.append(Path(configured).expanduser() / "python.exe")
-
-    py_python = _path_from_py_launcher()
-    if py_python:
-        values.append(py_python)
-    for command in ("python.exe", "python"):
-        found = shutil.which(command)
-        if found:
-            values.append(Path(found))
-    values.extend(_registry_python_candidates())
-
-    local_app_data = Path(
-        os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")
-    )
-    program_files = Path(os.environ.get("ProgramFiles", Path(WINDOWS_DRIVE) / "Program Files"))
-    program_files_x86 = Path(
-        os.environ.get("ProgramFiles(x86)", Path(WINDOWS_DRIVE) / "Program Files (x86)")
-    )
-    common_patterns = (
-        local_app_data / "Programs" / "Python" / "Python*" / "python.exe",
-        program_files / "Python*" / "python.exe",
-        program_files_x86 / "Python*" / "python.exe",
-        Path(WINDOWS_DRIVE) / "Python*" / "python.exe",
-        Path.home() / ".conda" / "envs" / "*" / "python.exe",
-    )
-    for pattern in common_patterns:
-        values.extend(Path(path) for path in glob.glob(str(pattern)))
+        stored_py = Path(str(settings["python"])).expanduser()
+        if _is_within_root(stored_py, root):
+            values.append(stored_py)
     values.extend(
         (
-            Path.home() / "miniconda3" / "python.exe",
-            Path.home() / "anaconda3" / "python.exe",
+            layout.python,
+            layout.resource / "runtime" / "python.exe",
+            root / "python" / "python.exe",
+            root / "runtime" / "python.exe",
+            root / ".venv" / "Scripts" / "python.exe",
         )
     )
-    conda_envs = os.environ.get("CONDA_ENVS_PATH")
-    if conda_envs:
-        for root in conda_envs.split(os.pathsep):
-            values.extend(Path(path) for path in glob.glob(str(Path(root) / "*" / "python.exe")))
-
-    for root in _candidate_roots():
-        values.extend(
-            (
-                root / "GPT-SoVITS-v2pro-20250604" / "runtime" / "python.exe",
-                root / "runtime" / "python.exe",
-                root / "python" / "python.exe",
-            )
-        )
     unique: list[Path] = []
     seen: set[Path] = set()
     for candidate in values:
@@ -685,16 +552,19 @@ def _python_candidates(preferred: Path | None = None) -> list[Path]:
             resolved = candidate.resolve()
         except OSError:
             continue
-        if resolved not in seen and resolved.is_file():
+        if resolved not in seen and resolved.is_file() and _is_within_root(resolved, root):
             seen.add(resolved)
             unique.append(resolved)
     return unique
 
 
-def discover_any_python(preferred: Path | None = None) -> Path | None:
-    """Find any runnable Python without requiring the ML packages yet."""
+def discover_any_python(
+    preferred: Path | None = None,
+    install_root: Path | None = None,
+) -> Path | None:
+    """Find any runnable Python inside the EXE installation directory."""
 
-    for candidate in _python_candidates(preferred):
+    for candidate in _python_candidates(preferred, install_root=install_root):
         try:
             result = subprocess.run(
                 [str(candidate), "-c", "import sys; print(sys.executable)"],
@@ -797,12 +667,14 @@ print(json.dumps(result, ensure_ascii=False))
 def inspect_python_runtimes(
     preferred: Path | None = None,
     reporter: Reporter | None = None,
+    *,
+    install_root: Path | None = None,
 ) -> list[dict[str, object]]:
-    candidates = _python_candidates(preferred)
+    candidates = _python_candidates(preferred, install_root=install_root)
     if not candidates:
         return []
     if reporter:
-        reporter(0.08, f"找到 {len(candidates)} 个 Python 候选，正在验证 PyTorch 与 CUDA")
+        reporter(0.08, f"找到 {len(candidates)} 个目录内 Python 候选，正在验证 PyTorch 与 CUDA")
     output: list[dict[str, object]] = []
     workers = min(4, len(candidates))
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="python-probe") as pool:
@@ -857,27 +729,12 @@ print(json.dumps(result))
         return {name: False for name in MODULE_PACKAGES}
 
 
-def _candidate_roots() -> list[Path]:
-    executable = current_executable()
-    values = [Path.cwd(), executable.parent, executable.parent.parent]
-    values.extend(executable.parents)
-    configured = os.environ.get("VOICE_EXTRACT_GPT_ROOT")
-    if configured:
-        values.insert(0, Path(configured).expanduser())
-    output: list[Path] = []
-    for value in values:
-        try:
-            resolved = value.resolve()
-        except OSError:
-            continue
-        if resolved not in output:
-            output.append(resolved)
-    return output
-
-
-def discover_python(preferred: Path | None = None) -> Path | None:
+def discover_python(
+    preferred: Path | None = None,
+    install_root: Path | None = None,
+) -> Path | None:
     fallback: Path | None = None
-    for candidate in _python_candidates(preferred):
+    for candidate in _python_candidates(preferred, install_root=install_root):
         state = probe_python_runtime(candidate)
         if state.get("torch") and state.get("torchaudio"):
             if state.get("cuda_available"):
@@ -889,20 +746,7 @@ def discover_python(preferred: Path | None = None) -> Path | None:
     return None
 
 
-def infer_gpt_root(python: Path | None) -> Path | None:
-    if getattr(sys, "frozen", False):
-        return None
-    if python and python.parent.name.lower() == "runtime":
-        parent = python.parent.parent
-        if (parent / "GPT_SoVITS").is_dir() and (parent / "tools").is_dir():
-            return parent
-    for root in _candidate_roots():
-        for candidate in (root, root / "GPT-SoVITS-v2pro-20250604"):
-            if (
-                (candidate / "runtime" / "python.exe").is_file()
-                and (candidate / "GPT_SoVITS").is_dir()
-            ):
-                return candidate.resolve()
+def infer_gpt_root(_python: Path | None) -> Path | None:
     return None
 
 
@@ -1074,96 +918,35 @@ def _normalise_component_candidate(spec: ComponentSpec, value: Path) -> Path:
     return value
 
 
-def _cache_component_paths(spec: ComponentSpec) -> list[Path]:
-    candidates: list[Path] = []
-    if spec.kind == "whisper":
-        for name in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "TRANSFORMERS_CACHE"):
-            if os.environ.get(name):
-                candidates.append(Path(os.environ[name]).expanduser())
-        hf_home = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface"))
-        candidates.extend((hf_home / "hub", hf_home))
-    elif spec.kind == "modelscope":
-        roots = []
-        if os.environ.get("MODELSCOPE_CACHE"):
-            roots.append(Path(os.environ["MODELSCOPE_CACHE"]).expanduser())
-        roots.extend(
-            (
-                Path.home() / ".cache" / "modelscope",
-                Path.home() / ".cache" / "modelscope" / "hub",
-            )
-        )
-        model_name = spec.model_id.split("/")[-1]
-        owner = spec.model_id.split("/")[0]
-        for root in roots:
-            candidates.extend(
-                (
-                    root / "hub" / "models" / owner / model_name,
-                    root / "hub" / owner / model_name,
-                    root / "models" / owner / model_name,
-                    root / owner / model_name,
-                )
-            )
-    return candidates
-
-
 def _legacy_component_paths(
     spec: ComponentSpec,
     layout: InstallLayout,
-    gpt_root: Path | None,
+    _gpt_root: Path | None = None,
 ) -> list[Path]:
+    """Only check model locations inside the EXE installation directory."""
     candidates = [layout.resource / spec.relative_path]
-    if getattr(sys, "frozen", False) or spec.resource_only:
-        return candidates
-    candidates.append(layout.root / spec.relative_path)
-    for name in COMPONENT_ENVIRONMENT_PATHS.get(spec.key, ()):
-        configured = os.environ.get(name)
-        if configured:
-            candidates.append(
-                _normalise_component_candidate(spec, Path(configured))
-            )
-    candidates.extend(_cache_component_paths(spec))
-    for root in _candidate_roots():
-        candidates.append(root / spec.relative_path)
-        candidates.append(root / "提取" / spec.relative_path)
-    if gpt_root:
-        legacy = {
-            "uvr_model": gpt_root / "tools" / "uvr5" / "uvr5_weights",
-            "sv_model": gpt_root / "GPT_SoVITS" / "pretrained_models" / "sv",
-            "paraformer_model": gpt_root
-            / "tools"
-            / "asr"
-            / "models"
-            / "speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-pytorch",
-            "vad_model": gpt_root
-            / "tools"
-            / "asr"
-            / "models"
-            / "speech_fsmn_vad_zh-cn-16k-common-pytorch",
-            "punc_model": gpt_root
-            / "tools"
-            / "asr"
-            / "models"
-            / "punc_ct-transformer_zh-cn-common-vocab272727-pytorch",
-            "whisper_cache": gpt_root.parent / "omnvoice" / "hf_cache",
-        }
-        if spec.key in legacy:
-            candidates.append(legacy[spec.key])
-        sibling_tool = gpt_root.parent / "提取" / spec.relative_path
-        candidates.append(sibling_tool)
+    if not spec.resource_only:
+        candidates.append(layout.root / spec.relative_path)
+        for name in COMPONENT_ENVIRONMENT_PATHS.get(spec.key, ()):
+            configured = os.environ.get(name)
+            if configured:
+                candidate = _normalise_component_candidate(spec, Path(configured))
+                if _is_within_root(candidate, layout.root):
+                    candidates.append(candidate)
     unique: list[Path] = []
     for candidate in candidates:
         try:
             resolved = candidate.resolve()
         except OSError:
             continue
-        if resolved not in unique:
+        if resolved not in unique and _is_within_root(resolved, layout.root):
             unique.append(resolved)
     return unique
 
 
 def scan_assets(
     layout: InstallLayout,
-    gpt_root: Path | None,
+    gpt_root: Path | None = None,
 ) -> tuple[dict[str, Path], list[ComponentSpec]]:
     assets: dict[str, Path] = {}
     missing: list[ComponentSpec] = []
@@ -1171,8 +954,10 @@ def scan_assets(
     stored = stored if isinstance(stored, dict) else {}
     for spec in COMPONENTS:
         candidates: list[Path] = []
-        if stored.get(spec.key) and not getattr(sys, "frozen", False) and not spec.resource_only:
-            candidates.append(Path(str(stored[spec.key])))
+        if stored.get(spec.key) and not spec.resource_only:
+            stored_path = Path(str(stored[spec.key])).expanduser()
+            if _is_within_root(stored_path, layout.root):
+                candidates.append(stored_path)
         candidates.extend(_legacy_component_paths(spec, layout, gpt_root))
         found = next(
             (candidate for candidate in candidates if _component_ready(spec, candidate)),
@@ -1479,30 +1264,47 @@ def install_executable(layout: InstallLayout) -> Path:
 def inspect_local_tools(
     layout: InstallLayout,
     source_root: Path,
-    gpt_root: Path | None,
+    _gpt_root: Path | None = None,
 ) -> dict[str, object]:
+    """Only check FFmpeg and backend code located inside the EXE installation directory."""
     bundled_tools = source_root / "tools"
     ffmpeg_candidates = [
         layout.tools / "ffmpeg.exe",
         bundled_tools / "ffmpeg.exe",
+        layout.root / "tools" / "ffmpeg.exe",
     ]
     ffprobe_candidates = [
         layout.tools / "ffprobe.exe",
         bundled_tools / "ffprobe.exe",
+        layout.root / "tools" / "ffprobe.exe",
     ]
-    if gpt_root:
-        ffmpeg_candidates.insert(1, gpt_root / "runtime" / "ffmpeg.exe")
-        ffprobe_candidates.insert(1, gpt_root / "runtime" / "ffprobe.exe")
-    ffmpeg = next((path for path in ffmpeg_candidates if path.is_file()), None)
-    ffprobe = next((path for path in ffprobe_candidates if path.is_file()), None)
+    ffmpeg = next(
+        (path for path in ffmpeg_candidates if path.is_file() and _is_within_root(path, layout.root)),
+        None,
+    )
+    ffprobe = next(
+        (path for path in ffprobe_candidates if path.is_file() and _is_within_root(path, layout.root)),
+        None,
+    )
 
-    uvr_candidates = [layout.resource / "dependencies" / "uvr5", source_root / "dependencies" / "uvr5"]
-    sv_candidates = [layout.resource / "dependencies" / "eres2net", source_root / "dependencies" / "eres2net"]
-    if gpt_root:
-        uvr_candidates.append(gpt_root / "tools" / "uvr5")
-        sv_candidates.append(gpt_root / "GPT_SoVITS" / "eres2net")
-    uvr = next((path for path in uvr_candidates if (path / "vr.py").is_file()), None)
-    sv = next((path for path in sv_candidates if (path / "ERes2NetV2.py").is_file()), None)
+    uvr_candidates = [
+        layout.resource / "dependencies" / "uvr5",
+        source_root / "dependencies" / "uvr5",
+        layout.root / "dependencies" / "uvr5",
+    ]
+    sv_candidates = [
+        layout.resource / "dependencies" / "eres2net",
+        source_root / "dependencies" / "eres2net",
+        layout.root / "dependencies" / "eres2net",
+    ]
+    uvr = next(
+        (path for path in uvr_candidates if (path / "vr.py").is_file() and _is_within_root(path, layout.root)),
+        None,
+    )
+    sv = next(
+        (path for path in sv_candidates if (path / "ERes2NetV2.py").is_file() and _is_within_root(path, layout.root)),
+        None,
+    )
     rows = {
         "FFmpeg": ffmpeg,
         "FFprobe": ffprobe,
@@ -1518,11 +1320,14 @@ def inspect_local_tools(
 def load_cached_context(
     install_root: Path | None = None,
 ) -> BootstrapContext | None:
-    """Restore a successful installation without repeating dependency scans."""
+    """Restore a successful installation strictly within the EXE installation directory."""
 
     root = (install_root or suggested_install_root()).expanduser().resolve()
     layout = InstallLayout(root)
     settings = _read_json(layout.settings_path)
+    legacy_settings_path = root / "voice_extractor_installation.json"
+    if not settings and legacy_settings_path.is_file():
+        settings = _read_json(legacy_settings_path)
     if not settings or settings.get("complete") is False:
         return None
     schema = settings.get("cache_schema")
@@ -1530,53 +1335,74 @@ def load_cached_context(
         return None
 
     python_text = str(settings.get("python") or "").strip()
-    if not python_text:
-        return None
-    python = Path(python_text).expanduser()
-    if not python.is_file():
-        return None
-    if getattr(sys, "frozen", False) and python.resolve() != layout.python:
+    python_candidates = []
+    if python_text:
+        python_candidates.append(Path(python_text).expanduser())
+    python_candidates.extend(
+        (
+            layout.python,
+            layout.resource / "runtime" / "python.exe",
+            root / "python" / "python.exe",
+            root / "runtime" / "python.exe",
+        )
+    )
+    python = next(
+        (cand.resolve() for cand in python_candidates if cand.is_file() and _is_within_root(cand, root)),
+        None,
+    )
+    if python is None:
         return None
 
     stored_assets = settings.get("assets")
     if not isinstance(stored_assets, dict):
         return None
     assets: dict[str, Path] = {}
+    resave_needed = str(python) != python_text
     for spec in COMPONENTS:
         value = str(stored_assets.get(spec.key) or "").strip()
-        if not value:
+        candidate_paths: list[Path] = []
+        if value:
+            candidate_paths.append(Path(value).expanduser())
+        candidate_paths.append(layout.resource / spec.relative_path)
+        if not spec.resource_only:
+            candidate_paths.append(layout.root / spec.relative_path)
+        matched: Path | None = None
+        for cand in candidate_paths:
+            if not _is_within_root(cand, root):
+                continue
+            if spec.resource_only and cand.resolve() != (layout.resource / spec.relative_path).resolve():
+                continue
+            if _component_quick_ready(spec, cand):
+                matched = cand.resolve()
+                break
+        if matched is None:
             return None
-        path = Path(value).expanduser()
-        if spec.resource_only and path.resolve() != (layout.resource / spec.relative_path).resolve():
-            return None
-        if getattr(sys, "frozen", False) and not path.resolve().is_relative_to(layout.resource):
-            return None
-        if not _component_quick_ready(spec, path):
-            return None
-        assets[spec.key] = path
+        if str(matched) != value:
+            resave_needed = True
+        assets[spec.key] = matched
 
     source_root = bundle_source_root()
-    if getattr(sys, "frozen", False) and not program_ready(layout.resource):
+    if getattr(sys, "frozen", False) and not (
+        program_ready(layout.resource)
+        or ((layout.resource / "desktop_worker.py").is_file() and (layout.resource / "extractor/pipeline.py").is_file())
+    ):
         return None
     if not (source_root / "desktop_worker.py").is_file():
         return None
-    gpt_text = str(settings.get("gpt_root") or "").strip()
-    gpt_root = Path(gpt_text).expanduser() if gpt_text else infer_gpt_root(python)
-    if gpt_root is not None and not gpt_root.is_dir():
-        gpt_root = infer_gpt_root(python)
 
     def cached_file(name: str, fallbacks: Iterable[Path]) -> Path | None:
         value = str(settings.get(name) or "").strip()
         candidates = ([Path(value).expanduser()] if value else []) + list(fallbacks)
-        return next((path for path in candidates if path.is_file()), None)
+        return next(
+            (path.resolve() for path in candidates if path.is_file() and _is_within_root(path, root)),
+            None,
+        )
 
     bundled_tools = source_root / "tools"
-    gpt_runtime = gpt_root / "runtime" if gpt_root else None
     ffmpeg = cached_file(
         "ffmpeg",
         (
             layout.tools / "ffmpeg.exe",
-            *((gpt_runtime / "ffmpeg.exe",) if gpt_runtime else ()),
             bundled_tools / "ffmpeg.exe",
         ),
     )
@@ -1584,7 +1410,6 @@ def load_cached_context(
         "ffprobe",
         (
             layout.tools / "ffprobe.exe",
-            *((gpt_runtime / "ffprobe.exe",) if gpt_runtime else ()),
             bundled_tools / "ffprobe.exe",
         ),
     )
@@ -1592,26 +1417,25 @@ def load_cached_context(
     def cached_directory(name: str, fallbacks: Iterable[Path], entry: str) -> Path | None:
         value = str(settings.get(name) or "").strip()
         candidates = ([Path(value).expanduser()] if value else []) + list(fallbacks)
-        return next((path for path in candidates if (path / entry).is_file()), None)
+        return next(
+            (path.resolve() for path in candidates if (path / entry).is_file() and _is_within_root(path, root)),
+            None,
+        )
 
     uvr_fallbacks = [layout.resource / "dependencies" / "uvr5", source_root / "dependencies" / "uvr5"]
     sv_fallbacks = [layout.resource / "dependencies" / "eres2net", source_root / "dependencies" / "eres2net"]
-    if gpt_root:
-        uvr_fallbacks.append(gpt_root / "tools" / "uvr5")
-        sv_fallbacks.append(gpt_root / "GPT_SoVITS" / "eres2net")
     uvr_code = cached_directory("uvr_code", uvr_fallbacks, "vr.py")
     sv_code = cached_directory("sv_code", sv_fallbacks, "ERes2NetV2.py")
     if ffmpeg is None or ffprobe is None or uvr_code is None or sv_code is None:
         return None
 
     layout.prepare()
-    if schema is None or settings.get("complete") is not True:
+    if schema is None or settings.get("complete") is not True or resave_needed:
         try:
             save_settings(
                 layout,
                 python,
                 assets,
-                gpt_root=gpt_root,
                 ffmpeg=ffmpeg,
                 ffprobe=ffprobe,
                 uvr_code=uvr_code,
@@ -1647,25 +1471,25 @@ def finalize_inspected_context(
         raise RuntimeError("完整扫描结果缺少 Python 或模型路径")
 
     layout = InstallLayout(install_root.expanduser().resolve())
-    source_root = ensure_program_files(layout.root, reporter)
+    if getattr(sys, "frozen", False) and (layout.resource / "desktop_worker.py").is_file() and (layout.resource / "extractor/pipeline.py").is_file():
+        source_root = layout.resource
+    else:
+        source_root = ensure_program_files(layout.root, reporter)
     layout.prepare()
-    reporter(0.15, "正在保存首次完整检查结果")
+    reporter(0.15, "正在保存目录内环境检查缓存")
     install_executable(layout)
     python = Path(str(python_value))
     assets = {str(key): Path(str(path)) for key, path in assets_value.items()}
-    gpt_value = inspection.get("gpt_root")
-    gpt_root = Path(str(gpt_value)) if gpt_value else infer_gpt_root(python)
     ffmpeg, ffprobe, uvr_code, sv_code = ensure_local_tools(
         layout,
         source_root,
-        gpt_root,
+        None,
         reporter,
     )
     save_settings(
         layout,
         python,
         assets,
-        gpt_root=gpt_root,
         ffmpeg=ffmpeg,
         ffprobe=ffprobe,
         uvr_code=uvr_code,
@@ -1769,13 +1593,13 @@ def prepare_context(
     layout.prepare()
     install_executable(layout)
 
-    reporter(0.01, "正在复核本地 CUDA/PyTorch 运行环境")
+    reporter(0.01, "正在复核当前程序目录内的 CUDA/PyTorch 运行环境")
     installed_python = layout.python
-    python = discover_python(preferred_python or installed_python)
+    python = discover_python(preferred_python or installed_python, install_root=layout.root)
     if python is None:
         raise RuntimeError(
-            "未找到同时包含 PyTorch 与 torchaudio 的 Python；"
-            "请使用安装页提供的 PyTorch/CUDA 官方链接。"
+            "当前程序目录（resource/python）未找到包含 PyTorch 与 torchaudio 的 Python；"
+            "请点击自动安装或使用 PyTorch/CUDA 官方链接。"
         )
     runtime = probe_python_runtime(python)
     if not runtime.get("cuda_available"):
@@ -1783,11 +1607,10 @@ def prepare_context(
             "已找到 PyTorch，但 CUDA 当前不可用；"
             "请使用安装页提供的 PyTorch/CUDA 官方链接。"
         )
-    gpt_root = infer_gpt_root(python)
     ffmpeg, ffprobe, uvr_code, sv_code = ensure_local_tools(
         layout,
         source_root,
-        gpt_root,
+        None,
         reporter,
     )
     ensure_python_modules(python, layout, source_root, reporter)
@@ -1795,14 +1618,13 @@ def prepare_context(
         python,
         layout,
         source_root,
-        gpt_root,
+        None,
         reporter,
     )
     save_settings(
         layout,
         python,
         assets,
-        gpt_root=gpt_root,
         ffmpeg=ffmpeg,
         ffprobe=ffprobe,
         uvr_code=uvr_code,
@@ -1822,23 +1644,37 @@ def prepare_context(
     )
 
 
-
 def prepare_portable_context(install_root: Path, reporter: Reporter) -> BootstrapContext:
     layout = InstallLayout(install_root.expanduser().resolve())
     layout.prepare()
-    source_root = ensure_program_files(layout.root, reporter)
+    if (layout.resource / "desktop_worker.py").is_file() and (layout.resource / "extractor/pipeline.py").is_file():
+        source_root = layout.resource
+    else:
+        source_root = ensure_program_files(layout.root, reporter)
     python = layout.python
     state = probe_python_runtime(python) if python.is_file() else {}
     if not (state.get("torch") and state.get("torchaudio")):
-        python = install_embedded_python(layout.root, reporter)
+        discovered = discover_python(None, install_root=layout.root)
+        if discovered is not None:
+            python = discovered
+        else:
+            python = install_embedded_python(layout.root, reporter)
     ensure_python_modules(python, layout, source_root, reporter)
     ffmpeg, ffprobe, uvr_code, sv_code = ensure_local_tools(layout, source_root, None, reporter)
     assets = ensure_assets(python, layout, source_root, None, reporter)
-    save_settings(layout, python, assets, ffmpeg=ffmpeg, ffprobe=ffprobe,
-                  uvr_code=uvr_code, sv_code=sv_code)
+    save_settings(
+        layout,
+        python,
+        assets,
+        ffmpeg=ffmpeg,
+        ffprobe=ffprobe,
+        uvr_code=uvr_code,
+        sv_code=sv_code,
+    )
     reporter(1.0, "一键安装完成，正在进入主界面")
     return BootstrapContext(source_root, layout, python, assets, uvr_code, sv_code,
                             ffmpeg, ffprobe, [layout.packages])
+
 
 def inspect_installation(
     install_root: Path,
@@ -1846,11 +1682,11 @@ def inspect_installation(
     reporter: Reporter | None = None,
 ) -> dict[str, object]:
     layout = InstallLayout(install_root.expanduser().resolve())
-    source_root = ensure_program_files(layout.root, reporter or (lambda *_: None))
+    source_root = layout.resource if getattr(sys, "frozen", False) else bundle_source_root()
     preferred = preferred_python or layout.python
     if reporter:
-        reporter(0.02, "正在枚举环境变量、PATH、py.exe、注册表和常见 Python 目录")
-    python_states = inspect_python_runtimes(preferred, reporter)
+        reporter(0.02, f"正在检测 EXE 所在目录：{layout.root}")
+    python_states = inspect_python_runtimes(preferred, reporter, install_root=layout.root)
     runnable_states = [item for item in python_states if item.get("runnable")]
     ml_states = [
         item
@@ -1868,10 +1704,9 @@ def inspect_installation(
     any_python = (
         Path(str(any_state.get("candidate"))) if any_state is not None else None
     )
-    gpt_root = infer_gpt_root(python or any_python)
 
     if reporter:
-        reporter(0.32, "正在验证 Python 依赖模块")
+        reporter(0.32, "正在验证当前目录内 Python 依赖模块")
     module_state = (
         probe_modules(python, [layout.packages, source_root / "vendor"])
         if python is not None
@@ -1880,8 +1715,8 @@ def inspect_installation(
     missing_modules = [name for name, available in module_state.items() if not available]
 
     if reporter:
-        reporter(0.58, "正在检查全部模型权重和本地模型缓存")
-    assets, missing = scan_assets(layout, gpt_root)
+        reporter(0.58, "正在检查当前目录内全部模型权重")
+    assets, missing = scan_assets(layout, None)
     component_rows = [
         {
             "key": spec.key,
@@ -1894,12 +1729,19 @@ def inspect_installation(
     ]
 
     if reporter:
-        reporter(0.82, "正在检查 FFmpeg、UVR/ERes2Net 后端和 NVIDIA 驱动")
-    tools = inspect_local_tools(layout, source_root, gpt_root)
+        reporter(0.82, "正在检查当前目录内 FFmpeg、声学后端和显卡驱动")
+    tools = inspect_local_tools(layout, source_root, None)
+    if getattr(sys, "frozen", False) and not (
+        (layout.resource / "desktop_worker.py").is_file()
+        and (layout.resource / "extractor/pipeline.py").is_file()
+    ):
+        tools["rows"]["核心提取脚本"] = None
+        tools["missing"].append("核心提取脚本")
     nvidia = inspect_nvidia_environment()
     model_mb = missing_download_size_mb(missing)
     python_install_required = any_python is None or (
-        getattr(sys, "frozen", False) and selected_state is None)
+        getattr(sys, "frozen", False) and selected_state is None
+    )
     runtime_ready = selected_state is not None and bool(selected_state.get("cuda_available"))
     supplementary_missing = [
         name for name in missing_modules if name not in {"torch", "torchaudio"}
@@ -1912,7 +1754,7 @@ def inspect_installation(
         and not tools["missing"]
     )
     if reporter:
-        reporter(1.0, "本机环境、全部依赖与模型扫描完成")
+        reporter(1.0, "EXE 所在文件夹环境、依赖与模型检查完成")
     return {
         "python": python,
         "any_python": any_python,
@@ -1924,7 +1766,7 @@ def inspect_installation(
         "python_install_required": python_install_required,
         "runtime_ready": runtime_ready,
         "nvidia": nvidia,
-        "gpt_root": gpt_root,
+        "gpt_root": None,
         "assets": assets,
         "missing": missing,
         "component_rows": component_rows,

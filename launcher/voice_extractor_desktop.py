@@ -1,17 +1,5 @@
 from __future__ import annotations
 
-import os
-import sys
-from pathlib import Path
-
-_LAUNCHER_DIR = str(Path(__file__).resolve().parent)
-if _LAUNCHER_DIR not in sys.path:
-    sys.path.insert(0, _LAUNCHER_DIR)
-
-_ROOT_DIR = str(Path(__file__).resolve().parent.parent)
-if _ROOT_DIR not in sys.path:
-    sys.path.insert(0, _ROOT_DIR)
-
 import json
 import os
 import queue
@@ -25,22 +13,68 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from desktop_bootstrap import (
+_LAUNCHER_DIR = str(Path(__file__).resolve().parent)
+if _LAUNCHER_DIR not in sys.path:
+    sys.path.insert(0, _LAUNCHER_DIR)
+
+_ROOT_DIR = str(Path(__file__).resolve().parent.parent)
+if _ROOT_DIR not in sys.path:
+    sys.path.insert(0, _ROOT_DIR)
+
+
+def _install_early_excepthook() -> None:
+    import traceback
+
+    def _hook(exc_type, exc_value, exc_tb) -> None:
+        try:
+            base = (
+                Path(sys.executable).resolve().parent
+                if getattr(sys, "frozen", False)
+                else Path(__file__).resolve().parent.parent
+            )
+            log_dir = base / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            with (log_dir / "desktop_crash.log").open("a", encoding="utf-8") as fh:
+                fh.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}]\n")
+                fh.write("".join(traceback.format_exception(exc_type, exc_value, exc_tb)))
+        except OSError:
+            pass
+        sys.__excepthook__(exc_type, exc_value, exc_tb)
+
+    sys.excepthook = _hook
+
+
+_install_early_excepthook()
+
+from launcher.desktop_bootstrap import (
+    APP_VERSION,
     BootstrapContext,
     CUDA_OFFICIAL_URL,
     PYTORCH_OFFICIAL_URL,
     finalize_inspected_context,
-    install_python_runtime,
     inspect_installation,
+    install_python_runtime,
     load_cached_context,
     prepare_context,
     prepare_portable_context,
     suggested_install_root,
 )
+from launcher.desktop_settings import load_settings
+from launcher.desktop_theme import (
+    COLORS,
+    FONT_MONO,
+    FONT_UI,
+    apply_dark_titlebar,
+    apply_studio_theme,
+    enable_windows_dpi_awareness,
+    scaled,
+)
+from launcher.desktop_widgets import ScrollableForm, StatCard
 
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+MAX_LOG_LINES = 1500
 AUDIO_TYPES = (
     ("音频文件", "*.wav *.mp3 *.flac *.m4a *.aac *.ogg *.wma"),
     ("全部文件", "*.*"),
@@ -57,9 +91,13 @@ MEDIA_TYPES = (
 class VoiceExtractorDesktop:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.root.title("Voice Extractor Desktop")
-        self.root.geometry("1240x820")
-        self.root.minsize(1040, 700)
+        self.root.title(f"Voice Extractor {APP_VERSION} · Studio Desktop")
+        sw = max(1080, self.root.winfo_screenwidth())
+        sh = max(720, self.root.winfo_screenheight())
+        win_w = min(scaled(self.root, 1320), max(1080, sw - 60))
+        win_h = min(scaled(self.root, 860), max(720, sh - 80))
+        self.root.geometry(f"{win_w}x{win_h}")
+        self.root.minsize(min(scaled(self.root, 1080), win_w), min(scaled(self.root, 720), win_h))
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
         self.events: queue.Queue[tuple[str, object]] = queue.Queue()
@@ -73,6 +111,8 @@ class VoiceExtractorDesktop:
         self.last_scan_result: dict[str, object] = {}
         self.job_log_path: Path | None = None
         self.runtime_dialog: tk.Toplevel | None = None
+        self._job_started_at: float = 0.0
+        self._main_sash_initialized = False
 
         self.references: list[str] = []
         self.targets: list[str] = []
@@ -85,182 +125,79 @@ class VoiceExtractorDesktop:
         except Exception:
             cached_context = None
 
+        prefs = load_settings()
         self.install_root_var = tk.StringVar(value=str(initial_install_root))
         self.python_var = tk.StringVar(
             value=str(cached_context.python) if cached_context else "等待完整扫描……"
         )
         self.setup_summary_var = tk.StringVar(value="正在扫描本地环境……")
         self.setup_status_var = tk.StringVar(value="准备检查")
-        self.main_status_var = tk.StringVar(value="等待任务")
-        self.output_root_var = tk.StringVar()
-        self.threshold_var = tk.DoubleVar(value=0.68)
-        self.silence_min_var = tk.DoubleVar(value=0.20)
-        self.silence_max_var = tk.DoubleVar(value=0.85)
-        self.overlap_var = tk.BooleanVar(value=True)
-        self.singing_var = tk.BooleanVar(value=True)
-        self.all_sentences_var = tk.BooleanVar(value=False)
-        self.video_segments_var = tk.BooleanVar(value=False)
-        self.export_rate_var = tk.StringVar(value='16000')
+        self.main_status_var = tk.StringVar(value="等待任务 · 纯声学 + 字幕双路就绪")
+        self.output_root_var = tk.StringVar(
+            value=str(cached_context.layout.output) if cached_context else str(initial_install_root / "output")
+        )
+        self.threshold_var = tk.DoubleVar(value=float(prefs.get("speaker_threshold", 0.68)))
+        self.silence_min_var = tk.DoubleVar(value=float(prefs.get("silence_min_seconds", 0.20)))
+        self.silence_max_var = tk.DoubleVar(value=float(prefs.get("silence_max_seconds", 0.85)))
+        self.overlap_var = tk.BooleanVar(value=bool(prefs.get("use_overlap_detector", True)))
+        self.singing_var = tk.BooleanVar(value=bool(prefs.get("use_singing_detector", True)))
+        self.branch_validation_var = tk.BooleanVar(value=bool(prefs.get("branch_validation", False)))
+        self.all_sentences_var = tk.BooleanVar(value=bool(prefs.get("export_all_sentences", False)))
+        self.video_segments_var = tk.BooleanVar(value=bool(prefs.get("export_video_clips", False)))
+        self.cleanup_work_var = tk.BooleanVar(value=bool(prefs.get("cleanup_work", False)))
+        self.export_rate_var = tk.StringVar(value=str(prefs.get("export_sample_rate", 16000)))
         self.cluster_bootstrap_var = tk.BooleanVar(value=False)
-        self.subtitle_status_var = tk.StringVar(value="字幕：未绑定（可选）")
+        self.subtitle_status_var = tk.StringVar(value="字幕：未绑定（同目录同名自动发现）")
 
-        self._configure_style()
+        apply_studio_theme(self.root)
+        apply_dark_titlebar(self.root)
         self.container = ttk.Frame(self.root, padding=0)
         self.container.pack(fill="both", expand=True)
         self._build_setup_page()
         self._build_main_page()
         self.main_page.pack_forget()
-        self._append_setup_log("Voice Extractor 原生桌面版")
+        self._append_setup_log(f"Voice Extractor {APP_VERSION} 桌面工作台")
         if cached_context is not None:
             self._show_main(cached_context, from_cache=True)
         else:
             self.root.after(150, self._start_scan)
         self.root.after(100, self._poll_events)
 
-    def _configure_style(self) -> None:
-        style = ttk.Style(self.root)
-        try:
-            style.theme_use("clam")
-        except tk.TclError:
-            pass
-        bg = "#101724"
-        card = "#192338"
-        accent = "#587bdb"
-        text = "#edf3ff"
-        muted = "#a5b5cf"
-        self.root.configure(bg=bg)
-        self.root.option_add('*Listbox.background', card)
-        self.root.option_add('*Listbox.foreground', text)
-        self.root.option_add('*Listbox.selectBackground', '#355794')
-        self.root.option_add('*Listbox.selectForeground', text)
-        style.configure('.', background=bg, foreground=text, fieldbackground=card,
-                        font=('Microsoft YaHei UI', 9), bordercolor='#30415e')
-        style.configure('TLabel', background=bg, foreground=text)
-        style.configure('TLabelframe', background=card)
-        style.configure('TLabelframe.Label', background=card, foreground=muted)
-        style.configure('TNotebook', background=bg, tabmargins=(0, 6, 0, 0))
-        style.configure('TNotebook.Tab', padding=(22, 10), background=card, foreground=muted)
-        style.map('TNotebook.Tab', background=[('selected', '#294570')], foreground=[('selected', text)])
-        for control in ('TEntry', 'TCombobox', 'TSpinbox'):
-            style.configure(control, fieldbackground=card, foreground=text, padding=5)
-            style.map(control, fieldbackground=[('readonly', card)], foreground=[('readonly', text)])
-        style.configure('Treeview', background=card, fieldbackground=card, foreground=text)
-        style.map('Treeview', background=[('selected', '#355794')], foreground=[('selected', text)])
-        style.configure("TFrame", background=bg)
-        style.configure("Card.TFrame", background=card)
-        style.configure(
-            "Title.TLabel",
-            background=bg,
-            foreground=text,
-            font=("Microsoft YaHei UI", 22, "bold"),
-        )
-        style.configure(
-            "Subtitle.TLabel",
-            background=bg,
-            foreground=muted,
-            font=("Microsoft YaHei UI", 10),
-        )
-        style.configure(
-            "CardTitle.TLabel",
-            background=card,
-            foreground=text,
-            font=("Microsoft YaHei UI", 11, "bold"),
-        )
-        style.configure(
-            "CardText.TLabel",
-            background=card,
-            foreground=muted,
-            font=("Microsoft YaHei UI", 9),
-        )
-        style.configure(
-            "Accent.TButton",
-            font=("Microsoft YaHei UI", 10, "bold"),
-            foreground="white",
-            background=accent,
-            borderwidth=0,
-            padding=(18, 9),
-        )
-        style.map(
-            "Accent.TButton",
-            background=[("active", "#6b8ceb"), ("disabled", "#364360")],
-        )
-        style.configure("TButton", font=("Microsoft YaHei UI", 9), padding=(10, 6))
-        style.map('TButton', background=[('active', '#304568')], foreground=[('disabled', '#73809a')])
-        style.configure("TCheckbutton", background=card, font=("Microsoft YaHei UI", 9))
-        style.configure("Treeview", font=("Microsoft YaHei UI", 9), rowheight=28)
-        style.configure(
-            "Treeview.Heading", font=("Microsoft YaHei UI", 9, "bold")
-        )
-        style.configure(
-            "Horizontal.TProgressbar",
-            troughcolor="#e7e9f2",
-            background=accent,
-            lightcolor=accent,
-            darkcolor=accent,
-        )
-
-    def _clear_container(self, frame: ttk.Frame) -> None:
-        for child in frame.winfo_children():
-            child.destroy()
-
     def _build_setup_page(self) -> None:
-        self.setup_page = ttk.Frame(self.container, padding=(46, 34))
+        self.setup_page = ttk.Frame(self.container, padding=(42, 30))
         self.setup_page.pack(fill="both", expand=True)
 
+        ttk.Label(self.setup_page, text="环境检查与首次初始化", style="Title.TLabel").pack(anchor="w")
         ttk.Label(
             self.setup_page,
-            text="安装与环境检查",
-            style="Title.TLabel",
-        ).pack(anchor="w")
-        ttk.Label(
-            self.setup_page,
-            text="首次启动自动安装程序文件、运行依赖和全部模型；所有文件保存在 EXE 所在文件夹中。",
+            text="首次启动将验证 Python 运行环境、媒体工具与全套声纹/分离/语音识别模型。",
             style="Subtitle.TLabel",
-        ).pack(anchor="w", pady=(4, 22))
+        ).pack(anchor="w", pady=(4, 18))
 
-        card = ttk.Frame(self.setup_page, style="Card.TFrame", padding=24)
+        card = ttk.Frame(self.setup_page, style="Card.TFrame", padding=22)
         card.pack(fill="both", expand=True)
         card.columnconfigure(1, weight=1)
         card.rowconfigure(6, weight=1)
 
-        ttk.Label(card, text="安装目录", style="CardTitle.TLabel").grid(
-            row=0, column=0, sticky="w", pady=(0, 7)
+        ttk.Label(card, text="程序所在目录", style="CardTitle.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 6))
+        ttk.Label(card, textvariable=self.install_root_var, style="CardText.TLabel").grid(
+            row=1, column=0, columnspan=3, sticky="w"
         )
-        portable = getattr(sys, "frozen", False)
-        if portable:
-            ttk.Label(card, textvariable=self.install_root_var, style="CardText.TLabel").grid(
-                row=1, column=0, columnspan=3, sticky="w")
-        else:
-            install_entry = ttk.Entry(card, textvariable=self.install_root_var)
-            install_entry.grid(row=1, column=0, columnspan=2, sticky="ew", padx=(0, 10))
-            ttk.Button(card, text="选择目录", command=self._browse_install_root).grid(
-                row=1, column=2, sticky="e")
 
+        ttk.Label(card, text="Python 运行环境（仅检测 EXE 所在目录）", style="CardTitle.TLabel").grid(
+            row=2, column=0, sticky="w", pady=(16, 6)
+        )
+        ttk.Entry(card, textvariable=self.python_var, state="readonly").grid(row=3, column=0, columnspan=3, sticky="ew")
         ttk.Label(
             card,
-            text="Python 运行环境（自动检测）",
-            style="CardTitle.TLabel",
-        ).grid(row=2, column=0, sticky="w", pady=(18, 7))
-        python_entry = ttk.Entry(card, textvariable=self.python_var, state="readonly")
-        python_entry.grid(row=3, column=0, columnspan=3, sticky="ew")
-        ttk.Label(
-            card,
-            text=(
-                "EXE 使用 resource/python 内的便携 Python；首次安装会自动下载运行依赖。"
-                "无需填写路径，程序目录可整体移动。"
-            ),
-            style="CardText.TLabel",
-            wraplength=950,
+            text="环境检查仅检测当前 EXE 所在文件夹（resource/）内的便携 Python、工具与模型，不扫描外部目录或系统注册表。",
+            style="CardMuted.TLabel",
+            wraplength=980,
         ).grid(row=4, column=0, columnspan=3, sticky="w", pady=(5, 0))
 
-        summary = ttk.Label(
-            card,
-            textvariable=self.setup_summary_var,
-            style="CardText.TLabel",
-            justify="left",
-            wraplength=950,
+        ttk.Label(card, textvariable=self.setup_summary_var, style="CardText.TLabel", justify="left", wraplength=980).grid(
+            row=5, column=0, columnspan=3, sticky="ew", pady=(16, 10)
         )
-        summary.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(18, 10))
 
         log_frame = ttk.Frame(card, style="Card.TFrame")
         log_frame.grid(row=6, column=0, columnspan=3, sticky="nsew")
@@ -270,128 +207,127 @@ class VoiceExtractorDesktop:
             log_frame,
             height=13,
             relief="flat",
-            background="#11131a",
-            foreground="#d9dbea",
+            background=COLORS["console_bg"],
+            foreground=COLORS["console_fg"],
             insertbackground="white",
-            font=("Cascadia Mono", 9),
+            font=(FONT_MONO, 9),
             padx=12,
             pady=10,
             state="disabled",
         )
-        setup_scroll = ttk.Scrollbar(
-            log_frame, orient="vertical", command=self.setup_log.yview
-        )
+        setup_scroll = ttk.Scrollbar(log_frame, orient="vertical", command=self.setup_log.yview)
         self.setup_log.configure(yscrollcommand=setup_scroll.set)
         self.setup_log.grid(row=0, column=0, sticky="nsew")
         setup_scroll.grid(row=0, column=1, sticky="ns")
 
         self.setup_progress = ttk.Progressbar(card, maximum=100)
-        self.setup_progress.grid(
-            row=7, column=0, columnspan=3, sticky="ew", pady=(15, 4)
-        )
-        ttk.Label(
-            card, textvariable=self.setup_status_var, style="CardText.TLabel"
-        ).grid(row=8, column=0, sticky="w")
+        self.setup_progress.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(14, 6))
+        ttk.Label(card, textvariable=self.setup_status_var, style="CardText.TLabel").grid(row=8, column=0, sticky="w")
         button_row = ttk.Frame(card, style="Card.TFrame")
         button_row.grid(row=8, column=1, columnspan=2, sticky="e")
-        self.rescan_button = ttk.Button(
-            button_row, text="重新扫描", command=self._start_scan
-        )
+        self.rescan_button = ttk.Button(button_row, text="重新扫描", command=self._start_scan)
         self.rescan_button.pack(side="left", padx=(0, 8))
         self.runtime_help_button = ttk.Button(
-            button_row,
-            text="PyTorch / CUDA 官网",
-            command=self._show_runtime_requirement_dialog,
-            state="disabled",
+            button_row, text="PyTorch / CUDA 官网", command=self._show_runtime_requirement_dialog, state="disabled"
         )
         self.runtime_help_button.pack(side="left", padx=(0, 8))
-        ttk.Button(
-            button_row,
-            text="停止安装",
-            command=self._on_close,
-        ).pack(side="left", padx=(0, 8))
+        ttk.Button(button_row, text="退出", command=self._on_close).pack(side="left", padx=(0, 8))
         self.install_button = ttk.Button(
-            button_row,
-            text="等待扫描",
-            style="Accent.TButton",
-            command=self._continue_setup,
-            state="disabled",
+            button_row, text="等待扫描", style="Accent.TButton", command=self._continue_setup, state="disabled"
         )
         self.install_button.pack(side="left")
 
     def _build_main_page(self) -> None:
-        self.main_page = ttk.Frame(self.container, padding=(28, 22))
+        self.main_page = ttk.Frame(self.container, padding=(22, 16))
 
+        # ── Studio Top Header ──
         header = ttk.Frame(self.main_page)
-        header.pack(fill="x", pady=(0, 16))
-        left_header = ttk.Frame(header)
-        left_header.pack(side="left", fill="x", expand=True)
+        header.pack(fill="x", pady=(0, 12))
+        brand = ttk.Frame(header)
+        brand.pack(side="left", fill="x", expand=True)
+        title_line = ttk.Frame(brand)
+        title_line.pack(anchor="w")
+        ttk.Label(title_line, text="Voice Extractor", style="Title.TLabel").pack(side="left")
+        badge = tk.Label(
+            title_line,
+            text=f"v{APP_VERSION} · 纯声学 + 字幕双路",
+            bg=COLORS["accent_soft"],
+            fg=COLORS["accent_hover"],
+            font=(FONT_MONO, 8, "bold"),
+            padx=8,
+            pady=3,
+        )
+        badge.pack(side="left", padx=(10, 0), pady=(4, 0))
         ttk.Label(
-            left_header, text="参考音色句子提取器", style="Title.TLabel"
-        ).pack(anchor="w")
-        ttk.Label(
-            left_header,
-            text="从音频或视频中提取指定人物的完整讲话，并生成对应 STT。",
+            brand,
+            text="目标人物高精度语音提取、波形复核与干净数据集导出工作台",
             style="Subtitle.TLabel",
         ).pack(anchor="w", pady=(2, 0))
-        ttk.Button(header, text="打开输出目录", command=self._open_output_root).pack(
-            side="right"
-        )
 
+        actions = ttk.Frame(header)
+        actions.pack(side="right", anchor="center")
+        ttk.Button(actions, text="📁 打开输出目录", command=self._open_output_root).pack(side="right")
+
+        # ── Main 3-Tab Notebook ──
         self.main_notebook = ttk.Notebook(self.main_page)
         self.main_notebook.pack(fill="both", expand=True)
 
-        extract_tab = ttk.Frame(self.main_notebook, padding=6)
-        self.main_notebook.add(extract_tab, text=" ⚡ 音色提取工作台 ")
+        extract_tab = ttk.Frame(self.main_notebook, padding=(0, 4, 0, 0))
+        self.main_notebook.add(extract_tab, text="  ⚡ 提取工作台  ")
 
         body = ttk.Panedwindow(extract_tab, orient="horizontal")
         body.pack(fill="both", expand=True)
-        controls_panel = ttk.Frame(body, style="Card.TFrame")
-        controls_canvas = tk.Canvas(controls_panel, highlightthickness=0, background="#192338")
-        controls_scroll = ttk.Scrollbar(controls_panel, orient="vertical", command=controls_canvas.yview)
-        controls_canvas.configure(yscrollcommand=controls_scroll.set)
-        controls_scroll.pack(side="right", fill="y")
-        controls_canvas.pack(side="left", fill="both", expand=True)
-        controls = ttk.Frame(controls_canvas, style="Card.TFrame", padding=16)
-        controls_window = controls_canvas.create_window((0, 0), window=controls, anchor="nw")
-        controls.bind("<Configure>", lambda _e: controls_canvas.configure(scrollregion=controls_canvas.bbox("all")))
-        controls_canvas.bind("<Configure>", lambda e: controls_canvas.itemconfigure(controls_window, width=e.width))
-        self.controls_canvas = controls_canvas
 
-        def scroll_inputs(event):
-            widget = self.root.winfo_containing(event.x_root, event.y_root)
-            while widget is not None:
-                if isinstance(widget, (tk.Listbox, ttk.Spinbox)):
-                    return
-                if widget is controls_panel:
-                    controls_canvas.yview_scroll(-int(event.delta / 120), "units")
-                    return
-                widget = getattr(widget, "master", None)
-
-        self.root.bind("<MouseWheel>", scroll_inputs, add="+")
+        controls_form = ScrollableForm(body, padding=14)
+        self.controls_canvas = controls_form.canvas
         results = ttk.Frame(body, style="Card.TFrame", padding=16)
-        body.add(controls_panel, weight=3)
+        body.add(controls_form, weight=3)
         body.add(results, weight=4)
-        body.bind("<Configure>", lambda event: body.sashpos(0, max(440, round(event.width * .43))))
 
-        self._build_input_controls(controls)
+        def init_sash(event):
+            if not self._main_sash_initialized and event.width > 500:
+                self._main_sash_initialized = True
+                body.sashpos(0, max(scaled(self.root, 450), round(event.width * 0.42)))
+
+        body.bind("<Configure>", init_sash)
+
+        self._build_input_controls(controls_form.body)
         self._build_results_panel(results)
 
-        from desktop_review_tab import DesktopReviewTab
-        from desktop_settings_tab import DesktopSettingsTab
-        from launcher.desktop_training_tab import DesktopTrainingTab
-        output_base = Path(__file__).resolve().parent.parent / "output"
-        self.review_tab = DesktopReviewTab(self.main_notebook, self.root, output_base,
-                                          set_references=self._use_discovered_references)
-        self.training_tab = DesktopTrainingTab(self.main_notebook, self.root,
-            python_provider=lambda: self.context.python if self.context else sys.executable,
-            environment_provider=lambda: self.context.backend_environment() if self.context else {})
-        self.settings_tab = DesktopSettingsTab(self.main_notebook, self.root, close_callback=self._on_close)
+        from launcher.desktop_review_tab import DesktopReviewTab
+        from launcher.desktop_settings_tab import DesktopSettingsTab
+
+        output_base = self._default_output_root()
+        self.review_tab = DesktopReviewTab(
+            self.main_notebook,
+            self.root,
+            output_base,
+            set_references=self._use_discovered_references,
+        )
+        self.settings_tab = DesktopSettingsTab(
+            self.main_notebook,
+            self.root,
+            on_settings_saved=self._apply_saved_preferences,
+            work_dir_provider=lambda: self.context.layout.work if self.context else suggested_install_root() / "work",
+            output_dir_provider=self._current_output_root,
+            logs_dir_provider=lambda: self.context.layout.logs if self.context else suggested_install_root() / "logs",
+            is_busy_provider=lambda: self.running_job,
+        )
+
+    def _apply_saved_preferences(self, prefs: dict[str, object]) -> None:
+        self.threshold_var.set(float(prefs.get("speaker_threshold", 0.68)))
+        self.silence_min_var.set(float(prefs.get("silence_min_seconds", 0.20)))
+        self.silence_max_var.set(float(prefs.get("silence_max_seconds", 0.85)))
+        self.export_rate_var.set(str(prefs.get("export_sample_rate", 16000)))
+        self.branch_validation_var.set(bool(prefs.get("branch_validation", False)))
+        self.cleanup_work_var.set(bool(prefs.get("cleanup_work", False)))
+        self.review_tab.apply_preferences(prefs)
 
     def _list_card(
         self,
         parent: ttk.Frame,
         title: str,
+        count_var: tk.StringVar,
         add_command,
         remove_command,
         clear_command,
@@ -400,18 +336,17 @@ class VoiceExtractorDesktop:
         title_row = ttk.Frame(frame, style="Card.TFrame")
         title_row.pack(fill="x", pady=(0, 6))
         ttk.Label(title_row, text=title, style="CardTitle.TLabel").pack(side="left")
-        ttk.Button(title_row, text="添加", width=4, command=add_command).pack(side="right")
-        ttk.Button(title_row, text="移除", width=4, command=remove_command).pack(
-            side="right", padx=5
-        )
-        ttk.Button(title_row, text="清空", width=4, command=clear_command).pack(side="right")
+        ttk.Label(title_row, textvariable=count_var, style="CardMuted.TLabel").pack(side="left", padx=(8, 0))
+        ttk.Button(title_row, text="添加", width=5, command=add_command).pack(side="right")
+        ttk.Button(title_row, text="移除", width=5, command=remove_command).pack(side="right", padx=5)
+        ttk.Button(title_row, text="清空", width=5, command=clear_command).pack(side="right")
         listbox = tk.Listbox(
             frame,
             height=4,
             selectmode="extended",
-            relief="solid",
-            borderwidth=1,
-            font=("Microsoft YaHei UI", 9),
+            relief="flat",
+            borderwidth=0,
+            font=(FONT_UI, 9),
             activestyle="none",
         )
         listbox.pack(fill="both", expand=True)
@@ -419,17 +354,23 @@ class VoiceExtractorDesktop:
 
     def _build_input_controls(self, parent: ttk.Frame) -> None:
         parent.columnconfigure(0, weight=1)
+        self.ref_count_var = tk.StringVar(value="0 段")
+        self.target_count_var = tk.StringVar(value="0 个")
+
         self.reference_list, ref_frame = self._list_card(
             parent,
-            "参考音频（可多选）",
+            "目标人物参考音频",
+            self.ref_count_var,
             self._add_references,
-            lambda: self._remove_selected(self.reference_list, self.references),
-            lambda: self._clear_paths(self.reference_list, self.references),
+            lambda: (self._remove_selected(self.reference_list, self.references), self._refresh_counts()),
+            lambda: (self._clear_paths(self.reference_list, self.references), self._refresh_counts()),
         )
         ref_frame.grid(row=0, column=0, sticky="nsew", pady=(0, 12))
+
         self.target_list, target_frame = self._list_card(
             parent,
-            "待提取音频或视频（可多选）",
+            "待提取音频 / 视频",
+            self.target_count_var,
             self._add_targets,
             self._remove_targets,
             self._clear_targets,
@@ -437,186 +378,180 @@ class VoiceExtractorDesktop:
         target_frame.grid(row=1, column=0, sticky="nsew", pady=(0, 12))
         self.target_list.configure(exportselection=False)
         self.target_list.bind("<<ListboxSelect>>", lambda _event: self._refresh_subtitle_status())
-        subtitle_row = ttk.Frame(target_frame, style="Card.TFrame")
-        subtitle_row.pack(fill="x", pady=(5, 0))
-        ttk.Button(subtitle_row, text="绑定字幕", command=self._bind_subtitle).pack(side="left")
-        ttk.Button(subtitle_row, text="移除字幕", command=self._remove_subtitles).pack(side="left", padx=5)
-        ttk.Label(target_frame, textvariable=self.subtitle_status_var, width=26,
-                  anchor="w").pack(fill="x", pady=(3, 0))
 
-        exclusion = ttk.LabelFrame(parent, text="排除人物（可选）", padding=10)
+        subtitle_row = ttk.Frame(target_frame, style="Card.TFrame")
+        subtitle_row.pack(fill="x", pady=(6, 0))
+        ttk.Button(subtitle_row, text="绑定字幕 (ASS/SRT)", command=self._bind_subtitle).pack(side="left")
+        ttk.Button(subtitle_row, text="移除字幕", command=self._remove_subtitles).pack(side="left", padx=6)
+        ttk.Label(target_frame, textvariable=self.subtitle_status_var, style="CardMuted.TLabel", anchor="w").pack(
+            fill="x", pady=(4, 0)
+        )
+
+        exclusion = ttk.LabelFrame(parent, text=" 排除人物参考（可选，降低相近声线误收） ", padding=10)
         exclusion.grid(row=2, column=0, sticky="nsew", pady=(0, 12))
         exclusion.columnconfigure(0, weight=1)
         exclusion.columnconfigure(1, weight=2)
         exclusion.rowconfigure(1, weight=1)
         role_buttons = ttk.Frame(exclusion, style="Card.TFrame")
         role_buttons.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
-        ttk.Button(role_buttons, text="添加人物", width=8, command=self._add_negative_role).pack(
-            side="left"
-        )
-        ttk.Button(
-            role_buttons, text="删除人物", width=8, command=self._delete_negative_role
-        ).pack(side="left", padx=6)
-        ttk.Button(
-            role_buttons, text="添加音频", width=8, command=self._add_negative_files
-        ).pack(side="left")
-        ttk.Button(
-            role_buttons, text="移除音频", width=8, command=self._remove_negative_files
-        ).pack(side="left", padx=6)
-        self.role_list = tk.Listbox(
-            exclusion,
-            height=4,
-            exportselection=False,
-            font=("Microsoft YaHei UI", 9),
-        )
+        ttk.Button(role_buttons, text="+ 人物", width=7, command=self._add_negative_role).pack(side="left")
+        ttk.Button(role_buttons, text="删人物", width=7, command=self._delete_negative_role).pack(side="left", padx=5)
+        ttk.Button(role_buttons, text="+ 音频", width=7, command=self._add_negative_files).pack(side="left")
+        ttk.Button(role_buttons, text="移音频", width=7, command=self._remove_negative_files).pack(side="left", padx=5)
+
+        self.role_list = tk.Listbox(exclusion, height=3, exportselection=False, relief="flat", font=(FONT_UI, 9))
         self.role_list.grid(row=1, column=0, sticky="nsew", padx=(0, 8))
         self.role_list.bind("<<ListboxSelect>>", lambda _event: self._refresh_role_files())
         self.role_file_list = tk.Listbox(
-            exclusion,
-            height=4,
-            selectmode="extended",
-            exportselection=False,
-            font=("Microsoft YaHei UI", 9),
+            exclusion, height=3, selectmode="extended", exportselection=False, relief="flat", font=(FONT_UI, 9)
         )
         self.role_file_list.grid(row=1, column=1, sticky="nsew")
 
-        options = ttk.LabelFrame(parent, text="提取设置", padding=10)
+        options = ttk.LabelFrame(parent, text=" 提取设置（自动运行纯声学 + 字幕双路） ", padding=12)
         options.grid(row=3, column=0, sticky="nsew")
         for column in range(4):
             options.columnconfigure(column, weight=1)
-        ttk.Checkbutton(
-            options, text="过滤多人同时说话", variable=self.overlap_var
-        ).grid(row=0, column=0, columnspan=2, sticky="w")
-        ttk.Checkbutton(
-            options, text="过滤有人唱歌", variable=self.singing_var
-        ).grid(row=0, column=2, columnspan=2, sticky="w")
-        ttk.Label(options, text="声纹阈值").grid(row=1, column=0, sticky="w", pady=(8, 2))
-        ttk.Checkbutton(options, text="自动扩充参考并应用（单文件可用，耗时增加）",
-                        variable=self.cluster_bootstrap_var).grid(
-                            row=5, column=0, columnspan=4, sticky="w", pady=(8, 0))
-        ttk.Spinbox(
-            options,
-            from_=0.50,
-            to=0.90,
-            increment=0.01,
-            textvariable=self.threshold_var,
-            width=8,
-        ).grid(row=2, column=0, sticky="ew", padx=(0, 8))
-        ttk.Label(options, text="静音下限（秒）").grid(
-            row=1, column=1, sticky="w", pady=(8, 2)
+
+        ttk.Checkbutton(options, text="过滤多人重叠", variable=self.overlap_var).grid(row=0, column=0, columnspan=2, sticky="w")
+        ttk.Checkbutton(options, text="过滤有人唱歌", variable=self.singing_var).grid(row=0, column=2, columnspan=2, sticky="w")
+        ttk.Checkbutton(options, text="输出全部单句（另存其余单句）", variable=self.all_sentences_var).grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=(6, 0)
         )
-        ttk.Spinbox(
-            options,
-            from_=0.0,
-            to=3.0,
-            increment=0.05,
-            textvariable=self.silence_min_var,
-            width=8,
-        ).grid(row=2, column=1, sticky="ew", padx=(0, 8))
-        ttk.Label(options, text="静音上限（秒）").grid(
-            row=1, column=2, sticky="w", pady=(8, 2)
+        ttk.Checkbutton(options, text="同时输出视频片段", variable=self.video_segments_var).grid(
+            row=1, column=2, columnspan=2, sticky="w", pady=(6, 0)
         )
-        ttk.Spinbox(
+        ttk.Checkbutton(options, text="双路合流追加声纹检验（更严格）", variable=self.branch_validation_var).grid(
+            row=2, column=0, columnspan=2, sticky="w", pady=(6, 0)
+        )
+        ttk.Checkbutton(options, text="完成后自动清理中间缓存", variable=self.cleanup_work_var).grid(
+            row=2, column=2, columnspan=2, sticky="w", pady=(6, 0)
+        )
+
+        ttk.Label(options, text="声纹阈值", style="CardText.TLabel").grid(row=3, column=0, sticky="w", pady=(10, 2))
+        ttk.Spinbox(options, from_=0.50, to=0.90, increment=0.01, textvariable=self.threshold_var, width=8).grid(
+            row=4, column=0, sticky="ew", padx=(0, 8)
+        )
+        ttk.Label(options, text="静音下限 (秒)", style="CardText.TLabel").grid(row=3, column=1, sticky="w", pady=(10, 2))
+        ttk.Spinbox(options, from_=0.0, to=3.0, increment=0.05, textvariable=self.silence_min_var, width=8).grid(
+            row=4, column=1, sticky="ew", padx=(0, 8)
+        )
+        ttk.Label(options, text="静音上限 (秒)", style="CardText.TLabel").grid(row=3, column=2, sticky="w", pady=(10, 2))
+        ttk.Spinbox(options, from_=0.0, to=3.0, increment=0.05, textvariable=self.silence_max_var, width=8).grid(
+            row=4, column=2, sticky="ew", padx=(0, 8)
+        )
+        ttk.Label(options, text="导出采样率", style="CardText.TLabel").grid(row=3, column=3, sticky="w", pady=(10, 2))
+        ttk.Combobox(
             options,
-            from_=0.0,
-            to=3.0,
-            increment=0.05,
-            textvariable=self.silence_max_var,
+            textvariable=self.export_rate_var,
+            state="readonly",
+            values=("16000", "24000", "32000", "44100", "48000"),
             width=8,
-        ).grid(row=2, column=2, sticky="ew", padx=(0, 8))
+        ).grid(row=4, column=3, sticky="ew")
+
         ttk.Checkbutton(
-            options, text="输出全部单句", variable=self.all_sentences_var
-        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
-        ttk.Checkbutton(
-            options, text="同时输出视频片段", variable=self.video_segments_var
-        ).grid(row=3, column=2, columnspan=2, sticky="w", pady=(8, 0))
+            options,
+            text="单集自适应扩充参考（簇级迭代，耗时增加）",
+            variable=self.cluster_bootstrap_var,
+        ).grid(row=5, column=0, columnspan=4, sticky="w", pady=(8, 0))
 
         output_frame = ttk.Frame(options, style="Card.TFrame")
-        output_frame.grid(row=4, column=0, columnspan=4, sticky="ew", pady=(10, 0))
+        output_frame.grid(row=6, column=0, columnspan=4, sticky="ew", pady=(10, 0))
         output_frame.columnconfigure(0, weight=1)
-        ttk.Label(output_frame, text='导出采样率（高于 16k 时保留母带）').grid(row=2, column=0, sticky='w')
-        ttk.Combobox(output_frame, textvariable=self.export_rate_var, state='readonly',
-                     values=('16000', '24000', '32000', '44100', '48000'), width=10).grid(row=2, column=1)
-        ttk.Label(output_frame, text="结果保存位置（默认 output）").grid(
-            row=0, column=0, columnspan=2, sticky="w", pady=(0, 3)
-        )
-        ttk.Entry(output_frame, textvariable=self.output_root_var).grid(
-            row=1, column=0, sticky="ew", padx=(0, 8)
-        )
-        ttk.Button(
-            output_frame, text="选择", command=self._browse_output_root
-        ).grid(row=1, column=1)
-        ttk.Button(
-            output_frame, text="恢复默认", command=self._reset_output_root
-        ).grid(row=1, column=2, padx=(8, 0))
+        ttk.Label(output_frame, text="结果保存位置", style="CardText.TLabel").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 3))
+        ttk.Entry(output_frame, textvariable=self.output_root_var).grid(row=1, column=0, sticky="ew", padx=(0, 6))
+        ttk.Button(output_frame, text="选择", width=6, command=self._browse_output_root).grid(row=1, column=1)
+        ttk.Button(output_frame, text="默认", width=6, command=self._reset_output_root).grid(row=1, column=2, padx=(6, 0))
 
     def _build_results_panel(self, parent: ttk.Frame) -> None:
         parent.columnconfigure(0, weight=1)
-        parent.rowconfigure(1, weight=1)
-        ttk.Label(parent, text="提取结果", style="CardTitle.TLabel").grid(
-            row=0, column=0, sticky="w", pady=(0, 8)
-        )
-        columns = ("target", "text", "language", "duration", "score")
-        self.result_tree = ttk.Treeview(parent, columns=columns, show="headings")
-        headings = {
-            "target": "目标文件",
-            "text": "STT 文本",
-            "language": "语言",
-            "duration": "时长",
-            "score": "声纹",
-        }
-        widths = {"target": 150, "text": 360, "language": 55, "duration": 65, "score": 65}
-        for column in columns:
-            self.result_tree.heading(column, text=headings[column])
-            self.result_tree.column(column, width=widths[column], anchor="w")
-        result_scroll = ttk.Scrollbar(
-            parent, orient="vertical", command=self.result_tree.yview
-        )
-        self.result_tree.configure(yscrollcommand=result_scroll.set)
-        self.result_tree.grid(row=1, column=0, sticky="nsew")
-        result_scroll.grid(row=1, column=1, sticky="ns")
-        self.result_tree.bind("<Double-1>", self._open_selected_result)
+        parent.rowconfigure(2, weight=1)
 
+        # ── 4 Live KPI Stat Cards ──
+        kpi_row = ttk.Frame(parent, style="Card.TFrame")
+        kpi_row.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 12))
+        for col in range(4):
+            kpi_row.columnconfigure(col, weight=1)
+        self.kpi_accepted = StatCard(kpi_row, "目标保留句数", "0", accent=COLORS["emerald_fg"])
+        self.kpi_accepted.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        self.kpi_duration = StatCard(kpi_row, "有效总时长", "0.0s", accent=COLORS["cyan_fg"])
+        self.kpi_duration.grid(row=0, column=1, sticky="ew", padx=(0, 8))
+        self.kpi_rejected = StatCard(kpi_row, "舍弃 / 其余", "0", accent=COLORS["text_secondary"])
+        self.kpi_rejected.grid(row=0, column=2, sticky="ew", padx=(0, 8))
+        self.kpi_elapsed = StatCard(kpi_row, "任务耗时", "—", accent=COLORS["accent_hover"])
+        self.kpi_elapsed.grid(row=0, column=3, sticky="ew")
+
+        # ── Action & Progress Card ──
         status_box = ttk.Frame(parent, style="Card.TFrame")
-        status_box.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(12, 0))
+        status_box.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 12))
         status_box.columnconfigure(0, weight=1)
         self.job_progress = ttk.Progressbar(status_box, maximum=100)
-        self.job_progress.grid(row=0, column=0, columnspan=4, sticky="ew")
-        ttk.Label(
-            status_box, textvariable=self.main_status_var, style="CardText.TLabel"
-        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(5, 8))
-        self.run_button = ttk.Button(
-            status_box,
-            text="开始提取",
-            style="Accent.TButton",
-            command=self._start_job,
+        self.job_progress.grid(row=0, column=0, columnspan=3, sticky="ew")
+        ttk.Label(status_box, textvariable=self.main_status_var, style="CardText.TLabel").grid(
+            row=1, column=0, columnspan=3, sticky="w", pady=(6, 8)
         )
-        self.run_button.grid(row=2, column=0, sticky="w")
+        btn_row = ttk.Frame(status_box, style="Card.TFrame")
+        btn_row.grid(row=2, column=0, columnspan=3, sticky="ew")
+        self.run_button = ttk.Button(btn_row, text="▶ 开始提取", style="Accent.TButton", command=self._start_job)
+        self.run_button.pack(side="left")
         self.cancel_button = ttk.Button(
-            status_box, text="中止任务", command=self._cancel_job, state="disabled"
+            btn_row, text="■ 中止任务", style="Danger.TButton", command=self._cancel_job, state="disabled"
         )
-        self.cancel_button.grid(row=2, column=1, sticky="w", padx=8)
+        self.cancel_button.pack(side="left", padx=(8, 0))
+        self.goto_review_button = ttk.Button(
+            btn_row, text="🎧 前往复核 →", style="Success.TButton", command=self._open_last_batch_in_review, state="disabled"
+        )
+        self.goto_review_button.pack(side="right")
 
-        ttk.Label(parent, text="运行日志", style="CardTitle.TLabel").grid(
-            row=3, column=0, sticky="w", pady=(14, 6)
-        )
+        # ── Results Table ──
+        columns = ("target", "text", "language", "duration", "score")
+        self.result_tree = ttk.Treeview(parent, columns=columns, show="headings")
+        headings = {"target": "目标文件", "text": "识别文本（双击打开音频）", "language": "语言", "duration": "时长", "score": "声纹分"}
+        widths = {
+            "target": scaled(self.root, 140),
+            "text": scaled(self.root, 360),
+            "language": scaled(self.root, 58),
+            "duration": scaled(self.root, 68),
+            "score": scaled(self.root, 72),
+        }
+        for column in columns:
+            self.result_tree.heading(column, text=headings[column])
+            self.result_tree.column(column, width=widths[column], anchor="w" if column in {"target", "text"} else "center")
+        result_scroll = ttk.Scrollbar(parent, orient="vertical", command=self.result_tree.yview)
+        self.result_tree.configure(yscrollcommand=result_scroll.set)
+        self.result_tree.grid(row=2, column=0, sticky="nsew")
+        result_scroll.grid(row=2, column=1, sticky="ns")
+        self.result_tree.bind("<Double-1>", self._open_selected_result)
+
+        # ── Bounded Run Console ──
+        ttk.Label(parent, text="运行日志", style="CardTitle.TLabel").grid(row=3, column=0, sticky="w", pady=(12, 4))
         self.job_log = tk.Text(
             parent,
-            height=8,
+            height=7,
             relief="flat",
-            background="#11131a",
-            foreground="#d9dbea",
+            background=COLORS["console_bg"],
+            foreground=COLORS["console_fg"],
             insertbackground="white",
-            font=("Cascadia Mono", 9),
+            font=(FONT_MONO, 9),
             padx=10,
             pady=8,
             state="disabled",
         )
         self.job_log.grid(row=4, column=0, columnspan=2, sticky="ew")
 
+    def _open_last_batch_in_review(self) -> None:
+        out = self.last_result.get("output_dir")
+        if out:
+            self.review_tab.select_batch_dir(Path(str(out)))
+        else:
+            self.review_tab.refresh_batches()
+        self.main_notebook.select(self.review_tab.tab_frame)
+
     def _append_text(self, widget: tk.Text, message: str) -> None:
         widget.configure(state="normal")
         widget.insert("end", message.rstrip() + "\n")
+        line_count = int(widget.index("end-1c").split(".")[0])
+        if line_count > MAX_LOG_LINES:
+            widget.delete("1.0", f"{line_count - MAX_LOG_LINES + 1}.0")
         widget.see("end")
         widget.configure(state="disabled")
 
@@ -658,14 +593,18 @@ class VoiceExtractorDesktop:
             self.install_root_var.set(chosen)
             self._start_scan()
 
+    def _current_output_root(self) -> Path:
+        value = self.output_root_var.get().strip()
+        return Path(value).expanduser() if value else self._default_output_root()
+
     def _browse_output_root(self) -> None:
         chosen = filedialog.askdirectory(
             title="选择结果保存目录",
-            initialdir=self.output_root_var.get().strip()
-            or str(self._default_output_root()),
+            initialdir=str(self._current_output_root()),
         )
         if chosen:
             self.output_root_var.set(chosen)
+            self.review_tab.set_base_output_dir(Path(chosen))
 
     def _default_output_root(self) -> Path:
         if self.context is not None:
@@ -676,32 +615,33 @@ class VoiceExtractorDesktop:
         return suggested_install_root() / "output"
 
     def _reset_output_root(self) -> None:
-        self.output_root_var.set(str(self._default_output_root()))
+        default_dir = self._default_output_root()
+        self.output_root_var.set(str(default_dir))
+        self.review_tab.set_base_output_dir(default_dir)
+
+    def _refresh_counts(self) -> None:
+        self.ref_count_var.set(f"{len(self.references)} 段")
+        self.target_count_var.set(f"{len(self.targets)} 个")
 
     def _start_scan(self) -> None:
         if self.scan_running or self.boot_running:
-            return
-        if getattr(sys, "frozen", False):
-            self._start_portable_install()
             return
         if self.runtime_dialog is not None and self.runtime_dialog.winfo_exists():
             self.runtime_dialog.destroy()
         self.scan_running = True
         self.last_scan_result = {}
-        self.install_button.configure(state="disabled")
-        self.install_button.configure(text="等待扫描")
+        self.install_button.configure(state="disabled", text="等待扫描")
         self.runtime_help_button.configure(state="disabled")
         self.rescan_button.configure(state="disabled")
-        self.setup_summary_var.set("正在完整扫描，请稍候。扫描结束前不会要求做决定。")
-        self.setup_status_var.set("正在扫描本地运行环境、依赖和全部模型……")
+        self.setup_summary_var.set("正在检查当前 EXE 所在目录，请稍候……")
+        self.setup_status_var.set("正在检测当前文件夹内的便携运行环境、依赖和全部模型……")
         self.setup_progress.configure(value=3)
-        install_text = self.install_root_var.get().strip()
-        if not install_text:
-            self.scan_running = False
-            self.rescan_button.configure(state="normal")
-            messagebox.showerror("安装目录无效", "请选择安装目录。")
-            return
-        install_root = Path(install_text).expanduser()
+        install_root = (
+            Path(sys.executable).resolve().parent
+            if getattr(sys, "frozen", False)
+            else Path(self.install_root_var.get().strip() or str(suggested_install_root())).expanduser()
+        )
+        self.install_root_var.set(str(install_root))
 
         def reporter(value: float, message: str) -> None:
             self.events.put(("scan_progress", (value, message)))
@@ -720,7 +660,7 @@ class VoiceExtractorDesktop:
         self.install_button.configure(text="正在自动安装", state="disabled")
         self.rescan_button.configure(state="disabled")
         self.runtime_help_button.configure(state="disabled")
-        self.setup_status_var.set("正在准备程序文件、运行环境和全部模型……")
+        self.setup_status_var.set("正在将缺失运行环境和模型补齐至当前目录（resource/）……")
         root = Path(sys.executable).resolve().parent
 
         def reporter(value: float, message: str) -> None:
@@ -742,6 +682,9 @@ class VoiceExtractorDesktop:
             return
         if result.get("ready"):
             self._start_finalize_inspection()
+            return
+        if getattr(sys, "frozen", False):
+            self._start_portable_install()
             return
         if result.get("python_install_required"):
             self._start_python_install()
@@ -771,11 +714,7 @@ class VoiceExtractorDesktop:
             except Exception as exc:
                 self.events.put(("boot_error", str(exc)))
 
-        threading.Thread(
-            target=worker,
-            name="desktop-python-install",
-            daemon=True,
-        ).start()
+        threading.Thread(target=worker, name="desktop-python-install", daemon=True).start()
 
     def _start_bootstrap(self) -> None:
         if self.boot_running:
@@ -823,29 +762,18 @@ class VoiceExtractorDesktop:
 
         def worker() -> None:
             try:
-                context = finalize_inspected_context(
-                    install_root,
-                    result,
-                    reporter,
-                )
+                context = finalize_inspected_context(install_root, result, reporter)
                 self.events.put(("boot_complete", context))
             except Exception as exc:
                 self.events.put(("boot_error", str(exc)))
 
-        threading.Thread(
-            target=worker,
-            name="desktop-cache-finalize",
-            daemon=True,
-        ).start()
+        threading.Thread(target=worker, name="desktop-cache-finalize", daemon=True).start()
 
     def _prompt_install_missing(self) -> None:
         result = self.last_scan_result
         if not result.get("scan_complete") or result.get("ready"):
             return
-        missing = [
-            getattr(item, "label", str(item))
-            for item in result.get("missing", [])
-        ]
+        missing = [getattr(item, "label", str(item)) for item in result.get("missing", [])]
         missing.extend(str(value) for value in result.get("supplementary_missing", []))
         detail = "、".join(missing) if missing else "部分运行依赖"
         size = int(result.get("missing_mb", 0))
@@ -866,23 +794,12 @@ class VoiceExtractorDesktop:
             self.runtime_dialog.lift()
             self.runtime_dialog.focus_force()
             return
-
         runtime = result.get("runtime")
         states = result.get("python_states", [])
         if not isinstance(runtime, dict):
-            runtime = next(
-                (
-                    item
-                    for item in states
-                    if isinstance(item, dict) and item.get("runnable")
-                ),
-                {},
-            )
+            runtime = next((item for item in states if isinstance(item, dict) and item.get("runnable")), {})
         if result.get("python_install_required"):
-            reason = (
-                "完整扫描已结束：没有找到可运行的 Python。\n"
-                "可以自动安装官方 Python 3.9.13；安装后会再次完整扫描。"
-            )
+            reason = "完整扫描已结束：没有找到可运行的 Python。\n可以自动安装官方 Python 3.9.13；安装后会再次完整扫描。"
         else:
             missing = []
             if not runtime.get("torch"):
@@ -894,38 +811,21 @@ class VoiceExtractorDesktop:
             reason = (
                 "完整扫描已结束，但当前运行环境缺少："
                 + "、".join(missing or ["可用的 CUDA/PyTorch 组合"])
-                + "。\n本工具不会自动下载或替换 CUDA/PyTorch。"
+                + "。\n本工具不会自动替换已有 CUDA/PyTorch。"
             )
-
         dialog = tk.Toplevel(self.root)
         self.runtime_dialog = dialog
         dialog.title("CUDA / PyTorch 环境未就绪")
+        dialog.configure(bg=COLORS["bg"])
         dialog.resizable(False, False)
         dialog.transient(self.root)
+        apply_dark_titlebar(dialog)
         frame = ttk.Frame(dialog, padding=22)
         frame.pack(fill="both", expand=True)
-        ttk.Label(
-            frame,
-            text="运行环境需要处理",
-            font=("Microsoft YaHei UI", 14, "bold"),
-        ).pack(anchor="w")
-        ttk.Label(
-            frame,
-            text=reason,
-            justify="left",
-            wraplength=610,
-        ).pack(anchor="w", pady=(10, 16))
-        ttk.Label(
-            frame,
-            text="模型和其他依赖也已经全部扫描，详细结果仍保留在主安装页。",
-            foreground="#666b7a",
-        ).pack(anchor="w", pady=(0, 16))
+        ttk.Label(frame, text="运行环境需要处理", font=(FONT_UI, 13, "bold")).pack(anchor="w")
+        ttk.Label(frame, text=reason, justify="left", wraplength=580).pack(anchor="w", pady=(10, 16))
         buttons = ttk.Frame(frame)
         buttons.pack(fill="x")
-
-        def open_url(url: str) -> None:
-            webbrowser.open(url, new=2)
-
         if result.get("python_install_required"):
             ttk.Button(
                 buttons,
@@ -933,46 +833,27 @@ class VoiceExtractorDesktop:
                 style="Accent.TButton",
                 command=lambda: (dialog.destroy(), self._start_python_install()),
             ).pack(side="left", padx=(0, 8))
-        ttk.Button(
-            buttons,
-            text="PyTorch 官网",
-            command=lambda: open_url(PYTORCH_OFFICIAL_URL),
-        ).pack(side="left", padx=(0, 8))
-        ttk.Button(
-            buttons,
-            text="CUDA 官网",
-            command=lambda: open_url(CUDA_OFFICIAL_URL),
-        ).pack(side="left", padx=(0, 8))
-        ttk.Button(
-            buttons,
-            text="停止安装",
-            command=self._on_close,
-        ).pack(side="right")
+        ttk.Button(buttons, text="PyTorch 官网", command=lambda: webbrowser.open(PYTORCH_OFFICIAL_URL, new=2)).pack(
+            side="left", padx=(0, 8)
+        )
+        ttk.Button(buttons, text="CUDA 官网", command=lambda: webbrowser.open(CUDA_OFFICIAL_URL, new=2)).pack(
+            side="left", padx=(0, 8)
+        )
+        ttk.Button(buttons, text="退出", command=self._on_close).pack(side="right")
         dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
-        dialog.update_idletasks()
-        x = self.root.winfo_rootx() + (self.root.winfo_width() - dialog.winfo_width()) // 2
-        y = self.root.winfo_rooty() + (self.root.winfo_height() - dialog.winfo_height()) // 2
-        dialog.geometry(f"+{max(0, x)}+{max(0, y)}")
         dialog.grab_set()
 
-    def _show_main(
-        self,
-        context: BootstrapContext,
-        from_cache: bool = False,
-    ) -> None:
+    def _show_main(self, context: BootstrapContext, from_cache: bool = False) -> None:
         self.context = context
         self.output_root_var.set(str(context.layout.output))
+        self.review_tab.set_base_output_dir(context.layout.output)
         self.setup_page.pack_forget()
         self.main_page.pack(fill="both", expand=True)
-        self.main_status_var.set(
-            "已读取永久依赖缓存，直接启动"
-            if from_cache
-            else "本地模型与运行环境已就绪"
-        )
+        self.main_status_var.set("运行环境就绪 · 纯声学 + 字幕双路已启用")
         self._append_job_log(f"安装目录：{context.layout.root}")
-        self._append_job_log(f"本地 Python：{context.python}")
+        self._append_job_log(f"Python 环境：{context.python}")
         if from_cache:
-            self._append_job_log("已跳过重复依赖检查并直接进入主界面")
+            self._append_job_log("已命中环境缓存，快速进入工作台")
 
     def _add_paths(self, values: list[str], listbox: tk.Listbox, filetypes) -> None:
         selected = filedialog.askopenfilenames(filetypes=filetypes)
@@ -980,21 +861,24 @@ class VoiceExtractorDesktop:
             normal = str(Path(path).resolve())
             if normal not in values:
                 values.append(normal)
-                listbox.insert("end", normal)
+                listbox.insert("end", Path(normal).name)
 
     def _add_references(self) -> None:
         self._add_paths(self.references, self.reference_list, AUDIO_TYPES)
+        self._refresh_counts()
 
     def _use_discovered_references(self, paths) -> None:
         self.references[:] = list(dict.fromkeys(str(path) for path in paths))
-        self.reference_list.delete(0, 'end')
+        self.reference_list.delete(0, "end")
         for path in self.references:
-            self.reference_list.insert('end', path)
+            self.reference_list.insert("end", Path(path).name)
+        self._refresh_counts()
         self.main_notebook.select(0)
 
     def _add_targets(self) -> None:
         self._add_paths(self.targets, self.target_list, MEDIA_TYPES)
         self._refresh_target_list()
+        self._refresh_counts()
 
     def _refresh_target_list(self) -> None:
         selection = self.target_list.curselection()
@@ -1010,11 +894,11 @@ class VoiceExtractorDesktop:
     def _refresh_subtitle_status(self) -> None:
         selection = self.target_list.curselection()
         if len(selection) != 1:
-            self.subtitle_status_var.set(f"字幕：已绑定 {len(self.subtitles)}/{len(self.targets)} 个文件")
+            self.subtitle_status_var.set(f"字幕：手动绑定 {len(self.subtitles)}/{len(self.targets)}（未绑定时自动发现同名）")
             return
         path = self.subtitles.get(self.targets[selection[0]])
-        name = Path(path).name if path else "未绑定（可选）"
-        self.subtitle_status_var.set("字幕：" + (name if len(name) <= 24 else name[:10] + "..." + name[-11:]))
+        name = Path(path).name if path else "未手动绑定（自动发现同名）"
+        self.subtitle_status_var.set("字幕：" + (name if len(name) <= 30 else name[:13] + "…" + name[-13:]))
 
     def _bind_subtitle(self) -> None:
         selection = self.target_list.curselection()
@@ -1040,11 +924,13 @@ class VoiceExtractorDesktop:
         self._remove_subtitles()
         self._remove_selected(self.target_list, self.targets)
         self._refresh_subtitle_status()
+        self._refresh_counts()
 
     def _clear_targets(self) -> None:
         self.subtitles.clear()
         self._clear_paths(self.target_list, self.targets)
         self._refresh_subtitle_status()
+        self._refresh_counts()
 
     @staticmethod
     def _remove_selected(listbox: tk.Listbox, values: list[str]) -> None:
@@ -1110,11 +996,11 @@ class VoiceExtractorDesktop:
         if index is None or index >= len(self.negative_roles):
             return
         for path in self.negative_roles[index]:
-            self.role_file_list.insert("end", path)
+            self.role_file_list.insert("end", Path(path).name)
 
     def _validate_job(self) -> dict[str, object] | None:
         if not self.references:
-            messagebox.showwarning("缺少参考音频", "请至少添加一段参考音频。")
+            messagebox.showwarning("缺少参考音频", "请至少添加一段目标人物参考音频。")
             return None
         if not self.targets:
             messagebox.showwarning("缺少目标文件", "请至少添加一个待提取音频或视频。")
@@ -1123,21 +1009,19 @@ class VoiceExtractorDesktop:
             threshold = float(self.threshold_var.get())
             silence_min = float(self.silence_min_var.get())
             silence_max = float(self.silence_max_var.get())
-        except (TypeError, ValueError):
-            messagebox.showerror("设置错误", "声纹阈值和静音范围必须是数字。")
+        except (TypeError, ValueError, tk.TclError):
+            messagebox.showerror("设置错误", "声纹阈值和静音范围必须是有效数字。")
             return None
         if not 0.50 <= threshold <= 0.90:
             messagebox.showerror("设置错误", "声纹阈值应在 0.50 到 0.90 之间。")
             return None
         if silence_min < 0 or silence_max < silence_min:
-            messagebox.showerror("设置错误", "静音范围无效，下限不能大于上限。")
+            messagebox.showerror("设置错误", "静音下限不能大于静音上限。")
             return None
-        output_text = self.output_root_var.get().strip()
-        output_root = (
-            Path(output_text).expanduser()
-            if output_text
-            else self._default_output_root()
-        )
+        if self.cluster_bootstrap_var.get() and self.all_sentences_var.get():
+            messagebox.showerror("选项冲突", "“单集自适应扩充参考”与“输出全部单句”不能同时开启。")
+            return None
+        output_root = self._current_output_root()
         try:
             output_root.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
@@ -1145,6 +1029,7 @@ class VoiceExtractorDesktop:
             return None
         output_root = output_root.resolve()
         self.output_root_var.set(str(output_root))
+        self.review_tab.set_base_output_dir(output_root)
         return {
             "references": list(self.references),
             "targets": list(self.targets),
@@ -1157,16 +1042,21 @@ class VoiceExtractorDesktop:
                 "silence_max_seconds": silence_max,
                 "use_overlap_detector": bool(self.overlap_var.get()),
                 "use_singing_detector": bool(self.singing_var.get()),
+                "branch_validation": bool(self.branch_validation_var.get()),
                 "export_all_sentences": bool(self.all_sentences_var.get()),
                 "export_video_clips": bool(self.video_segments_var.get()),
                 "export_sample_rate": int(self.export_rate_var.get()),
                 "cluster_bootstrap": bool(self.cluster_bootstrap_var.get()),
+                "cleanup_work": bool(self.cleanup_work_var.get()),
                 "cluster_identity_mode": "enforce",
             },
         }
 
     def _start_job(self) -> None:
         if self.running_job or self.context is None:
+            return
+        if self.review_tab.export_busy or self.review_tab.corpus_tools.busy or self.review_tab.speaker_busy:
+            messagebox.showinfo("操作冲突", "请先等待当前导出或批次合并任务完成。")
             return
         request = self._validate_job()
         if request is None:
@@ -1175,15 +1065,18 @@ class VoiceExtractorDesktop:
             f"job_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}.log"
         )
         self.last_result = {}
-        for item in self.result_tree.get_children():
-            self.result_tree.delete(item)
+        self.result_tree.delete(*self.result_tree.get_children())
+        self.kpi_accepted.set("0")
+        self.kpi_duration.set("0.0s")
+        self.kpi_rejected.set("0")
+        self.kpi_elapsed.set("0s")
+        self.goto_review_button.configure(state="disabled")
+
+        self.context.layout.requests.mkdir(parents=True, exist_ok=True)
         request_path = (
-            self.context.layout.requests
-            / f"request_{int(time.time())}_{uuid.uuid4().hex[:8]}.json"
+            self.context.layout.requests / f"request_{int(time.time())}_{uuid.uuid4().hex[:8]}.json"
         )
-        request_path.write_text(
-            json.dumps(request, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        request_path.write_text(json.dumps(request, ensure_ascii=False, indent=2), encoding="utf-8")
         env = self.context.backend_environment(Path(str(request["output_root"])))
         command = [
             str(self.context.python),
@@ -1207,11 +1100,12 @@ class VoiceExtractorDesktop:
             messagebox.showerror("无法启动任务", str(exc))
             return
         self.running_job = True
+        self._job_started_at = time.monotonic()
         self.run_button.configure(state="disabled")
         self.cancel_button.configure(state="normal")
         self.job_progress.configure(value=0)
-        self.main_status_var.set("任务已启动")
-        self._append_job_log("开始处理……")
+        self.main_status_var.set("任务已启动，正在初始化提取引擎……")
+        self._append_job_log("开始双路语音提取任务……")
 
         def reader() -> None:
             assert self.worker_process is not None
@@ -1227,6 +1121,10 @@ class VoiceExtractorDesktop:
                 else:
                     self.events.put(("job_event", event))
             code = self.worker_process.wait()
+            try:
+                request_path.unlink(missing_ok=True)
+            except OSError:
+                pass
             self.events.put(("job_exit", code))
 
         threading.Thread(target=reader, name="desktop-job-reader", daemon=True).start()
@@ -1254,13 +1152,16 @@ class VoiceExtractorDesktop:
             value = float(event.get("value", 0.0))
             message = str(event.get("message", "正在处理"))
             self.job_progress.configure(value=value * 100)
-            self.main_status_var.set(f"{value * 100:.1f}%  {message}")
+            self.main_status_var.set(f"{value * 100:.1f}%  ·  {message}")
             self._append_job_log(f"[{value * 100:5.1f}%] {message}")
         elif event_type == "complete":
             self.last_result = event
+            total_dur = 0.0
             for row in event.get("rows", []):
                 if not isinstance(row, dict):
                     continue
+                dur = float(row.get("duration", 0.0))
+                total_dur += dur
                 self.result_tree.insert(
                     "",
                     "end",
@@ -1268,16 +1169,21 @@ class VoiceExtractorDesktop:
                         row.get("target", ""),
                         row.get("text", ""),
                         row.get("language", ""),
-                        f"{float(row.get('duration', 0.0)):.2f}s",
+                        f"{dur:.2f}s",
                         f"{float(row.get('speaker_score', 0.0)):.3f}",
                     ),
                     tags=(str(row.get("audio_file", "")),),
                 )
             accepted = int(event.get("accepted_count", 0))
             rejected = int(event.get("rejected_count", 0))
+            self.kpi_accepted.set(str(accepted))
+            self.kpi_duration.set(f"{total_dur:.1f}s")
+            self.kpi_rejected.set(str(rejected))
             self.job_progress.configure(value=100)
-            self.main_status_var.set(f"完成：保留 {accepted} 句，舍弃 {rejected} 句")
+            self.main_status_var.set(f"提取完成：保留 {accepted} 句（{total_dur:.1f}s），舍弃/其余 {rejected} 句")
             self._append_job_log(f"批次完成：{event.get('output_dir', '')}")
+            self.goto_review_button.configure(state="normal")
+            self.review_tab.refresh_batches()
         elif event_type == "error":
             message = str(event.get("message", "未知错误"))
             trace = str(event.get("traceback", ""))
@@ -1293,9 +1199,19 @@ class VoiceExtractorDesktop:
         self.running_job = False
         self.run_button.configure(state="normal")
         self.cancel_button.configure(state="disabled")
+        if self._job_started_at > 0:
+            self.kpi_elapsed.set(self._format_elapsed(time.monotonic() - self._job_started_at))
         if return_code and not self.last_result:
             self.main_status_var.set(f"任务已停止或失败（退出代码 {return_code}）")
         self.worker_process = None
+
+    @staticmethod
+    def _format_elapsed(seconds: float) -> str:
+        secs = max(0, int(seconds))
+        if secs < 60:
+            return f"{secs}s"
+        mins, rem = divmod(secs, 60)
+        return f"{mins}m {rem:02d}s"
 
     def _open_path(self, value: object, select: bool = False) -> None:
         if not value:
@@ -1310,8 +1226,7 @@ class VoiceExtractorDesktop:
             messagebox.showerror("无法打开", str(exc))
 
     def _open_output_root(self) -> None:
-        value = self.output_root_var.get().strip()
-        self._open_path(value or self._default_output_root())
+        self._open_path(self._current_output_root())
 
     def _open_selected_result(self, _event=None) -> None:
         selected = self.result_tree.selection()
@@ -1348,9 +1263,7 @@ class VoiceExtractorDesktop:
         found_models = len(result.get("assets", {}))
         model_line = f"模型：已找到 {found_models}/{found_models + len(missing)}"
         if missing:
-            model_line += "；缺失 " + "、".join(
-                getattr(item, "label", str(item)) for item in missing
-            )
+            model_line += "；缺失 " + "、".join(getattr(item, "label", str(item)) for item in missing)
 
         missing_modules = result.get("missing_modules", [])
         module_line = (
@@ -1371,9 +1284,7 @@ class VoiceExtractorDesktop:
             if download_mb == 0
             else f"预计缺失下载量约 {download_mb / 1024:.2f} GB（已有资源不会重复下载）。"
         )
-        return "\n".join(
-            (python_line, driver_line, module_line, model_line, tool_line, download_line)
-        )
+        return "\n".join((python_line, driver_line, module_line, model_line, tool_line, download_line))
 
     def _log_scan_result(self, result: dict[str, object]) -> None:
         self._append_setup_log("—— 完整扫描报告 ——")
@@ -1385,11 +1296,8 @@ class VoiceExtractorDesktop:
                 self._append_setup_log(f"[Python 不可用] {candidate}")
                 continue
             self._append_setup_log(
-                "[Python] "
-                f"{candidate} | {state.get('version', '?')} | "
-                f"torch={'是' if state.get('torch') else '否'} | "
-                f"torchaudio={'是' if state.get('torchaudio') else '否'} | "
-                f"CUDA={'是' if state.get('cuda_available') else '否'}"
+                f"[Python] {candidate} | {state.get('version', '?')} | "
+                f"torch={'是' if state.get('torch') else '否'} | CUDA={'是' if state.get('cuda_available') else '否'}"
             )
         for row in result.get("component_rows", []):
             if not isinstance(row, dict):
@@ -1397,18 +1305,15 @@ class VoiceExtractorDesktop:
             if row.get("ready"):
                 self._append_setup_log(f"[模型可用] {row.get('label')}：{row.get('path')}")
             else:
-                self._append_setup_log(
-                    f"[模型缺失] {row.get('label')}（约 {row.get('download_mb', 0)} MB）"
-                )
+                self._append_setup_log(f"[模型缺失] {row.get('label')}（约 {row.get('download_mb', 0)} MB）")
         tools = result.get("tools") if isinstance(result.get("tools"), dict) else {}
         for label, path in tools.get("rows", {}).items():
-            self._append_setup_log(
-                f"[{'可用' if path else '缺失'}] {label}"
-                + (f"：{path}" if path else "")
-            )
-        self._append_setup_log("—— 扫描已全部完成，现在可以决定下一步 ——")
+            self._append_setup_log(f"[{'可用' if path else '缺失'}] {label}" + (f"：{path}" if path else ""))
+        self._append_setup_log("—— 扫描完成 ——")
 
     def _poll_events(self) -> None:
+        if self.running_job and self._job_started_at > 0:
+            self.kpi_elapsed.set(self._format_elapsed(time.monotonic() - self._job_started_at))
         try:
             while True:
                 event_type, payload = self.events.get_nowait()
@@ -1428,7 +1333,7 @@ class VoiceExtractorDesktop:
                     self.setup_progress.configure(value=100)
                     self._log_scan_result(result)
                     if result.get("python_install_required"):
-                        self.setup_status_var.set("扫描完成：请选择自动安装 Python、打开官网或停止安装")
+                        self.setup_status_var.set("扫描完成：请安装 Python")
                         self.install_button.configure(text="自动安装 Python", state="normal")
                         self.runtime_help_button.configure(state="normal")
                         self.root.after(150, self._show_runtime_requirement_dialog)
@@ -1438,7 +1343,7 @@ class VoiceExtractorDesktop:
                         self.runtime_help_button.configure(state="normal")
                         self.root.after(150, self._show_runtime_requirement_dialog)
                     elif result.get("ready"):
-                        self.setup_status_var.set("扫描完成：全部依赖满足，正在直接进入主界面")
+                        self.setup_status_var.set("扫描完成：全部依赖满足，正在进入主界面")
                         self.install_button.configure(text="正在进入", state="disabled")
                         self.runtime_help_button.configure(state="disabled")
                         self.root.after(50, self._start_finalize_inspection)
@@ -1472,7 +1377,6 @@ class VoiceExtractorDesktop:
                     self.rescan_button.configure(state="normal")
                     if getattr(sys, "frozen", False):
                         self.install_button.configure(text="重试安装", state="normal")
-                        self.runtime_help_button.configure(state="disabled")
                     elif self.last_scan_result.get("ready"):
                         self.install_button.configure(text="重试进入", state="normal")
                     elif self.last_scan_result.get("python_install_required"):
@@ -1492,13 +1396,6 @@ class VoiceExtractorDesktop:
                     self._append_job_log(str(payload))
                 elif event_type == "job_exit":
                     self._finish_job(int(payload))
-                elif event_type == 'close_complete':
-                    self.root.destroy()
-                    return
-                elif event_type == 'close_error':
-                    self.closing = False
-                    self.training_tab.busy = False
-                    messagebox.showerror('清理失败', str(payload) + '\n请重试关闭。', parent=self.root)
         except queue.Empty:
             pass
         self.root.after(100, self._poll_events)
@@ -1506,12 +1403,11 @@ class VoiceExtractorDesktop:
     def _on_close(self) -> None:
         if self.closing:
             return
-        if self.review_tab.export_busy or self.training_tab.busy:
-            self.main_status_var.set('正在完成导出或清理操作，完成后自动关闭…')
-            self.root.after(500, self._on_close)
+        if self.review_tab.export_busy or self.review_tab.corpus_tools.busy or self.review_tab.speaker_busy:
+            messagebox.showinfo("正在处理", "数据集导出或角色探索尚未完成，请稍后再关闭窗口。", parent=self.root)
             return
         if self.running_job:
-            if not messagebox.askyesno("退出", "任务仍在运行，确定停止任务并退出吗？"):
+            if not messagebox.askyesno("退出确认", "提取任务仍在运行，确定中止任务并退出吗？"):
                 return
             process = self.worker_process
             if process and process.poll() is None:
@@ -1525,29 +1421,65 @@ class VoiceExtractorDesktop:
                 except OSError:
                     process.terminate()
         self.closing = True
-        self.training_tab.busy = True
-        self.main_status_var.set('正在清理训练临时文件…')
-        def close():
-            try:
-                self.training_tab.session.close()
-                self.events.put(('close_complete', None))
-            except Exception as exc:
-                self.events.put(('close_error', str(exc)))
-        threading.Thread(target=close, daemon=True).start()
+        self.review_tab.flush_pending_save()
+        self.review_tab.cleanup_temp_files()
+        self.root.destroy()
+
+
+def _record_crash(exc_text: str) -> Path | None:
+    try:
+        base = (
+            Path(sys.executable).resolve().parent
+            if getattr(sys, "frozen", False)
+            else Path(__file__).resolve().parent.parent
+        )
+        log_dir = base / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        crash_path = log_dir / "desktop_crash.log"
+        with crash_path.open("a", encoding="utf-8") as handle:
+            handle.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}]\n{exc_text}\n")
+        return crash_path
+    except OSError:
+        return None
 
 
 def main() -> int:
-    if getattr(sys, "frozen", False):
-        from launcher.portable_resources import initialize_portable_process
-        install_root = Path(sys.executable).resolve().parent
-        initialize_portable_process(install_root)
-        os.environ['VOICE_EXTRACT_WAVLM_MODEL'] = str(install_root / 'resource/model/speaker/wavlm-base-plus-sv')
-    root = tk.Tk()
-    VoiceExtractorDesktop(root)
-    from desktop_handoff import announce_ready
-    root.after(100, lambda: announce_ready(root))
-    root.mainloop()
-    return 0
+    import traceback
+
+    try:
+        enable_windows_dpi_awareness()
+        if getattr(sys, "frozen", False):
+            from launcher.portable_resources import initialize_portable_process
+
+            install_root = Path(sys.executable).resolve().parent
+            initialize_portable_process(install_root)
+            os.environ["VOICE_EXTRACT_WAVLM_MODEL"] = str(install_root / "resource/model/speaker/wavlm-base-plus-sv")
+        root = tk.Tk()
+
+        def _tk_excepthook(exc_type, exc_value, exc_tb) -> None:
+            detail = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+            _record_crash(detail)
+            try:
+                messagebox.showerror("界面异常", f"{exc_value}")
+            except Exception:
+                pass
+
+        root.report_callback_exception = _tk_excepthook
+        VoiceExtractorDesktop(root)
+        root.mainloop()
+        return 0
+    except BaseException:
+        detail = traceback.format_exc()
+        crash_file = _record_crash(detail)
+        try:
+            err_root = tk.Tk()
+            err_root.withdraw()
+            hint = f"\n\n详细日志：{crash_file}" if crash_file else ""
+            messagebox.showerror("启动失败", f"Voice Extractor 启动时发生错误：\n{detail.splitlines()[-1]}{hint}")
+            err_root.destroy()
+        except Exception:
+            pass
+        return 1
 
 
 if __name__ == "__main__":

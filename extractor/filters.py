@@ -163,13 +163,19 @@ class OverlapDetector:
         progress: Callable[[float, str], None] | None = None,
         minimum_overlap_seconds: float = 0.10,
         padding: float = 0.06,
+        waveform: torch.Tensor | np.ndarray | None = None,
     ) -> tuple[list[TimeSpan], list[TimeSpan]]:
         """Remove only frame ranges with simultaneous speakers."""
 
         progress = progress or (lambda _value, _message: None)
         if not spans:
             return [], []
-        waveform = load_mono(path, self.SAMPLE_RATE).numpy()
+        if waveform is None:
+            waveform = load_mono(path, self.SAMPLE_RATE).numpy()
+        elif isinstance(waveform, torch.Tensor):
+            waveform = waveform.detach().float().cpu().numpy()
+        else:
+            waveform = np.asarray(waveform, dtype=np.float32)
         plans: list[tuple[float, float]] = []
         hop_seconds = 8.0
         for span in spans:
@@ -376,13 +382,15 @@ class SingingDetector:
         progress: Callable[[float, str], None] | None = None,
         window_seconds: float = 3.0,
         hop_seconds: float = 1.5,
+        waveform: torch.Tensor | None = None,
     ) -> tuple[list[TimeSpan], list[TimeSpan]]:
         """Remove local singing windows while preserving nearby dialogue."""
 
         progress = progress or (lambda _value, _message: None)
         if not spans:
             return [], []
-        waveform = load_mono(path, 32000)
+        if waveform is None:
+            waveform = load_mono(path, 32000)
         plans: list[tuple[float, float]] = []
         for span in spans:
             if span.duration <= window_seconds:

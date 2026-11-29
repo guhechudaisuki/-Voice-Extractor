@@ -40,14 +40,19 @@ def cached_batch(method):
         for key, wave in missing.items():
             groups.setdefault(max(8000, wave.numel()), []).append((key, wave))
         fresh = []
+        total_missing = sum(len(g) for g in groups.values())
+        completed = len(waveforms) - total_missing
         for group in groups.values():
             vectors = method(self, [wave for _, wave in group], batch_size=batch_size)
             for (key, _), vector in zip(group, vectors):
                 value = vector.detach().cpu().numpy()
                 found[key] = (value, value)
                 fresh.append((key, found[key]))
+            completed += len(group)
+            if progress is not None:
+                progress(completed, len(waveforms))
         cache.put_many(fresh)
-        if progress is not None:
+        if progress is not None and total_missing == 0:
             progress(len(waveforms), len(waveforms))
         return torch.stack([torch.from_numpy(found[key][0].copy()) for key in keys])
     return wrapper

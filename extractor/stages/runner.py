@@ -32,7 +32,6 @@ class RunnerMethods:
         from ..nextgen.features import file_digest
 
         self._reference_audio_paths = list(references)
-        self._batch_bank = []
         self._local_score_cache = None
         self._raw_vad_recovered = []
         reference_sha256 = sorted(file_digest(path) for path in references)
@@ -61,6 +60,7 @@ class RunnerMethods:
         paths = self._job_paths(job_id)
         paths["root"].mkdir(parents=True, exist_ok=True)
         singing_detector: common.SingingDetector | None = None
+        verifier: common.DualSpeakerVerifier | None = None
         feature_context = common.ExitStack()
         try:
             progress(0.01, "检查本地模型")
@@ -242,9 +242,6 @@ class RunnerMethods:
                 guide.calibrate(vad_map.get(stem, []))
                 if guide.aligned:
                     progress(0.48, f"字幕时间轴已对齐：偏移 {guide.offset:+.2f} 秒，{len(guide.anchors)} 个锚点")
-                    self._candidate_cut_anchors = tuple(sorted({edge
-                        for cue in guide.cues if (cue_span := guide.cue_span(cue)) is not None
-                        for edge in (cue_span.start, cue_span.end)}))
                     progress(0.48, "字幕已对齐：纯声学主线独立运行，字幕台词交给第二路审核")
                 else:
                     progress(0.48, "字幕与音频时间轴缺少可靠对应，已回退到原始切分流程")
@@ -372,7 +369,7 @@ class RunnerMethods:
                         raw_reference_groups=raw_negative_reference_clips,
                     )
                 target_waveform = common.load_mono(stem, 16000)
-                raw_target_waveform = common.load_mono(target_normalized, 16000)
+                raw_target_waveform = common.load_mono(raw_original, 16000)
                 # Normalize tiny decoder/resampler length differences without
                 # shifting the shared timeline.  Large mismatches remain
                 # visible to the per-span dual-channel duration guard.
@@ -398,7 +395,9 @@ class RunnerMethods:
                 blocked_join_spans: list[common.TimeSpan] = []
                 residual_singing: list[common.TimeSpan] = []
                 singing_blocks: list[common.TimeSpan] = []
+                ran_track1_singing = False
                 if self.options.use_singing_detector:
+                    ran_track1_singing = True
                     if reuse_evidence:
                         residual_singing = [common.TimeSpan(*span) for span in cache_data["residual_singing"]]
                     else:
@@ -429,21 +428,20 @@ class RunnerMethods:
 
                 overlap_evidence: list[common.TimeSpan] = []
                 overlap_blocks: list[common.TimeSpan] = []
-                subtitle_overlaps = (
-                    self._subtitle_guide.overlapping_speech_spans()
-                    if self._subtitle_guide is not None and self._subtitle_guide.aligned else [])
-                if clean_atomic_spans and (self.options.use_overlap_detector or subtitle_overlaps):
-                    if self.options.use_overlap_detector:
-                        if reuse_evidence:
-                            overlap_evidence = [common.TimeSpan(*span) for span in cache_data["overlap_evidence"]]
-                        else:
-                            _overlap_clean, overlap_evidence = overlap_detector.clean_spans(
-                                stem, vad_spans, self.options.overlap_threshold,
-                                padding=0.0,
-                                progress=lambda value, message: progress(0.52 + 0.03 * value, message))
+                ran_track1_overlap = False
+                if clean_atomic_spans and self.options.use_overlap_detector:
+                    ran_track1_overlap = True
+                    if reuse_evidence:
+                        overlap_evidence = [common.TimeSpan(*span) for span in cache_data["overlap_evidence"]]
+                    else:
+                        _overlap_clean, overlap_evidence = overlap_detector.clean_spans(
+                            stem, vad_spans, self.options.overlap_threshold,
+                            padding=0.0,
+                            progress=lambda value, message: progress(0.52 + 0.03 * value, message),
+                            waveform=target_waveform)
                     clean_atomic_spans, overlap_blocks = self._partition_tainted_spans(
                         clean_atomic_spans,
-                        [*overlap_evidence, *subtitle_overlaps],
+                        overlap_evidence,
                         minimum_overlap_seconds=0.08,
                         minimum_fraction=0.04,
                         waveform=target_waveform,
@@ -460,7 +458,7 @@ class RunnerMethods:
                         for span in overlap_blocks
                     )
                 self._trace_spans("overlap_evidence", overlap_evidence)
-                self._trace_spans("subtitle_overlap_evidence", subtitle_overlaps)
+                self._trace_spans("subtitle_overlap_evidence", [])
                 self._trace_spans("overlap_blocked_islands", overlap_blocks)
                 if persist_cache and not cache_data:
                     front_stages = {"target_duration": target_duration,
@@ -484,7 +482,7 @@ class RunnerMethods:
                 self._raw_blocked_spans = tuple([
                     *blocked_join_spans,
                     *(common.TimeSpan(max(0., s.start-.03), s.end+.03)
-                      for s in [*pre_singing_spans, *residual_singing, *overlap_evidence, *subtitle_overlaps])])
+                      for s in [*pre_singing_spans, *residual_singing, *overlap_evidence])])
                 clean_atomic_spans = self._merge_short_silence_same_speaker(
                     clean_atomic_spans, verifier, profile, target_waveform,
                     progress=lambda v,m: progress(.54+.005*v,m),
@@ -542,19 +540,15 @@ class RunnerMethods:
                         transcript,
                     )
 
-                self._raw_blocked_spans = tuple([
-                    *blocked_join_spans,
-                    *(common.TimeSpan(max(0., span.start - .03), span.end + .03)
-                      for span in [*pre_singing_spans, *residual_singing,
-                                   *overlap_evidence, *subtitle_overlaps]),
-                ])
                 from ..stages.s05_identity import IdentityInput
                 from .dual_track import run_tracks
                 identity_result = run_tracks(IdentityInput(
                     self, target_waveform, list(clean_atomic_spans), vad_spans, verifier,
                     profile, exclusion_profiles, rejected, stem, reference_clips,
                     negative_reference_clips, target, source_sha, job_id, progress),
-                    guide_for_tracks, pre_singing_spans, vad_tools=vad_tools)
+                    guide_for_tracks, pre_singing_spans, vad_tools=vad_tools,
+                    track1_singing=residual_singing if ran_track1_singing else None,
+                    track1_overlap=overlap_evidence if ran_track1_overlap else None)
                 self._subtitle_guide = guide_for_tracks
                 accepted_turns = identity_result.accepted
                 review_pool.extend(identity_result.review_spans)
@@ -562,16 +556,29 @@ class RunnerMethods:
                     {'computed_frames': bus.computed_frames, 'requested_frames': bus.reused_frames}
                     for bus in feature_buses]
             finally:
-                verifier.close()
+                # Release frame feature caches before Whisper STT to keep peak RAM bounded.
+                feature_context.close()
 
             if not self.options.branch_validation:
                 from .export_timeline import attach_transcripts
                 accepted = list(accepted_turns)
+                if self.options.user_excluded_spans:
+                    excluded_spans = [common.TimeSpan(*s) for s in self.options.user_excluded_spans]
+                    kept_direct = []
+                    for candidate in accepted:
+                        if any(min(candidate.end, b.end) > max(candidate.start, b.start) for b in excluded_spans):
+                            candidate.accepted = False
+                            candidate.reject_reason = "用户标记为非目标区间"
+                            rejected.append(candidate)
+                        else:
+                            kept_direct.append(candidate)
+                    accepted = kept_direct
                 if accepted:
                     progress(.80, f"直接合流：对 {len(accepted)} 个通过区间转写并保留完整音频")
                     fragments = common.WhisperSegmenter(self.device).transcribe_spans(
                         stem, [common.TimeSpan(c.start,c.end) for c in accepted],
-                        progress=lambda value,message: progress(.80+.13*value,message))
+                        progress=lambda value,message: progress(.80+.13*value,message),
+                        waveform=target_waveform)
                     attach_transcripts(accepted, fragments)
             else:
                 accepted: list[common.CandidateSentence] = []
@@ -585,6 +592,7 @@ class RunnerMethods:
                         stem,
                         [common.TimeSpan(candidate.start, candidate.end) for candidate in accepted_turns],
                         progress=lambda value, message: progress(0.80 + 0.13 * value, message),
+                        waveform=target_waveform,
                     )
                     accepted, by_turn_fragments = self._finalize_target_transcripts(
                         accepted_turns, transcribed, rejected, raw_original)
@@ -643,7 +651,8 @@ class RunnerMethods:
                 if remaining:
                     progress(.94, f'导出全部：转写目标结果之外的 {len(remaining)} 个单句')
                     fragments = common.WhisperSegmenter(self.device).transcribe_spans(
-                        stem, extra_spans, progress=lambda value,message: progress(.94+.01*value,message))
+                        stem, extra_spans, progress=lambda value,message: progress(.94+.01*value,message),
+                        waveform=target_waveform)
                     attach_transcripts(remaining,fragments)
                     from ..acoustic_qc import split_overlong_sentences
                     by_span = {i:[] for i in range(len(remaining))}
@@ -673,10 +682,11 @@ class RunnerMethods:
             progress(1.0, f"完成：保留 {len(accepted)} 句，舍弃 {len(rejected)} 句")
             return common.PipelineResult(job_id, paths["output"], archive, accepted, rejected, manifest, transcript)
         finally:
+            if verifier is not None:
+                verifier.close()
             feature_context.close()
             self._episode_waveform = None
             common.MODEL_POOL.clear_task_state()
-            self._batch_bank = []
             self._tail_scorer_cache = None
             self._reference_sha256 = []
             self._reference_audio_paths = []

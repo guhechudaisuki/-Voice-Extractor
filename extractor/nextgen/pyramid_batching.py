@@ -2,7 +2,7 @@
 import numpy as np
 
 
-def anime_batch(encoders, waveforms, batch_size=8):
+def anime_batch(encoders, waveforms, batch_size=32):
     from .anime_embedding import speechbrain_compatible_fbank, InsufficientSpeech
     from ..embedding_reuse import waveform_key
     features, output = {}, []

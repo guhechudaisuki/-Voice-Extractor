@@ -3,6 +3,7 @@ from collections import defaultdict
 import gc
 import hashlib
 import json
+import logging
 from pathlib import Path
 import shutil
 import tempfile
@@ -11,6 +12,8 @@ import numpy as np
 
 from .config import CACHE_ROOT
 from .model_pool import MODEL_POOL, is_memory_error, resource_key
+
+LOGGER = logging.getLogger(__name__)
 
 
 def converted_model(snapshot):
@@ -51,11 +54,16 @@ def converted_model(snapshot):
 
 
 class FasterWhisperBackend:
+    _batched_pipeline = None
+
     def __init__(self, snapshot, device):
         from faster_whisper import WhisperModel
         self.path = converted_model(snapshot)
         self.device = device
         self.batch_size = 16
+        self._batched_pipeline = None
+        if device == 'cuda':
+            MODEL_POOL.evict_all_gpu()
         try:
             self.model = WhisperModel(str(self.path), device=device,
                                       compute_type='float16' if device == 'cuda' else 'int8',
@@ -63,6 +71,7 @@ class FasterWhisperBackend:
         except RuntimeError as error:
             if device != 'cuda' or not is_memory_error(error):
                 raise
+            LOGGER.warning('Whisper GPU 显存不足，自动回退到 CPU int8：%s', error)
             self.model = WhisperModel(str(self.path), device='cpu', compute_type='int8',
                                       local_files_only=True)
             self.device = 'cpu'
@@ -76,14 +85,25 @@ class FasterWhisperBackend:
                 return False  # Whisper CT2 builds may not expose offloading.
             unload(to_cpu=True)
             self.device = 'parked'
-        elif device == 'cuda' and self.device == 'parked':
+            return True
+        if device == 'cuda' and self.device == 'parked':
             self.model.model.load_model()
             self.device = 'cuda'
+            return True
+        return self.device == device
 
     def cpu_fallback(self):
         from faster_whisper import WhisperModel
+        LOGGER.warning('Whisper 推理遇到 GPU 显存不足，切换为 CPU int8 运行')
+        self._batched_pipeline = None
         self.model = None
         gc.collect()
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
         self.model = WhisperModel(str(self.path), device='cpu', compute_type='int8',
                                   local_files_only=True)
         self.device = 'cpu'
@@ -143,7 +163,9 @@ class FasterWhisperBackend:
                 part = wave[start:start + 480000]
                 packed.append(part)
                 clips.append({'start': offset, 'end': offset + len(part)})
-                owners.append((owner, offset / 16000., (offset + len(part)) / 16000., start / 16000.))
+                # Use exact integer 10 ms frame index (offset // 160) to avoid
+                # IEEE-754 float truncation mismatches against segment.seek.
+                owners.append((offset // 160, owner, offset / 16000., (offset + len(part)) / 16000., start / 16000.))
                 offset += len(part)
                 # CT2 exposes a floored 10 ms seek. Align starts to that grid
                 # so a fractional boundary cannot map to the previous clip.
@@ -151,16 +173,22 @@ class FasterWhisperBackend:
                 if pad:
                     packed.append(np.zeros(pad, dtype=np.float32))
                     offset += pad
-        by_seek = {int(begin * self.model.frames_per_second): row
-                   for row in owners for _, begin, _, _ in [row]}
-        segments, _ = BatchedInferencePipeline(self.model).transcribe(
+        by_seek = {seek: (owner, begin, end, local) for seek, owner, begin, end, local in owners}
+        if self._batched_pipeline is None:
+            self._batched_pipeline = BatchedInferencePipeline(self.model)
+        segments, _ = self._batched_pipeline.transcribe(
             np.concatenate(packed), language=language, task='transcribe',
             word_timestamps=True, vad_filter=False, clip_timestamps=clips,
             batch_size=self.batch_size, condition_on_previous_text=False,
             **kwargs)
         for segment in segments:
             # Match the chunk seek, not a potentially hallucinated word onset.
-            owner, begin, end, local = by_seek[segment.seek]
+            row = by_seek.get(segment.seek)
+            if row is None:
+                # Fallback to nearest seek if a decoder backend uses rounded frames.
+                nearest = min(by_seek, key=lambda key: abs(key - segment.seek))
+                row = by_seek[nearest]
+            owner, begin, end, local = row
             result = results[owner]
             result['text'] += segment.text
             for word in segment.words or ():
@@ -185,6 +213,10 @@ class FasterWhisperBackend:
         return self.recognize_many([audio['raw']], **options)[0]
 
 
+def whisper_pool_key(snapshot, device):
+    return (resource_key('faster-whisper', snapshot), device)
+
+
 def whisper_backend(snapshot, device):
-    key = (resource_key('faster-whisper', snapshot), device)
+    key = whisper_pool_key(snapshot, device)
     return MODEL_POOL.get(key, lambda: FasterWhisperBackend(snapshot, device), device=device)

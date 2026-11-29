@@ -10,13 +10,11 @@ from .stages.s07_export import S07ExportMethods
 from .stages.sentence_repair import SentenceRepairMethods
 from .stages.sentence_assembly import SentenceAssemblyMethods
 from .stages.local_islands import LocalIslandsMethods
-from .stages.candidate_recovery import CandidateRecoveryMethods
-from .stages.cluster_recovery import ClusterRecoveryMethods
 from .stages.multimodel_recovery import MultimodelRecoveryMethods
 from .stages.runner import RunnerMethods
 
 
-class ExtractionPipeline(S01MediaMethods, S03GuardsMethods, IdentitySupportMethods, S06TranscriptionMethods, S07ExportMethods, SentenceRepairMethods, SentenceAssemblyMethods, LocalIslandsMethods, CandidateRecoveryMethods, ClusterRecoveryMethods, MultimodelRecoveryMethods, RunnerMethods):
+class ExtractionPipeline(S01MediaMethods, S03GuardsMethods, IdentitySupportMethods, S06TranscriptionMethods, S07ExportMethods, SentenceRepairMethods, SentenceAssemblyMethods, LocalIslandsMethods, MultimodelRecoveryMethods, RunnerMethods):
     """Reference-conditioned, stem-authoritative extraction. State lasts one task."""
 
     def __init__(self, options: common.PipelineOptions | None = None, device: str = "cuda") -> None:
@@ -29,7 +27,6 @@ class ExtractionPipeline(S01MediaMethods, S03GuardsMethods, IdentitySupportMetho
         self._stage_audit: dict | None = None
         self._cluster_report: dict | None = None
         self._cluster_accepted_spans: list | None = None
-        self._batch_bank: list = []
         self._verified_fallback_registry: dict[int, list[common.CandidateSentence]] = {}
         self._verified_fallback_anchors: list[common.CandidateSentence] = []
         self._tail_scorer_cache: tuple | str | None = None

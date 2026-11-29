@@ -133,19 +133,22 @@ def _speaker_manifest(root: Path, folder: Path):
 
 def _speaker_operation_worker(batch: Path, operation: str, cluster_ids=None):
     """Use the same installed runtime as desktop audio export, outside the frozen UI."""
-    resource = Path(sys.executable).resolve().parent / 'resource'
-    python = resource / 'python/python.exe'
+    from launcher.portable_resources import resolve_frozen_python
+
+    python, resource, environment, preamble = resolve_frozen_python()
     script = (
-        'import json,sys; from pathlib import Path; '
-        'from launcher.training_material import discover_batch_speakers, export_batch_seeds; '
-        'a=json.loads(sys.argv[1]); '
-        'r=(discover_batch_speakers(Path(a["batch"])) if a["operation"] == "discover" '
-        'else export_batch_seeds(Path(a["batch"]), a["cluster_ids"])); '
-        'print(json.dumps(r, ensure_ascii=False))')
+        preamble
+        + 'import json,sys; from pathlib import Path; '
+        + 'from launcher.training_material import discover_batch_speakers, export_batch_seeds; '
+        + 'a=json.loads(sys.stdin.read()); '
+        + 'r=(discover_batch_speakers(Path(a["batch"])) if a["operation"] == "discover" '
+        + 'else export_batch_seeds(Path(a["batch"]), a["cluster_ids"])); '
+        + 'print(json.dumps(r, ensure_ascii=False))'
+    )
     payload = json.dumps({'batch': str(batch.resolve()), 'operation': operation,
-                          'cluster_ids': cluster_ids})
-    result = subprocess.run([str(python), '-B', '-X', 'utf8', '-c', script, payload],
-        cwd=resource, env=os.environ.copy(), capture_output=True, text=True,
+                          'cluster_ids': cluster_ids}, ensure_ascii=False)
+    result = subprocess.run([str(python), '-B', '-X', 'utf8', '-c', script],
+        input=payload, cwd=resource, env=environment, capture_output=True, text=True,
         encoding='utf-8', errors='replace', timeout=120,
         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     if result.returncode:

@@ -17,6 +17,16 @@ class InsufficientSpeech(ValueError):
     """Audio contains too little speech to produce an identity embedding."""
 
 
+_HAMMING_400 = torch.hamming_window(400)
+_MEL_EDGES = torch.linspace(0.0, 2595.0 * float(np.log10(1.0 + 8000.0 / 700.0)), 82)
+_HZ_EDGES = 700.0 * (torch.pow(10.0, _MEL_EDGES / 2595.0) - 1.0)
+_MEL_CENTERS = _HZ_EDGES[1:-1, None]
+_MEL_LEFT_BANDS = (_HZ_EDGES[1:-1] - _HZ_EDGES[:-2])[:, None]
+_MEL_FREQS = torch.linspace(0.0, 8000.0, 201)[None, :]
+_MEL_SLOPE = (_MEL_FREQS - _MEL_CENTERS) / _MEL_LEFT_BANDS
+_MEL_FILTERS = torch.minimum(_MEL_SLOPE + 1.0, 1.0 - _MEL_SLOPE).clamp_min_(0.0).transpose(0, 1).contiguous()
+
+
 def speechbrain_compatible_fbank(waveform: torch.Tensor) -> torch.Tensor:
     """Return 80-bin features using the checkpoint's 16 kHz SpeechBrain frontend."""
     samples = torch.as_tensor(waveform, dtype=torch.float32, device="cpu")
@@ -34,20 +44,12 @@ def speechbrain_compatible_fbank(waveform: torch.Tensor) -> torch.Tensor:
 
     spectrum = torch.stft(
         samples.unsqueeze(0), n_fft=400, hop_length=160, win_length=400,
-        window=torch.hamming_window(400), center=True, pad_mode="constant",
+        window=_HAMMING_400, center=True, pad_mode="constant",
         normalized=False, onesided=True, return_complex=True,
     )
     power = (spectrum.real.square() + spectrum.imag.square()).transpose(1, 2)
 
-    mel_edges = torch.linspace(0.0, 2595.0 * np.log10(1.0 + 8000.0 / 700.0), 82)
-    hz_edges = 700.0 * (torch.pow(10.0, mel_edges / 2595.0) - 1.0)
-    centers = hz_edges[1:-1, None]
-    left_bands = (hz_edges[1:-1] - hz_edges[:-2])[:, None]
-    freqs = torch.linspace(0.0, 8000.0, 201)[None, :]
-    slope = (freqs - centers) / left_bands
-    filters = torch.minimum(slope + 1.0, 1.0 - slope).clamp_min_(0.0).transpose(0, 1)
-
-    features = 10.0 * torch.log10((power @ filters).clamp_min_(1e-10))
+    features = 10.0 * torch.log10((power @ _MEL_FILTERS).clamp_min_(1e-10))
     features = torch.maximum(features, features.amax(dim=(-2, -1), keepdim=True) - 80.0)
     return features[0].contiguous()
 
@@ -66,10 +68,17 @@ class AnimeSpeakerOnnx:
 
         options = ort.SessionOptions()
         options.intra_op_num_threads = 2
-        providers = ["CPUExecutionProvider"]
+        self._options = options
+        providers: list = ["CPUExecutionProvider"]
         if str(device).startswith("cuda") and "CUDAExecutionProvider" in ort.get_available_providers():
-            providers.insert(0, "CUDAExecutionProvider")
-        self.session = ort.InferenceSession(str(path), sess_options=options, providers=providers)
+            # HEURISTIC avoids expensive per-shape cuDNN exhaustive search on variable-length clips.
+            providers.insert(0, ("CUDAExecutionProvider", {"cudnn_conv_algo_search": "HEURISTIC"}))
+        try:
+            self.session = ort.InferenceSession(str(path), sess_options=options, providers=providers)
+        except Exception:
+            if providers == ["CPUExecutionProvider"]:
+                raise
+            self.session = ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
         inputs, outputs = self.session.get_inputs(), self.session.get_outputs()
         if (len(inputs) != 1 or inputs[0].name != "features"
                 or inputs[0].shape[-1] != 80 or len(outputs) != 1
@@ -80,6 +89,24 @@ class AnimeSpeakerOnnx:
         self.device = self.session.get_providers()[0]
         from ..embedding_reuse import configure_cache
         configure_cache(self, path, implementation=__file__)
+
+    def cpu_fallback(self) -> None:
+        session = getattr(self, "session", None)
+        if session is not None and hasattr(session, "set_providers"):
+            try:
+                session.set_providers(["CPUExecutionProvider"])
+                self.device = session.get_providers()[0]
+                return
+            except Exception:
+                pass
+        path = getattr(self, "path", None)
+        if path is None:
+            raise RuntimeError("AnimeSpeakerOnnx cannot fall back to CPU without a session or model path")
+        import onnxruntime as ort
+        options = getattr(self, "_options", None)
+        self.session = ort.InferenceSession(str(path), sess_options=options,
+                                            providers=["CPUExecutionProvider"])
+        self.device = self.session.get_providers()[0]
 
     def encode(self, waveform: torch.Tensor, *, sample_rate: int) -> np.ndarray:
         if sample_rate != 16000:

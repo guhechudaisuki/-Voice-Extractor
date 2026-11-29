@@ -8,8 +8,15 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+for _extra in (
+    str(ROOT),
+    str(ROOT / "launcher"),
+    str(ROOT / "vendor"),
+    str(ROOT / "python_packages"),
+    *(p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p),
+):
+    if _extra and _extra not in sys.path and Path(_extra).exists():
+        sys.path.insert(0, _extra)
 
 
 def emit(event_type: str, **payload: object) -> None:
@@ -64,6 +71,7 @@ def main() -> int:
             export_all_sentences=bool(options_data.get("export_all_sentences", False)),
             export_video_clips=bool(options_data.get("export_video_clips", False)),
             export_sample_rate=int(options_data.get('export_sample_rate', 16000)),
+            cleanup_work=bool(options_data.get("cleanup_work", False)),
         )
 
         def progress(value: float, message: str) -> None:

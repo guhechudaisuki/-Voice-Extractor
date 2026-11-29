@@ -14,11 +14,18 @@ LOGGER = logging.getLogger(__name__)
 def resource_key(name, *paths):
     """Invalidate universal weights when an atomic model update replaces them."""
     records = []
+    skip_suffixes = {'.previous', '.bak', '.tmp', '.lock', '.md', '.png', '.jpg', '.wav'}
+    skip_names = {'replay_bank.pt', 'global_rollback.json', 'reinforcement_meta.json'}
     for value in paths:
         path = Path(value)
         if path.is_dir():
-            records.extend((str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns)
-                           for p in sorted(path.rglob('*')) if p.is_file())
+            for p in sorted(path.rglob('*')):
+                if not p.is_file():
+                    continue
+                if p.name in skip_names or p.suffix.lower() in skip_suffixes or 'example' in p.parts:
+                    continue
+                st = p.stat()
+                records.append((str(p.resolve()), st.st_size, st.st_mtime_ns))
         elif path.exists():
             stat = path.stat()
             records.append((str(path.resolve()), stat.st_size, stat.st_mtime_ns))
@@ -47,12 +54,14 @@ class ModelPool:
         self._models = OrderedDict()
         self._lock = threading.RLock()
         self._active = set()
+        self._cpu_pinned = set()
         self.loads = {}
 
     def get(self, key, factory, *, device='cpu'):
         with self._lock:
             if key not in self._models:
-                self._make_room()
+                if device == 'cuda':
+                    self._make_room()
                 value = factory()
                 self._models[key] = value
                 self.loads[key] = self.loads.get(key, 0) + 1
@@ -63,10 +72,22 @@ class ModelPool:
         return str(getattr(value, 'device', 'cpu')).lower().startswith('cuda')
 
     @staticmethod
+    def _release_cuda_cache():
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    @staticmethod
     def _move(value, device):
         import torch
         if hasattr(value, 'to_device'):
-            return value.to_device(device) is not False
+            moved = value.to_device(device) is not False
+            if moved and device == 'cpu':
+                ModelPool._release_cuda_cache()
+            return moved
         model = getattr(value, 'model', None)
         if isinstance(model, torch.nn.Module):
             # CPU kernels may not support half; restore the preferred GPU dtype
@@ -77,6 +98,8 @@ class ModelPool:
                                           else torch.float32))
             old = getattr(value, 'device', 'cpu')
             value.device = torch.device(device) if isinstance(old, torch.device) else device
+            if device == 'cpu':
+                ModelPool._release_cuda_cache()
             return True
         session = getattr(value, 'session', None)
         if session is not None and hasattr(session, 'set_providers'):
@@ -89,31 +112,61 @@ class ModelPool:
             actual = session.get_providers()[0]
             value.device = (actual if 'ExecutionProvider' in str(getattr(value, 'device', ''))
                             else 'cuda' if actual == 'CUDAExecutionProvider' else 'cpu')
+            if device == 'cpu':
+                ModelPool._release_cuda_cache()
             return True
         return False
 
     def _make_room(self, exclude=None):
         resident = sum(self._on_gpu(v) for v in self._models.values())
+        moved_any = False
         for key, value in self._models.items():
             if resident < self.max_gpu_models:
                 break
             if key != exclude and key not in self._active and self._on_gpu(value):
                 if self._move(value, 'cpu'):
                     resident -= 1
+                    moved_any = True
+        if moved_any:
+            self._release_cuda_cache()
+
+    def evict_all_gpu(self, exclude=None):
+        """Offload all inactive pooled models from GPU and release CUDA blocks."""
+        with self._lock:
+            moved_any = False
+            for key, value in list(self._models.items()):
+                if key != exclude and key not in self._active and self._on_gpu(value):
+                    try:
+                        if self._move(value, 'cpu'):
+                            moved_any = True
+                    except Exception:
+                        pass
+            if moved_any:
+                import gc
+                gc.collect()
+            self._release_cuda_cache()
 
     @contextmanager
     def lease(self, key, device):
         with self._lock:
             value = self._models[key]
-            if device == 'cuda' and not self._on_gpu(value):
+            effective_device = 'cpu' if key in self._cpu_pinned else device
+            if effective_device == 'cuda' and not self._on_gpu(value):
                 self._make_room(exclude=key)
                 try:
-                    self._move(value, device)
+                    self._move(value, effective_device)
                 except Exception as error:
                     if not is_memory_error(error):
                         raise
-                    self._move(value, 'cpu')
-                    LOGGER.warning('GPU memory exhausted; using CPU for %s', key[0])
+                    if hasattr(value, 'cpu_fallback'):
+                        value.cpu_fallback()
+                    else:
+                        self._move(value, 'cpu')
+                    self._cpu_pinned.add(key)
+                    self._release_cuda_cache()
+                    LOGGER.warning('GPU memory exhausted; pinning %s to CPU', key[0])
+            elif effective_device == 'cpu' and getattr(value, 'device', None) == 'parked' and hasattr(value, 'cpu_fallback'):
+                value.cpu_fallback()
             self._models.move_to_end(key)
             self._active.add(key)
             try:
@@ -124,6 +177,7 @@ class ModelPool:
     def clear_task_state(self):
         """Release content embeddings and caller caches after every episode."""
         with self._lock:
+            self._cpu_pinned.clear()
             for value in self._models.values():
                 cache = getattr(value, 'feature_cache', None)
                 if cache is not None:
@@ -131,11 +185,13 @@ class ModelPool:
 
     def clear(self):
         with self._lock:
+            self._cpu_pinned.clear()
             for value in self._models.values():
                 close = getattr(value, 'close', None)
                 if close is not None:
                     close()
             self._models.clear()
+            self._release_cuda_cache()
 
 
 class _PooledEngine:
@@ -145,7 +201,8 @@ class _PooledEngine:
         object.__setattr__(self, '_device', device)
 
     def __getattr__(self, name):
-        value = getattr(self._pool._models[self._key], name)
+        with self._pool._lock:
+            value = getattr(self._pool._models[self._key], name)
         if not callable(value):
             return value
         def invoke(*args, **kwargs):
@@ -159,12 +216,15 @@ class _PooledEngine:
                     engine.cpu_fallback()
                 elif not self._pool._move(engine, 'cpu'):
                     raise RuntimeError('Engine does not support CPU memory fallback')
+                self._pool._cpu_pinned.add(self._key)
+                self._pool._release_cuda_cache()
                 LOGGER.warning('Retrying %s on CPU after GPU memory exhaustion', name)
                 return getattr(engine, name)(*args, **kwargs)
         return invoke
 
     def __setattr__(self, name, value):
-        setattr(self._pool._models[self._key], name, value)
+        with self._pool._lock:
+            setattr(self._pool._models[self._key], name, value)
 
     def close(self):
         # The owning pool, rather than one episode, controls model lifetime.

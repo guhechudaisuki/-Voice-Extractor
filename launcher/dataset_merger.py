@@ -8,7 +8,7 @@ import tempfile
 import zipfile
 import numpy as np
 import soundfile as sf
-from launcher.review_export import export_review_zip, _audio_identity, _dataset_report, _report_markdown, _quality, save_file
+from launcher.review_export import export_review_zip, _audio_identity, _dataset_report, _finite, _report_markdown, _quality, save_file
 from launcher.training_material import write_training_manifests
 
 
@@ -136,7 +136,7 @@ def merge_datasets(batches, destination, *, speaker='target', language='JA', tar
                         records.append({**clip, 'path': name, 'batch_id': batch.name,
                                         'source_pcm_sha256': identity, 'loudness': audit,
                                         'quality_grade': qc.get('quality_grade', 'Unknown'),
-                                        'acoustic_qc': {k: qc.get(k) for k in ('snr_db', 'clipping_ratio', 'effective_speech_seconds')}})
+                                        'acoustic_qc': {k: _finite(qc.get(k)) for k in ('snr_db', 'clipping_ratio', 'effective_speech_seconds')}})
                         from launcher.corpus_curation import acoustic_dimensions
                         records[-1]['curation_features'] = acoustic_dimensions(mastered,clip['text'],clip['language'])
                         archive.write(mastered, name)

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+import numpy as np
 import torch
 
 from .audio import load_mono, probe_duration
@@ -376,6 +377,7 @@ class WhisperSegmenter:
         progress: Callable[[float, str], None] | None = None,
         window_seconds: float = 60.0,
         overlap_seconds: float = 8.0,
+        waveform: torch.Tensor | None = None,
     ) -> list[CandidateSentence]:
         """Transcribe each supplied speaker span as an independent unit.
 
@@ -395,7 +397,7 @@ class WhisperSegmenter:
         if not spans:
             progress(1.0, "Whisper：没有待识别的目标段")
             return []
-        duration = probe_duration(audio_path)
+        duration = (len(waveform) / 16000.0) if waveform is not None else probe_duration(audio_path)
         normalised_spans = self._normalise_spans(list(spans), duration)
         if not normalised_spans:
             progress(1.0, "Whisper：没有有效的目标段")
@@ -405,14 +407,22 @@ class WhisperSegmenter:
             progress(1.0, "Whisper：没有可识别的目标窗口")
             return []
 
-        from .whisper_backend import whisper_backend
+        from .whisper_backend import whisper_backend, whisper_pool_key
+        from .model_pool import MODEL_POOL
 
         ffmpeg_dir = str(FFMPEG.parent)
-        os.environ["PATH"] = ffmpeg_dir + os.pathsep + os.environ.get("PATH", "")
+        current_path = os.environ.get("PATH", "")
+        if ffmpeg_dir not in current_path.split(os.pathsep):
+            os.environ["PATH"] = ffmpeg_dir + os.pathsep + current_path
+        snapshot = whisper_snapshot()
+        whisper_dev = 'cuda' if self.device >= 0 else 'cpu'
+        if self.device >= 0:
+            MODEL_POOL.evict_all_gpu(exclude=whisper_pool_key(snapshot, whisper_dev))
         progress(0.0, f"Whisper：正在加载模型（{len(normalised_spans)} 个目标段，{len(plan)} 个窗口）")
-        pipe = whisper_backend(whisper_snapshot(), 'cuda' if self.device >= 0 else 'cpu')
+        pipe = whisper_backend(snapshot, whisper_dev)
 
-        waveform = load_mono(audio_path, 16000)
+        if waveform is None:
+            waveform = load_mono(audio_path, 16000)
 
         parts_by_window: dict[int, dict[tuple, list]] = {
             index: {} for index in range(len(normalised_spans))

@@ -42,8 +42,54 @@ class S07ExportMethods:
         cluster_report = getattr(self, "_cluster_report", None)
         if cluster_report is not None:
             cluster_report["final_output_count"] = len(accepted)
+            if common.os.environ.get("VOICE_EXTRACT_DEBUG_CLUSTER_REPORT") == "1":
+                persisted_report = cluster_report
+            else:
+                # Strip bulky per-window micro/meso diagnostic dumps (~300 MB/ep)
+                # while keeping compact scalar certificates on target-cluster turns
+                # (~30 KB) so Speaker Discovery retains exact window verification.
+                _DISCOVERY_WINDOW_KEYS = (
+                    "span", "accepted", "smoothed", "demoted", "primary", "secondary",
+                    "cm_p", "cm_s", "anime_char_score", "anime_va_score", "tertiary",
+                )
+                def _slim_cluster_report(payload):
+                    if not isinstance(payload, dict):
+                        return payload
+                    slim = {k: v for k, v in payload.items() if k != "local_windows"}
+                    raw_windows = payload.get("local_windows")
+                    if isinstance(raw_windows, dict):
+                        slim["local_windows_count"] = {
+                            str(k): len(v) if isinstance(v, list) else 0
+                            for k, v in raw_windows.items()
+                        }
+                        target_ids = set(payload.get("diagnostics", {}).get("target_cluster_ids") or ())
+                        if payload.get("target_cluster_id") is not None:
+                            target_ids.add(payload.get("target_cluster_id"))
+                        keep_members = {
+                            str(m.get("index"))
+                            for c in (payload.get("clusters") or ())
+                            if isinstance(c, dict) and (c.get("is_target") or c.get("cluster_id") in target_ids)
+                            for m in (c.get("members") or ())
+                            if isinstance(m, dict) and m.get("index") is not None
+                        }
+                        compact_windows = {}
+                        for k, rows in raw_windows.items():
+                            if str(k) in keep_members and isinstance(rows, list):
+                                compact_windows[str(k)] = [
+                                    {wk: w[wk] for wk in _DISCOVERY_WINDOW_KEYS if wk in w}
+                                    for w in rows if isinstance(w, dict)
+                                ]
+                        if compact_windows:
+                            slim["local_windows"] = compact_windows
+                    if isinstance(payload.get("tracks"), dict):
+                        slim["tracks"] = {
+                            str(k): _slim_cluster_report(v)
+                            for k, v in payload["tracks"].items()
+                        }
+                    return slim
+                persisted_report = _slim_cluster_report(cluster_report)
             (output_dir / "cluster_report.json").write_text(
-                common.json.dumps(cluster_report, ensure_ascii=False, indent=2), encoding="utf-8")
+                common.json.dumps(persisted_report, ensure_ascii=False, indent=2), encoding="utf-8")
         audio_dir = output_dir / "audio"
         text_dir = output_dir / "text"
         video_dir = output_dir / "video"
@@ -197,7 +243,8 @@ class S07ExportMethods:
         partial_archive.unlink(missing_ok=True)
         with common.zipfile.ZipFile(partial_archive, "w", compression=common.zipfile.ZIP_DEFLATED) as archive:
             for file in sorted(output_dir.rglob("*")):
-                if file.is_file() and '_training' not in file.relative_to(output_dir).parts:
+                rel_parts = file.relative_to(output_dir).parts
+                if file.is_file() and '_training' not in rel_parts and '_masters' not in rel_parts:
                     archive.write(file, file.relative_to(output_dir))
         partial_archive.replace(archive_path)
         return manifest, srt_path, archive_path
@@ -233,8 +280,6 @@ class S07ExportMethods:
         batch_id = common.time.strftime("%Y%m%d_%H%M%S") + "_batch_" + common.uuid.uuid4().hex[:6]
         batch_dir = common.OUTPUT_ROOT / batch_id
         batch_dir.mkdir(parents=True, exist_ok=False)
-        # Each batch starts with an empty pool of confirmed references.
-        self._batch_bank = []
         results: list[common.PipelineResult] = []
         target_count = len(target_paths)
 
@@ -264,6 +309,8 @@ class S07ExportMethods:
                 common.shutil.move(str(result.output_dir), str(destination))
 
                 old_output_dir = result.output_dir
+                old_output_resolved = old_output_dir.resolve()
+                dest_resolved = destination.resolve()
                 old_manifest_rel = result.manifest_path.relative_to(old_output_dir)
                 old_transcript_rel = result.transcript_path.relative_to(old_output_dir)
                 for sentence in [*result.accepted, *result.rejected]:
@@ -273,9 +320,35 @@ class S07ExportMethods:
                         sentence.text_file = str(common.Path(destination_name) / sentence.text_file)
                     if sentence.video_file:
                         sentence.video_file = str(common.Path(destination_name) / sentence.video_file)
+                    for master_key in ('aligned_vocal_audio', 'aligned_raw_audio'):
+                        master_val = sentence.diagnostics.get(master_key)
+                        if master_val:
+                            try:
+                                rel_master = common.Path(master_val).relative_to(old_output_resolved)
+                                sentence.diagnostics[master_key] = str(dest_resolved / rel_master)
+                            except ValueError:
+                                pass
                 result.output_dir = destination
                 result.manifest_path = destination / old_manifest_rel
                 result.transcript_path = destination / old_transcript_rel
+                # Keep child manifest aligned_vocal_audio pointing to moved _masters directory.
+                if result.manifest_path.is_file() and (dest_resolved / '_masters').is_dir():
+                    try:
+                        child_data = common.json.loads(result.manifest_path.read_text(encoding='utf-8'))
+                        for row in child_data.get('sentences', ()):
+                            diag = row.get('diagnostics') or {}
+                            for master_key in ('aligned_vocal_audio', 'aligned_raw_audio'):
+                                mv = diag.get(master_key)
+                                if mv:
+                                    try:
+                                        rel_master = common.Path(mv).relative_to(old_output_resolved)
+                                        diag[master_key] = str(dest_resolved / rel_master)
+                                    except ValueError:
+                                        pass
+                        result.manifest_path.write_text(
+                            common.json.dumps(child_data, ensure_ascii=False, indent=2), encoding='utf-8')
+                    except (OSError, ValueError):
+                        pass
                 result.archive_path.unlink(missing_ok=True)
                 results.append(result)
                 report_target(1.0, f"文件完成，保留 {len(result.accepted)} 句")
@@ -365,8 +438,10 @@ class S07ExportMethods:
             with common.zipfile.ZipFile(temporary_archive, "w", compression=common.zipfile.ZIP_DEFLATED) as archive:
                 for file in batch_dir.rglob("*"):
                     # A batch download is the single archive for all targets;
-                    # never nest a child archive inside it.
-                    if file.is_file() and file.suffix.lower() != ".zip" and '_training' not in file.relative_to(batch_dir).parts:
+                    # never nest a child archive or full-episode _masters WAV inside it.
+                    rel_parts = file.relative_to(batch_dir).parts
+                    if (file.is_file() and file.suffix.lower() != ".zip"
+                            and '_training' not in rel_parts and '_masters' not in rel_parts):
                         archive.write(file, file.relative_to(batch_dir))
             with common.zipfile.ZipFile(temporary_archive, "r") as check:
                 bad_entry = check.testzip()
