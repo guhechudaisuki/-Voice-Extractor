@@ -75,8 +75,13 @@ def collect_files(gpt_root: Path) -> dict[str, Path]:
         if (ROOT / name).is_file() and runtime_file(Path(name)):
             add(ROOT / name, name, ROOT)
 
-    local_resource = ROOT.parent / 'resource' if (ROOT.parent / 'resource/dependencies/uvr5/vr.py').is_file() else (
-        ROOT / 'resource' if (ROOT / 'resource/dependencies/uvr5/vr.py').is_file() else None
+    local_resource = next(
+        (
+            cand
+            for cand in (ROOT.parent / 'resource', ROOT.parent.parent / 'resource', ROOT / 'resource')
+            if (cand / 'dependencies/uvr5/vr.py').is_file()
+        ),
+        None,
     )
     if local_resource is not None:
         dep_pairs = (

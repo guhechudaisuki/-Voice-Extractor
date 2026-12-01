@@ -5,8 +5,17 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$localRes = Join-Path (Split-Path $root -Parent) 'resource'
-if (-not (Test-Path (Join-Path $localRes 'python\python.exe'))) {
+$parentDir = Split-Path $root -Parent
+$grandParentDir = if ($parentDir) { Split-Path $parentDir -Parent } else { $null }
+$candidateRes = @(
+    (Join-Path $parentDir 'resource')
+)
+if ($grandParentDir) {
+    $candidateRes += (Join-Path $grandParentDir 'resource')
+}
+$candidateRes += (Join-Path $root 'resource')
+$localRes = $candidateRes | Where-Object { Test-Path (Join-Path $_ 'python\python.exe') } | Select-Object -First 1
+if (-not $localRes) {
     $localRes = Join-Path $root 'resource'
 }
 if ((Test-Path (Join-Path $localRes 'python\python.exe')) -and -not $GptRoot) {
