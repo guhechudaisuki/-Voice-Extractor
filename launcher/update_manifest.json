@@ -1,10 +1,10 @@
 {
   "schema": 1,
   "version": "1.1.0",
-  "build": 2026120102,
+  "build": 2026120103,
   "release_tag": "v1.1",
-  "published_at": "2026-12-01T22:41:18+08:00",
-  "commit": "92bc0baf01e1",
+  "published_at": "2026-12-01T23:33:56+08:00",
+  "commit": "8b600689271f",
   "changelog": [
     "新增在线检查更新与文件级增量热更新：仅下载变更文件，秒级完成 SHA-256 校验与原子替换，支持一键重启生效",
     "修复《吹响！上低音号》EP01 残余听感问题：找回句尾轻声完整句，剔除句尾他人插话、非目标角色混入与语流残片",
@@ -14,20 +14,20 @@
   "raw_base_url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main",
   "exe": {
     "version": "1.1.0",
-    "build": 2026120102,
+    "build": 2026120103,
     "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.1/VoiceExtractor.exe",
-    "sha256": "7b373f8432f47d8c0d15e96b15c135067fee3841fd41e2e1f7acf52194c0466e",
-    "size": 10007787
+    "sha256": "5351f98427c84a496d0de5ca05fd32075ceb8ee495232620aab052a17205e4cc",
+    "size": 10008753
   },
   "patch_archive": {
     "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.1/VoiceExtractor_patch.zip",
-    "sha256": "9c4011d294dfe6b9080380436f76025a4d9bcc34b4347a100bdf7d16c87c615d",
-    "size": 584497
+    "sha256": "b143421aee223a72215dde3bedc67917d0273569bc3460a9972c4b0cee4b1c4f",
+    "size": 585136
   },
   "resource_archive": {
     "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.1/VoiceExtractor_resources.zip",
-    "sha256": "a3aa270453b1e222d4ae5aa20522e712a9e5fce57ec0ca8eda0e5ed2a3fac296",
-    "size": 225937447
+    "sha256": "6dd13a69f7a01ae5d92131c4de4c28eda68ecc7c94b0daff0b0a08670095fb28",
+    "size": 225938086
   },
   "files": {
     "LICENSE": {
@@ -897,8 +897,8 @@
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/app_entry.py"
     },
     "launcher/app_updater.py": {
-      "sha256": "9d48c400032d4eca3a5c0ab7f7233b14dfdf0b9ef0c07666e4d12ff25539bd0c",
-      "size": 28030,
+      "sha256": "3864cc36fe4be9b49c9b1ec287a9b377a1a3403768d89c3e39604fa507704d09",
+      "size": 30922,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/app_updater.py"
     },

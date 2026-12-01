@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -18,12 +19,28 @@ import urllib.request
 import zipfile
 
 APP_VERSION = "1.1.0"
-APP_BUILD = 2026120102
+APP_BUILD = 2026120103
 GITHUB_REPO = "guhechudaisuki/-Voice-Extractor"
 DEFAULT_MANIFEST_URLS: tuple[str, ...] = (
     f"https://github.com/{GITHUB_REPO}/releases/latest/download/update_manifest.json",
     f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/launcher/update_manifest.json",
 )
+
+
+def _build_ssl_context() -> ssl.SSLContext | None:
+    try:
+        return ssl.create_default_context()
+    except Exception:
+        return None
+
+
+_SSL_CONTEXT = _build_ssl_context()
+
+
+def _urlopen(req: urllib.request.Request, timeout: float):
+    if req.full_url.lower().startswith("https://") and _SSL_CONTEXT is not None:
+        return urllib.request.urlopen(req, timeout=timeout, context=_SSL_CONTEXT)
+    return urllib.request.urlopen(req, timeout=timeout)
 
 # Directories inside resource/ owned by user environment/models/caches — never touched by file-removal sync.
 PROTECTED_RESOURCE_PREFIXES: tuple[str, ...] = (
@@ -221,8 +238,7 @@ def validate_manifest(data: object) -> dict:
 
 
 def fetch_remote_manifest(urls: tuple[str, ...] = DEFAULT_MANIFEST_URLS, timeout: float = 12.0) -> dict:
-    """Fetch and validate remote update_manifest.json, selecting the newest build across channels."""
-    candidates: list[dict] = []
+    """Fetch and validate remote update_manifest.json, using primary Release channel first with fallback."""
     errors: list[str] = []
     cache_buster = f"t={int(time.time())}"
     for raw_url in urls:
@@ -237,16 +253,14 @@ def fetch_remote_manifest(urls: tuple[str, ...] = DEFAULT_MANIFEST_URLS, timeout
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-                candidates.append(validate_manifest(payload))
+            with _urlopen(req, timeout=timeout) as resp:
+                payload = validate_manifest(json.loads(resp.read().decode("utf-8")))
+                payload["_source_url"] = raw_url
+                return payload
         except Exception as exc:
             errors.append(f"{raw_url}: {exc}")
-    if not candidates:
-        detail = errors[0] if errors else "未知网络错误"
-        raise RuntimeError(f"无法连接更新服务器，请检查网络后重试（{detail}）")
-    candidates.sort(key=lambda item: int(item.get("build") or 0), reverse=True)
-    return candidates[0]
+    detail = errors[0] if errors else "未知网络错误"
+    raise RuntimeError(f"无法连接更新服务器，请检查网络后重试（{detail}）")
 
 
 def _cached_local_sha256(path: Path, stat_cache: dict[str, list]) -> str | None:
@@ -401,33 +415,87 @@ def compute_update_plan(
     )
 
 
+class _ChecksumMismatchError(RuntimeError):
+    """Raised when downloaded bytes fail SHA-256 verification (never retried or masked)."""
+
+
 def _download_verified(
     url: str,
     destination: Path,
     expected_sha256: str,
     on_chunk: Callable[[int], None] | None = None,
     timeout: float = 60.0,
+    retries: int = 2,
 ) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     part = destination.with_suffix(destination.suffix + ".part")
-    digest = hashlib.sha256()
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": f"VoiceExtractor/{APP_VERSION}"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp, part.open("wb") as out:
-            while True:
-                block = resp.read(256 * 1024)
-                if not block:
-                    break
-                out.write(block)
-                digest.update(block)
-                if on_chunk is not None:
-                    on_chunk(len(block))
-        actual = digest.hexdigest().lower()
-        if expected_sha256 and actual != expected_sha256.lower():
-            raise RuntimeError(f"文件 SHA-256 校验失败：{destination.name}（期望 {expected_sha256[:12]}…，实际 {actual[:12]}…）")
-        part.replace(destination)
-    finally:
-        part.unlink(missing_ok=True)
+    last_err: Exception | None = None
+    for attempt in range(max(1, retries)):
+        digest = hashlib.sha256()
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": f"VoiceExtractor/{APP_VERSION}"})
+            with _urlopen(req, timeout=timeout) as resp, part.open("wb") as out:
+                while True:
+                    block = resp.read(256 * 1024)
+                    if not block:
+                        break
+                    out.write(block)
+                    digest.update(block)
+                    if on_chunk is not None:
+                        on_chunk(len(block))
+            actual = digest.hexdigest().lower()
+            if expected_sha256 and actual != expected_sha256.lower():
+                raise _ChecksumMismatchError(
+                    f"文件 SHA-256 校验失败：{destination.name}（期望 {expected_sha256[:12]}…，实际 {actual[:12]}…）"
+                )
+            part.replace(destination)
+            return
+        except _ChecksumMismatchError:
+            part.unlink(missing_ok=True)
+            raise
+        except Exception as err:
+            part.unlink(missing_ok=True)
+            last_err = err
+            if attempt + 1 < max(1, retries):
+                time.sleep(0.6 * (attempt + 1))
+    assert last_err is not None
+    raise last_err
+
+
+def _stage_from_patch_archive(
+    patch_archive: dict,
+    deltas: list[FileDelta],
+    stage_dir: Path,
+    staged_files_root: Path,
+    add_bytes: Callable[[int, str], None],
+    report: Callable[[float, str], None],
+) -> None:
+    patch_url = str(patch_archive["url"])
+    patch_sha = str(patch_archive["sha256"]).lower()
+    patch_zip = stage_dir / "patch.zip"
+    report(0.08, f"正在下载增量补丁包（{format_bytes(int(patch_archive.get('size') or 0))}）……")
+    _download_verified(
+        patch_url,
+        patch_zip,
+        patch_sha,
+        on_chunk=lambda n: add_bytes(n, "正在下载增量补丁包……"),
+        timeout=90.0,
+        retries=3,
+    )
+    needed_in_patch = {f.path: f for f in deltas if f.in_patch}
+    with zipfile.ZipFile(patch_zip, "r") as zf:
+        names = set(zf.namelist())
+        for rel_path, delta in needed_in_patch.items():
+            if rel_path not in names:
+                continue
+            dest = (staged_files_root / rel_path).resolve()
+            if not _is_within_root(dest, staged_files_root):
+                raise RuntimeError(f"补丁路径越界：{rel_path}")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            data = zf.read(rel_path)
+            if hashlib.sha256(data).hexdigest().lower() != delta.sha256:
+                raise _ChecksumMismatchError(f"补丁内文件校验不匹配：{rel_path}")
+            dest.write_bytes(data)
 
 
 def apply_update_plan(
@@ -459,42 +527,34 @@ def apply_update_plan(
         backup_root.mkdir(parents=True, exist_ok=True)
 
         direct_deltas = list(plan.changed_files)
+        can_use_patch = bool(
+            plan.patch_archive
+            and plan.patch_archive.get("url")
+            and plan.patch_archive.get("sha256")
+            and any(f.in_patch for f in direct_deltas)
+        )
 
-        # 1. Optional Patch ZIP fast-path
-        if plan.use_patch_archive and plan.patch_archive:
-            patch_url = str(plan.patch_archive["url"])
-            patch_sha = str(plan.patch_archive["sha256"]).lower()
-            patch_zip = stage_dir / "patch.zip"
-            report(0.05, f"正在下载增量补丁包（{format_bytes(int(plan.patch_archive.get('size') or 0))}）……")
+        # 1. Primary Patch ZIP fast-path when selected
+        if plan.use_patch_archive and can_use_patch and plan.patch_archive is not None:
             try:
-                _download_verified(
-                    patch_url,
-                    patch_zip,
-                    patch_sha,
-                    on_chunk=lambda n: add_bytes(n, "正在下载增量补丁包……"),
+                _stage_from_patch_archive(
+                    plan.patch_archive,
+                    direct_deltas,
+                    stage_dir,
+                    staged_files_root,
+                    add_bytes,
+                    report,
                 )
-                needed_in_patch = {f.path: f for f in plan.changed_files if f.in_patch}
-                with zipfile.ZipFile(patch_zip, "r") as zf:
-                    for rel_path, delta in needed_in_patch.items():
-                        if rel_path not in zf.namelist():
-                            continue
-                        dest = (staged_files_root / rel_path).resolve()
-                        if not _is_within_root(dest, staged_files_root):
-                            raise RuntimeError(f"补丁路径越界：{rel_path}")
-                        dest.parent.mkdir(parents=True, exist_ok=True)
-                        data = zf.read(rel_path)
-                        if hashlib.sha256(data).hexdigest().lower() != delta.sha256:
-                            raise RuntimeError(f"补丁内文件校验不匹配：{rel_path}")
-                        dest.write_bytes(data)
                 direct_deltas = [f for f in plan.changed_files if not (staged_files_root / f.path).is_file()]
+            except _ChecksumMismatchError:
+                raise
             except Exception:
-                # Fallback gracefully to per-file download if patch archive URL isn't live yet
-                direct_deltas = list(plan.changed_files)
+                direct_deltas = [f for f in plan.changed_files if not (staged_files_root / f.path).is_file()]
 
-        # 2. Parallel per-file incremental download & SHA-256 verification
+        # 2. Parallel per-file incremental download & SHA-256 verification (with automatic patch.zip fallback if raw host is blocked)
         if direct_deltas:
             missing_url = [f.path for f in direct_deltas if not f.url]
-            if missing_url:
+            if missing_url and not can_use_patch:
                 raise RuntimeError(f"缺少增量文件下载地址：{missing_url[0]}")
             completed_count = 0
             total_files = len(direct_deltas)
@@ -508,18 +568,41 @@ def apply_update_plan(
                     dest,
                     delta.sha256,
                     on_chunk=lambda n: add_bytes(n, f"正在增量下载 ({completed_count + 1}/{total_files})：{delta.path}"),
+                    timeout=15.0,
+                    retries=1 if (can_use_patch and delta.in_patch) else 2,
                 )
                 return delta.path
 
-            with ThreadPoolExecutor(max_workers=min(4, len(direct_deltas))) as pool:
-                futures = {pool.submit(fetch_one, d): d for d in direct_deltas}
-                for fut in as_completed(futures):
-                    done_path = fut.result()
-                    completed_count += 1
-                    report(
-                        min(0.88, 0.10 + 0.75 * (completed_count / total_files)),
-                        f"已校验 ({completed_count}/{total_files})：{done_path}",
+            try:
+                if missing_url:
+                    raise urllib.error.URLError(f"Missing direct URL for {missing_url[0]}")
+                with ThreadPoolExecutor(max_workers=min(4, len(direct_deltas))) as pool:
+                    futures = {pool.submit(fetch_one, d): d for d in direct_deltas}
+                    for fut in as_completed(futures):
+                        done_path = fut.result()
+                        completed_count += 1
+                        report(
+                            min(0.88, 0.10 + 0.75 * (completed_count / total_files)),
+                            f"已校验 ({completed_count}/{total_files})：{done_path}",
+                        )
+            except _ChecksumMismatchError:
+                raise
+            except Exception as direct_err:
+                remaining = [f for f in plan.changed_files if not (staged_files_root / f.path).is_file()]
+                if can_use_patch and plan.patch_archive is not None and all(f.in_patch for f in remaining):
+                    _stage_from_patch_archive(
+                        plan.patch_archive,
+                        remaining,
+                        stage_dir,
+                        staged_files_root,
+                        add_bytes,
+                        report,
                     )
+                    still_missing = [f.path for f in plan.changed_files if not (staged_files_root / f.path).is_file()]
+                    if still_missing:
+                        raise RuntimeError(f"增量补丁缺少文件：{still_missing[0]}") from direct_err
+                else:
+                    raise
 
         # 3. Optional EXE Shell download & SHA-256 verification
         staged_exe: Path | None = None
@@ -532,6 +615,7 @@ def apply_update_plan(
                 plan.exe_update.sha256,
                 on_chunk=lambda n: add_bytes(n, "正在下载新版主程序外壳……"),
                 timeout=120.0,
+                retries=3,
             )
 
         # 4. Atomic Commit into resource/ with rollback protection
