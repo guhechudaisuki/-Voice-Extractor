@@ -71,10 +71,15 @@ class OverlapDetector:
         self.batch_size = max(1, int(batch_size))
         options = ort.SessionOptions()
         options.intra_op_num_threads = max(1, min(4, (torch.get_num_threads() or 1)))
+        options.log_severity_level = 3
         self.options = options
-        providers = ['CPUExecutionProvider']
+        self._cuda_provider_options = {
+            'arena_extend_strategy': 'kSameAsRequested',
+            'cudnn_conv_algo_search': 'HEURISTIC',
+        }
+        providers: list = ['CPUExecutionProvider']
         if device == 'cuda' and 'CUDAExecutionProvider' in ort.get_available_providers():
-            providers.insert(0, 'CUDAExecutionProvider')
+            providers.insert(0, ('CUDAExecutionProvider', self._cuda_provider_options))
         try:
             self.session = ort.InferenceSession(str(OVERLAP_MODEL), sess_options=options, providers=providers)
         except Exception:

@@ -23,14 +23,14 @@ class LocalIslandsMethods:
         singing-blocked turns, structurally rejected turns and user-marked spans
         stay excluded.
         """
+        loaded = None
         if scorer is None:
             loaded = self._ensure_tail_scorer()
             if loaded is None:
                 return 0
             threshold = loaded[3]
-
-            def scorer(span: common.TimeSpan, wave: common.torch.Tensor) -> float | None:
-                return self._score_local_window(loaded, wave)
+        elif threshold is None:
+            raise ValueError("Custom scorer requires an explicit threshold")
 
         from ..local_identity_classifier import window_starts
 
@@ -41,7 +41,7 @@ class LocalIslandsMethods:
             for start, end in self.options.user_excluded_spans
         ]
         excluded_spans.extend(self._raw_blocked_spans)
-        accepted_count = 0
+        eligible_items: list[tuple[common.CandidateSentence, common.TimeSpan, common.torch.Tensor, list[int]]] = []
         for candidate in list(rejected):
             if candidate.reject_reason != "声纹匹配不足":
                 continue
@@ -69,21 +69,55 @@ class LocalIslandsMethods:
             wave = self._waveform_span(stem_waveform, span)
             if wave.numel() < round(common.MIN_TARGET_SECONDS * sr) - 1:
                 continue
-            scores = []
-            for pos in window_starts(wave.numel()) or [0]:
-                value = scorer(
-                    common.TimeSpan(span.start + pos / sr, min(span.end, span.start + (pos + window) / sr)),
-                    wave[pos:pos + window],
-                )
-                if value is None or not common.math.isfinite(value):
-                    scores = []
-                    break
-                scores.append(value)
+            starts = window_starts(wave.numel()) or [0]
+            eligible_items.append((candidate, span, wave, starts))
+
+        batched_scores: list[float] | None = None
+        if scorer is None and eligible_items:
+            flat_waves = [
+                wave[pos : pos + window]
+                for _cand, _span, wave, starts in eligible_items
+                for pos in starts
+            ]
+            batched_scores = self._score_local_windows(loaded, flat_waves, batch_size=32)
+
+        accepted_count = 0
+        cursor = 0
+        for candidate, span, wave, starts in eligible_items:
+            if batched_scores is not None:
+                raw_slice = batched_scores[cursor : cursor + len(starts)]
+                cursor += len(starts)
+                if any(v is None or not common.math.isfinite(v) for v in raw_slice):
+                    continue
+                scores = list(raw_slice)
+            else:
+                # Re-check overlap against any fragments rescued earlier in this loop
+                if any(
+                    min(span.end, accepted.end) - max(span.start, accepted.start) > 0.10
+                    for accepted in accepted_turns
+                ):
+                    continue
+                scores = []
+                for pos in starts:
+                    value = scorer(
+                        common.TimeSpan(span.start + pos / sr, min(span.end, span.start + (pos + window) / sr)),
+                        wave[pos : pos + window],
+                    )
+                    if value is None or not common.math.isfinite(value):
+                        scores = []
+                        break
+                    scores.append(value)
             if not scores:
+                continue
+            if batched_scores is not None and any(
+                min(span.end, accepted.end) - max(span.start, accepted.start) > 0.10
+                for accepted in accepted_turns
+            ):
                 continue
             mean_score = sum(scores) / len(scores)
             if mean_score < threshold:
                 continue
+            candidate.accepted = True
             candidate.reject_reason = ""
             candidate.diagnostics["classifier_target_rescue"] = {
                 "mean_score": round(mean_score, 3),

@@ -111,8 +111,9 @@ class IdentitySupportMethods:
         return match
 
     def _verify_dual_span(self, verifier, waveform, span, profile, threshold, audit_raw):
-        audit_raw = audit_raw or any(min(span.end, s.end) > max(span.start, s.start)
-                                    for s in getattr(self, '_raw_vad_recovered', ()))
+        is_raw_recovered = any(min(span.end, s.end) > max(span.start, s.start)
+                               for s in getattr(self, '_raw_vad_recovered', ()))
+        audit_raw = audit_raw or is_raw_recovered
         stem_part = self._waveform_span(waveform, span)
         raw_part = self._waveform_span(self._raw_target_waveform, span)
         # A raw rescue may never cross an utterance rejected by the singing or
@@ -215,6 +216,14 @@ class IdentitySupportMethods:
         if cache is None or cache.models is not models:
             cache = self._local_score_cache = LocalScoreCache(models)
         return cache(waveform)
+
+    def _score_local_windows(self, models, waveforms, batch_size: int = 32):
+        from ..local_score_cache import LocalScoreCache
+
+        cache = getattr(self, '_local_score_cache', None)
+        if cache is None or cache.models is not models:
+            cache = self._local_score_cache = LocalScoreCache(models)
+        return cache.score_many(waveforms, batch_size=batch_size)
 
     def _apply_cluster_identity(self, stem, references, negative_reference_groups,
                                 verifier, profile, split_result, accepted_turns, rejected,

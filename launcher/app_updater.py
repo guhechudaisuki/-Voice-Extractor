@@ -1,0 +1,701 @@
+"""Software-grade online update checker, file-level incremental patcher, and EXE self-updater."""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Callable
+import urllib.error
+import urllib.request
+import zipfile
+
+APP_VERSION = "1.1.0"
+APP_BUILD = 2026120102
+GITHUB_REPO = "guhechudaisuki/-Voice-Extractor"
+DEFAULT_MANIFEST_URLS: tuple[str, ...] = (
+    f"https://github.com/{GITHUB_REPO}/releases/latest/download/update_manifest.json",
+    f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/launcher/update_manifest.json",
+)
+
+# Directories inside resource/ owned by user environment/models/caches — never touched by file-removal sync.
+PROTECTED_RESOURCE_PREFIXES: tuple[str, ...] = (
+    "python/",
+    "python_packages/",
+    "model/",
+    "cache/",
+    "temp/",
+    "runtime/",
+)
+PROTECTED_RESOURCE_FILES: frozenset[str] = frozenset(
+    {
+        "program_manifest.json",
+        "update_state.json",
+        "voice_extractor_settings.json",
+        "voice_extractor_installation.json",
+    }
+)
+SKIP_MANIFEST_SYNC_FILES: frozenset[str] = frozenset(
+    {
+        "launcher/release_manifest.py",
+        "launcher/update_manifest.json",
+    }
+)
+
+
+@dataclass(frozen=True)
+class FileDelta:
+    path: str
+    sha256: str
+    size: int
+    url: str
+    in_patch: bool = False
+    action: str = "modify"
+
+
+@dataclass(frozen=True)
+class ExeDelta:
+    version: str
+    build: int
+    url: str
+    sha256: str
+    size: int
+
+
+@dataclass
+class UpdatePlan:
+    current_version: str
+    current_build: int
+    remote_version: str
+    remote_build: int
+    published_at: str = ""
+    commit: str = ""
+    changelog: list[str] = field(default_factory=list)
+    changed_files: list[FileDelta] = field(default_factory=list)
+    removed_files: list[str] = field(default_factory=list)
+    exe_update: ExeDelta | None = None
+    patch_archive: dict | None = None
+    use_patch_archive: bool = False
+    manifest: dict = field(default_factory=dict)
+
+    @property
+    def is_newer_version(self) -> bool:
+        return self.remote_build > self.current_build
+
+    @property
+    def has_update(self) -> bool:
+        return bool(self.is_newer_version or self.changed_files or self.removed_files or self.exe_update)
+
+    @property
+    def download_bytes(self) -> int:
+        total = 0
+        if self.use_patch_archive and self.patch_archive:
+            total += int(self.patch_archive.get("size") or 0)
+            total += sum(f.size for f in self.changed_files if not f.in_patch)
+        else:
+            total += sum(f.size for f in self.changed_files)
+        if self.exe_update is not None:
+            total += self.exe_update.size
+        return total
+
+
+def format_bytes(num_bytes: int | float) -> str:
+    val = float(max(0, num_bytes))
+    if val < 1024:
+        return f"{int(val)} B"
+    if val < 1024 * 1024:
+        return f"{val / 1024:.1f} KB"
+    return f"{val / (1024 * 1024):.2f} MB"
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _is_safe_rel_path(rel: str) -> bool:
+    if not rel or "\\" in rel or ":" in rel or "\0" in rel:
+        return False
+    pure = PurePosixPath(rel)
+    if pure.is_absolute() or not pure.parts:
+        return False
+    return not any(p in {"", ".", ".."} for p in rel.split("/"))
+
+
+def _is_within_root(path: Path, root: Path) -> bool:
+    try:
+        return path.resolve().is_relative_to(root.resolve())
+    except (OSError, ValueError):
+        return False
+
+
+def update_state_path(install_root: Path) -> Path:
+    return install_root / "resource" / "update_state.json"
+
+
+def load_update_state(install_root: Path) -> dict:
+    path = update_state_path(install_root)
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_update_state(install_root: Path, state: dict) -> Path:
+    path = update_state_path(install_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".update_state_", suffix=".tmp", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(state, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        tmp_path.replace(path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+    return path
+
+
+def cleanup_old_exe_backups(install_root: Path) -> int:
+    """Remove leftover prev_VoiceExtractor_*.bak files from previous self-updates."""
+    removed = 0
+    for folder in (install_root / "resource" / "temp", install_root):
+        if not folder.is_dir():
+            continue
+        for item in folder.glob("prev_VoiceExtractor_*.bak"):
+            try:
+                item.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def local_version_info(install_root: Path) -> dict[str, object]:
+    state = load_update_state(install_root)
+    state_build = int(state.get("build") or 0)
+    if state_build >= APP_BUILD and state.get("version"):
+        return {
+            "version": str(state["version"]),
+            "build": state_build,
+            "updated_at": str(state.get("updated_at") or ""),
+            "last_checked_at": str(state.get("last_checked_at") or ""),
+        }
+    return {
+        "version": APP_VERSION,
+        "build": APP_BUILD,
+        "updated_at": str(state.get("updated_at") or ""),
+        "last_checked_at": str(state.get("last_checked_at") or ""),
+    }
+
+
+def validate_manifest(data: object) -> dict:
+    if not isinstance(data, dict):
+        raise ValueError("更新清单格式无效")
+    version = str(data.get("version") or "").strip()
+    build = int(data.get("build") or 0)
+    files = data.get("files")
+    if not version or build <= 0 or not isinstance(files, dict) or not files:
+        raise ValueError("更新清单缺少版本号或文件校验表")
+    for rel, meta in files.items():
+        if not _is_safe_rel_path(str(rel)) or not isinstance(meta, dict):
+            raise ValueError(f"更新清单包含非法路径：{rel}")
+        digest = str(meta.get("sha256") or "").lower()
+        if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            raise ValueError(f"更新清单文件校验值无效：{rel}")
+    return data
+
+
+def fetch_remote_manifest(urls: tuple[str, ...] = DEFAULT_MANIFEST_URLS, timeout: float = 12.0) -> dict:
+    """Fetch and validate remote update_manifest.json, selecting the newest build across channels."""
+    candidates: list[dict] = []
+    errors: list[str] = []
+    cache_buster = f"t={int(time.time())}"
+    for raw_url in urls:
+        sep = "&" if "?" in raw_url else "?"
+        url = f"{raw_url}{sep}{cache_buster}"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": f"VoiceExtractor/{APP_VERSION}",
+                "Accept": "application/json",
+                "Cache-Control": "no-cache",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+                candidates.append(validate_manifest(payload))
+        except Exception as exc:
+            errors.append(f"{raw_url}: {exc}")
+    if not candidates:
+        detail = errors[0] if errors else "未知网络错误"
+        raise RuntimeError(f"无法连接更新服务器，请检查网络后重试（{detail}）")
+    candidates.sort(key=lambda item: int(item.get("build") or 0), reverse=True)
+    return candidates[0]
+
+
+def _cached_local_sha256(path: Path, stat_cache: dict[str, list]) -> str | None:
+    if not path.is_file():
+        return None
+    st = path.stat()
+    key = path.as_posix()
+    cached = stat_cache.get(key)
+    if (
+        isinstance(cached, list)
+        and len(cached) == 3
+        and cached[0] == st.st_size
+        and cached[1] == st.st_mtime_ns
+        and isinstance(cached[2], str)
+        and len(cached[2]) == 64
+    ):
+        return cached[2]
+    digest = sha256_file(path)
+    stat_cache[key] = [st.st_size, st.st_mtime_ns, digest]
+    return digest
+
+
+def compute_update_plan(
+    install_root: Path,
+    manifest: dict,
+    *,
+    include_exe: bool | None = None,
+) -> UpdatePlan:
+    """Compute exact file-level delta between local installation and remote manifest."""
+    validate_manifest(manifest)
+    root = install_root.resolve()
+    resource = root / "resource"
+    info = local_version_info(root)
+    cur_ver = str(info["version"])
+    cur_build = int(info["build"])
+    rem_ver = str(manifest["version"])
+    rem_build = int(manifest["build"])
+
+    state = load_update_state(root)
+    stat_cache: dict[str, list] = dict(state.get("stat_cache") or {})
+
+    raw_base = str(manifest.get("raw_base_url") or "").rstrip("/")
+    remote_files: dict[str, dict] = manifest["files"]
+    changed: list[FileDelta] = []
+
+    for rel, meta in sorted(remote_files.items()):
+        if rel in SKIP_MANIFEST_SYNC_FILES or rel in PROTECTED_RESOURCE_FILES:
+            continue
+        if any(rel.startswith(p) for p in PROTECTED_RESOURCE_PREFIXES):
+            continue
+        expected_sha = str(meta["sha256"]).lower()
+        size = int(meta.get("size") or 0)
+        file_url = str(meta.get("url") or "").strip()
+        if not file_url and raw_base:
+            file_url = f"{raw_base}/{rel}"
+        in_patch = bool(meta.get("in_patch", False))
+        local_file = resource / rel
+        local_sha = _cached_local_sha256(local_file, stat_cache)
+        if local_sha != expected_sha:
+            if not file_url and not (in_patch and manifest.get("patch_archive")):
+                continue
+            changed.append(
+                FileDelta(
+                    path=rel,
+                    sha256=expected_sha,
+                    size=size,
+                    url=file_url,
+                    in_patch=in_patch,
+                    action="modify" if local_sha is not None else "add",
+                )
+            )
+
+    # Identify obsolete tracked files to remove cleanly
+    prev_tracked: set[str] = set(state.get("tracked_files") or ())
+    prog_manifest_path = resource / "program_manifest.json"
+    if prog_manifest_path.is_file():
+        try:
+            pm = json.loads(prog_manifest_path.read_text(encoding="utf-8"))
+            prev_tracked.update(str(x) for x in (pm.get("files") or ()))
+        except (OSError, ValueError):
+            pass
+
+    removed: list[str] = []
+    remote_keys = set(remote_files.keys())
+    for old_rel in sorted(prev_tracked - remote_keys):
+        if not _is_safe_rel_path(old_rel):
+            continue
+        if old_rel in SKIP_MANIFEST_SYNC_FILES or old_rel in PROTECTED_RESOURCE_FILES:
+            continue
+        if any(old_rel.startswith(p) for p in PROTECTED_RESOURCE_PREFIXES):
+            continue
+        if (resource / old_rel).is_file():
+            removed.append(old_rel)
+
+    # Check EXE shell delta
+    exe_path = root / "VoiceExtractor.exe"
+    check_exe = (getattr(sys, "frozen", False) or exe_path.is_file()) if include_exe is None else include_exe
+    exe_delta: ExeDelta | None = None
+    exe_meta = manifest.get("exe")
+    if check_exe and isinstance(exe_meta, dict) and exe_meta.get("url") and exe_meta.get("sha256"):
+        expected_exe_sha = str(exe_meta["sha256"]).lower()
+        exe_build = int(exe_meta.get("build") or rem_build)
+        local_exe_sha = _cached_local_sha256(exe_path, stat_cache) if exe_path.is_file() else None
+        if local_exe_sha != expected_exe_sha and exe_build > cur_build:
+            exe_delta = ExeDelta(
+                version=str(exe_meta.get("version") or rem_ver),
+                build=exe_build,
+                url=str(exe_meta["url"]),
+                sha256=expected_exe_sha,
+                size=int(exe_meta.get("size") or 0),
+            )
+
+    patch_meta = manifest.get("patch_archive") if isinstance(manifest.get("patch_archive"), dict) else None
+    patchable = [f for f in changed if f.in_patch]
+    use_patch = False
+    if patch_meta and patch_meta.get("url") and patch_meta.get("sha256") and patchable:
+        patch_size = int(patch_meta.get("size") or 0)
+        raw_sum = sum(f.size for f in patchable)
+        if len(patchable) >= 8 or (patch_size > 0 and raw_sum >= patch_size * 0.75) or any(not f.url for f in patchable):
+            use_patch = True
+
+    # Persist refreshed local stat_cache & last_checked_at
+    try:
+        save_update_state(
+            root,
+            {
+                **state,
+                "version": cur_ver,
+                "build": cur_build,
+                "stat_cache": stat_cache,
+                "last_checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            },
+        )
+    except OSError:
+        pass
+
+    changelog = [str(x) for x in (manifest.get("changelog") or ()) if str(x).strip()]
+    return UpdatePlan(
+        current_version=cur_ver,
+        current_build=cur_build,
+        remote_version=rem_ver,
+        remote_build=rem_build,
+        published_at=str(manifest.get("published_at") or ""),
+        commit=str(manifest.get("commit") or ""),
+        changelog=changelog,
+        changed_files=changed,
+        removed_files=removed,
+        exe_update=exe_delta,
+        patch_archive=patch_meta,
+        use_patch_archive=use_patch,
+        manifest=manifest,
+    )
+
+
+def _download_verified(
+    url: str,
+    destination: Path,
+    expected_sha256: str,
+    on_chunk: Callable[[int], None] | None = None,
+    timeout: float = 60.0,
+) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    part = destination.with_suffix(destination.suffix + ".part")
+    digest = hashlib.sha256()
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": f"VoiceExtractor/{APP_VERSION}"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp, part.open("wb") as out:
+            while True:
+                block = resp.read(256 * 1024)
+                if not block:
+                    break
+                out.write(block)
+                digest.update(block)
+                if on_chunk is not None:
+                    on_chunk(len(block))
+        actual = digest.hexdigest().lower()
+        if expected_sha256 and actual != expected_sha256.lower():
+            raise RuntimeError(f"文件 SHA-256 校验失败：{destination.name}（期望 {expected_sha256[:12]}…，实际 {actual[:12]}…）")
+        part.replace(destination)
+    finally:
+        part.unlink(missing_ok=True)
+
+
+def apply_update_plan(
+    install_root: Path,
+    plan: UpdatePlan,
+    reporter: Callable[[float, str], None] | None = None,
+) -> dict[str, object]:
+    """Download, verify SHA-256 in staging, and atomically commit an incremental update with rollback."""
+    report = reporter or (lambda _p, _m: None)
+    root = install_root.resolve()
+    resource = root / "resource"
+    temp_root = resource / "temp"
+    temp_root.mkdir(parents=True, exist_ok=True)
+
+    total_expected = max(1, plan.download_bytes)
+    downloaded_bytes = 0
+
+    def add_bytes(n: int, label: str) -> None:
+        nonlocal downloaded_bytes
+        downloaded_bytes += n
+        frac = min(0.88, 0.05 + 0.83 * min(1.0, downloaded_bytes / total_expected))
+        report(frac, label)
+
+    with tempfile.TemporaryDirectory(prefix="update_stage_", dir=temp_root) as stage_str:
+        stage_dir = Path(stage_str)
+        staged_files_root = stage_dir / "files"
+        staged_files_root.mkdir(parents=True, exist_ok=True)
+        backup_root = stage_dir / "backup"
+        backup_root.mkdir(parents=True, exist_ok=True)
+
+        direct_deltas = list(plan.changed_files)
+
+        # 1. Optional Patch ZIP fast-path
+        if plan.use_patch_archive and plan.patch_archive:
+            patch_url = str(plan.patch_archive["url"])
+            patch_sha = str(plan.patch_archive["sha256"]).lower()
+            patch_zip = stage_dir / "patch.zip"
+            report(0.05, f"正在下载增量补丁包（{format_bytes(int(plan.patch_archive.get('size') or 0))}）……")
+            try:
+                _download_verified(
+                    patch_url,
+                    patch_zip,
+                    patch_sha,
+                    on_chunk=lambda n: add_bytes(n, "正在下载增量补丁包……"),
+                )
+                needed_in_patch = {f.path: f for f in plan.changed_files if f.in_patch}
+                with zipfile.ZipFile(patch_zip, "r") as zf:
+                    for rel_path, delta in needed_in_patch.items():
+                        if rel_path not in zf.namelist():
+                            continue
+                        dest = (staged_files_root / rel_path).resolve()
+                        if not _is_within_root(dest, staged_files_root):
+                            raise RuntimeError(f"补丁路径越界：{rel_path}")
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        data = zf.read(rel_path)
+                        if hashlib.sha256(data).hexdigest().lower() != delta.sha256:
+                            raise RuntimeError(f"补丁内文件校验不匹配：{rel_path}")
+                        dest.write_bytes(data)
+                direct_deltas = [f for f in plan.changed_files if not (staged_files_root / f.path).is_file()]
+            except Exception:
+                # Fallback gracefully to per-file download if patch archive URL isn't live yet
+                direct_deltas = list(plan.changed_files)
+
+        # 2. Parallel per-file incremental download & SHA-256 verification
+        if direct_deltas:
+            missing_url = [f.path for f in direct_deltas if not f.url]
+            if missing_url:
+                raise RuntimeError(f"缺少增量文件下载地址：{missing_url[0]}")
+            completed_count = 0
+            total_files = len(direct_deltas)
+
+            def fetch_one(delta: FileDelta) -> str:
+                dest = (staged_files_root / delta.path).resolve()
+                if not _is_within_root(dest, staged_files_root):
+                    raise RuntimeError(f"非法更新路径：{delta.path}")
+                _download_verified(
+                    delta.url,
+                    dest,
+                    delta.sha256,
+                    on_chunk=lambda n: add_bytes(n, f"正在增量下载 ({completed_count + 1}/{total_files})：{delta.path}"),
+                )
+                return delta.path
+
+            with ThreadPoolExecutor(max_workers=min(4, len(direct_deltas))) as pool:
+                futures = {pool.submit(fetch_one, d): d for d in direct_deltas}
+                for fut in as_completed(futures):
+                    done_path = fut.result()
+                    completed_count += 1
+                    report(
+                        min(0.88, 0.10 + 0.75 * (completed_count / total_files)),
+                        f"已校验 ({completed_count}/{total_files})：{done_path}",
+                    )
+
+        # 3. Optional EXE Shell download & SHA-256 verification
+        staged_exe: Path | None = None
+        if plan.exe_update is not None:
+            staged_exe = stage_dir / "VoiceExtractor.new.exe"
+            report(0.86, f"正在下载新版主程序外壳（{format_bytes(plan.exe_update.size)}）……")
+            _download_verified(
+                plan.exe_update.url,
+                staged_exe,
+                plan.exe_update.sha256,
+                on_chunk=lambda n: add_bytes(n, "正在下载新版主程序外壳……"),
+                timeout=120.0,
+            )
+
+        # 4. Atomic Commit into resource/ with rollback protection
+        report(0.92, "全部文件 SHA-256 校验通过，正在原子替换更新……")
+        replaced_records: list[tuple[Path, Path | None]] = []
+        try:
+            for delta in plan.changed_files:
+                src = staged_files_root / delta.path
+                dst = (resource / delta.path).resolve()
+                if not _is_within_root(dst, resource):
+                    raise RuntimeError(f"目标路径越界：{delta.path}")
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if dst.is_file():
+                    bak = backup_root / delta.path
+                    bak.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(dst, bak)
+                    replaced_records.append((dst, bak))
+                else:
+                    replaced_records.append((dst, None))
+                os.replace(src, dst)
+
+            for rem_rel in plan.removed_files:
+                rem_target = (resource / rem_rel).resolve()
+                if _is_within_root(rem_target, resource) and rem_target.is_file():
+                    bak = backup_root / "_removed" / rem_rel
+                    bak.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(rem_target, bak)
+                    replaced_records.append((rem_target, bak))
+                    rem_target.unlink(missing_ok=True)
+
+            # Clear bytecode caches so updated .py files take effect immediately
+            for sub in ("extractor", "launcher"):
+                sub_dir = resource / sub
+                if sub_dir.is_dir():
+                    for pyc in list(sub_dir.rglob("__pycache__")):
+                        shutil.rmtree(pyc, ignore_errors=True)
+
+            exe_swapped = False
+            pending_exe_swap: Path | None = None
+            if staged_exe is not None and staged_exe.is_file():
+                live_exe = root / "VoiceExtractor.exe"
+                if live_exe.exists():
+                    old_bak = temp_root / f"prev_VoiceExtractor_{int(time.time())}.bak"
+                    try:
+                        os.replace(live_exe, old_bak)
+                        os.replace(staged_exe, live_exe)
+                        exe_swapped = True
+                    except OSError:
+                        # Stage next to temp for deferred swap on restart if OS locked rename
+                        deferred = temp_root / "VoiceExtractor.pending.exe"
+                        os.replace(staged_exe, deferred)
+                        pending_exe_swap = deferred
+                else:
+                    os.replace(staged_exe, live_exe)
+                    exe_swapped = True
+
+        except BaseException:
+            # Rollback any partial file mutations
+            for dst, bak in reversed(replaced_records):
+                try:
+                    if bak is not None and bak.is_file():
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        os.replace(bak, dst)
+                    elif bak is None and dst.is_file():
+                        dst.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
+
+        # 5. Update local update_state.json and program_manifest.json
+        state = load_update_state(root)
+        stat_cache: dict[str, list] = dict(state.get("stat_cache") or {})
+        launcher_hashes: dict[str, str] = {}
+        tracked_list = sorted(plan.manifest["files"].keys())
+        for rel in tracked_list:
+            f_path = resource / rel
+            if f_path.is_file():
+                expected_h = str(plan.manifest["files"][rel]["sha256"]).lower()
+                st = f_path.stat()
+                stat_cache[f_path.as_posix()] = [st.st_size, st.st_mtime_ns, expected_h]
+                if rel.startswith("launcher/") and rel.endswith(".py"):
+                    launcher_hashes[rel] = expected_h
+
+        if (root / "VoiceExtractor.exe").is_file() and plan.exe_update is not None and exe_swapped:
+            st_exe = (root / "VoiceExtractor.exe").stat()
+            stat_cache[(root / "VoiceExtractor.exe").as_posix()] = [
+                st_exe.st_size,
+                st_exe.st_mtime_ns,
+                plan.exe_update.sha256,
+            ]
+
+        new_state = {
+            "schema": 1,
+            "version": plan.remote_version,
+            "build": plan.remote_build,
+            "commit": plan.commit,
+            "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "last_checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "launcher_hashes": launcher_hashes,
+            "tracked_files": tracked_list,
+            "stat_cache": stat_cache,
+            **(
+                {"pending_exe": str(pending_exe_swap), "pending_exe_sha256": plan.exe_update.sha256}
+                if pending_exe_swap is not None and plan.exe_update is not None
+                else {}
+            ),
+        }
+        save_update_state(root, new_state)
+
+        # Keep program_manifest.json synchronized if resource_archive sha256 is provided
+        res_arch = plan.manifest.get("resource_archive")
+        if isinstance(res_arch, dict) and res_arch.get("sha256"):
+            pm_path = resource / "program_manifest.json"
+            existing_files: list[str] = []
+            if pm_path.is_file():
+                try:
+                    existing_files = list(json.loads(pm_path.read_text(encoding="utf-8")).get("files") or ())
+                except (OSError, ValueError):
+                    existing_files = []
+            merged_files = sorted((set(existing_files) | set(tracked_list)) - set(plan.removed_files))
+            existing_present = [f for f in merged_files if (resource / f).is_file()]
+            pm_tmp = pm_path.with_suffix(".tmp")
+            pm_tmp.write_text(
+                json.dumps({"sha256": str(res_arch["sha256"]), "files": existing_present}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            pm_tmp.replace(pm_path)
+
+    report(1.0, f"已成功增量更新至 v{plan.remote_version}！")
+    return {
+        "version": plan.remote_version,
+        "build": plan.remote_build,
+        "updated_files": len(plan.changed_files),
+        "removed_files": len(plan.removed_files),
+        "exe_updated": bool(plan.exe_update is not None),
+    }
+
+
+def relaunch_application(install_root: Path) -> None:
+    """Spawn a fresh instance of VoiceExtractor (applying any deferred EXE swap) and allow caller to exit."""
+    root = install_root.resolve()
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    state = load_update_state(root)
+    pending_exe = Path(str(state["pending_exe"])) if state.get("pending_exe") else None
+
+    if getattr(sys, "frozen", False):
+        live_exe = root / "VoiceExtractor.exe"
+        if pending_exe is not None and pending_exe.is_file():
+            # Launch a tiny PowerShell wait-and-swap helper in case the OS locked rename earlier
+            pid = os.getpid()
+            ps_cmd = (
+                f"Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue; "
+                f"Move-Item -LiteralPath '{pending_exe}' -Destination '{live_exe}' -Force; "
+                f"Start-Process -FilePath '{live_exe}' -WorkingDirectory '{root}'"
+            )
+            subprocess.Popen(
+                ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd],
+                cwd=root,
+                creationflags=creationflags,
+            )
+            return
+        subprocess.Popen([str(live_exe)], cwd=root, creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
+    else:
+        entry = root / "repo" / "launcher" / "voice_extractor_desktop.py"
+        if not entry.is_file():
+            entry = Path(__file__).resolve().with_name("voice_extractor_desktop.py")
+        subprocess.Popen([sys.executable, str(entry)], cwd=root)

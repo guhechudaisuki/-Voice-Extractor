@@ -66,7 +66,8 @@ def certify_exact(pipeline, candidates, rejected, verifier, profile, waveform, e
         too_short = span.duration + 1e-6 < minimum
         invalid = not (0 <= span.start < span.end <= len(waveform) / 16000 + 1e-6)
         match = None if blocked or invalid else pipeline._verify_speaker_span(
-            verifier, waveform, span, profile, threshold, audit_raw=True)
+            verifier, waveform, span, profile, threshold,
+            audit_raw=(origin != 'initial_exact_audio' or bool(exclusions)))
         # Rechecking a WavLM certificate must retain its stricter exclusion
         # contract even when this fresh dual decision has no tertiary tier.
         exclusion_options = {'tertiary_recovery': True} if (

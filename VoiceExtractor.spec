@@ -5,7 +5,7 @@ from pathlib import Path
 ROOT = Path(SPECPATH).resolve()
 
 a = Analysis(
-    [str(ROOT / "launcher" / "voice_extractor_desktop.py")],
+    [str(ROOT / "launcher" / "app_entry.py")],
     pathex=[str(ROOT / "launcher"), str(ROOT)],
     binaries=[],
     datas=[],
@@ -14,7 +14,15 @@ a = Analysis(
         "tkinter.messagebox",
         "tkinter.ttk",
         "tkinter.simpledialog",
+        "concurrent.futures",
+        "urllib.request",
+        "urllib.error",
+        "zipfile",
         "launcher",
+        "launcher.app_entry",
+        "launcher.app_updater",
+        "launcher.desktop_updater_dialog",
+        "launcher.voice_extractor_desktop",
         "launcher.desktop_bootstrap",
         "launcher.desktop_theme",
         "launcher.desktop_settings",

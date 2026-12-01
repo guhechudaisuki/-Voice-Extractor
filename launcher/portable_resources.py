@@ -123,6 +123,17 @@ def program_ready(resource: Path) -> bool:
         return False
 
 
+def portable_bundle_ready(resource: Path) -> bool:
+    """Verify portable resource integrity; enforce manifest SHA-256 whenever present."""
+    if (resource / 'program_manifest.json').is_file():
+        return program_ready(resource)
+    return (
+        (resource / 'desktop_worker.py').is_file()
+        and (resource / 'extractor/pipeline.py').is_file()
+        and all((resource / file).is_file() for file in REQUIRED_MODEL_FILES)
+    )
+
+
 def copy_if_missing(source: Path, destination: Path) -> bool:
     """Copy a supplied file without replacing any existing installation file."""
     if destination.exists() or destination.is_symlink():
@@ -191,6 +202,13 @@ def ensure_program_files(root: Path, reporter) -> Path:
                         'dependencies/eres2net/ERes2NetV2.py', *REQUIRED_MODEL_FILES)
             if not all((staged / name).is_file() for name in required):
                 raise RuntimeError('运行文件不完整，请重新下载发布版本')
+            old_files: set[str] = set()
+            marker = resource / 'program_manifest.json'
+            if marker.is_file():
+                try:
+                    old_files = set(json.loads(marker.read_text(encoding='utf-8')).get('files') or ())
+                except (OSError, ValueError, TypeError):
+                    old_files = set()
             files = []
             for path in staged.rglob('*'):
                 if path.is_file():
@@ -199,7 +217,12 @@ def ensure_program_files(root: Path, reporter) -> Path:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     os.replace(path, target)
                     files.append(relative.as_posix())
-            marker = resource / 'program_manifest.json'
+            for stale_rel in old_files - set(files):
+                stale_path = (resource / stale_rel).resolve()
+                if _is_within_root(stale_path, resource):
+                    stale_path.unlink(missing_ok=True)
+            for pyc_dir in ('extractor/__pycache__', 'extractor/stages/__pycache__', 'extractor/nextgen/__pycache__', 'launcher/__pycache__'):
+                shutil.rmtree(resource / pyc_dir, ignore_errors=True)
             temporary = marker.with_suffix('.tmp')
             temporary.write_text(json.dumps({'sha256': RESOURCE_SHA256, 'files': files}), encoding='utf-8')
             temporary.replace(marker)
@@ -254,28 +277,28 @@ def resolve_frozen_python(root: Path | None = None) -> tuple[Path, Path, dict[st
         str(resource / 'dependencies'),
     ]
     environment['PYTHONPATH'] = os.pathsep.join(sys_paths)
-    environment.setdefault('VOICE_EXTRACT_WAVLM_MODEL', str(resource / 'model/speaker/wavlm-base-plus-sv'))
-    environment.setdefault('VOICE_EXTRACT_CLASSIFIER_V2_MODEL', str(resource / 'models/anime_t3/classifier_v2.pt'))
+    environment['VOICE_EXTRACT_WAVLM_MODEL'] = str(resource / 'model/speaker/wavlm-base-plus-sv')
+    environment['VOICE_EXTRACT_CLASSIFIER_V2_MODEL'] = str(resource / 'models/anime_t3/classifier_v2.pt')
     sv_cfg = Path(str(settings['sv_code'])).expanduser() if settings.get('sv_code') else None
     if sv_cfg and sv_cfg.is_dir() and _is_within_root(sv_cfg, install_root):
         environment['VOICE_EXTRACT_SV_CODE'] = str(sv_cfg)
     else:
-        environment.setdefault('VOICE_EXTRACT_SV_CODE', str(resource / 'dependencies/eres2net'))
+        environment['VOICE_EXTRACT_SV_CODE'] = str(resource / 'dependencies/eres2net')
     uvr_cfg = Path(str(settings['uvr_code'])).expanduser() if settings.get('uvr_code') else None
     if uvr_cfg and uvr_cfg.is_dir() and _is_within_root(uvr_cfg, install_root):
         environment['VOICE_EXTRACT_UVR_ROOT'] = str(uvr_cfg)
     else:
-        environment.setdefault('VOICE_EXTRACT_UVR_ROOT', str(resource / 'dependencies/uvr5'))
+        environment['VOICE_EXTRACT_UVR_ROOT'] = str(resource / 'dependencies/uvr5')
     ffmpeg_cfg = Path(str(settings['ffmpeg'])).expanduser() if settings.get('ffmpeg') else None
     if ffmpeg_cfg and ffmpeg_cfg.is_file() and _is_within_root(ffmpeg_cfg, install_root):
         environment['VOICE_EXTRACT_FFMPEG'] = str(ffmpeg_cfg)
     else:
-        environment.setdefault('VOICE_EXTRACT_FFMPEG', str(resource / 'tools/ffmpeg.exe'))
+        environment['VOICE_EXTRACT_FFMPEG'] = str(resource / 'tools/ffmpeg.exe')
     ffprobe_cfg = Path(str(settings['ffprobe'])).expanduser() if settings.get('ffprobe') else None
     if ffprobe_cfg and ffprobe_cfg.is_file() and _is_within_root(ffprobe_cfg, install_root):
         environment['VOICE_EXTRACT_FFPROBE'] = str(ffprobe_cfg)
     else:
-        environment.setdefault('VOICE_EXTRACT_FFPROBE', str(resource / 'tools/ffprobe.exe'))
+        environment['VOICE_EXTRACT_FFPROBE'] = str(resource / 'tools/ffprobe.exe')
     preamble = f"import sys; sys.path[:0] = {sys_paths!r}; "
     return python_exe, resource, environment, preamble
 

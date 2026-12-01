@@ -1,6 +1,8 @@
 """runner responsibilities; composed by ExtractionPipeline."""
 from __future__ import annotations
 
+import gc
+
 from .. import pipeline_common as common
 
 
@@ -357,6 +359,12 @@ class RunnerMethods:
                     raw_reference_clips,
                     self.options.speaker_threshold,
                 )
+                if reference_clips:
+                    kept_idxs = getattr(profile.primary, "reference_indexes", ()) or ()
+                    self._reference_audio_paths = [
+                        reference_clips[i] for i in kept_idxs if 0 <= i < len(reference_clips)
+                    ] or list(reference_clips)
+                    self._tail_scorer_cache = None
                 exclusion_profiles: list[common.ExclusionSpeakerProfile] = []
                 if negative_reference_clips:
                     progress(
@@ -540,6 +548,9 @@ class RunnerMethods:
                         transcript,
                     )
 
+                # Offload front-stage singing/overlap detectors before multi-encoder
+                # speaker & WavLM stages so 4 GB GPUs keep all speaker models resident.
+                common.MODEL_POOL.evict_all_gpu()
                 from ..stages.s05_identity import IdentityInput
                 from .dual_track import run_tracks
                 identity_result = run_tracks(IdentityInput(
@@ -687,6 +698,8 @@ class RunnerMethods:
             feature_context.close()
             self._episode_waveform = None
             common.MODEL_POOL.clear_task_state()
+            common.MODEL_POOL.evict_all_gpu()
+            gc.collect()
             self._tail_scorer_cache = None
             self._reference_sha256 = []
             self._reference_audio_paths = []

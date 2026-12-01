@@ -15,11 +15,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable
 
+from launcher.app_updater import APP_VERSION
 from launcher.portable_resources import (copy_if_missing, ensure_program_files,
-    ensure_source_dependencies, install_embedded_python, portable_environment, program_ready)
+    ensure_source_dependencies, install_embedded_python, portable_bundle_ready,
+    portable_environment, program_ready)
 
 
-APP_VERSION = "1.0"
 APP_NAME = "Voice Extractor"
 CACHE_SCHEMA_VERSION = 2
 GLOBAL_SETTINGS = (
@@ -1382,10 +1383,7 @@ def load_cached_context(
         assets[spec.key] = matched
 
     source_root = bundle_source_root()
-    if getattr(sys, "frozen", False) and not (
-        program_ready(layout.resource)
-        or ((layout.resource / "desktop_worker.py").is_file() and (layout.resource / "extractor/pipeline.py").is_file())
-    ):
+    if getattr(sys, "frozen", False) and not portable_bundle_ready(layout.resource):
         return None
     if not (source_root / "desktop_worker.py").is_file():
         return None
@@ -1471,7 +1469,7 @@ def finalize_inspected_context(
         raise RuntimeError("完整扫描结果缺少 Python 或模型路径")
 
     layout = InstallLayout(install_root.expanduser().resolve())
-    if getattr(sys, "frozen", False) and (layout.resource / "desktop_worker.py").is_file() and (layout.resource / "extractor/pipeline.py").is_file():
+    if getattr(sys, "frozen", False) and portable_bundle_ready(layout.resource):
         source_root = layout.resource
     else:
         source_root = ensure_program_files(layout.root, reporter)
@@ -1647,7 +1645,7 @@ def prepare_context(
 def prepare_portable_context(install_root: Path, reporter: Reporter) -> BootstrapContext:
     layout = InstallLayout(install_root.expanduser().resolve())
     layout.prepare()
-    if (layout.resource / "desktop_worker.py").is_file() and (layout.resource / "extractor/pipeline.py").is_file():
+    if portable_bundle_ready(layout.resource):
         source_root = layout.resource
     else:
         source_root = ensure_program_files(layout.root, reporter)
@@ -1731,10 +1729,7 @@ def inspect_installation(
     if reporter:
         reporter(0.82, "正在检查当前目录内 FFmpeg、声学后端和显卡驱动")
     tools = inspect_local_tools(layout, source_root, None)
-    if getattr(sys, "frozen", False) and not (
-        (layout.resource / "desktop_worker.py").is_file()
-        and (layout.resource / "extractor/pipeline.py").is_file()
-    ):
+    if getattr(sys, "frozen", False) and not portable_bundle_ready(layout.resource):
         tools["rows"]["核心提取脚本"] = None
         tools["missing"].append("核心提取脚本")
     nvidia = inspect_nvidia_environment()

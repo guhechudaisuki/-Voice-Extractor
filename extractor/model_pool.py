@@ -38,7 +38,8 @@ def is_memory_error(error):
     message = str(error).lower()
     return any(term in message for term in
                ('out of memory', 'cuda_error_out_of_memory', 'cublas_status_alloc_failed',
-                'failed to allocate memory', 'cuda failure 2'))
+                'failed to allocate memory', 'cuda failure 2',
+                'smaller than requested bytes', 'bfcarena::allocaterawinternal'))
 
 
 class ModelPool:
@@ -106,10 +107,16 @@ class ModelPool:
             providers = ['CPUExecutionProvider']
             if device == 'cuda':
                 providers.insert(0, 'CUDAExecutionProvider')
-            # ORT has no unload-to-RAM API. Reconfigure only under pressure;
-            # ordinary cross-episode reuse keeps the same resident session.
-            session.set_providers(providers)
+                cuda_opts = getattr(value, '_cuda_provider_options', {'cudnn_conv_algo_search': 'HEURISTIC'})
+                try:
+                    session.set_providers(providers, [cuda_opts, {}])
+                except TypeError:
+                    session.set_providers(providers)
+            else:
+                session.set_providers(providers)
             actual = session.get_providers()[0]
+            if isinstance(actual, tuple):
+                actual = actual[0]
             value.device = (actual if 'ExecutionProvider' in str(getattr(value, 'device', ''))
                             else 'cuda' if actual == 'CUDAExecutionProvider' else 'cpu')
             if device == 'cpu':
@@ -133,6 +140,7 @@ class ModelPool:
     def evict_all_gpu(self, exclude=None):
         """Offload all inactive pooled models from GPU and release CUDA blocks."""
         with self._lock:
+            self._cpu_pinned.clear()
             moved_any = False
             for key, value in list(self._models.items()):
                 if key != exclude and key not in self._active and self._on_gpu(value):
@@ -158,13 +166,19 @@ class ModelPool:
                 except Exception as error:
                     if not is_memory_error(error):
                         raise
-                    if hasattr(value, 'cpu_fallback'):
-                        value.cpu_fallback()
-                    else:
-                        self._move(value, 'cpu')
-                    self._cpu_pinned.add(key)
-                    self._release_cuda_cache()
-                    LOGGER.warning('GPU memory exhausted; pinning %s to CPU', key[0])
+                    self.evict_all_gpu(exclude=key)
+                    try:
+                        self._move(value, effective_device)
+                    except Exception as retry_error:
+                        if not is_memory_error(retry_error):
+                            raise
+                        if hasattr(value, 'cpu_fallback'):
+                            value.cpu_fallback()
+                        else:
+                            self._move(value, 'cpu')
+                        self._cpu_pinned.add(key)
+                        self._release_cuda_cache()
+                        LOGGER.warning('GPU memory exhausted; pinning %s to CPU', key[0])
             elif effective_device == 'cpu' and getattr(value, 'device', None) == 'parked' and hasattr(value, 'cpu_fallback'):
                 value.cpu_fallback()
             self._models.move_to_end(key)
@@ -234,7 +248,7 @@ class _PooledEngine:
         return self.__getattr__('__call__')(*args, **kwargs)
 
 
-MODEL_POOL = ModelPool(int(os.environ.get('VOICE_EXTRACT_GPU_MODEL_LIMIT', '3')))
+MODEL_POOL = ModelPool(int(os.environ.get('VOICE_EXTRACT_GPU_MODEL_LIMIT', '10')))
 
 
 def pooled_encoder(factory, device, *weights, **kwargs):
@@ -244,6 +258,12 @@ def pooled_encoder(factory, device, *weights, **kwargs):
             return factory(device=device, **kwargs)
         except Exception as error:
             if device != 'cuda' or not is_memory_error(error):
+                raise
+        MODEL_POOL.evict_all_gpu()
+        try:
+            return factory(device=device, **kwargs)
+        except Exception as retry_error:
+            if not is_memory_error(retry_error):
                 raise
         return factory(device='cpu', **kwargs)
     return MODEL_POOL.get((key, device, factory), create, device=device)

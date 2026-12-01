@@ -41,6 +41,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Resource package build failed' }
     & $runtime -m PyInstaller --noconfirm --clean (Join-Path $root 'VoiceExtractor.spec')
     if ($LASTEXITCODE -ne 0) { throw 'PyInstaller build failed' }
+    & $runtime -B (Join-Path $root 'scripts\generate_update_manifest.py') --tag v1.1
+    if ($LASTEXITCODE -ne 0) { throw 'Update manifest generation failed' }
 } finally {
     Pop-Location
 }

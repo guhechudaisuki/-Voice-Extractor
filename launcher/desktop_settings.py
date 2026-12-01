@@ -9,6 +9,7 @@ import tempfile
 DEFAULT_SETTINGS: dict[str, object] = {
     "auto_next_on_rate": True,
     "blind_mode": True,
+    "check_updates_on_startup": True,
     "speaker_threshold": 0.68,
     "silence_min_seconds": 0.20,
     "silence_max_seconds": 0.85,
@@ -60,6 +61,7 @@ def sanitize_settings(raw: dict | None) -> dict[str, object]:
     return {
         "auto_next_on_rate": bool(merged.get("auto_next_on_rate", True)),
         "blind_mode": bool(merged.get("blind_mode", True)),
+        "check_updates_on_startup": bool(merged.get("check_updates_on_startup", True)),
         "speaker_threshold": round(threshold, 2),
         "silence_min_seconds": round(s_min, 2),
         "silence_max_seconds": round(s_max, 2),

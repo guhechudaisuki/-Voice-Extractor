@@ -524,7 +524,8 @@ class DesktopReviewTab:
     def _update_tree_row(self, idx: int) -> None:
         """O(1) single-row update instead of rebuilding the entire Treeview."""
         iid = str(idx)
-        if 0 <= idx < len(self.segments) and self.tree.exists(iid):
+        row_exists = self.tree.exists(iid) if hasattr(self.tree, "exists") else (iid in self.tree.get_children())
+        if 0 <= idx < len(self.segments) and row_exists:
             if self.filter_var.get() == "高信息量" and self.reviews.get(str(self.segments[idx]["ordinal"]), {}).get("label"):
                 self.tree.delete(iid)
             else:
@@ -1016,7 +1017,10 @@ class DesktopReviewTab:
 
         if self.auto_next_var.get() and label != "partial":
             if cur_iid not in self.tree.get_children():
-                if next_iid is not None and self.tree.exists(next_iid):
+                next_ok = next_iid is not None and (
+                    self.tree.exists(next_iid) if hasattr(self.tree, "exists") else (next_iid in self.tree.get_children())
+                )
+                if next_ok:
                     self.select_segment(int(next_iid))
                 elif self.tree.get_children():
                     self.select_segment(int(self.tree.get_children()[0]))
@@ -1061,7 +1065,7 @@ class DesktopReviewTab:
     def save_review(self, show_prompt: bool = True) -> bool:
         if not self.current_batch_path:
             return False
-        if self._transcript_save_after is not None:
+        if getattr(self, "_transcript_save_after", None) is not None:
             try:
                 self.root.after_cancel(self._transcript_save_after)
             except Exception:

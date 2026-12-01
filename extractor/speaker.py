@@ -728,16 +728,24 @@ class WeSpeakerVerifier:
 
     def __init__(self, device: str = "cuda") -> None:
         import onnxruntime
-        providers = ["CPUExecutionProvider"]
+        options = onnxruntime.SessionOptions()
+        options.intra_op_num_threads = max(1, min(4, (torch.get_num_threads() or 1)))
+        options.log_severity_level = 3
+        options.enable_mem_pattern = False
+        self._cuda_provider_options = {
+            "cudnn_conv_algo_search": "HEURISTIC",
+        }
+        providers: list = ["CPUExecutionProvider"]
         if str(device).startswith("cuda") and "CUDAExecutionProvider" in onnxruntime.get_available_providers():
-            providers.insert(0, "CUDAExecutionProvider")
+            providers.insert(0, ("CUDAExecutionProvider", self._cuda_provider_options))
         try:
-            self.session = onnxruntime.InferenceSession(str(WESPEAKER_MODEL), providers=providers)
+            self.session = onnxruntime.InferenceSession(
+                str(WESPEAKER_MODEL), sess_options=options, providers=providers)
         except Exception:
             if len(providers) == 1:
                 raise
             self.session = onnxruntime.InferenceSession(
-                str(WESPEAKER_MODEL), providers=["CPUExecutionProvider"])
+                str(WESPEAKER_MODEL), sess_options=options, providers=["CPUExecutionProvider"])
         self.device = self.session.get_providers()[0]
         configure_cache(self, WESPEAKER_MODEL)
         self.input_name = self.session.get_inputs()[0].name
@@ -1407,11 +1415,20 @@ class DualSpeakerVerifier:
                 strongest = diagnostics
         return strongest
 
+    @staticmethod
+    def _profile_cache_key(profile: SpeakerMatchProfile) -> tuple:
+        refs = tuple(str(Path(p).resolve()) for p in (profile.reference_paths or ()))
+        idxs = tuple(getattr(profile.primary, "reference_indexes", ()) or ())
+        return (refs, idxs)
+
     def _ensure_secondary(self, profile: SpeakerMatchProfile) -> CAMPlusProfile:
         if self.secondary is None:
             self.status("边界候选出现：正在加载 CAM++ 二次声纹模型")
             self.secondary = self.boundary_secondary or self._cache_model(pooled_encoder(CAMPlusVerifier, self.device, CAMPLUS_MODEL))
             self.boundary_secondary = self.secondary
+            self.status("CAM++ 二次声纹模型已就绪")
+        key = self._profile_cache_key(profile)
+        if self.secondary_profile is None or (profile.reference_paths and getattr(self, "_secondary_profile_key", None) != key):
             # Reuse the primary model's retained source indexes. Filtering the
             # two models independently can pair different clips and makes an
             # extra, outlier reference reduce matching accuracy.
@@ -1419,7 +1436,7 @@ class DualSpeakerVerifier:
                 profile.reference_paths,
                 reference_indexes=profile.primary.reference_indexes,
             )
-            self.status("CAM++ 二次声纹模型已就绪")
+            self._secondary_profile_key = key
         assert self.secondary_profile is not None
         return self.secondary_profile
 
@@ -1427,11 +1444,14 @@ class DualSpeakerVerifier:
         if self.tertiary is None:
             self.status("检测到双模型歧义：正在加载 WavLM 第三声纹模型")
             self.tertiary = self._cache_model(pooled_encoder(WavLMSpeakerVerifier, self.device, WAVLM_SV_MODEL))
+            self.status("WavLM 第三声纹模型已就绪")
+        key = self._profile_cache_key(profile)
+        if self.tertiary_profile is None or (profile.reference_paths and getattr(self, "_tertiary_profile_key", None) != key):
             self.tertiary_profile = self.tertiary.build_profile(
                 profile.reference_paths,
                 reference_indexes=profile.primary.reference_indexes,
             )
-            self.status("WavLM 第三声纹模型已就绪")
+            self._tertiary_profile_key = key
         assert self.tertiary_profile is not None
         return self.tertiary_profile
 
@@ -1448,11 +1468,14 @@ class DualSpeakerVerifier:
         if self.quaternary is None:
             self.status("正在加载 WeSpeaker 第四声纹裁决模型")
             self.quaternary = self._cache_model(pooled_encoder(WeSpeakerVerifier, self.device, WESPEAKER_MODEL))
+            self.status("WeSpeaker 第四声纹裁决模型已就绪")
+        key = self._profile_cache_key(profile)
+        if self.quaternary_profile is None or (profile.reference_paths and getattr(self, "_quaternary_profile_key", None) != key):
             self.quaternary_profile = self.quaternary.build_profile(
                 profile.reference_paths,
                 reference_indexes=profile.primary.reference_indexes,
             )
-            self.status("WeSpeaker 第四声纹裁决模型已就绪")
+            self._quaternary_profile_key = key
         assert self.quaternary_profile is not None
         return self.quaternary, self.quaternary_profile
 

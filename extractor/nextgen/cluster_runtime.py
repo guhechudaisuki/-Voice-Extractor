@@ -199,6 +199,10 @@ class ClusterAnalyzer:
             miner.manifold.clear_whitening()
             miner.quality_cache.clear()
         self._temporal_miner = None
+        vt_grid = getattr(self, '_vt_grid', None)
+        if vt_grid is not None:
+            vt_grid.clear()
+            self._vt_grid = None
         if self.owns_encoders:
             for encoder in self.encoders:
                 encoder.close()
@@ -524,11 +528,14 @@ class ClusterAnalyzer:
                 cache.put_many([(key,tuple(channel[key] for channel in channels))
                                 for key,_ in missing])
         if self.anime_encoders and self.anime_cache is not None:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             from .pyramid_batching import anime_batch
             anime_keys = [cache_key(self.source_hash,a,b,self.anime_hash) for a,b in spans]
             found = self.anime_cache.get_many(anime_keys)
             missing = [(key,a,b) for key,(a,b) in zip(anime_keys,spans) if key not in found]
-            missing.sort(key=lambda item: round((item[2]-item[1])*16000))
+            missing.sort(key=lambda item: round((item[2]-item[1])*16000), reverse=True)
             progress = self._prefetch_progress('动漫声纹', len(missing))
             for first in range(0,len(missing),256):
                 batch = missing[first:first+256]
@@ -677,7 +684,7 @@ class ClusterAnalyzer:
 
     def vocal_geometry_evidence(self, start, end):
         from ..extraction_guards import VocalTractGeometryGuard
-        from .physiology import vocal_tract_frames
+        from .physiology import VocalTractGrid
         from ..audio import load_mono
         if not hasattr(self, '_geometry_guard'):
             self._geometry_guard = VocalTractGeometryGuard(self.references)
@@ -686,8 +693,12 @@ class ClusterAnalyzer:
         if key not in self._geometry_cache:
             if self.waveform is None:
                 self.waveform = load_mono(self.stem,16000)
-            self._geometry_cache[key] = self._geometry_guard.assess_frames(vocal_tract_frames(
-                self.waveform[round(start*16000):round(end*16000)]))
+            grid = getattr(self, '_vt_grid', None)
+            if grid is None or getattr(grid, '_source_obj', None) is not self.waveform:
+                grid = VocalTractGrid(self.waveform)
+                grid._source_obj = self.waveform
+                self._vt_grid = grid
+            self._geometry_cache[key] = self._geometry_guard.assess_frames(grid.query(start, end))
         return self._geometry_cache[key]
 
     def physiology_diagnostics(self):
@@ -860,8 +871,14 @@ class ClusterAnalyzer:
             if raw is None:
                 continue
             raw_scores, _ = self.scores(raw[0], raw[1])
+            dry_scores, _ = self.scores(turn.primary, turn.secondary)
+            dry_owned_by_rival = (
+                turn.duration <= 3.2
+                and self._rescue_competitor_wins(turn, result, turn.primary, turn.secondary, dry_scores, turns)
+            )
             if (raw_scores[0] >= self.profile.primary_reference_floor + 0.04
                     and raw_scores[1] >= self.profile.secondary_reference_floor + 0.02
+                    and not dry_owned_by_rival
                     and not self._rescue_competitor_wins(turn, result, raw[0], raw[1], raw_scores, turns)):
                 membership[turn.index] = True
                 borderline[turn.index] = False
@@ -886,10 +903,23 @@ class ClusterAnalyzer:
     def _rescue_competitor_wins(self, turn, result, primary, secondary, scores, turns):
         """A rescue cannot override a positively identified independent speaker."""
         _, rivals = self.scores(primary, secondary)
-        rivals += [(str(c.cluster_id), float(unit(primary) @ c.primary_centroid),
-                    float(unit(secondary) @ c.secondary_centroid)) for c in result.clusters
-                   if turn.index not in c.members and c.cluster_id not in result.target_cluster_ids
-                   and c.cluster_id != result.target_cluster_id and eligible_competitor(c, turns)]
+        by_idx = {t.index: t for t in turns if t.usable}
+        for c in result.clusters:
+            if (c.cluster_id in result.target_cluster_ids
+                    or c.cluster_id == result.target_cluster_id
+                    or not eligible_competitor(c, turns)):
+                continue
+            if turn.index not in c.members:
+                cp, cs = c.primary_centroid, c.secondary_centroid
+            elif len(c.members) >= 3:
+                other_p = [unit(by_idx[i].primary) for i in c.members if i != turn.index and i in by_idx]
+                other_s = [unit(by_idx[i].secondary) for i in c.members if i != turn.index and i in by_idx]
+                if len(other_p) < 2:
+                    continue
+                cp, cs = unit(np.mean(other_p, axis=0)), unit(np.mean(other_s, axis=0))
+            else:
+                continue
+            rivals.append((str(c.cluster_id), float(unit(primary) @ cp), float(unit(secondary) @ cs)))
         return any(p >= self.profile.primary_reference_floor and s >= self.profile.secondary_reference_floor
                    and p >= scores[0] - .02 and s >= scores[1] - .02 for _, p, s in rivals)
 

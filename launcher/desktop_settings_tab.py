@@ -25,6 +25,8 @@ class DesktopSettingsTab:
         output_dir_provider=None,
         logs_dir_provider=None,
         is_busy_provider=None,
+        check_updates_callback=None,
+        version_text_provider=None,
     ) -> None:
         self.root = root
         self.notebook = parent_notebook
@@ -33,6 +35,8 @@ class DesktopSettingsTab:
         self.output_dir_provider = output_dir_provider
         self.logs_dir_provider = logs_dir_provider
         self.is_busy_provider = is_busy_provider
+        self.check_updates_callback = check_updates_callback
+        self.version_text_provider = version_text_provider
         self.settings = load_settings()
 
         self.tab_frame = ttk.Frame(self.notebook, padding=12)
@@ -40,6 +44,7 @@ class DesktopSettingsTab:
 
         self.blind_mode_var = tk.BooleanVar(value=bool(self.settings.get("blind_mode", True)))
         self.auto_next_var = tk.BooleanVar(value=bool(self.settings.get("auto_next_on_rate", True)))
+        self.check_updates_var = tk.BooleanVar(value=bool(self.settings.get("check_updates_on_startup", True)))
         self.threshold_var = tk.DoubleVar(value=float(self.settings.get("speaker_threshold", 0.68)))
         self.silence_min_var = tk.DoubleVar(value=float(self.settings.get("silence_min_seconds", 0.20)))
         self.silence_max_var = tk.DoubleVar(value=float(self.settings.get("silence_max_seconds", 0.85)))
@@ -128,6 +133,21 @@ class DesktopSettingsTab:
             side="left"
         )
 
+        update_box = ttk.LabelFrame(body, text=" 软件版本与在线增量更新 ", padding=14)
+        update_box.pack(fill="x", pady=(0, 14))
+        upd_top = ttk.Frame(update_box, style="Card.TFrame")
+        upd_top.pack(fill="x", pady=(0, 8))
+        ver_label = self.version_text_provider() if self.version_text_provider else "Voice Extractor"
+        self.version_info_var = tk.StringVar(value=ver_label)
+        ttk.Label(upd_top, textvariable=self.version_info_var, style="CardText.TLabel").pack(side="left")
+        if self.check_updates_callback is not None:
+            ttk.Button(upd_top, text="🔄 立即检查更新", command=self.check_updates_callback).pack(side="right")
+        ttk.Checkbutton(
+            update_box,
+            text="每次启动程序后在后台静默检查远端是否有新版本（有更新时在右上角提示）",
+            variable=self.check_updates_var,
+        ).pack(anchor="w")
+
         footer = ttk.Frame(body, style="Card.TFrame")
         footer.pack(fill="x", pady=(6, 0))
         ttk.Label(footer, textvariable=self.status_var, style="CardMuted.TLabel").pack(side="left", anchor="w")
@@ -199,6 +219,7 @@ class DesktopSettingsTab:
             **self.settings,
             "blind_mode": bool(self.blind_mode_var.get()),
             "auto_next_on_rate": bool(self.auto_next_var.get()),
+            "check_updates_on_startup": bool(self.check_updates_var.get()),
             "speaker_threshold": round(threshold, 2),
             "silence_min_seconds": round(s_min, 2),
             "silence_max_seconds": round(s_max, 2),

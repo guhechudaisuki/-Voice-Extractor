@@ -23,7 +23,7 @@ def anime_batch(encoders, waveforms, batch_size=32):
             if feature is not None:
                 groups.setdefault(feature.shape, []).append(index)
         fresh = []
-        for indexes in groups.values():
+        for _shape, indexes in sorted(groups.items(), key=lambda item: item[0][0], reverse=True):
             for start in range(0,len(indexes),batch_size):
                 batch = indexes[start:start+batch_size]
                 vectors = np.asarray(encoder.run_features(

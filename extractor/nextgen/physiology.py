@@ -147,6 +147,74 @@ def vocal_tract_frames(waveform, sample_rate=16000):
     return np.concatenate(output) if output else np.empty((0,4))
 
 
+class VocalTractGrid:
+    """Lazy 256-frame block cache on the 20 ms episode grid to avoid overlapping LPC recomputation."""
+
+    def __init__(self, waveform, sample_rate: int = 16000):
+        if hasattr(waveform, "detach"):
+            waveform = waveform.detach().cpu().numpy()
+        self.audio = np.asarray(waveform, dtype=np.float32).reshape(-1)
+        self.sample_rate = sample_rate
+        self.width = round(0.064 * sample_rate)
+        self.hop = round(0.02 * sample_rate)
+        self.total_frames = max(0, 1 + (len(self.audio) - self.width) // self.hop) if len(self.audio) >= self.width else 0
+        self._blocks: dict[int, np.ndarray] = {}
+
+    def _block(self, block_idx: int) -> np.ndarray:
+        if block_idx not in self._blocks:
+            f0 = block_idx * 256
+            f1 = min(self.total_frames, f0 + 256)
+            n = f1 - f0
+            arr = np.full((n, 4), np.nan, dtype=np.float64)
+            if n > 0:
+                s0 = f0 * self.hop
+                s1 = (f1 - 1) * self.hop + self.width
+                seg = np.asarray(self.audio[s0:s1], dtype=np.float64)
+                frames = np.lib.stride_tricks.sliding_window_view(seg, self.width)[::self.hop]
+                finite_mask = np.isfinite(frames).all(axis=1)
+                if finite_mask.any():
+                    clean_frames = np.where(finite_mask[:, None], frames, 0.0)
+                    pitch, confidence = _pitch_batch(clean_frames, self.sample_rate)
+                    formants, bandwidth = _formants_batch(clean_frames, self.sample_rate, count_formants=4)
+                    valid = finite_mask & np.isfinite(pitch) & (confidence > 0.85) & np.isfinite(formants).all(axis=1)
+                    valid &= (formants[:, 1] > 3 * pitch) & (bandwidth / formants < 0.2).all(axis=1)
+                    if valid.any():
+                        f, p = formants[valid], pitch[valid]
+                        arr[valid] = np.column_stack((
+                            np.log(f[:, 2] / f[:, 1]),
+                            np.log(f[:, 3] / f[:, 2]),
+                            np.log(np.mean(np.diff(f, axis=1), axis=1)),
+                            np.log(p),
+                        ))
+            self._blocks[block_idx] = arr
+        return self._blocks[block_idx]
+
+    def query(self, start: float, end: float) -> np.ndarray:
+        s0 = max(0, round(start * self.sample_rate))
+        s1 = min(len(self.audio), round(end * self.sample_rate))
+        if s1 - s0 < self.width or self.total_frames == 0:
+            return np.empty((0, 4))
+        first_f = (s0 + self.hop - 1) // self.hop
+        last_f = min(self.total_frames - 1, (s1 - self.width) // self.hop)
+        if last_f < first_f:
+            return np.empty((0, 4))
+        b0, b1 = first_f // 256, last_f // 256
+        parts = []
+        for b in range(b0, b1 + 1):
+            blk = self._block(b)
+            lo = max(0, first_f - b * 256)
+            hi = min(len(blk), last_f - b * 256 + 1)
+            if hi > lo:
+                sub = blk[lo:hi]
+                valid = np.isfinite(sub[:, 0])
+                if valid.any():
+                    parts.append(sub[valid])
+        return np.concatenate(parts) if parts else np.empty((0, 4))
+
+    def clear(self) -> None:
+        self._blocks.clear()
+
+
 def prosody_signature(waveform, sample_rate=16000):
     """Register-independent contour/rhythm summary, usable only as a prior."""
     if hasattr(waveform, 'detach'):

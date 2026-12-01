@@ -68,11 +68,16 @@ class AnimeSpeakerOnnx:
 
         options = ort.SessionOptions()
         options.intra_op_num_threads = 2
+        options.log_severity_level = 3
+        options.enable_mem_pattern = False
         self._options = options
+        self._cuda_provider_options = {
+            "cudnn_conv_algo_search": "HEURISTIC",
+        }
         providers: list = ["CPUExecutionProvider"]
         if str(device).startswith("cuda") and "CUDAExecutionProvider" in ort.get_available_providers():
-            # HEURISTIC avoids expensive per-shape cuDNN exhaustive search on variable-length clips.
-            providers.insert(0, ("CUDAExecutionProvider", {"cudnn_conv_algo_search": "HEURISTIC"}))
+            # HEURISTIC + enable_mem_pattern=False avoids per-shape cuDNN search and multi-GB memory-pattern retention.
+            providers.insert(0, ("CUDAExecutionProvider", self._cuda_provider_options))
         try:
             self.session = ort.InferenceSession(str(path), sess_options=options, providers=providers)
         except Exception:

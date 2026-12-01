@@ -16,6 +16,10 @@ on:
         description: Published desktop artifact filename
         default: VoiceExtractor_resources.zip
         required: true
+      release_tag:
+        description: Target GitHub Release tag
+        default: v1.1
+        required: false
 
 permissions:
   contents: write
@@ -31,6 +35,7 @@ jobs:
           COUNT: ${{ inputs.count }}
           EXPECTED_SHA256: ${{ inputs.sha256 }}
           ARTIFACT_NAME: ${{ inputs.artifact_name }}
+          RELEASE_TAG: ${{ inputs.release_tag || 'v1.1' }}
         run: |
           python - <<'PY'
           import hashlib, os, re, subprocess, zipfile
@@ -40,6 +45,9 @@ jobs:
           prefix = os.environ['PREFIX']
           count = int(os.environ['COUNT'])
           expected = os.environ['EXPECTED_SHA256']
+          rel_tag = os.environ.get('RELEASE_TAG') or 'v1.1'
+          if not re.fullmatch(r'v[0-9]+\.[0-9]+(?:\.[0-9]+)?', rel_tag):
+              raise ValueError('Invalid release tag')
           if not re.fullmatch(r'resource-part-[a-f0-9]{12}-', prefix) or not 1 <= count <= 200:
               raise ValueError('Invalid resource part selection')
           if not re.fullmatch(r'[a-f0-9]{64}', expected):
@@ -47,13 +55,13 @@ jobs:
           repository = os.environ['GITHUB_REPOSITORY']
           def fetch(index):
               name = f'{prefix}{index:03d}'
-              subprocess.run(['gh', 'release', 'download', 'v1.0', '--repo', repository,
+              subprocess.run(['gh', 'release', 'download', rel_tag, '--repo', repository,
                               '--pattern', name], check=True)
               return Path(name)
           with ThreadPoolExecutor(max_workers=8) as pool:
               parts = list(pool.map(fetch, range(count)))
           artifact = os.environ['ARTIFACT_NAME']
-          if artifact not in {'VoiceExtractor_resources.zip', 'VoiceExtractor.exe'}:
+          if artifact not in {'VoiceExtractor_resources.zip', 'VoiceExtractor_patch.zip', 'VoiceExtractor.exe', 'update_manifest.json'}:
               raise ValueError('Invalid desktop artifact filename')
           destination = Path(artifact)
           digest = hashlib.sha256()
@@ -65,7 +73,7 @@ jobs:
                           digest.update(block)
           if digest.hexdigest() != expected:
               raise ValueError('Resource ZIP checksum mismatch')
-          if artifact.endswith('.zip'):
+          if artifact == 'VoiceExtractor_resources.zip':
               root_files = {'desktop_worker.py', 'extract_cli.py', 'README.md',
                             'LICENSE', 'requirements-extra.txt'}
               code_roots = {'extractor', 'launcher', 'vendor', 'dependencies'}
@@ -108,10 +116,10 @@ jobs:
                           raise ValueError(f'Unexpected resource file: {name}')
                   if not {name.casefold() for name in required}.issubset(seen):
                       raise ValueError('Resource ZIP is missing required runtime files or licenses')
-          subprocess.run(['gh', 'release', 'upload', 'v1.0', str(destination), '--repo', repository,
+          subprocess.run(['gh', 'release', 'upload', rel_tag, str(destination), '--repo', repository,
                           '--clobber'], check=True)
           print(f'Published {destination}: {destination.stat().st_size} bytes, SHA256 {expected}')
           for part in parts:
-              subprocess.run(['gh', 'release', 'delete-asset', 'v1.0', part.name,
+              subprocess.run(['gh', 'release', 'delete-asset', rel_tag, part.name,
                               '--repo', repository, '--yes'], check=True)
           PY

@@ -135,6 +135,38 @@ def _uncovered_spans(spans, covered):
     ]
 
 
+def _finalize_direct_selection(value, first_accepted, second_accepted, *, guide, change_points, reports):
+    from .export_timeline import union_selected, refine_direct_selections
+    from ..speaker import DualSpeakerVerifier, SpeakerMatchProfile
+
+    p = value.pipeline
+    accepted, merge_audit = union_selected(first_accepted, second_accepted, change_points=change_points)
+    if isinstance(value.verifier, DualSpeakerVerifier) and isinstance(value.profile, SpeakerMatchProfile):
+        blocked = [
+            *p._raw_blocked_spans,
+            *(TimeSpan(*s) for s in getattr(p.options, 'user_excluded_spans', ())),
+        ]
+        accepted, refine_audit = refine_direct_selections(
+            accepted,
+            waveform=value.waveform,
+            verifier=value.verifier,
+            profile=value.profile,
+            exclusions=value.exclusions,
+            references=value.references,
+            negative_references=value.negative_references,
+            guide=guide,
+            blocked_spans=blocked,
+            reports=reports,
+            rejected=value.rejected,
+            speaker_threshold=p.options.speaker_threshold,
+            min_output_seconds=getattr(p.options, 'min_output_seconds', 0.35),
+            max_sentence_seconds=getattr(p.options, 'max_sentence_seconds', 15.0),
+        )
+        if refine_audit:
+            merge_audit = [*merge_audit, *refine_audit]
+    return accepted, merge_audit
+
+
 def run_tracks(value, guide, pre_singing, *, vad_tools=None,
                track1_singing=None, track1_overlap=None):
     from .. import pipeline_common as common
@@ -143,19 +175,34 @@ def run_tracks(value, guide, pre_singing, *, vad_tools=None,
     first = ContinuousIdentityStage().run(value)
     for c in first.accepted:
         c.diagnostics.update(track_provenance='track1_acoustic',track_sources=['track1_acoustic'])
+    raw_track1_count = len(first.accepted)
     first_report, first_audit = p._cluster_report, p._stage_audit
     first_changes = p._speaker_change_points
     raw_recovered = getattr(p,'_raw_vad_recovered',())
     shared_anchors = p._candidate_cut_anchors
     physical_blocks = p._raw_blocked_spans
     if guide is None or not guide.aligned:
+        union_decisions = None
         if not getattr(p.options, 'branch_validation', True):
-            from .export_timeline import union_selected
-            first.accepted, _ = union_selected(first.accepted, [])
+            first.accepted, union_decisions = _finalize_direct_selection(
+                value,
+                first.accepted,
+                [],
+                guide=None,
+                change_points=first_changes,
+                reports=(first_report,),
+            )
+            p._cluster_accepted_spans = [(c.start, c.end) for c in first.accepted]
         if first_audit is not None:
-            first_audit['tracks'] = {'track1_acoustic':{'accepted_count':len(first.accepted)},
-                'track2_subtitle':{'enabled':False},'merged_count':len(first.accepted),
-                'branch_validation':getattr(p.options, 'branch_validation', True)}
+            tracks_info = {
+                'track1_acoustic': {'accepted_count': raw_track1_count},
+                'track2_subtitle': {'enabled': False},
+                'merged_count': len(first.accepted),
+                'branch_validation': getattr(p.options, 'branch_validation', True),
+            }
+            if union_decisions is not None:
+                tracks_info['union_decisions'] = union_decisions
+            first_audit['tracks'] = tracks_info
         return first
 
     # The subtitle path has independent decisions, filters and episode manifold.
@@ -252,14 +299,20 @@ def run_tracks(value, guide, pre_singing, *, vad_tools=None,
             blocked=blocks,rows=rows,changes=p._speaker_change_points,verify_union=verify_union,gap_verified=gap,
             rejected=value.rejected)
     else:
-        from .export_timeline import union_selected
-        accepted,merge_audit = union_selected(first.accepted,second.accepted)
+        accepted, merge_audit = _finalize_direct_selection(
+            value,
+            first.accepted,
+            second.accepted,
+            guide=guide,
+            change_points=p._speaker_change_points,
+            reports=(first_report, second_report),
+        )
     value.rejected.extend(track_rejected)
     p._cluster_report = dict(first_report or second_report or {})
     p._cluster_report['tracks'] = {'track2_subtitle':second_report}
     p._stage_audit = first_audit
     p._stage_audit['tracks'] = {
-        'track1_acoustic':{'accepted_count':len(first.accepted)},
+        'track1_acoustic':{'accepted_count':raw_track1_count},
         'track2_subtitle':{'enabled':True,'accepted_count':len(second.accepted),'audit':second_audit},
         'merged_count':len(accepted),'union_decisions':merge_audit}
     p._stage_audit['tracks']['branch_validation'] = getattr(p.options, 'branch_validation', True)

@@ -46,6 +46,14 @@ def _install_early_excepthook() -> None:
 
 _install_early_excepthook()
 
+from launcher.app_updater import (
+    UpdatePlan,
+    compute_update_plan,
+    fetch_remote_manifest,
+    format_bytes,
+    local_version_info,
+    relaunch_application,
+)
 from launcher.desktop_bootstrap import (
     APP_VERSION,
     BootstrapContext,
@@ -120,6 +128,14 @@ class VoiceExtractorDesktop:
         self.negative_roles: list[list[str]] = []
 
         initial_install_root = suggested_install_root()
+        self._initial_install_root = initial_install_root
+        ver_info = local_version_info(initial_install_root)
+        self.active_version = str(ver_info["version"])
+        self.active_build = int(ver_info["build"])
+        self.root.title(f"Voice Extractor v{self.active_version} · Studio Desktop")
+        self._cached_update_plan: UpdatePlan | None = None
+        self.updater_dialog = None
+        self._bg_update_checked = False
         try:
             cached_context = load_cached_context(initial_install_root)
         except Exception:
@@ -227,6 +243,7 @@ class VoiceExtractorDesktop:
         button_row.grid(row=8, column=1, columnspan=2, sticky="e")
         self.rescan_button = ttk.Button(button_row, text="重新扫描", command=self._start_scan)
         self.rescan_button.pack(side="left", padx=(0, 8))
+        ttk.Button(button_row, text="🔄 检查更新", command=self._open_updater_dialog).pack(side="left", padx=(0, 8))
         self.runtime_help_button = ttk.Button(
             button_row, text="PyTorch / CUDA 官网", command=self._show_runtime_requirement_dialog, state="disabled"
         )
@@ -248,16 +265,16 @@ class VoiceExtractorDesktop:
         title_line = ttk.Frame(brand)
         title_line.pack(anchor="w")
         ttk.Label(title_line, text="Voice Extractor", style="Title.TLabel").pack(side="left")
-        badge = tk.Label(
+        self.version_badge = tk.Label(
             title_line,
-            text=f"v{APP_VERSION} · 纯声学 + 字幕双路",
+            text=f"v{self.active_version} · 纯声学 + 字幕双路",
             bg=COLORS["accent_soft"],
             fg=COLORS["accent_hover"],
             font=(FONT_MONO, 8, "bold"),
             padx=8,
             pady=3,
         )
-        badge.pack(side="left", padx=(10, 0), pady=(4, 0))
+        self.version_badge.pack(side="left", padx=(10, 0), pady=(4, 0))
         ttk.Label(
             brand,
             text="目标人物高精度语音提取、波形复核与干净数据集导出工作台",
@@ -267,6 +284,8 @@ class VoiceExtractorDesktop:
         actions = ttk.Frame(header)
         actions.pack(side="right", anchor="center")
         ttk.Button(actions, text="📁 打开输出目录", command=self._open_output_root).pack(side="right")
+        self.update_button = ttk.Button(actions, text="🔄 检查更新", command=self._open_updater_dialog)
+        self.update_button.pack(side="right", padx=(0, 8))
 
         # ── Main 3-Tab Notebook ──
         self.main_notebook = ttk.Notebook(self.main_page)
@@ -312,6 +331,8 @@ class VoiceExtractorDesktop:
             output_dir_provider=self._current_output_root,
             logs_dir_provider=lambda: self.context.layout.logs if self.context else suggested_install_root() / "logs",
             is_busy_provider=lambda: self.running_job,
+            check_updates_callback=self._open_updater_dialog,
+            version_text_provider=lambda: f"当前版本：v{self.active_version}（Build {self.active_build}）",
         )
 
     def _apply_saved_preferences(self, prefs: dict[str, object]) -> None:
@@ -854,6 +875,67 @@ class VoiceExtractorDesktop:
         self._append_job_log(f"Python 环境：{context.python}")
         if from_cache:
             self._append_job_log("已命中环境缓存，快速进入工作台")
+        if not self._bg_update_checked and bool(load_settings().get("check_updates_on_startup", True)):
+            self._bg_update_checked = True
+            self.root.after(2500, self._start_background_update_check)
+
+    def _current_install_root(self) -> Path:
+        return self.context.layout.root if self.context is not None else self._initial_install_root
+
+    def _start_background_update_check(self) -> None:
+        if self.closing:
+            return
+        root_dir = self._current_install_root()
+
+        def worker() -> None:
+            try:
+                manifest = fetch_remote_manifest(timeout=8.0)
+                plan = compute_update_plan(root_dir, manifest)
+                if plan.has_update:
+                    self.events.put(("bg_update_found", plan))
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _open_updater_dialog(self) -> None:
+        from launcher.desktop_updater_dialog import UpdaterDialog
+
+        if self.updater_dialog is not None and self.updater_dialog.win.winfo_exists():
+            self.updater_dialog.win.lift()
+            self.updater_dialog.win.focus_force()
+            return
+        plan = self._cached_update_plan
+        self._cached_update_plan = None
+        self.updater_dialog = UpdaterDialog(
+            self.root,
+            self._current_install_root(),
+            is_busy_provider=lambda: self.running_job,
+            on_relaunch_requested=self._relaunch_after_update,
+            on_version_updated=self._on_version_updated,
+            initial_plan=plan,
+        )
+
+    def _on_version_updated(self, new_version: str) -> None:
+        info = local_version_info(self._current_install_root())
+        self.active_version = str(info.get("version") or new_version)
+        self.active_build = int(info.get("build") or self.active_build)
+        self.root.title(f"Voice Extractor v{self.active_version} · Studio Desktop")
+        self.version_badge.configure(text=f"v{self.active_version} · 纯声学 + 字幕双路")
+        self.update_button.configure(text="🔄 重启生效", style="Accent.TButton")
+        if hasattr(self.settings_tab, "version_info_var"):
+            self.settings_tab.version_info_var.set(f"当前版本：v{self.active_version}（Build {self.active_build}）")
+
+    def _relaunch_after_update(self) -> None:
+        if self.running_job:
+            messagebox.showwarning("任务运行中", "请先等待提取任务完成后再重启。", parent=self.root)
+            return
+        self.closing = True
+        self.review_tab.flush_pending_save()
+        self.review_tab.cleanup_temp_files()
+        root_dir = self._current_install_root()
+        relaunch_application(root_dir)
+        self.root.destroy()
 
     def _add_paths(self, values: list[str], listbox: tk.Listbox, filetypes) -> None:
         selected = filedialog.askopenfilenames(filetypes=filetypes)
@@ -1396,6 +1478,17 @@ class VoiceExtractorDesktop:
                     self._append_job_log(str(payload))
                 elif event_type == "job_exit":
                     self._finish_job(int(payload))
+                elif event_type == "bg_update_found":
+                    if isinstance(payload, UpdatePlan) and payload.has_update:
+                        self._cached_update_plan = payload
+                        self.update_button.configure(
+                            text=f"⬆️ 可更新 v{payload.remote_version}",
+                            style="Accent.TButton",
+                        )
+                        if not self.running_job:
+                            self.main_status_var.set(
+                                f"发现新版本 v{payload.remote_version}（增量包 {format_bytes(payload.download_bytes)}），点击右上角即可更新"
+                            )
         except queue.Empty:
             pass
         self.root.after(100, self._poll_events)

@@ -42,15 +42,32 @@ class LocalIdentityEngine:
         return reference_conditioned_classifier(self.model, self.processor, self.device, paths, **kwargs)
 
     def score(self, classifier, wave):
-        from .local_identity_classifier import pooled_features
+        return self.score_batch(classifier, [wave], batch_size=1)[0]
+
+    def score_batch(self, classifier, waves, batch_size=32):
+        if not waves:
+            return []
+        from .local_identity_classifier import pooled_features_batch
         if self._shared_verifier is not None:
             from .model_pool import MODEL_POOL
             with MODEL_POOL.lease(self._shared_verifier._key, self._shared_verifier._device) as raw:
                 self.model = raw.model
-                classifier.to(raw.device)
-                return float(classifier(pooled_features(raw.model, raw.feature_extractor, raw.device, wave)).item())
-        classifier.to(self.device)
-        return float(classifier(pooled_features(self.model, self.processor, self.device, wave)).item())
+                pooled = pooled_features_batch(
+                    raw.model, raw.feature_extractor, raw.device, waves, batch_size=batch_size
+                )
+                if pooled.device.type == "cpu" and str(raw.device).startswith("cuda"):
+                    raw.device = torch.device("cpu")
+                    MODEL_POOL._cpu_pinned.add(self._shared_verifier._key)
+                classifier.to(pooled.device)
+                logits = classifier(pooled).detach().float().cpu().flatten()
+                return [float(v) for v in logits]
+        pooled = pooled_features_batch(
+            self.model, self.processor, self.device, waves, batch_size=batch_size
+        )
+        self.device = pooled.device
+        classifier.to(pooled.device)
+        logits = classifier(pooled).detach().float().cpu().flatten()
+        return [float(v) for v in logits]
 
     def to_device(self, device):
         if self._shared_verifier is not None:

@@ -31,12 +31,35 @@ def whole_sentence_evidence(rows, start, end, *, blocked=(), change_points=()):
         return None
     if positive_conflict(rows, start, end, change_points):
         return None
+    local_parts = []
+    for r in rows:
+        if r.get('scale') not in ('micro', 'meso') or 'accepted' not in r:
+            continue
+        sp = r.get('span') or (0.0, 0.0)
+        ra, rb = float(sp[0]), float(sp[1])
+        if (end - start) - (rb - ra) >= 0.05 and start - 1e-3 <= ra < rb <= end + 1e-3:
+            local_parts.append(r)
+    has_subturn_meso = any(r.get('scale') == 'meso' for r in local_parts)
+    no_dry_local_support = (
+        has_subturn_meso
+        and not any(r.get('accepted') for r in local_parts)
+    )
     for row in rows:
         raw = row.get('raw_identity_audit') or {}
-        raw_verified = (raw.get('passed') is True and raw.get('span') == [start,end]
+        raw_sp = raw.get('span') or (0.0, 0.0)
+        raw_verified = (raw.get('passed') is True
+                        and len(raw_sp) == 2
+                        and abs(float(raw_sp[0]) - start) <= 1e-3
+                        and abs(float(raw_sp[1]) - end) <= 1e-3
                         and raw.get('exclusion_checked') is True
                         and raw.get('competitors_checked') is True)
-        if (row.get('scale') == 'whole' and row.get('span') == [start, end]
+        if no_dry_local_support and not raw_verified:
+            continue
+        row_sp = row.get('span') or (0.0, 0.0)
+        if (row.get('scale') == 'whole'
+                and len(row_sp) == 2
+                and abs(float(row_sp[0]) - start) <= 1e-3
+                and abs(float(row_sp[1]) - end) <= 1e-3
                 and row.get('accepted') is True
                 and (row.get('formal_whole_verified') is True or raw_verified
                      or (row.get('identity_evidence', {}).get('accepted') is True

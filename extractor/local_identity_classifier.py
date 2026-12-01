@@ -22,33 +22,94 @@ def window_starts(sample_count: int, window: int = 8000, hop: int = 4000) -> lis
 
 @torch.no_grad()
 def pooled_features(encoder, processor, device, wave: torch.Tensor) -> torch.Tensor:
-    data = processor(wave.detach().cpu().numpy(), sampling_rate=16000, return_tensors="pt")
-    output = encoder.wavlm(
-        data.input_values.to(device),
-        output_hidden_states=encoder.config.use_weighted_layer_sum,
-        return_dict=True,
-    )
-    if encoder.config.use_weighted_layer_sum:
-        layers = torch.stack(output.hidden_states, dim=1)
-        weights = encoder.layer_weights.softmax(dim=0)[None, :, None, None]
-        frames = (layers * weights).sum(dim=1)
-    else:
-        frames = output.last_hidden_state
-    frames = encoder.projector(frames)
-    for layer in encoder.tdnn:
-        frames = layer(frames)
-    frames = frames[0]
-    return torch.cat([frames.mean(dim=0), frames.max(dim=0).values, frames.std(dim=0)])
+    return pooled_features_batch(encoder, processor, device, [wave], batch_size=1)[0]
+
+
+@torch.no_grad()
+def pooled_features_batch(
+    encoder,
+    processor,
+    device,
+    waves: list[torch.Tensor],
+    batch_size: int = 32,
+) -> torch.Tensor:
+    from .model_pool import is_memory_error
+
+    if not waves:
+        return torch.empty((0, 0), device=device)
+    groups: dict[int, list[tuple[int, torch.Tensor]]] = {}
+    for idx, wave in enumerate(waves):
+        flat = wave.detach().float().cpu().flatten()
+        groups.setdefault(flat.numel(), []).append((idx, flat))
+    outputs: list[torch.Tensor | None] = [None] * len(waves)
+    cur_device = device
+    for group in groups.values():
+        step = max(1, int(batch_size))
+        offset = 0
+        while offset < len(group):
+            chunk = group[offset : offset + step]
+            data = processor(
+                [w.numpy() for _, w in chunk],
+                sampling_rate=16000,
+                return_tensors="pt",
+            )
+            try:
+                output = encoder.wavlm(
+                    data.input_values.to(cur_device),
+                    output_hidden_states=encoder.config.use_weighted_layer_sum,
+                    return_dict=True,
+                )
+                if encoder.config.use_weighted_layer_sum:
+                    layers = torch.stack(output.hidden_states, dim=1)
+                    weights = encoder.layer_weights.softmax(dim=0)[None, :, None, None]
+                    frames = (layers * weights).sum(dim=1)
+                else:
+                    frames = output.last_hidden_state
+                frames = encoder.projector(frames)
+                for layer in encoder.tdnn:
+                    frames = layer(frames)
+                pooled = torch.cat(
+                    [frames.mean(dim=1), frames.max(dim=1).values, frames.std(dim=1)],
+                    dim=-1,
+                )
+            except Exception as err:
+                if not is_memory_error(err) or not str(cur_device).startswith("cuda"):
+                    raise
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                if step > 1:
+                    step = max(1, step // 2)
+                    continue
+                encoder.to("cpu", dtype=torch.float32)
+                cur_device = torch.device("cpu")
+                continue
+            for (orig_idx, _), vec in zip(chunk, pooled):
+                outputs[orig_idx] = vec
+            offset += len(chunk)
+    target_dev = outputs[0].device if outputs and outputs[0] is not None else cur_device
+    return torch.stack([v.to(target_dev) for v in outputs if v is not None], dim=0)
 
 
 @torch.no_grad()
 def score_window(models: tuple, wave: torch.Tensor) -> float:
+    return score_windows(models, [wave], batch_size=1)[0]
+
+
+@torch.no_grad()
+def score_windows(models: tuple, waves: list[torch.Tensor], batch_size: int = 32) -> list[float]:
+    if not waves:
+        return []
     encoder, processor, classifier, _threshold, device = models
-    if wave.numel() < 8000:
-        wave = torch.nn.functional.pad(wave, (0, 8000 - wave.numel()))
+    padded = []
+    for w in waves:
+        flat = w.flatten()
+        padded.append(torch.nn.functional.pad(flat, (0, 8000 - flat.numel())) if flat.numel() < 8000 else flat)
     if getattr(encoder, '_local_identity_engine', False):
-        return encoder.score(classifier,wave)
-    return float(classifier(pooled_features(encoder, processor, device, wave)).item())
+        return encoder.score_batch(classifier, padded, batch_size=batch_size)
+    pooled = pooled_features_batch(encoder, processor, device, padded, batch_size=batch_size)
+    classifier.to(pooled.device)
+    logits = classifier(pooled).detach().float().cpu().flatten()
+    return [float(v) for v in logits]
 
 
 class ReferenceConditionedClassifier(torch.nn.Module):
@@ -80,19 +141,24 @@ class ReferenceConditionedClassifier(torch.nn.Module):
 @torch.no_grad()
 def reference_conditioned_classifier(encoder, processor, device, paths, *, calibration=None, relational=False):
     from .audio import load_mono
-    vectors = []
+    ref_slices = []
     for path in paths:
         wave = load_mono(path, 16000)
         if wave.numel() < 8000:
             wave = torch.nn.functional.pad(wave, (0, 8000 - wave.numel()))
         for offset in window_starts(len(wave), window=min(28800, len(wave)), hop=14400):
-            pooled = pooled_features(encoder, processor, device, wave[offset:offset+28800])
-            width = pooled.numel() // 3
-            vectors.append(encoder.feature_extractor(torch.cat((pooled[:width], pooled[-width:]))))
-    if not vectors:
+            ref_slices.append(wave[offset:offset+28800])
+    if not ref_slices:
         raise ValueError('参考音频没有可用的声纹特征')
+    pooled_all = pooled_features_batch(encoder, processor, device, ref_slices, batch_size=16)
+    width = pooled_all.shape[-1] // 3
+    encoder.feature_extractor.to(pooled_all.device)
+    vectors = [
+        encoder.feature_extractor(torch.cat((row[:width], row[-width:])))
+        for row in pooled_all
+    ]
     return ReferenceConditionedClassifier(encoder.feature_extractor, torch.stack(vectors),
-        calibration=calibration, relational=relational).to(device).eval()
+        calibration=calibration, relational=relational).to(pooled_all.device).eval()
 
 
 def negative_window_evidence(windows: list[dict]) -> float | None:
