@@ -388,17 +388,41 @@ class TemporalMiner:
             for row in rows:
                 row['formal_whole_verified'] = True
                 row['accepted'] = True
-        if turn.index in self.raw_rescued and self.analyzer._rescue_eligible(turn):
-            # A raw-rescue index is only a proposal. Recheck that exact aligned
-            # interval, retain measured dry scores, and scan its local purity.
-            # The actual export continues to use only the separated stem.
+        is_raw_rescued = turn.index in self.raw_rescued
+        member_raw_retry = bool(
+            self.candidates.membership[turn.index]
+            and turn.duration <= 4.5
+            and not any(r.get('accepted') for r in rows)
+            and getattr(self.analyzer, 'raw_cache', None) is not None
+        )
+        if (is_raw_rescued or member_raw_retry) and self.analyzer._rescue_eligible(turn):
+            # A raw-rescue or weak target-member interval gets an exact aligned
+            # raw dual check; actual export continues to use only the separated stem.
             raw = self.analyzer.embed_raw(turn.start, turn.end)
             if raw is not None:
-                scores, _ = self.analyzer.scores(*raw)
+                scores, raw_negatives = self.analyzer.scores(*raw)
                 passed = bool(scores[0] >= self.profile.primary_reference_floor + .04
                     and scores[1] >= self.profile.secondary_reference_floor + .02
                     and not self.analyzer._rescue_competitor_wins(
                         turn, self.candidates, *raw, scores, self.turns))
+                if passed and not is_raw_rescued:
+                    dry_scores, _ = self.analyzer.scores(turn.primary, turn.secondary)
+                    dry_owned_by_rival = self.analyzer._rescue_competitor_wins(
+                        turn, self.candidates, turn.primary, turn.secondary, dry_scores, self.turns
+                    )
+                    dry_collapsed = (
+                        dry_scores[0] < self.profile.primary_reference_floor - .18
+                        and dry_scores[1] < self.profile.secondary_reference_floor - .18
+                    )
+                    raw_excl = self.manifold.exclusion(
+                        scores, raw_negatives, getattr(self.analyzer, 'exclusion_audit', None)
+                    )
+                    passed = bool(
+                        not dry_owned_by_rival
+                        and not dry_collapsed
+                        and raw_excl.get('passed')
+                        and not raw_excl.get('conflict')
+                    )
                 for row in rows:
                     row['raw_identity_audit'] = {
                         'span': [turn.start, turn.end], 'passed': passed,

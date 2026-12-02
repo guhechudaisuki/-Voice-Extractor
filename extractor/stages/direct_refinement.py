@@ -245,29 +245,46 @@ def refine_direct_selections(
                         raw_envelopes.append((round(ea, 4), round(eb, 4)))
     natural_envelopes = list(dict.fromkeys(raw_envelopes))
 
-    # Pre-index rival raw-rescued parent turns & zero-local-support spans (live & slimmed report compatible)
-    rival_raw_parents: list[tuple[float, float]] = []
+    # Pre-index rival-dominated partial parents, target parent turns & zero-local-support spans
+    rival_raw_parents: list[tuple[float, float, bool]] = []
+    target_parent_turns: list[tuple[float, float]] = []
     zero_local_spans: list[tuple[float, float]] = []
     for rep in reports:
         if not rep:
             continue
         diag = rep.get("diagnostics") or {}
         raw_rescued_set = {str(x) for x in (diag.get("raw_rescued_turns") or ())}
+        tertiary_promoted_set = {str(x) for x in (diag.get("tertiary_promoted") or ())}
         clean_map = diag.get("turn_clean_spans") or {}
         lw_map = rep.get("local_windows") or {}
         trs_map = diag.get("turn_reference_scores") or {}
         for cl in rep.get("clusters") or ():
-            if not cl.get("is_target") and int(cl.get("member_count") or 0) >= 3:
+            if cl.get("is_target"):
+                for m in cl.get("members") or ():
+                    sp = m.get("span")
+                    if isinstance(sp, (list, tuple)) and len(sp) == 2 and float(sp[1]) > float(sp[0]):
+                        target_parent_turns.append((float(sp[0]), float(sp[1])))
+            elif int(cl.get("member_count") or 0) >= 3:
                 for m in cl.get("members") or ():
                     m_idx = str(m.get("index"))
                     sp = m.get("span") or (0.0, 0.0)
-                    if m_idx in raw_rescued_set and len(sp) == 2:
-                        trs = trs_map.get(m_idx) or {}
-                        if (
-                            float(m.get("primary_cluster_score") or 0.0) - float(trs.get("primary") or 0.0) >= 0.08
-                            and float(m.get("secondary_cluster_score") or 0.0) - float(trs.get("secondary") or 0.0) >= 0.08
-                        ):
-                            rival_raw_parents.append((float(sp[0]), float(sp[1])))
+                    if not isinstance(sp, (list, tuple)) or len(sp) != 2:
+                        continue
+                    pa, pb = float(sp[0]), float(sp[1])
+                    trs = trs_map.get(m_idx) or {}
+                    if (
+                        float(m.get("primary_cluster_score") or 0.0) - float(trs.get("primary") or 0.0) >= 0.08
+                        and float(m.get("secondary_cluster_score") or 0.0) - float(trs.get("secondary") or 0.0) >= 0.08
+                    ):
+                        is_raw = m_idx in raw_rescued_set
+                        has_partial_clean = (m_idx not in tertiary_promoted_set) and any(
+                            isinstance(cs, (list, tuple))
+                            and len(cs) == 2
+                            and (pb - pa) - (float(cs[1]) - float(cs[0])) >= 0.50
+                            for cs in (clean_map.get(m_idx) or ())
+                        )
+                        if is_raw or has_partial_clean:
+                            rival_raw_parents.append((pa, pb, is_raw))
         for tk, spans in clean_map.items():
             if str(tk) in raw_rescued_set:
                 continue
@@ -512,6 +529,23 @@ def refine_direct_selections(
         speaker_threshold,
         float(getattr(getattr(profile, "primary", None), "suggested_threshold", 0.0) or 0.0),
     )
+
+    def _apply_fresh_metrics(target_cand: CandidateSentence, start_s: float, end_s: float, fresh_match) -> None:
+        target_cand.start = start_s
+        target_cand.end = end_s
+        target_cand.speaker_score = round(float(fresh_match.primary.score), 5)
+        target_cand.window_min_score = round(float(fresh_match.primary.window_min_score), 5)
+        target_cand.window_p20_score = round(float(fresh_match.primary.window_p20_score), 5)
+        target_cand.speaker_vote_ratio = round(float(fresh_match.primary.vote_ratio), 5)
+        target_cand.window_vote_ratio = round(float(fresh_match.primary.window_vote_ratio), 5)
+        target_cand.speaker_threshold = round(threshold, 5)
+        if getattr(fresh_match, "tier", None):
+            target_cand.diagnostics["speaker_tier"] = fresh_match.tier
+        if isinstance(target_cand.diagnostics.get("timeline_union"), dict):
+            target_cand.diagnostics["timeline_union"]["span"] = [start_s, end_s]
+        if isinstance(target_cand.diagnostics.get("timeline_selection"), dict):
+            target_cand.diagnostics["timeline_selection"]["span"] = [start_s, end_s]
+
     all_orig_spans = [(float(c.start), float(c.end)) for c in candidates]
     effective_max_seconds = max(1.0, float(max_sentence_seconds))
     post_trim_min_seconds = max(0.35, min(0.50, float(min_output_seconds)))
@@ -528,7 +562,11 @@ def refine_direct_selections(
 
         # 1. Structural cluster-ownership & sub-turn zero-local-support guard
         rival_cluster_hijack = False
-        if any(pa - 0.05 <= a < b <= pb + 0.05 for pa, pb in rival_raw_parents):
+        if any(
+            pa - 0.05 <= a < b <= pb + 0.05
+            and (is_raw or len(set(candidate.diagnostics.get("track_sources") or ())) <= 1)
+            for pa, pb, is_raw in rival_raw_parents
+        ):
             avf = av_floor if av_floor is not None else 0.26
             micro_waves = [
                 waveform[max(0, round((a + 0.2 * k) * 16000)) : min(len(waveform), round((a + 0.2 * k + 0.5) * 16000))]
@@ -614,13 +652,69 @@ def refine_direct_selections(
         overhang_left_limit = max((x[0] for x in raw_parts), default=a)
         overhang_right_limit = min((x[1] for x in raw_parts), default=b)
 
-        # 3. Cross-track overhang verification
+        # 3. Cross-track overhang verification (with outer cue/pause snapping so micro-windows never clip words)
         if len(raw_parts) > 1:
+            overhang_pauses: list[float] | None = None
+
+            def _sliver_ok(sl_a: float, sl_b: float, ref_a: float, ref_b: float, orig_cut: float, snapped_cut: float) -> bool:
+                if sl_b <= sl_a:
+                    return False
+                if any(min(sl_b, bb) > max(sl_a, ba) for ba, bb in blocks):
+                    return False
+                if any(sl_a < cp < sl_b for cp in change_points):
+                    return False
+                s0_sl, s1_sl = max(0, round(sl_a * 16000)), min(len(wave_np), round(sl_b * 16000))
+                sl_seg = wave_np[s0_sl:s1_sl]
+                sl_rms = float(np.sqrt(np.mean(sl_seg * sl_seg) + 1e-12)) if len(sl_seg) > 0 else 0.0
+                if sl_rms < 0.004:
+                    return False
+                if sl_b - sl_a >= 0.35:
+                    sl_m = measure_span(sl_a, sl_b)
+                    if not sl_m.get("voiced") or (sl_m.get("excl") and float(sl_m.get("p_neg") or -1.0) >= 0.52):
+                        return False
+                if sl_b - sl_a >= 0.52 and eval_subspan(
+                    sl_a, sl_b, body_a=ref_a, body_b=ref_b, clip_abuts_block=False, in_overhang=True
+                ).get("impostor"):
+                    return False
+                mid_speech = _boundary_valley_rms(wave_np, orig_cut) > max(
+                    0.008, 1.5 * _boundary_valley_rms(wave_np, snapped_cut)
+                )
+                anime_ok = False
+                if char_cent is not None and sl_b - sl_a >= 0.35:
+                    s_ac, s_av, s_ac_neg, s_av_neg = measure_anime(sl_a, sl_b)
+                    anime_ok = (
+                        s_ac > s_ac_neg
+                        and s_av > s_av_neg
+                        and max(s_ac, s_av) >= min(ac_floor or 0.32, av_floor or 0.26)
+                    )
+                return mid_speech or anime_ok
+
             for cut_a in sorted({round(x[0], 4) for x in raw_parts if x[0] - a >= 0.35}):
                 if b - cut_a < 0.45:
                     continue
                 info = eval_subspan(a, cut_a, body_a=cut_a, body_b=b, clip_abuts_block=abuts_block, in_overhang=True)
                 if info.get("impostor"):
+                    if overhang_pauses is None:
+                        overhang_pauses = _inter_utterance_pauses(wave_np, a, b)
+                    alt_starts = sorted(
+                        {
+                            round(t, 4)
+                            for t in ([ca for ca, _ in speech_cues] + overhang_pauses)
+                            if max(a + 0.52, cut_a - 0.85) <= t < cut_a - 0.12
+                        }
+                    )
+                    for alt_a in alt_starts:
+                        sa, _ = snap_crop_boundaries_to_valley(
+                            wave_np, alt_a, b, max_shift=0.14, pad_seconds=0.03, hard_bounds=(a + 0.45, cut_a - 0.08)
+                        )
+                        if sa >= cut_a - 0.05 or b - sa < 0.45:
+                            continue
+                        sa_info = eval_subspan(
+                            a, sa, body_a=sa, body_b=b, clip_abuts_block=abuts_block, in_overhang=True
+                        )
+                        if sa_info.get("impostor") and _sliver_ok(sa, cut_a, cut_a, b, cut_a, sa):
+                            cut_a = sa
+                            break
                     steps.append(
                         {"kind": "trim_left_overhang", "removed": [round(a, 4), round(cut_a, 4)], "reason": info["reason"]}
                     )
@@ -632,6 +726,28 @@ def refine_direct_selections(
                     continue
                 info = eval_subspan(cut_b, b, body_a=a, body_b=cut_b, clip_abuts_block=abuts_block, in_overhang=True)
                 if info.get("impostor"):
+                    if overhang_pauses is None:
+                        overhang_pauses = _inter_utterance_pauses(wave_np, a, b)
+                    alt_ends = sorted(
+                        {
+                            round(t, 4)
+                            for t in ([cb for _, cb in speech_cues] + overhang_pauses)
+                            if cut_b + 0.12 < t <= min(b - 0.52, cut_b + 0.85)
+                        },
+                        reverse=True,
+                    )
+                    for alt_b in alt_ends:
+                        _, sb = snap_crop_boundaries_to_valley(
+                            wave_np, a, alt_b, max_shift=0.14, pad_seconds=0.03, hard_bounds=(cut_b + 0.08, b - 0.45)
+                        )
+                        if sb <= cut_b + 0.05 or b - sb < 0.45:
+                            continue
+                        sb_info = eval_subspan(
+                            sb, b, body_a=a, body_b=sb, clip_abuts_block=abuts_block, in_overhang=True
+                        )
+                        if sb_info.get("impostor") and _sliver_ok(cut_b, sb, a, cut_b, cut_b, sb):
+                            cut_b = sb
+                            break
                     steps.append(
                         {
                             "kind": "trim_right_overhang",
@@ -702,7 +818,7 @@ def refine_direct_selections(
                         break
 
         # 5. Complete-sentence restoration: recover soft trailing/leading words inside a clean single-sentence envelope
-        if not trimmed_left and not trimmed_right and 0.75 <= b - a <= min(3.5, effective_max_seconds):
+        if not trimmed_left and not trimmed_right and 0.45 <= b - a <= min(3.5, effective_max_seconds):
             restore_cap = min(4.5, effective_max_seconds)
             neighbor_spans = [(float(c.start), float(c.end)) for c in refined] + all_orig_spans[idx_cand + 1 :]
             best_restore: tuple[float, float] | None = None
@@ -837,30 +953,131 @@ def refine_direct_selections(
                         rejected.append(candidate)
                     refinement_audit.append({"span": [orig_a, orig_b], "decision": "rejected_post_trim_identity", "steps": steps})
                     continue
-            candidate.start = a
-            candidate.end = b
-            candidate.speaker_score = round(float(fresh.primary.score), 5)
-            candidate.window_min_score = round(float(fresh.primary.window_min_score), 5)
-            candidate.window_p20_score = round(float(fresh.primary.window_p20_score), 5)
-            candidate.speaker_vote_ratio = round(float(fresh.primary.vote_ratio), 5)
-            candidate.window_vote_ratio = round(float(fresh.primary.window_vote_ratio), 5)
-            candidate.speaker_threshold = round(threshold, 5)
-            if getattr(fresh, "tier", None):
-                candidate.diagnostics["speaker_tier"] = fresh.tier
+            _apply_fresh_metrics(candidate, a, b, fresh)
             candidate.diagnostics["direct_refinement"] = {
                 "original_span": [orig_a, orig_b],
                 "refined_span": [a, b],
                 "steps": steps,
             }
-            if isinstance(candidate.diagnostics.get("timeline_union"), dict):
-                candidate.diagnostics["timeline_union"]["span"] = [a, b]
-            if isinstance(candidate.diagnostics.get("timeline_selection"), dict):
-                candidate.diagnostics["timeline_selection"]["span"] = [a, b]
             decision_tag = "restored_complete_sentence" if restored and not (trimmed_left or trimmed_right) else "trimmed_boundary_impostor"
             refinement_audit.append(
                 {"original_span": [orig_a, orig_b], "span": [a, b], "decision": decision_tag, "steps": steps}
             )
 
         refined.append(candidate)
+
+    # 7. Intra-monologue gap healing: rejoin fragments of the same target parent turn across short pure interior speech
+    if len(refined) >= 2 and target_parent_turns:
+        refined.sort(key=lambda item: (item.start, item.end))
+        acf = ac_floor if ac_floor is not None else 0.32
+        avf = av_floor if av_floor is not None else 0.26
+        idx_heal = 0
+        while idx_heal + 1 < len(refined):
+            left, right = refined[idx_heal], refined[idx_heal + 1]
+            a1, b1 = float(left.start), float(left.end)
+            a2, b2 = float(right.start), float(right.end)
+            gap = a2 - b1
+            if not (0.0 < gap <= 2.0 and b2 - a1 <= effective_max_seconds):
+                idx_heal += 1
+                continue
+            if not any(pa - 0.05 <= a1 and b2 <= pb + 0.05 for pa, pb in target_parent_turns):
+                idx_heal += 1
+                continue
+            if (
+                any(min(b2, bb) > max(a1, ba) for ba, bb in blocks)
+                or any(min(b2, ob) > max(a1, oa) for oa, ob in cue_overlaps)
+                or any(a1 < cp < b2 for cp in change_points)
+                or any(pa - 0.05 <= a1 and b2 <= pb + 0.05 for pa, pb, _ in rival_raw_parents)
+            ):
+                idx_heal += 1
+                continue
+            gap_m = measure_span(b1, a2)
+            if not gap_m.get("voiced") or gap_m.get("excl"):
+                idx_heal += 1
+                continue
+            if eval_subspan(b1, a2, body_a=a1, body_b=b1, clip_abuts_block=False, in_overhang=True).get("impostor"):
+                idx_heal += 1
+                continue
+            gap_dual_ok = gap_m["p"] >= p_floor and gap_m["s"] >= s_floor
+            gap_anime_ok = False
+            if not gap_dual_ok and char_cent is not None:
+                g_ac, g_av, g_ac_neg, g_av_neg = measure_anime(b1, a2)
+                gap_anime_ok = (
+                    g_ac >= acf + 0.12
+                    and g_av >= avf + 0.12
+                    and (not neg_char_cents or g_ac - g_ac_neg >= 0.12)
+                    and (not neg_va_cents or g_av - g_av_neg >= 0.12)
+                    and max(gap_m["p"], gap_m["s"]) >= min(p_floor, s_floor)
+                )
+            if not (gap_dual_ok or gap_anime_ok):
+                idx_heal += 1
+                continue
+            half_ok = True
+            if gap >= 0.80:
+                mid = (b1 + a2) * 0.5
+                for ha, hb in ((b1, mid), (mid, a2)):
+                    if hb - ha < 0.35:
+                        continue
+                    hm = measure_span(ha, hb)
+                    if hm.get("excl"):
+                        half_ok = False
+                        break
+                    if hb - ha >= 0.52 and eval_subspan(
+                        ha, hb, body_a=a1, body_b=b1, clip_abuts_block=False, in_overhang=True
+                    ).get("impostor"):
+                        half_ok = False
+                        break
+                    if char_cent is not None and neg_char_cents:
+                        h_ac, h_av, h_ac_neg, h_av_neg = measure_anime(ha, hb)
+                        if h_ac_neg - h_ac >= 0.07 and h_av_neg - h_av >= 0.07:
+                            half_ok = False
+                            break
+            if not half_ok:
+                idx_heal += 1
+                continue
+            full_m = measure_span(a1, b2)
+            full_ok = bool(
+                full_m.get("voiced")
+                and not full_m.get("excl")
+                and full_m["p"] >= p_floor + 0.05
+                and full_m["s"] >= s_floor + 0.05
+            )
+            if full_ok and char_cent is not None:
+                f_ac, f_av, _, _ = measure_anime(a1, b2)
+                full_ok = f_ac >= acf + 0.05 and f_av >= avf + 0.05
+            if not full_ok:
+                idx_heal += 1
+                continue
+            sub = waveform[max(0, round(a1 * 16000)) : min(len(waveform), round(b2 * 16000))]
+            fresh = verifier.verify_waveform(sub, profile, threshold=threshold, duration=b2 - a1)
+            excl_res = (
+                (verifier.exclusion_audit(fresh, profile, exclusions) or {})
+                if (exclusions and hasattr(verifier, "exclusion_audit"))
+                else {}
+            )
+            if excl_res.get("excluded_role_rejected"):
+                idx_heal += 1
+                continue
+            merged_sources = sorted(
+                set(left.diagnostics.get("track_sources", ())) | set(right.diagnostics.get("track_sources", ()))
+            )
+            if merged_sources:
+                left.diagnostics["track_sources"] = merged_sources
+                left.diagnostics["track_provenance"] = "dual_track_merged" if len(merged_sources) > 1 else merged_sources[0]
+            if isinstance(left.diagnostics.get("timeline_union"), dict):
+                right_parts = (right.diagnostics.get("timeline_union") or {}).get("parts") or ()
+                if right_parts:
+                    left.diagnostics["timeline_union"].setdefault("parts", []).extend(right_parts)
+            _apply_fresh_metrics(left, a1, b2, fresh)
+            left.diagnostics.setdefault("healed_monologue_gaps", []).append([round(b1, 4), round(a2, 4)])
+            refinement_audit.append(
+                {
+                    "decision": "healed_monologue_gap",
+                    "from": [[round(a1, 4), round(b1, 4)], [round(a2, 4), round(b2, 4)]],
+                    "span": [round(a1, 4), round(b2, 4)],
+                    "gap": [round(b1, 4), round(a2, 4)],
+                }
+            )
+            del refined[idx_heal + 1]
 
     return refined, refinement_audit

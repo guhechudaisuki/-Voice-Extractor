@@ -293,11 +293,22 @@ class SubtitleGuide:
         center = (cue.start + cue.end) / 2
         nearby = [shift for time, shift in self.anchors if abs(time - center) <= 45]
         # Do not propagate a global offset across an unsupported edit or drift.
-        if len(nearby) < 2:
+        if len(nearby) >= 2:
+            local = median(nearby)
+            if abs(local - self.offset) > 0.25:
+                return None
+            return TimeSpan(max(0.0, cue.start + local), max(0.0, cue.end + local))
+        before = [pair for pair in self.anchors if 0 < center - pair[0] <= 120]
+        after = [pair for pair in self.anchors if 0 < pair[0] - center <= 120]
+        if not before or not after:
             return None
-        local = median(nearby)
-        if abs(local - self.offset) > 0.25:
+        left_shift = max(before, key=lambda pair: pair[0])[1]
+        right_shift = min(after, key=lambda pair: pair[0])[1]
+        if (abs(left_shift - self.offset) > 0.15
+                or abs(right_shift - self.offset) > 0.15
+                or abs(left_shift - right_shift) > 0.15):
             return None
+        local = (left_shift + right_shift) / 2
         return TimeSpan(max(0.0, cue.start + local), max(0.0, cue.end + local))
 
     def cue_indices_for_span(self, span: TimeSpan) -> frozenset[int]:

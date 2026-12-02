@@ -872,17 +872,8 @@ class ClusterAnalyzer:
         rescued = []
         rescue_scores = {}
         physiology = {}
-        rival_cluster_ids = {
-            c.cluster_id
-            for c in result.clusters
-            if c.cluster_id != result.target_cluster_id
-            and c.cluster_id not in result.target_cluster_ids
-            and eligible_competitor(c, turns)
-        }
         for turn in turns:
             if membership[turn.index] or not self._rescue_eligible(turn):
-                continue
-            if result.cluster_of[turn.index] in rival_cluster_ids:
                 continue
             raw = self.embed_raw(turn.start, turn.end)
             if raw is None:
