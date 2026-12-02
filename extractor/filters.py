@@ -183,7 +183,16 @@ class OverlapDetector:
             waveform = np.asarray(waveform, dtype=np.float32)
         plans: list[tuple[float, float]] = []
         hop_seconds = 8.0
-        for span in spans:
+        for span in sorted(spans, key=lambda s: (s.start, s.end)):
+            if span.end <= span.start:
+                continue
+            if span.end - span.start <= 10.0:
+                # Pack nearby short VAD islands into shared 10s scan windows so we don't zero-pad 90% of each island.
+                if plans and span.start >= plans[-1][0] and (max(plans[-1][1], span.end) - plans[-1][0]) <= 10.0:
+                    plans[-1] = (plans[-1][0], max(plans[-1][1], span.end))
+                else:
+                    plans.append((span.start, span.end))
+                continue
             cursor = span.start
             while cursor < span.end:
                 end = min(span.end, cursor + 10.0)
@@ -388,6 +397,7 @@ class SingingDetector:
         window_seconds: float = 3.0,
         hop_seconds: float = 1.5,
         waveform: torch.Tensor | None = None,
+        sample_rate: int = 32000,
     ) -> tuple[list[TimeSpan], list[TimeSpan]]:
         """Remove local singing windows while preserving nearby dialogue."""
 
@@ -396,6 +406,9 @@ class SingingDetector:
             return [], []
         if waveform is None:
             waveform = load_mono(path, 32000)
+        elif sample_rate != 32000:
+            import torchaudio
+            waveform = torchaudio.functional.resample(waveform, int(sample_rate), 32000)
         plans: list[tuple[float, float]] = []
         for span in spans:
             if span.duration <= window_seconds:

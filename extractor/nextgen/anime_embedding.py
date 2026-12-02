@@ -73,6 +73,7 @@ class AnimeSpeakerOnnx:
         self._options = options
         self._cuda_provider_options = {
             "cudnn_conv_algo_search": "HEURISTIC",
+            "arena_extend_strategy": "kSameAsRequested",
         }
         providers: list = ["CPUExecutionProvider"]
         if str(device).startswith("cuda") and "CUDAExecutionProvider" in ort.get_available_providers():

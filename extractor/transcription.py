@@ -121,25 +121,17 @@ class WhisperSegmenter:
             progress=progress, window_seconds=window_seconds, overlap_seconds=overlap_seconds)
 
     @staticmethod
-    def _normalise_spans(
+    def _normalise_indexed_spans(
         spans: Sequence[TimeSpan | Sequence[float]],
         duration: float,
-    ) -> list[TimeSpan]:
-        """Return valid, ordered spans without merging neighbouring turns.
-
-        A span is a hard transcription boundary.  In particular, two spans
-        which touch (or even overlap slightly) are intentionally kept as two
-        records so that text from different speaker turns can never enter the
-        same sentence buffer.
-        """
-        normalised: list[TimeSpan] = []
-        for item in spans:
+    ) -> list[tuple[int, TimeSpan]]:
+        """Return valid, ordered (original_index, TimeSpan) pairs without losing caller index mapping."""
+        normalised: list[tuple[int, TimeSpan]] = []
+        for orig_idx, item in enumerate(spans):
             try:
                 start = float(item.start)
                 end = float(item.end)
             except (AttributeError, TypeError, ValueError):
-                # Accept a simple ``(start, end)`` pair as a convenience for
-                # callers that have not materialised TimeSpan yet.
                 try:
                     start = float(item[0])  # type: ignore[index]
                     end = float(item[1])  # type: ignore[index]
@@ -151,10 +143,17 @@ class WhisperSegmenter:
             end = min(max(0.0, duration), end)
             if end <= start:
                 continue
-            normalised.append(TimeSpan(start, end))
-        # Sorting makes output deterministic while retaining every boundary;
-        # do not call the VAD span merge helper here.
-        return sorted(normalised, key=lambda span: (span.start, span.end))
+            normalised.append((orig_idx, TimeSpan(start, end)))
+        return sorted(normalised, key=lambda pair: (pair[1].start, pair[1].end, pair[0]))
+
+    @classmethod
+    def _normalise_spans(
+        cls,
+        spans: Sequence[TimeSpan | Sequence[float]],
+        duration: float,
+    ) -> list[TimeSpan]:
+        """Return valid, ordered spans without merging neighbouring turns."""
+        return [sp for _, sp in cls._normalise_indexed_spans(spans, duration)]
 
     @staticmethod
     def _window_plan(
@@ -398,7 +397,8 @@ class WhisperSegmenter:
             progress(1.0, "Whisper：没有待识别的目标段")
             return []
         duration = (len(waveform) / 16000.0) if waveform is not None else probe_duration(audio_path)
-        normalised_spans = self._normalise_spans(list(spans), duration)
+        indexed_spans = self._normalise_indexed_spans(list(spans), duration)
+        normalised_spans = [sp for _, sp in indexed_spans]
         if not normalised_spans:
             progress(1.0, "Whisper：没有有效的目标段")
             return []
@@ -478,8 +478,7 @@ class WhisperSegmenter:
                 redo = [
                     (span_index, window_index, start, end)
                     for span_index, window_index, start, end in plan
-                    if normalised_spans[span_index].duration < 4.0
-                    and window_language.get((span_index, window_index)) != locked_language
+                    if window_language.get((span_index, window_index)) != locked_language
                 ]
             if redo:
                 progress(0.0, f"Whisper：语言锁定 {locked_language}，重转写 {len(redo)} 个短窗口")
@@ -545,11 +544,12 @@ class WhisperSegmenter:
 
         candidates: list[CandidateSentence] = []
         for span_index, span in enumerate(normalised_spans):
+            orig_span_index = indexed_spans[span_index][0]
             timed_parts: list[tuple[str, float, float, str]] = []
             for window_key in sorted(parts_by_window.get(span_index, {})):
                 timed_parts.extend(parts_by_window[span_index][window_key])
             span_candidates = self._candidates_from_span_parts(
-                timed_parts, span, max_gap=max_gap, span_index=span_index
+                timed_parts, span, max_gap=max_gap, span_index=orig_span_index
             )
             if span_index in padding_retries:
                 for candidate in span_candidates:

@@ -150,6 +150,9 @@ def refine_direct_selections(
             ac_floor = min(ac_floor, 0.38)
         if av_floor is not None:
             av_floor = min(av_floor, 0.30)
+    elif len(kept_refs) == 2:
+        p_floor = min(p_floor, 0.62)
+        s_floor = min(s_floor, 0.56)
 
     char_cent = va_cent = None
     neg_char_cents: list[np.ndarray] = []
@@ -593,6 +596,17 @@ def refine_direct_selections(
                         refinement_audit.append({"span": [orig_a, orig_b], "decision": "rejected_mid_utterance_shard"})
                         continue
 
+        # 2b. Verify sub-1.35s slices freshly produced by change-point splits in dual-track union
+        if (candidate.diagnostics or {}).get("split_by_change_point") and b - a < 1.35 and b - a >= 0.52:
+            cp_eval = eval_subspan(a, b, clip_abuts_block=any(abs(b - ba) <= 0.08 or abs(a - bb) <= 0.08 for ba, bb in blocks), in_overhang=True)
+            if cp_eval.get("impostor"):
+                candidate.accepted = False
+                candidate.reject_reason = "换人切分前奏非目标角色"
+                if rejected is not None:
+                    rejected.append(candidate)
+                refinement_audit.append({"span": [orig_a, orig_b], "decision": "rejected_split_change_point_impostor"})
+                continue
+
         abuts_block = any(abs(b - ba) <= 0.08 or abs(a - bb) <= 0.08 for ba, bb in blocks)
         trimmed_left = trimmed_right = restored = False
         steps: list[dict] = []
@@ -640,7 +654,7 @@ def refine_direct_selections(
             cand_cuts = sorted(
                 {
                     round(t, 4)
-                    for t in ([s.start for s in cue_atomics] + [s.end for s in cue_atomics] + pause_cuts)
+                    for t in ([s.start for s in cue_atomics] + [s.end for s in cue_atomics] + pause_cuts + change_points)
                     if a + 0.52 <= t <= b - 0.52
                 }
             )
@@ -804,6 +818,25 @@ def refine_direct_selections(
         if abs(a - orig_a) > 1e-4 or abs(b - orig_b) > 1e-4:
             sub = waveform[max(0, round(a * 16000)) : min(len(waveform), round(b * 16000))]
             fresh = verifier.verify_waveform(sub, profile, threshold=threshold, duration=b - a)
+            if trimmed_left or trimmed_right:
+                excl_res = (
+                    (verifier.exclusion_audit(fresh, profile, exclusions) or {})
+                    if (exclusions and hasattr(verifier, "exclusion_audit"))
+                    else {}
+                )
+                post_trim_drop = float(fresh.primary.score) < max(0.38, p_floor - 0.12)
+                if excl_res.get("excluded_role_rejected") or post_trim_drop:
+                    candidate.start = a
+                    candidate.end = b
+                    candidate.accepted = False
+                    candidate.reject_reason = (
+                        "裁切后命中排除角色" if excl_res.get("excluded_role_rejected") else "裁切后声纹支持不足"
+                    )
+                    candidate.diagnostics["direct_refinement"] = {"original_span": [orig_a, orig_b], "steps": steps}
+                    if rejected is not None:
+                        rejected.append(candidate)
+                    refinement_audit.append({"span": [orig_a, orig_b], "decision": "rejected_post_trim_identity", "steps": steps})
+                    continue
             candidate.start = a
             candidate.end = b
             candidate.speaker_score = round(float(fresh.primary.score), 5)

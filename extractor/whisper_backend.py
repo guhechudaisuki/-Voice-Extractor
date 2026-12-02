@@ -112,6 +112,32 @@ class FasterWhisperBackend:
         """Bucket by language/length; no chunk contains two caller intervals."""
         output = [None] * len(waves)
         groups = defaultdict(list)
+        if language is None:
+            non_empty = [(i, np.asarray(w, dtype=np.float32)) for i, w in enumerate(waves) if len(w)]
+            if len(non_empty) >= 4:
+                sample_items = sorted(non_empty, key=lambda x: len(x[1]), reverse=True)[:8]
+                lang_weights: dict[str, float] = defaultdict(float)
+                total_weight = 0.0
+                for _, swave in sample_items:
+                    det = None
+                    try:
+                        det = self.model.detect_language(audio=swave)
+                    except RuntimeError as error:
+                        if self.device != 'cuda' or not is_memory_error(error):
+                            raise
+                        self.cpu_fallback()
+                        det = self.model.detect_language(audio=swave)
+                    if det:
+                        dlang = str(det[0]).lower()
+                        dprob = float(det[1]) if isinstance(det, (tuple, list)) and len(det) > 1 and isinstance(det[1], (int, float)) else 1.0
+                        w_dur = max(0.2, len(swave) / 16000.0) * max(0.1, dprob)
+                        lang_weights[dlang] += w_dur
+                        total_weight += w_dur
+                total_sample_sec = sum(len(sw) / 16000.0 for _, sw in sample_items)
+                if lang_weights and total_weight > 0 and total_sample_sec >= 3.0:
+                    top_lang, top_w = max(lang_weights.items(), key=lambda kv: kv[1])
+                    if top_lang in {'ja', 'zh', 'en', 'ko', 'yue'} and (top_w / total_weight) >= 0.60:
+                        language = top_lang
         for index, wave in enumerate(waves):
             wave = np.asarray(wave, dtype=np.float32)
             if not len(wave):
@@ -176,33 +202,51 @@ class FasterWhisperBackend:
         by_seek = {seek: (owner, begin, end, local) for seek, owner, begin, end, local in owners}
         if self._batched_pipeline is None:
             self._batched_pipeline = BatchedInferencePipeline(self.model)
-        segments, _ = self._batched_pipeline.transcribe(
-            np.concatenate(packed), language=language, task='transcribe',
-            word_timestamps=True, vad_filter=False, clip_timestamps=clips,
-            batch_size=self.batch_size, condition_on_previous_text=False,
-            **kwargs)
-        for segment in segments:
-            # Match the chunk seek, not a potentially hallucinated word onset.
-            row = by_seek.get(segment.seek)
-            if row is None:
-                # Fallback to nearest seek if a decoder backend uses rounded frames.
-                nearest = min(by_seek, key=lambda key: abs(key - segment.seek))
-                row = by_seek[nearest]
-            owner, begin, end, local = row
-            result = results[owner]
-            result['text'] += segment.text
-            for word in segment.words or ():
-                valid = begin <= word.start < word.end <= end
-                start = max(begin, min(end, word.start))
-                finish = max(begin, min(end, word.end))
-                result['chunks'].append({'text': word.word,
-                    'timestamp': (start - begin + local, finish - begin + local)
-                                 if finish > start else None,
-                    'timing_estimated': not valid})
-            if not segment.words and segment.text:
-                # Segment timing is not a word alignment. Keep text, explicitly
-                # estimated, so partial training exports cannot use it.
-                result['chunks'].append({'text': segment.text, 'timestamp': None})
+        opts = dict(kwargs)
+        no_speech_thr = opts.pop('no_speech_threshold', 0.6)
+        log_prob_thr = opts.pop('log_prob_threshold', -1.0)
+        comp_thr = opts.pop('compression_ratio_threshold', 2.4)
+        if hasattr(self._batched_pipeline, 'last_speech_timestamp'):
+            self._batched_pipeline.last_speech_timestamp = 0.0
+        try:
+            segments, _ = self._batched_pipeline.transcribe(
+                np.concatenate(packed), language=language, task='transcribe',
+                word_timestamps=True, vad_filter=False, clip_timestamps=clips,
+                batch_size=self.batch_size, condition_on_previous_text=False,
+                **opts)
+            for segment in segments:
+                ns_prob = float(getattr(segment, 'no_speech_prob', 0.0) or 0.0)
+                avg_lp = float(getattr(segment, 'avg_logprob', 0.0) or 0.0)
+                comp_ratio = float(getattr(segment, 'compression_ratio', 1.0) or 1.0)
+                if (no_speech_thr is not None and log_prob_thr is not None
+                        and ns_prob > float(no_speech_thr) and avg_lp < float(log_prob_thr)):
+                    continue
+                if comp_thr is not None and comp_ratio > float(comp_thr):
+                    continue
+                # Match the chunk seek, not a potentially hallucinated word onset.
+                row = by_seek.get(segment.seek)
+                if row is None:
+                    # Fallback to nearest seek if a decoder backend uses rounded frames.
+                    nearest = min(by_seek, key=lambda key: abs(key - segment.seek))
+                    row = by_seek[nearest]
+                owner, begin, end, local = row
+                result = results[owner]
+                result['text'] += segment.text
+                for word in segment.words or ():
+                    valid = begin <= word.start < word.end <= end
+                    start = max(begin, min(end, word.start))
+                    finish = max(begin, min(end, word.end))
+                    result['chunks'].append({'text': word.word,
+                        'timestamp': (start - begin + local, finish - begin + local)
+                                     if finish > start else None,
+                        'timing_estimated': not valid})
+                if not segment.words and segment.text:
+                    # Segment timing is not a word alignment. Keep text, explicitly
+                    # estimated, so partial training exports cannot use it.
+                    result['chunks'].append({'text': segment.text, 'timestamp': None})
+        finally:
+            if self._batched_pipeline is not None and hasattr(self._batched_pipeline, 'last_speech_timestamp'):
+                self._batched_pipeline.last_speech_timestamp = 0.0
         return results
 
     def __call__(self, audio, *, generate_kwargs=None, **unused):

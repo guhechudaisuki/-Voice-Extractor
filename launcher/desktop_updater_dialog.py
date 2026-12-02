@@ -183,7 +183,7 @@ class UpdaterDialog:
                 lines.extend(f"  • {item}" for item in plan.changelog)
             self._set_details(lines)
             self.status_var.set("本地文件完整性与版本号均处于最新状态")
-            self.primary_btn.configure(text="已是最新", state="disabled")
+            self.primary_btn.configure(text="已是最新", state="disabled", command=self._on_primary_action)
             return
 
         dl_str = format_bytes(plan.download_bytes)
@@ -228,7 +228,7 @@ class UpdaterDialog:
 
         self._set_details(lines)
         self.status_var.set(f"准备就绪：增量下载大小 {dl_str}")
-        self.primary_btn.configure(text=f"立即增量更新 ({dl_str})", state="normal")
+        self.primary_btn.configure(text=f"立即增量更新 ({dl_str})", state="normal", command=self._on_primary_action)
 
     def _on_primary_action(self) -> None:
         if self.ready_to_restart:

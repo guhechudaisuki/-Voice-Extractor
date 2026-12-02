@@ -107,7 +107,11 @@ class ModelPool:
             providers = ['CPUExecutionProvider']
             if device == 'cuda':
                 providers.insert(0, 'CUDAExecutionProvider')
-                cuda_opts = getattr(value, '_cuda_provider_options', {'cudnn_conv_algo_search': 'HEURISTIC'})
+                cuda_opts = getattr(
+                    value,
+                    '_cuda_provider_options',
+                    {'cudnn_conv_algo_search': 'HEURISTIC', 'arena_extend_strategy': 'kSameAsRequested'},
+                )
                 try:
                     session.set_providers(providers, [cuda_opts, {}])
                 except TypeError:

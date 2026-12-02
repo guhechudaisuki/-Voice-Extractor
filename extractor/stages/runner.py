@@ -76,11 +76,11 @@ class RunnerMethods:
                 )
             )
             # Address the original media before any decode, masking or model work.
-            from ..model_store import file_sha256
+            from ..nextgen.embedding_cache import file_digest
             from ..config import UVR_MODEL
-            source_sha = file_sha256(target)
+            source_sha = file_digest(target)
             try:
-                uvr_model_sha256 = file_sha256(UVR_MODEL)
+                uvr_model_sha256 = file_digest(UVR_MODEL)
             except OSError:
                 uvr_model_sha256 = "missing_uvr_model"
             cache_settings = {

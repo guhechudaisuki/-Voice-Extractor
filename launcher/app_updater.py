@@ -18,8 +18,8 @@ import urllib.error
 import urllib.request
 import zipfile
 
-APP_VERSION = "1.1.0"
-APP_BUILD = 2026120103
+APP_VERSION = "1.1.1"
+APP_BUILD = 2026120201
 GITHUB_REPO = "guhechudaisuki/-Voice-Extractor"
 DEFAULT_MANIFEST_URLS: tuple[str, ...] = (
     f"https://github.com/{GITHUB_REPO}/releases/latest/download/update_manifest.json",
@@ -202,9 +202,16 @@ def cleanup_old_exe_backups(install_root: Path) -> int:
     return removed
 
 
+def _safe_int(value: object, default: int = 0) -> int:
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+
+
 def local_version_info(install_root: Path) -> dict[str, object]:
     state = load_update_state(install_root)
-    state_build = int(state.get("build") or 0)
+    state_build = _safe_int(state.get("build"), 0)
     if state_build >= APP_BUILD and state.get("version"):
         return {
             "version": str(state["version"]),
@@ -263,12 +270,21 @@ def fetch_remote_manifest(urls: tuple[str, ...] = DEFAULT_MANIFEST_URLS, timeout
     raise RuntimeError(f"无法连接更新服务器，请检查网络后重试（{detail}）")
 
 
-def _cached_local_sha256(path: Path, stat_cache: dict[str, list]) -> str | None:
+def _stat_cache_key(path: Path, root: Path) -> str:
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except (OSError, ValueError):
+        return path.as_posix()
+
+
+def _cached_local_sha256(path: Path, root: Path, stat_cache: dict[str, list]) -> tuple[str | None, str]:
+    rel_key = _stat_cache_key(path, root)
     if not path.is_file():
-        return None
+        return None, rel_key
     st = path.stat()
-    key = path.as_posix()
-    cached = stat_cache.get(key)
+    cached = stat_cache.get(rel_key)
+    if cached is None:
+        cached = stat_cache.get(path.as_posix())
     if (
         isinstance(cached, list)
         and len(cached) == 3
@@ -277,10 +293,11 @@ def _cached_local_sha256(path: Path, stat_cache: dict[str, list]) -> str | None:
         and isinstance(cached[2], str)
         and len(cached[2]) == 64
     ):
-        return cached[2]
+        stat_cache[rel_key] = cached
+        return cached[2], rel_key
     digest = sha256_file(path)
-    stat_cache[key] = [st.st_size, st.st_mtime_ns, digest]
-    return digest
+    stat_cache[rel_key] = [st.st_size, st.st_mtime_ns, digest]
+    return digest, rel_key
 
 
 def compute_update_plan(
@@ -292,15 +309,19 @@ def compute_update_plan(
     """Compute exact file-level delta between local installation and remote manifest."""
     validate_manifest(manifest)
     root = install_root.resolve()
+    if not getattr(sys, "frozen", False) and (root / ".git").exists() and not (root / "resource").is_dir():
+        raise RuntimeError("当前运行在 Git 源码仓库目录下，请直接使用 git pull 更新代码。")
     resource = root / "resource"
     info = local_version_info(root)
     cur_ver = str(info["version"])
-    cur_build = int(info["build"])
+    cur_build = _safe_int(info["build"], APP_BUILD)
     rem_ver = str(manifest["version"])
-    rem_build = int(manifest["build"])
+    rem_build = _safe_int(manifest["build"], 0)
 
     state = load_update_state(root)
-    stat_cache: dict[str, list] = dict(state.get("stat_cache") or {})
+    raw_sc = state.get("stat_cache")
+    old_stat_cache: dict[str, list] = dict(raw_sc) if isinstance(raw_sc, dict) else {}
+    active_stat_cache: dict[str, list] = {}
 
     raw_base = str(manifest.get("raw_base_url") or "").rstrip("/")
     remote_files: dict[str, dict] = manifest["files"]
@@ -312,13 +333,15 @@ def compute_update_plan(
         if any(rel.startswith(p) for p in PROTECTED_RESOURCE_PREFIXES):
             continue
         expected_sha = str(meta["sha256"]).lower()
-        size = int(meta.get("size") or 0)
+        size = _safe_int(meta.get("size"), 0)
         file_url = str(meta.get("url") or "").strip()
         if not file_url and raw_base:
             file_url = f"{raw_base}/{rel}"
         in_patch = bool(meta.get("in_patch", False))
         local_file = resource / rel
-        local_sha = _cached_local_sha256(local_file, stat_cache)
+        local_sha, rel_key = _cached_local_sha256(local_file, root, old_stat_cache)
+        if local_sha is not None and rel_key in old_stat_cache:
+            active_stat_cache[rel_key] = old_stat_cache[rel_key]
         if local_sha != expected_sha:
             if not file_url and not (in_patch and manifest.get("patch_archive")):
                 continue
@@ -334,12 +357,14 @@ def compute_update_plan(
             )
 
     # Identify obsolete tracked files to remove cleanly
-    prev_tracked: set[str] = set(state.get("tracked_files") or ())
+    raw_prev = state.get("tracked_files")
+    prev_tracked: set[str] = {str(x) for x in raw_prev} if isinstance(raw_prev, list) else set()
     prog_manifest_path = resource / "program_manifest.json"
     if prog_manifest_path.is_file():
         try:
             pm = json.loads(prog_manifest_path.read_text(encoding="utf-8"))
-            prev_tracked.update(str(x) for x in (pm.get("files") or ()))
+            if isinstance(pm, dict) and isinstance(pm.get("files"), list):
+                prev_tracked.update(str(x) for x in pm["files"])
         except (OSError, ValueError):
             pass
 
@@ -355,34 +380,39 @@ def compute_update_plan(
         if (resource / old_rel).is_file():
             removed.append(old_rel)
 
-    # Check EXE shell delta
+    # Check EXE shell delta (including repairing deferred/unswapped EXE at target build)
     exe_path = root / "VoiceExtractor.exe"
     check_exe = (getattr(sys, "frozen", False) or exe_path.is_file()) if include_exe is None else include_exe
     exe_delta: ExeDelta | None = None
     exe_meta = manifest.get("exe")
     if check_exe and isinstance(exe_meta, dict) and exe_meta.get("url") and exe_meta.get("sha256"):
         expected_exe_sha = str(exe_meta["sha256"]).lower()
-        exe_build = int(exe_meta.get("build") or rem_build)
-        local_exe_sha = _cached_local_sha256(exe_path, stat_cache) if exe_path.is_file() else None
-        if local_exe_sha != expected_exe_sha and exe_build > cur_build:
+        exe_build = _safe_int(exe_meta.get("build"), rem_build)
+        local_exe_sha: str | None = None
+        if exe_path.is_file():
+            local_exe_sha, exe_key = _cached_local_sha256(exe_path, root, old_stat_cache)
+            if local_exe_sha is not None and exe_key in old_stat_cache:
+                active_stat_cache[exe_key] = old_stat_cache[exe_key]
+        has_pending_exe = bool(state.get("pending_exe"))
+        if local_exe_sha != expected_exe_sha and (exe_build > cur_build or (has_pending_exe and exe_build >= cur_build)):
             exe_delta = ExeDelta(
                 version=str(exe_meta.get("version") or rem_ver),
                 build=exe_build,
                 url=str(exe_meta["url"]),
                 sha256=expected_exe_sha,
-                size=int(exe_meta.get("size") or 0),
+                size=_safe_int(exe_meta.get("size"), 0),
             )
 
     patch_meta = manifest.get("patch_archive") if isinstance(manifest.get("patch_archive"), dict) else None
     patchable = [f for f in changed if f.in_patch]
     use_patch = False
     if patch_meta and patch_meta.get("url") and patch_meta.get("sha256") and patchable:
-        patch_size = int(patch_meta.get("size") or 0)
+        patch_size = _safe_int(patch_meta.get("size"), 0)
         raw_sum = sum(f.size for f in patchable)
         if len(patchable) >= 8 or (patch_size > 0 and raw_sum >= patch_size * 0.75) or any(not f.url for f in patchable):
             use_patch = True
 
-    # Persist refreshed local stat_cache & last_checked_at
+    # Persist pruned portable stat_cache & last_checked_at
     try:
         save_update_state(
             root,
@@ -390,7 +420,7 @@ def compute_update_plan(
                 **state,
                 "version": cur_ver,
                 "build": cur_build,
-                "stat_cache": stat_cache,
+                "stat_cache": active_stat_cache,
                 "last_checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             },
         )
@@ -654,22 +684,30 @@ def apply_update_plan(
                         shutil.rmtree(pyc, ignore_errors=True)
 
             exe_swapped = False
-            pending_exe_swap: Path | None = None
+            pending_exe_rel: str | None = None
             if staged_exe is not None and staged_exe.is_file():
                 live_exe = root / "VoiceExtractor.exe"
                 if live_exe.exists():
                     old_bak = temp_root / f"prev_VoiceExtractor_{int(time.time())}.bak"
                     try:
                         os.replace(live_exe, old_bak)
-                        os.replace(staged_exe, live_exe)
-                        exe_swapped = True
+                        try:
+                            os.replace(staged_exe, live_exe)
+                            replaced_records.append((live_exe, old_bak))
+                            exe_swapped = True
+                        except OSError:
+                            # Immediately restore original EXE so installation is never left without VoiceExtractor.exe!
+                            if not live_exe.exists() and old_bak.is_file():
+                                os.replace(old_bak, live_exe)
+                            raise
                     except OSError:
                         # Stage next to temp for deferred swap on restart if OS locked rename
                         deferred = temp_root / "VoiceExtractor.pending.exe"
                         os.replace(staged_exe, deferred)
-                        pending_exe_swap = deferred
+                        pending_exe_rel = "resource/temp/VoiceExtractor.pending.exe"
                 else:
                     os.replace(staged_exe, live_exe)
+                    replaced_records.append((live_exe, None))
                     exe_swapped = True
 
         except BaseException:
@@ -686,8 +724,7 @@ def apply_update_plan(
             raise
 
         # 5. Update local update_state.json and program_manifest.json
-        state = load_update_state(root)
-        stat_cache: dict[str, list] = dict(state.get("stat_cache") or {})
+        stat_cache: dict[str, list] = {}
         launcher_hashes: dict[str, str] = {}
         tracked_list = sorted(plan.manifest["files"].keys())
         for rel in tracked_list:
@@ -695,17 +732,32 @@ def apply_update_plan(
             if f_path.is_file():
                 expected_h = str(plan.manifest["files"][rel]["sha256"]).lower()
                 st = f_path.stat()
-                stat_cache[f_path.as_posix()] = [st.st_size, st.st_mtime_ns, expected_h]
+                stat_cache[_stat_cache_key(f_path, root)] = [st.st_size, st.st_mtime_ns, expected_h]
                 if rel.startswith("launcher/") and rel.endswith(".py"):
                     launcher_hashes[rel] = expected_h
 
-        if (root / "VoiceExtractor.exe").is_file() and plan.exe_update is not None and exe_swapped:
-            st_exe = (root / "VoiceExtractor.exe").stat()
-            stat_cache[(root / "VoiceExtractor.exe").as_posix()] = [
+        live_exe_file = root / "VoiceExtractor.exe"
+        if live_exe_file.is_file() and plan.exe_update is not None and exe_swapped:
+            st_exe = live_exe_file.stat()
+            stat_cache[_stat_cache_key(live_exe_file, root)] = [
                 st_exe.st_size,
                 st_exe.st_mtime_ns,
                 plan.exe_update.sha256,
             ]
+
+        res_arch = plan.manifest.get("resource_archive")
+        res_arch_meta = (
+            {
+                "resource_archive_sha256": str(res_arch["sha256"]).lower(),
+                **(
+                    {"resource_archive_url": str(res_arch["url"])}
+                    if res_arch.get("url")
+                    else {}
+                ),
+            }
+            if isinstance(res_arch, dict) and res_arch.get("sha256")
+            else {}
+        )
 
         new_state = {
             "schema": 1,
@@ -717,16 +769,16 @@ def apply_update_plan(
             "launcher_hashes": launcher_hashes,
             "tracked_files": tracked_list,
             "stat_cache": stat_cache,
+            **res_arch_meta,
             **(
-                {"pending_exe": str(pending_exe_swap), "pending_exe_sha256": plan.exe_update.sha256}
-                if pending_exe_swap is not None and plan.exe_update is not None
+                {"pending_exe": pending_exe_rel, "pending_exe_sha256": plan.exe_update.sha256}
+                if pending_exe_rel is not None and plan.exe_update is not None
                 else {}
             ),
         }
         save_update_state(root, new_state)
 
         # Keep program_manifest.json synchronized if resource_archive sha256 is provided
-        res_arch = plan.manifest.get("resource_archive")
         if isinstance(res_arch, dict) and res_arch.get("sha256"):
             pm_path = resource / "program_manifest.json"
             existing_files: list[str] = []
@@ -754,32 +806,97 @@ def apply_update_plan(
     }
 
 
+def _resolve_pending_exe(root: Path, state: dict) -> Path | None:
+    raw_pending = str(state.get("pending_exe") or "").strip()
+    if not raw_pending:
+        return None
+    cand = Path(raw_pending)
+    resolved = cand if cand.is_absolute() else (root / cand)
+    if not _is_within_root(resolved, root) or not resolved.is_file():
+        return None
+    expected_sha = str(state.get("pending_exe_sha256") or "").strip().lower()
+    if expected_sha and sha256_file(resolved).lower() != expected_sha:
+        return None
+    return resolved
+
+
+def apply_pending_exe_if_ready(install_root: Path) -> bool:
+    """Attempt deferred EXE swap on normal startup if user previously chose '稍后重启'."""
+    root = install_root.resolve()
+    state = load_update_state(root)
+    pending_exe = _resolve_pending_exe(root, state)
+    if pending_exe is None:
+        return False
+    live_exe = root / "VoiceExtractor.exe"
+    temp_root = root / "resource" / "temp"
+    temp_root.mkdir(parents=True, exist_ok=True)
+    old_bak = temp_root / f"prev_VoiceExtractor_{int(time.time())}.bak"
+    swapped = False
+    try:
+        if live_exe.exists():
+            os.replace(live_exe, old_bak)
+            try:
+                os.replace(pending_exe, live_exe)
+                swapped = True
+            except OSError:
+                if not live_exe.exists() and old_bak.is_file():
+                    os.replace(old_bak, live_exe)
+                swapped = False
+        else:
+            os.replace(pending_exe, live_exe)
+            swapped = True
+    except OSError:
+        return False
+    if swapped:
+        cleaned = {k: v for k, v in state.items() if k not in {"pending_exe", "pending_exe_sha256"}}
+        sc = dict(cleaned.get("stat_cache") or {}) if isinstance(cleaned.get("stat_cache"), dict) else {}
+        st_exe = live_exe.stat()
+        sc[_stat_cache_key(live_exe, root)] = [st_exe.st_size, st_exe.st_mtime_ns, sha256_file(live_exe)]
+        cleaned["stat_cache"] = sc
+        try:
+            save_update_state(root, cleaned)
+        except OSError:
+            pass
+    return swapped
+
+
 def relaunch_application(install_root: Path) -> None:
     """Spawn a fresh instance of VoiceExtractor (applying any deferred EXE swap) and allow caller to exit."""
     root = install_root.resolve()
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
     state = load_update_state(root)
-    pending_exe = Path(str(state["pending_exe"])) if state.get("pending_exe") else None
+    pending_exe = _resolve_pending_exe(root, state)
 
     if getattr(sys, "frozen", False):
         live_exe = root / "VoiceExtractor.exe"
         if pending_exe is not None and pending_exe.is_file():
-            # Launch a tiny PowerShell wait-and-swap helper in case the OS locked rename earlier
-            pid = os.getpid()
+            # Pass paths via environment variables to avoid PowerShell quoting/injection hazards
+            env = os.environ.copy()
+            env["VE_PID"] = str(os.getpid())
+            env["VE_PENDING"] = str(pending_exe.resolve())
+            env["VE_LIVE"] = str(live_exe.resolve())
+            env["VE_ROOT"] = str(root)
             ps_cmd = (
-                f"Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue; "
-                f"Move-Item -LiteralPath '{pending_exe}' -Destination '{live_exe}' -Force; "
-                f"Start-Process -FilePath '{live_exe}' -WorkingDirectory '{root}'"
+                "$ErrorActionPreference = 'SilentlyContinue'; "
+                "Wait-Process -Id ([int]$env:VE_PID) -Timeout 15; "
+                "Move-Item -LiteralPath $env:VE_PENDING -Destination $env:VE_LIVE -Force; "
+                "Start-Process -FilePath $env:VE_LIVE -WorkingDirectory $env:VE_ROOT"
             )
+            try:
+                cleaned = {k: v for k, v in state.items() if k not in {"pending_exe", "pending_exe_sha256"}}
+                save_update_state(root, cleaned)
+            except OSError:
+                pass
             subprocess.Popen(
                 ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd],
                 cwd=root,
+                env=env,
                 creationflags=creationflags,
             )
             return
         subprocess.Popen([str(live_exe)], cwd=root, creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
     else:
-        entry = root / "repo" / "launcher" / "voice_extractor_desktop.py"
+        entry = Path(__file__).resolve().with_name("app_entry.py")
         if not entry.is_file():
             entry = Path(__file__).resolve().with_name("voice_extractor_desktop.py")
         subprocess.Popen([sys.executable, str(entry)], cwd=root)

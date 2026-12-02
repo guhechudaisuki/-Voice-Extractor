@@ -18,7 +18,10 @@ def portable_environment(root: Path) -> dict[str, str]:
     resource = root / 'resource'
     cache = resource / 'cache'
     temporary = resource / 'temp'
+    tools_dir = resource / 'tools'
     temporary.mkdir(parents=True, exist_ok=True)
+    current_path = os.environ.get('PATH', '')
+    path_parts = [str(tools_dir)] + ([current_path] if current_path else [])
     return {
         'VOICE_EXTRACT_INSTALL_ROOT': str(root),
         'VOICE_EXTRACT_SOURCE_ROOT': str(resource),
@@ -28,8 +31,9 @@ def portable_environment(root: Path) -> dict[str, str]:
         'VOICE_EXTRACT_CACHE_ROOT': str(cache),
         'VOICE_EXTRACT_WORK_ROOT': str(root / 'work'),
         'VOICE_EXTRACT_OUTPUT_ROOT': str(root / 'output'),
-        'VOICE_EXTRACT_FFMPEG': str(resource / 'tools/ffmpeg.exe'),
-        'VOICE_EXTRACT_FFPROBE': str(resource / 'tools/ffprobe.exe'),
+        'VOICE_EXTRACT_FFMPEG': str(tools_dir / 'ffmpeg.exe'),
+        'VOICE_EXTRACT_FFPROBE': str(tools_dir / 'ffprobe.exe'),
+        'PATH': os.pathsep.join(path_parts),
         'HF_HOME': str(cache / 'huggingface'),
         'HF_HUB_CACHE': str(cache / 'huggingface' / 'hub'),
         'TORCH_HOME': str(cache / 'torch'),
@@ -47,6 +51,13 @@ def portable_environment(root: Path) -> dict[str, str]:
 def initialize_portable_process(root: Path) -> None:
     os.environ.update(portable_environment(root))
     tempfile.tempdir = os.environ['TEMP']
+    temp_dir = Path(os.environ['TEMP'])
+    if temp_dir.is_dir():
+        for stale_wav in temp_dir.glob('voice_keep_*.wav'):
+            try:
+                stale_wav.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def sha256(path: Path) -> str:
@@ -113,10 +124,33 @@ def extract_checked(archive: Path, destination: Path) -> None:
                     output.write(block)
 
 
+def _accepted_resource_hashes(resource: Path) -> tuple[set[str], str, str]:
+    """Return accepted resource archive SHA-256s plus active repair (url, sha256) respecting hot updates."""
+    valid_hashes = {RESOURCE_SHA256.lower()} if RESOURCE_SHA256 else set()
+    active_url = RESOURCE_URL
+    active_sha = RESOURCE_SHA256
+    state_path = resource / 'update_state.json'
+    if state_path.is_file():
+        try:
+            state = json.loads(state_path.read_text(encoding='utf-8'))
+            if isinstance(state, dict):
+                upd_sha = str(state.get('resource_archive_sha256') or '').strip().lower()
+                if len(upd_sha) == 64:
+                    valid_hashes.add(upd_sha)
+                    active_sha = upd_sha
+                    if state.get('resource_archive_url'):
+                        active_url = str(state['resource_archive_url'])
+        except (OSError, ValueError, TypeError):
+            pass
+    return valid_hashes, active_url, active_sha
+
+
 def program_ready(resource: Path) -> bool:
     try:
         marker = json.loads((resource / 'program_manifest.json').read_text(encoding='utf-8'))
-        return (marker.get('sha256') == RESOURCE_SHA256 and bool(RESOURCE_SHA256)
+        valid_hashes, _, _ = _accepted_resource_hashes(resource)
+        marker_sha = str(marker.get('sha256') or '').lower()
+        return (bool(marker_sha) and marker_sha in valid_hashes
                 and all((resource / file).is_file() for file in REQUIRED_MODEL_FILES)
                 and all((resource / file).is_file() for file in marker['files']))
     except (OSError, ValueError, KeyError, TypeError):
@@ -187,11 +221,12 @@ def ensure_program_files(root: Path, reporter) -> Path:
     resource = root / 'resource'
     if program_ready(resource):
         return resource
-    if not RESOURCE_SHA256:
+    _, target_url, target_sha = _accepted_resource_hashes(resource)
+    if not target_sha:
         raise RuntimeError('EXE 缺少运行文件校验清单，请下载完整发布版本')
     resource.mkdir(parents=True, exist_ok=True)
     archive = resource / 'program.zip'
-    download(RESOURCE_URL, archive, reporter, RESOURCE_SHA256)
+    download(target_url, archive, reporter, target_sha)
     try:
         with tempfile.TemporaryDirectory(prefix='program_', dir=resource) as directory:
             staged = Path(directory)
@@ -224,7 +259,7 @@ def ensure_program_files(root: Path, reporter) -> Path:
             for pyc_dir in ('extractor/__pycache__', 'extractor/stages/__pycache__', 'extractor/nextgen/__pycache__', 'launcher/__pycache__'):
                 shutil.rmtree(resource / pyc_dir, ignore_errors=True)
             temporary = marker.with_suffix('.tmp')
-            temporary.write_text(json.dumps({'sha256': RESOURCE_SHA256, 'files': files}), encoding='utf-8')
+            temporary.write_text(json.dumps({'sha256': target_sha, 'files': files}), encoding='utf-8')
             temporary.replace(marker)
     finally:
         archive.unlink(missing_ok=True)

@@ -5,10 +5,56 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import wave
+
+
+def _fast_pcm_write_sequence(source: Path, destination: Path, intervals: list) -> float | None:
+    """Slice standard PCM WAV directly in-process in <2ms without spawning Python."""
+    try:
+        with wave.open(str(source), "rb") as src:
+            if src.getcomptype() != "NONE":
+                return None
+            n_channels = src.getnchannels()
+            sampwidth = src.getsampwidth()
+            rate = src.getframerate()
+            n_frames = src.getnframes()
+            if rate <= 0 or n_channels <= 0 or sampwidth not in (1, 2, 3, 4):
+                return None
+            frame_bytes = n_channels * sampwidth
+            gap_frames = max(0, round(0.15 * rate))
+            silence_byte = b"\x80" if sampwidth == 1 else b"\x00"
+            silence_chunk = silence_byte * (gap_frames * frame_bytes)
+            chunks: list[bytes] = []
+            total_frames = 0
+            for idx, (a, b) in enumerate(intervals):
+                f0 = max(0, min(n_frames, round(float(a) * rate)))
+                f1 = max(f0, min(n_frames, round(float(b) * rate)))
+                if f1 <= f0:
+                    continue
+                if chunks and silence_chunk:
+                    chunks.append(silence_chunk)
+                    total_frames += gap_frames
+                src.setpos(f0)
+                chunks.append(src.readframes(f1 - f0))
+                total_frames += f1 - f0
+        if total_frames <= 0:
+            raise ValueError("没有可播放的保留段")
+        with wave.open(str(destination), "wb") as dst:
+            dst.setnchannels(n_channels)
+            dst.setsampwidth(sampwidth)
+            dst.setframerate(rate)
+            for chunk in chunks:
+                dst.writeframesraw(chunk)
+        return total_frames / rate
+    except (wave.Error, EOFError):
+        return None
 
 
 def write_sequence(source, destination, intervals):
-    """Audition all clean pieces, using the installed runtime in frozen UI builds."""
+    """Audition all clean pieces, slicing PCM WAVs in-process and falling back only for non-PCM."""
+    fast_dur = _fast_pcm_write_sequence(Path(source), Path(destination), list(intervals))
+    if fast_dur is not None:
+        return fast_dur
     if getattr(sys, "frozen", False):
         from launcher.portable_resources import resolve_frozen_python
 

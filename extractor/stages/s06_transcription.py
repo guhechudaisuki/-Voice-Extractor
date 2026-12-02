@@ -11,6 +11,23 @@ class S06TranscriptionMethods:
         r"ご視聴ありがとうございました|チャンネル登録|次回もお楽しみに|"
         r"amara\.org|youtube|niconico|bilibili|[（(]?完[)）]?|[。.．…\-—~～*✦✧ ]+)$"
     )
+    _REPEAT_RUN_RE = common.re.compile(r"(.{1,6}?)\1{7,}")
+
+    @classmethod
+    def _is_runaway_repetition(cls, text: str) -> bool:
+        """Detect Whisper decoder loop artifacts such as 'あああああああああ'."""
+        cleaned = common.re.sub(r"[\s、。,，.．!！?？…・\-—~～]+", "", str(text or ""))
+        if len(cleaned) < 8:
+            return False
+        longest = max((len(m.group(0)) for m in cls._REPEAT_RUN_RE.finditer(cleaned)), default=0)
+        return longest / len(cleaned) >= 0.70
+
+    @classmethod
+    def _is_hallucinated_text(cls, text: str) -> bool:
+        s = str(text or "").strip()
+        if not s:
+            return False
+        return bool(cls._HALLUCINATION_PATTERN.match(s) or cls._is_runaway_repetition(s))
 
     @staticmethod
     def _join_transcript_text(left: str, right: str) -> str:
@@ -173,8 +190,7 @@ class S06TranscriptionMethods:
             # Whisper 静音幻觉过滤：纯水印/频道宣传类文本分片不参与拼接。
             hallucinated = [
                 fragment for fragment in sentences
-                if self._HALLUCINATION_PATTERN.match(
-                    str(fragment.whisper_text or "").strip())
+                if self._is_hallucinated_text(fragment.whisper_text)
             ]
             if hallucinated:
                 turn.diagnostics["stt_hallucination_filtered"] = [

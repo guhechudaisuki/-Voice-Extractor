@@ -203,6 +203,14 @@ class ClusterAnalyzer:
         if vt_grid is not None:
             vt_grid.clear()
             self._vt_grid = None
+        for cache_attr in ("cache", "tertiary_cache", "anime_cache", "raw_cache"):
+            cobj = getattr(self, cache_attr, None)
+            if cobj is not None and hasattr(cobj, "memory"):
+                cobj.memory.clear()
+        for dict_attr in ("_temporal_embeddings", "_geometry_cache"):
+            dobj = getattr(self, dict_attr, None)
+            if isinstance(dobj, dict):
+                dobj.clear()
         if self.owns_encoders:
             for encoder in self.encoders:
                 encoder.close()
@@ -864,21 +872,34 @@ class ClusterAnalyzer:
         rescued = []
         rescue_scores = {}
         physiology = {}
+        rival_cluster_ids = {
+            c.cluster_id
+            for c in result.clusters
+            if c.cluster_id != result.target_cluster_id
+            and c.cluster_id not in result.target_cluster_ids
+            and eligible_competitor(c, turns)
+        }
         for turn in turns:
             if membership[turn.index] or not self._rescue_eligible(turn):
+                continue
+            if result.cluster_of[turn.index] in rival_cluster_ids:
                 continue
             raw = self.embed_raw(turn.start, turn.end)
             if raw is None:
                 continue
             raw_scores, _ = self.scores(raw[0], raw[1])
             dry_scores, _ = self.scores(turn.primary, turn.secondary)
-            dry_owned_by_rival = (
-                turn.duration <= 3.2
-                and self._rescue_competitor_wins(turn, result, turn.primary, turn.secondary, dry_scores, turns)
+            dry_owned_by_rival = self._rescue_competitor_wins(
+                turn, result, turn.primary, turn.secondary, dry_scores, turns
+            )
+            dry_collapsed = (
+                dry_scores[0] < self.profile.primary_reference_floor - 0.18
+                and dry_scores[1] < self.profile.secondary_reference_floor - 0.18
             )
             if (raw_scores[0] >= self.profile.primary_reference_floor + 0.04
                     and raw_scores[1] >= self.profile.secondary_reference_floor + 0.02
                     and not dry_owned_by_rival
+                    and not dry_collapsed
                     and not self._rescue_competitor_wins(turn, result, raw[0], raw[1], raw_scores, turns)):
                 membership[turn.index] = True
                 borderline[turn.index] = False

@@ -23,11 +23,6 @@ from launcher.portable_resources import (copy_if_missing, ensure_program_files,
 
 APP_NAME = "Voice Extractor"
 CACHE_SCHEMA_VERSION = 2
-GLOBAL_SETTINGS = (
-    Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
-    / "VoiceExtractor"
-    / "desktop_settings.json"
-)
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 WINDOWS_DRIVE = Path(os.environ.get("SystemRoot", Path.home().anchor)).anchor
 
@@ -38,6 +33,7 @@ PYTHON_INSTALLER_URL = (
 )
 PYTHON_INSTALLER_FILENAME = f"python-{PYTHON_INSTALLER_VERSION}-amd64.exe"
 PYTHON_DOWNLOAD_MB = 28
+PYTHON_PORTABLE_TORCH_MB = 2650
 PYTHON_INSTALLED_MB = 120
 PYTORCH_OFFICIAL_URL = "https://pytorch.org/get-started/locally/"
 CUDA_OFFICIAL_URL = "https://developer.nvidia.com/cuda-downloads"
@@ -463,10 +459,6 @@ def _is_within_root(path: Path, root: Path) -> bool:
         return False
 
 
-def load_global_settings() -> dict[str, object]:
-    return {}
-
-
 def save_settings(
     layout: InstallLayout,
     python: Path,
@@ -478,6 +470,8 @@ def save_settings(
     uvr_code: Path | None = None,
     sv_code: Path | None = None,
 ) -> None:
+    import tempfile
+
     payload = {
         "version": APP_VERSION,
         "cache_schema": CACHE_SCHEMA_VERSION,
@@ -491,11 +485,18 @@ def save_settings(
         "uvr_code": str(uvr_code) if uvr_code else "",
         "sv_code": str(sv_code) if sv_code else "",
     }
-    layout.settings_path.parent.mkdir(parents=True, exist_ok=True)
-    layout.settings_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    target = layout.settings_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".install_", suffix=".tmp", dir=target.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        tmp_path.replace(target)
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def suggested_install_root() -> Path:
@@ -1086,9 +1087,9 @@ def install_python_runtime(
         str(installer),
         "/quiet",
         "InstallAllUsers=0",
-        "PrependPath=1",
+        "PrependPath=0",
         "Include_pip=1",
-        "Include_launcher=1",
+        "Include_launcher=0",
         "InstallLauncherAllUsers=0",
         "Include_doc=0",
         "Include_test=0",
@@ -1741,7 +1742,8 @@ def inspect_installation(
     supplementary_missing = [
         name for name in missing_modules if name not in {"torch", "torchaudio"}
     ]
-    total_download_mb = model_mb + (PYTHON_DOWNLOAD_MB if python_install_required else 0)
+    py_est_mb = PYTHON_PORTABLE_TORCH_MB if getattr(sys, "frozen", False) else PYTHON_DOWNLOAD_MB
+    total_download_mb = model_mb + (py_est_mb if python_install_required else 0)
     ready = (
         runtime_ready
         and not missing

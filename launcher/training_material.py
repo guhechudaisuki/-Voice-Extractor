@@ -50,13 +50,22 @@ def prepare_training_audio(source: Path, destination: Path) -> float:
     return len(samples) / rate
 
 
+VALID_GPT_SOVITS_LANGUAGES = frozenset({'JA', 'ZH', 'EN', 'KO', 'YUE'})
+
+
 def export_language(row, fallback='JA'):
-    value = str(row.get('language') or row.get('language_code') or fallback).upper()
+    norm_fallback = str(fallback or 'JA').upper()
+    if norm_fallback not in VALID_GPT_SOVITS_LANGUAGES:
+        norm_fallback = 'JA'
+    value = str(row.get('language') or row.get('language_code') or norm_fallback).upper()
     aliases = {'JAPANESE': 'JA', 'JP': 'JA', 'CHINESE': 'ZH', 'CN': 'ZH',
-               'MANDARIN': 'ZH', 'ENGLISH': 'EN', 'KOREAN': 'KO', 'AUTO': fallback.upper()}
+               'MANDARIN': 'ZH', 'ENGLISH': 'EN', 'KOREAN': 'KO', 'CANTONESE': 'YUE',
+               'AUTO': norm_fallback}
     value = aliases.get(value, value)
     if not value or any(char in value for char in '|\r\n'):
         raise ValueError('语言代码无效')
+    if value not in VALID_GPT_SOVITS_LANGUAGES:
+        return norm_fallback
     return value
 
 
@@ -194,6 +203,56 @@ def discover_batch_speakers(batch: Path) -> list[dict]:
     return speakers
 
 
+def _resolve_portable_stem(
+    root: Path,
+    folder: Path,
+    report: dict,
+    stored_source: object,
+    audio_base: Path,
+    use_manifest_provenance: bool,
+) -> Path | None:
+    """Resolve episode vocal stem across _masters/, relocated work/, and stored paths."""
+    candidates: list[Path] = [
+        folder / '_masters' / 'target_vocals.wav',
+        root / '_masters' / 'target_vocals.wav',
+    ]
+    raw_texts = [str(stored_source)] if stored_source else []
+    meta_stem = (report.get('meta') or {}).get('source_stem')
+    if meta_stem:
+        raw_texts.append(str(meta_stem))
+
+    work_roots = [root.parent.parent / 'work']
+    env_work = os.environ.get('VOICE_EXTRACT_WORK_ROOT', '').strip()
+    if env_work:
+        work_roots.append(Path(env_work))
+
+    for raw in raw_texts:
+        norm = raw.replace('\\', '/')
+        if '/work/' in norm:
+            suffix = norm.split('/work/', 1)[1].lstrip('/')
+            for wroot in work_roots:
+                if wroot:
+                    candidates.append(wroot / suffix)
+        p = Path(raw)
+        if not p.is_absolute():
+            p = (audio_base if use_manifest_provenance else folder) / p
+        candidates.append(p)
+
+    meta_job = str((report.get('meta') or {}).get('job_id') or '').strip()
+    if meta_job:
+        for wroot in work_roots:
+            if wroot:
+                candidates.append(wroot / meta_job / 'stems' / 'target_vocals.wav')
+
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
 def export_batch_seeds(batch: Path, cluster_ids=None) -> dict:
     """Export selected episode-scoped roles; recover available seeds from clips."""
     if getattr(sys, 'frozen', False):
@@ -234,9 +293,7 @@ def export_batch_seeds(batch: Path, cluster_ids=None) -> dict:
         source = inputs[0] if inputs else None
         if isinstance(source, dict):
             source = source.get('path') or source.get('file')
-        source = Path(source) if source else None
-        if source is not None and not source.is_absolute():
-            source = (audio_base if use_manifest_provenance else folder) / source
+        source = _resolve_portable_stem(root, folder, report, source, audio_base, use_manifest_provenance)
         destination = root / 'discovered_seeds'
         if episode != '.':
             destination /= episode

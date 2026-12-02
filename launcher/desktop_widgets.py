@@ -237,6 +237,8 @@ class WaveformCanvas(tk.Canvas):
         self._drag_cur_x: float | None = None
         self._play_started: float = 0.0
         self._play_duration: float = 0.0
+        self._play_segments: list[tuple[float, float]] = []
+        self._play_gap: float = 0.15
         self._play_after_id: str | None = None
 
         self.bind("<Configure>", lambda _e: self.redraw())
@@ -264,11 +266,22 @@ class WaveformCanvas(tk.Canvas):
         self._intervals = [list(pair) for pair in intervals]
         self.redraw()
 
-    def start_playhead(self, duration: float | None = None) -> None:
+    def start_playhead(
+        self,
+        duration: float | None = None,
+        keep_segments: list[tuple[float, float]] | list[list[float]] | None = None,
+        gap: float = 0.15,
+    ) -> None:
         self.stop_playhead()
         dur = float(duration if duration is not None else self._duration)
         if dur <= 0:
             return
+        self._play_segments = [
+            (float(a), float(b))
+            for a, b in (keep_segments or ())
+            if float(b) > float(a)
+        ]
+        self._play_gap = max(0.0, float(gap))
         self._play_started = time.monotonic()
         self._play_duration = dur
         self._tick_playhead()
@@ -281,7 +294,23 @@ class WaveformCanvas(tk.Canvas):
                 pass
             self._play_after_id = None
         self._play_duration = 0.0
+        self._play_segments = []
         self.delete("playhead")
+
+    def _elapsed_to_waveform_sec(self, elapsed: float) -> float:
+        if not self._play_segments:
+            return elapsed
+        cursor = elapsed
+        for idx, (seg_a, seg_b) in enumerate(self._play_segments):
+            if idx > 0:
+                if cursor < self._play_gap:
+                    return seg_a
+                cursor -= self._play_gap
+            seg_len = seg_b - seg_a
+            if cursor <= seg_len:
+                return seg_a + cursor
+            cursor -= seg_len
+        return self._play_segments[-1][1]
 
     def _tick_playhead(self) -> None:
         if self._play_duration <= 0 or not self.winfo_exists():
@@ -292,13 +321,14 @@ class WaveformCanvas(tk.Canvas):
             return
         w = max(1, self.winfo_width())
         h = max(1, self.winfo_height())
-        x = (elapsed / max(1e-6, self._duration or self._play_duration)) * w
+        sec = self._elapsed_to_waveform_sec(elapsed)
+        x = (sec / max(1e-6, self._duration or self._play_duration)) * w
         self.delete("playhead")
         self.create_line(x, 0, x, h - 18, fill="#60A5FA", width=2, tags="playhead")
         self.create_text(
             min(w - 28, max(28, x)),
             10,
-            text=f"{elapsed:.2f}s",
+            text=f"{sec:.2f}s",
             fill="#93C5FD",
             font=(FONT_MONO, 8, "bold"),
             tags="playhead",

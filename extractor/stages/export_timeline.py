@@ -16,9 +16,10 @@ def union_selected(first, second, *, change_points=()):
     Intervals separated by a confirmed speaker-change point stay split.
     """
     groups = []
-    for candidate in sorted([*first, *second], key=lambda c: (c.start, c.end)):
-        if not candidate.accepted or candidate.end <= candidate.start:
+    for raw_candidate in sorted([*first, *second], key=lambda c: (c.start, c.end)):
+        if not raw_candidate.accepted or raw_candidate.end <= raw_candidate.start:
             continue
+        candidate = deepcopy(raw_candidate)
         if groups:
             grp_start = min(c.start for c in groups[-1])
             prev_end = max(c.end for c in groups[-1])
@@ -32,12 +33,22 @@ def union_selected(first, second, *, change_points=()):
                 continue
             if candidate.start < prev_end and split_cps:
                 cut_cp = split_cps[0]
+                clamped_prev = []
                 for c in groups[-1]:
-                    if c.end > cut_cp > c.start + 0.05:
+                    if c.start >= cut_cp - 0.05:
+                        continue
+                    c = deepcopy(c)
+                    if c.end > cut_cp:
                         c.end = cut_cp
+                        c.diagnostics["split_by_change_point"] = True
+                    clamped_prev.append(c)
+                if clamped_prev:
+                    groups[-1] = clamped_prev
+                else:
+                    groups.pop()
                 if candidate.start < cut_cp < candidate.end - 0.05:
-                    candidate = deepcopy(candidate)
                     candidate.start = cut_cp
+                    candidate.diagnostics["split_by_change_point"] = True
         groups.append([candidate])
     output, audit = [], []
     for group in groups:
@@ -68,6 +79,8 @@ def union_selected(first, second, *, change_points=()):
         thresh_vals = [c.speaker_threshold for c in scored if c.speaker_threshold > 0.0]
         tiers = [c.diagnostics.get("speaker_tier") for c in group if c.diagnostics.get("speaker_tier")]
         extra_diag = {"speaker_tier": tiers[0]} if tiers else {}
+        if any(c.diagnostics.get("split_by_change_point") for c in group):
+            extra_diag["split_by_change_point"] = True
         candidate = CandidateSentence(
             start,
             end,
@@ -119,7 +132,7 @@ def attach_transcripts(candidates, fragments):
         text = ""
         for part in parts:
             raw_part = (part.whisper_text or part.text or "").strip()
-            if raw_part and S06TranscriptionMethods._HALLUCINATION_PATTERN.match(raw_part):
+            if raw_part and S06TranscriptionMethods._is_hallucinated_text(raw_part):
                 continue
             kept_parts.append(part)
             text = S06TranscriptionMethods._join_transcript_text(text, raw_part)

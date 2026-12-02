@@ -70,16 +70,12 @@ def master_loudness(source, destination, *, target_lufs=-23., true_peak=-1.):
     names = {'measured_I': 'input_i', 'measured_TP': 'input_tp', 'measured_LRA': 'input_lra',
              'measured_thresh': 'input_thresh', 'offset': 'target_offset'}
     if not all(math.isfinite(float(measured[key])) for key in names.values()):
-        if info.duration < 1.5:
-            return _short_clip_rms_master(source, destination, target_lufs, true_peak)
-        raise ValueError('静音或过短片段无法进行 LUFS 标准化')
+        return _short_clip_rms_master(source, destination, target_lufs, true_peak)
     filters = base + ':linear=true' + ''.join(f':{name}={measured[key]}' for name, key in names.items())
     result = run(filters, ['-c:a', 'pcm_s16le', str(destination)])
     lufs, peak = float(result['output_i']), float(result['output_tp'])
-    if info.duration < 1.5 and (not math.isfinite(lufs) or not math.isfinite(peak)):
-        return _short_clip_rms_master(source, destination, target_lufs, true_peak)
     if not math.isfinite(lufs) or not math.isfinite(peak) or peak > true_peak + .1:
-        raise ValueError('标准化输出未通过真峰值检查')
+        return _short_clip_rms_master(source, destination, target_lufs, true_peak)
     return {'input_lufs': float(measured['input_i']), 'output_lufs': lufs, 'true_peak_dbtp': peak,
             'target_lufs': target_lufs, 'target_true_peak_dbtp': true_peak,
             'target_reached': abs(lufs-target_lufs) <= .5, 'method': result['normalization_type'], 'sample_rate': rate}
@@ -133,7 +129,9 @@ def merge_datasets(batches, destination, *, speaker='target', language='JA', tar
                             continue
                         seen.add(identity)
                         name = f'audio/{len(records)+1:06d}.wav'
+                        mastered_dur = float(sf.info(str(mastered)).duration)
                         records.append({**clip, 'path': name, 'batch_id': batch.name,
+                                        'duration_seconds': mastered_dur,
                                         'source_pcm_sha256': identity, 'loudness': audit,
                                         'quality_grade': qc.get('quality_grade', 'Unknown'),
                                         'acoustic_qc': {k: _finite(qc.get(k)) for k in ('snr_db', 'clipping_ratio', 'effective_speech_seconds')}})

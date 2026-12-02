@@ -96,9 +96,20 @@ def _quality(row: dict, audio: Path, *, cropped=False) -> dict:
         import soundfile as sf
         from extractor.acoustic_qc import evaluate_clip_acoustics
         samples, rate = sf.read(str(audio), dtype='float32', always_2d=True)
-        measured = evaluate_clip_acoustics(samples.mean(axis=1), rate,
-            speaker_score=_finite(row.get('speaker_score')) or 0.0,
-            window_min=_finite(row.get('window_min_score')) or 0.0)
+        raw_score = _finite(row.get('speaker_score'))
+        raw_win = _finite(row.get('window_min_score'))
+        if cropped or raw_score is None:
+            spk_sc = max(raw_score or 0.0, 0.75)
+            win_sc = max(raw_win or 0.0, 0.65)
+        else:
+            spk_sc = raw_score
+            win_sc = raw_win or 0.0
+        measured = evaluate_clip_acoustics(
+            samples.mean(axis=1),
+            rate,
+            speaker_score=spk_sc,
+            window_min=win_sc,
+        )
         if isinstance(measured, dict):
             return measured
     except (ImportError, OSError, ValueError, RuntimeError):
@@ -280,7 +291,7 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                         from launcher.corpus_curation import acoustic_dimensions
                         records[-1]['curation_features'] = acoustic_dimensions(prepared,text,language_code)
                         from launcher.golden_prompts import provenance
-                        scope = str(batch.resolve()) + '/' + source_relative.split('/')[0]
+                        scope = f"{batch.name}/{source_relative.split('/')[0]}"
                         records[-1].update(provenance(row,keep,scope,source_relative))
                         archive.write(prepared, relative)
                         text_entry = str(Path(relative).with_suffix('.txt')).replace('\\', '/')

@@ -18,25 +18,27 @@ def subtitle_atomic_spans(guide, spans):
     """Keep each cue handoff as a boundary even when VAD found no pause."""
     if guide is None:
         return list(spans)
-    cues = sorted({(interval.start, interval.end)
+    cues = sorted({(interval.start, interval.end, str(getattr(cue, "actor", "") or "").strip())
                    for cue in guide.cues if cue.kind == "speech"
                    for interval in [guide.cue_span(cue) or TimeSpan(
                        max(0., cue.start + guide.offset), max(0., cue.end + guide.offset))]})
     boundaries = set()
     for left, right in zip(cues, cues[1:]):
-        if abs(left[0] - right[0]) <= .18 and abs(left[1] - right[1]) <= .18:
+        distinct_actors = bool(left[2] and right[2] and left[2] != right[2])
+        if not distinct_actors and abs(left[0] - right[0]) <= .18 and abs(left[1] - right[1]) <= .18:
             continue
         if right[0] >= left[1]:
             boundaries.add((left[1] + right[0]) / 2)
         else:
             boundaries.update((right[0], min(left[1], right[1])))
     active = []
-    for start, end in cues:
-        active = [(a, b) for a, b in active if b > start]
-        for previous_start, previous_end in active:
-            if abs(previous_start - start) > .18 or abs(previous_end - end) > .18:
+    for start, end, actor in cues:
+        active = [(a, b, act) for a, b, act in active if b > start]
+        for previous_start, previous_end, previous_actor in active:
+            distinct_actors = bool(actor and previous_actor and actor != previous_actor)
+            if distinct_actors or abs(previous_start - start) > .18 or abs(previous_end - end) > .18:
                 boundaries.update((start, min(previous_end, end)))
-        active.append((start, end))
+        active.append((start, end, actor))
     result = []
     for span in spans:
         edges = [span.start, *sorted(edge for edge in boundaries
@@ -198,8 +200,15 @@ class SubtitleJoinGuard:
                            if self._shared_encoders is not None else AnimeSpeakerOnnx(self.models_root, variant))
                 self.encoders[variant] = encoder
                 for channel, paths in self.reference_paths.items():
-                    self.references[(variant, channel)] = np.stack([
-                        encoder.encode(load_mono(path, 16000), sample_rate=16000) for path in paths])
+                    vecs = []
+                    for path in paths:
+                        try:
+                            vecs.append(encoder.encode(load_mono(path, 16000), sample_rate=16000))
+                        except Exception as item_exc:
+                            LOGGER.debug("Skipping unusable SubtitleJoinGuard reference %s: %s", path, item_exc)
+                    if not vecs:
+                        raise RuntimeError(f"No valid anime reference embeddings for {channel}")
+                    self.references[(variant, channel)] = np.stack(vecs)
                     references = self.references[(variant, channel)]
                     floor = .32 if variant == "char" else .20
                     if len(references) >= 2:

@@ -75,9 +75,11 @@ class EmbeddingCache:
         return len(vectors) == 2 and all(
             v.ndim == 1 and np.isfinite(v).all() and np.linalg.norm(v) > 0 for v in vectors)
 
-    def _remember(self, key, vectors):
+    def _remember(self, key, vectors, *, max_entries: int = 32768):
         self.memory[key] = vectors
         self.memory.move_to_end(key)
+        while len(self.memory) > max_entries:
+            self.memory.popitem(last=False)
 
     def get_many(self, keys):
         result = {key: self.memory[key] for key in keys if key in self.memory}

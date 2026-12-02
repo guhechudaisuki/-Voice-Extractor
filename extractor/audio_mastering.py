@@ -6,10 +6,10 @@ import tempfile
 import soundfile as sf
 
 
-def prepare_masters(stem, source, output, requested_rate):
+def prepare_masters(stem, source, output, requested_rate, *, preserve_stem=False):
     # Never advertise bandwidth manufactured by upsampling a low-rate stem.
     rate = min(int(requested_rate), sf.info(str(stem)).samplerate)
-    if requested_rate <= 16000:
+    if requested_rate <= 16000 and not preserve_stem:
         return stem, None, rate
     directory = Path(output) / '_masters'
     directory.mkdir(parents=True, exist_ok=True)

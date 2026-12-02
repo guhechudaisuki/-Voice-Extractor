@@ -33,7 +33,8 @@ class S07ExportMethods:
         common.annotate_raw_recovery([*accepted, *rejected], getattr(self, '_raw_vad_recovered', ()))
         from ..audio_mastering import prepare_masters
         export_stem, raw_master, export_rate = prepare_masters(
-            stem, source_media, output_dir, self.options.export_sample_rate)
+            stem, source_media, output_dir, self.options.export_sample_rate,
+            preserve_stem=bool(getattr(self.options, 'cleanup_work', False)))
         for candidate in [*accepted, *rejected]:
             candidate.diagnostics['aligned_vocal_audio'] = str(export_stem.resolve())
             if raw_master:

@@ -11,14 +11,17 @@ import sys
 
 
 class _VerifiedResourceLauncherFinder(importlib.abc.MetaPathFinder):
-    """Serve `launcher` and `launcher.*` from `resource/launcher/` ahead of PyiFrozenImporter."""
+    """Serve only SHA-256-verified `launcher.*` files from `resource/launcher/` ahead of PyiFrozenImporter."""
 
-    def __init__(self, resource_dir: Path) -> None:
+    def __init__(self, resource_dir: Path, verified_rels: frozenset[str] | None = None) -> None:
         self.resource_dir = resource_dir.resolve()
         self.launcher_dir = (self.resource_dir / "launcher").resolve()
+        self.verified_rels = verified_rels
 
     def find_spec(self, fullname: str, path=None, target=None):
         if fullname == "launcher":
+            if self.verified_rels is not None and "launcher/__init__.py" not in self.verified_rels:
+                return None
             init_py = self.launcher_dir / "__init__.py"
             if init_py.is_file():
                 return importlib.util.spec_from_file_location(
@@ -29,6 +32,9 @@ class _VerifiedResourceLauncherFinder(importlib.abc.MetaPathFinder):
             return None
         if fullname.startswith("launcher."):
             rel_parts = fullname.split(".")[1:]
+            rel_posix = f"launcher/{'/'.join(rel_parts)}.py"
+            if self.verified_rels is not None and rel_posix not in self.verified_rels:
+                return None
             mod_file = self.launcher_dir.joinpath(*rel_parts).with_suffix(".py")
             if mod_file.is_file():
                 return importlib.util.spec_from_file_location(fullname, str(mod_file))
@@ -49,6 +55,7 @@ def _activate_hot_updated_launcher(install_root: Path, builtin_build: int) -> bo
     desktop_py = resource / "launcher" / "voice_extractor_desktop.py"
     if not state_file.is_file() or not desktop_py.is_file():
         return False
+    verified_rels: set[str] = set()
     try:
         state = json.loads(state_file.read_text(encoding="utf-8"))
         state_build = int(state.get("build") or 0)
@@ -58,31 +65,32 @@ def _activate_hot_updated_launcher(install_root: Path, builtin_build: int) -> bo
         if not isinstance(hashes, dict) or "launcher/voice_extractor_desktop.py" not in hashes:
             return False
         for rel, expected in hashes.items():
-            target = (resource / str(rel)).resolve()
+            rel_s = str(rel)
+            if not (rel_s.startswith("launcher/") and rel_s.endswith(".py")):
+                return False
+            target = (resource / rel_s).resolve()
             if not target.is_relative_to(resource.resolve()) or not target.is_file():
                 return False
             if _sha256(target) != str(expected).lower():
                 return False
+            verified_rels.add(rel_s)
     except (OSError, ValueError, TypeError):
         return False
 
-    for p in (str(resource / "launcher"), str(resource)):
-        if p in sys.path:
-            sys.path.remove(p)
-        sys.path.insert(0, p)
-
-    sys.meta_path.insert(0, _VerifiedResourceLauncherFinder(resource))
+    sys.meta_path.insert(0, _VerifiedResourceLauncherFinder(resource, frozenset(verified_rels)))
     for loaded in [k for k in list(sys.modules) if k == "launcher" or k.startswith("launcher.")]:
-        sys.modules.pop(loaded, None)
+        if loaded != "launcher.release_manifest":
+            sys.modules.pop(loaded, None)
     return True
 
 
 def boot() -> int:
     if getattr(sys, "frozen", False):
         install_root = Path(sys.executable).resolve().parent
-        from launcher.app_updater import APP_BUILD, cleanup_old_exe_backups
+        from launcher.app_updater import APP_BUILD, apply_pending_exe_if_ready, cleanup_old_exe_backups
 
         cleanup_old_exe_backups(install_root)
+        apply_pending_exe_if_ready(install_root)
         _activate_hot_updated_launcher(install_root, APP_BUILD)
 
     from launcher.voice_extractor_desktop import main

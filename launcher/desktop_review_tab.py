@@ -73,6 +73,7 @@ class DesktopReviewTab:
         self.speaker_events: queue.Queue = queue.Queue()
         self.speaker_busy = False
         self._temp_playback_files: set[Path] = set()
+        self._active_keep_temp: Path | None = None
         self._transcript_save_after: str | None = None
 
         prefs = load_settings()
@@ -320,9 +321,13 @@ class DesktopReviewTab:
         ttk.Label(row1, text="说话人名:", style="CardText.TLabel").pack(side="left")
         ttk.Entry(row1, textvariable=self.export_speaker, width=16).pack(side="left", padx=(6, 14))
         ttk.Label(row1, text="默认语言:", style="CardText.TLabel").pack(side="left")
-        ttk.Combobox(row1, textvariable=self.export_language, values=("JA", "ZH", "EN"), width=6).pack(
-            side="left", padx=(6, 14)
-        )
+        ttk.Combobox(
+            row1,
+            textvariable=self.export_language,
+            state="readonly",
+            values=("JA", "ZH", "EN", "KO", "YUE"),
+            width=6,
+        ).pack(side="left", padx=(6, 14))
         ttk.Label(row1, text="最低质量:", style="CardText.TLabel").pack(side="left")
         ttk.Combobox(
             row1, textvariable=self.quality_var, state="readonly", values=("全部质量", "Silver", "Gold"), width=10
@@ -427,13 +432,16 @@ class DesktopReviewTab:
                 else:
                     view = "removed"
                 prefix = {"A": "", "B": "[⚡候选] ", "remaining": "[其余] ", "removed": "[已撤下] "}[view]
+                raw_text = row.get("text") or row.get("whisper_text", "")
                 self.segments.append(
                     {
                         "ordinal": ordinal,
                         "file": path,
                         "filename": path.name,
                         "duration": max(0.0, float(row.get("end") or 0) - float(row.get("start") or 0)),
-                        "stt_text": prefix + (row.get("text") or row.get("whisper_text", "")),
+                        "prefix": prefix,
+                        "raw_text": raw_text,
+                        "stt_text": prefix + raw_text,
                         "row": row,
                         "view": view,
                         "tier": diagnostics.get("speaker_tier", ""),
@@ -461,6 +469,8 @@ class DesktopReviewTab:
                         "file": wav,
                         "filename": wav.name,
                         "duration": duration,
+                        "prefix": "",
+                        "raw_text": stt,
                         "stt_text": stt,
                         "view": "A",
                         "tier": "normal",
@@ -512,7 +522,12 @@ class DesktopReviewTab:
         rev = self.reviews.get(str(seg["ordinal"]), {})
         status_text = LABEL_MAP.get(rev.get("label", ""), "待审")
         dur = f"{seg['duration']:.2f}s" if seg["duration"] else ""
-        return (seg["ordinal"], status_text, dur, seg["stt_text"])
+        shown_text = (
+            (seg.get("prefix", "") + str(rev["revised_text"]))
+            if rev.get("revised_text") is not None
+            else seg["stt_text"]
+        )
+        return (seg["ordinal"], status_text, dur, shown_text)
 
     def _update_progress_banner(self) -> None:
         total = len(self.segments)
@@ -687,10 +702,10 @@ class DesktopReviewTab:
             }
             partial_intervals({"start": 0.0, "end": seg["duration"]}, partial_data)
             if not any(
-                b - a >= 0.2
+                b - a >= 0.35 - 1e-9
                 for a, b in partial_keep_segments({"start": 0.0, "end": seg["duration"]}, partial_data)
             ):
-                raise ValueError("污染区间覆盖了整句，请改选 [2] 整句非目标")
+                raise ValueError("保留段不足 0.35 秒或污染区间覆盖了整句，请改选 [2] 整句非目标")
         except ValueError as exc:
             self.waveform.set_intervals(prev_intervals)
             self.current_status_var.set(f"区间无效：{exc}")
@@ -738,36 +753,47 @@ class DesktopReviewTab:
         keep = [
             piece
             for piece in partial_keep_segments({"start": 0.0, "end": seg["duration"]}, review)
-            if piece[1] - piece[0] >= 0.2
+            if piece[1] - piece[0] >= 0.35 - 1e-9
         ]
         if not keep:
-            messagebox.showinfo("试听保留段", "污染区间覆盖了整句，没有可保留的干净段。", parent=self.root)
+            messagebox.showinfo("试听保留段", "保留段不足 0.35 秒或污染区间覆盖了整句，没有可导出的干净段。", parent=self.root)
             return
         from launcher.audio_export import write_sequence
+
+        self.stop_playback()
+        if self._active_keep_temp is not None:
+            try:
+                self._active_keep_temp.unlink(missing_ok=True)
+                self._temp_playback_files.discard(self._active_keep_temp)
+            except OSError:
+                pass
+            self._active_keep_temp = None
 
         handle, name = tempfile.mkstemp(prefix="voice_keep_", suffix=".wav")
         os.close(handle)
         temp_path = Path(name)
         self._temp_playback_files.add(temp_path)
+        self._active_keep_temp = temp_path
         try:
             duration = write_sequence(seg["file"], name, keep)
             if HAS_WINSOUND:
-                self.stop_playback()
                 winsound.PlaySound(name, winsound.SND_FILENAME | winsound.SND_ASYNC)
                 self.playing_until = time.monotonic() + duration
-                self.waveform.start_playhead(duration)
+                self.waveform.start_playhead(duration, keep_segments=keep, gap=0.15)
                 self.current_status_var.set(f"正在试听 {len(keep)} 个保留段（共 {sum(b - a for a, b in keep):.2f}s）")
         except (ValueError, OSError, RuntimeError) as exc:
             self.current_status_var.set(f"保留段播放失败：{exc}")
         finally:
             def _cleanup(path=temp_path):
                 try:
+                    if self._active_keep_temp == path and time.monotonic() < self.playing_until:
+                        return
                     path.unlink(missing_ok=True)
                     self._temp_playback_files.discard(path)
                 except OSError:
                     pass
 
-            self.root.after(max(30000, round((seg["duration"] + len(keep)) * 1000)), _cleanup)
+            self.root.after(max(15000, round((seg["duration"] + len(keep)) * 1000)), _cleanup)
 
     def cleanup_temp_files(self) -> None:
         self.stop_playback()
@@ -831,7 +857,7 @@ class DesktopReviewTab:
         self.stt_var.set(
             review.get("revised_text")
             if review.get("revised_text") is not None
-            else row.get("text") or row.get("whisper_text") or seg.get("stt_text", "")
+            else row.get("text") or row.get("whisper_text") or seg.get("raw_text", "")
         )
         self.stt_display.configure(state="normal" if review.get("label") == "correct" else "readonly")
 
@@ -844,6 +870,9 @@ class DesktopReviewTab:
             else []
         )
         self.waveform.load_audio(seg["file"], duration_hint=seg["duration"], intervals=intervals)
+        if self.waveform._duration > seg["duration"]:
+            seg["duration"] = self.waveform._duration
+            self.current_title_label.configure(text=f"#{seg['ordinal']:03d}  {seg['filename']}  ({seg['duration']:.2f}s)")
         has_partial = review.get("label") == "partial" and bool(intervals)
         self.keep_play_button.configure(state="normal" if has_partial else "disabled")
         self.clear_partial_button.configure(state="normal" if has_partial else "disabled")
@@ -965,6 +994,11 @@ class DesktopReviewTab:
                     "partial_end": intervals[0][1],
                 }
                 partial_intervals({"start": 0.0, "end": seg["duration"]}, partial)
+                if not any(
+                    b - a >= 0.35 - 1e-9
+                    for a, b in partial_keep_segments({"start": 0.0, "end": seg["duration"]}, partial)
+                ):
+                    raise ValueError("保留段不足 0.35 秒或污染区间覆盖了整句，请改选 [2] 整句非目标")
                 text = simpledialog.askstring(
                     "保留段文本（可选）",
                     "填写保留音频对应文本；多个保留段请用 ;; 分隔，留空则自动匹配词时间戳。",
@@ -1038,6 +1072,7 @@ class DesktopReviewTab:
         review = self.reviews.get(str(self.segments[self.current_index]["ordinal"]))
         if review and review.get("label") == "correct":
             review["revised_text"] = self.stt_var.get()
+            self._update_tree_row(self.current_index)
             if self._transcript_save_after is not None:
                 try:
                     self.root.after_cancel(self._transcript_save_after)

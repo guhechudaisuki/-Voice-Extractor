@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import ctypes
+import ctypes.wintypes
 import json
 import os
 import queue
@@ -82,6 +84,61 @@ from launcher.desktop_widgets import ScrollableForm, StatCard
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+_WORKER_JOB_HANDLE: int | None = None
+
+
+class _IO_COUNTERS(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint64) for name in ("ReadOperationCount", "WriteOperationCount", "OtherOperationCount", "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+
+class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_int64),
+        ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", ctypes.wintypes.DWORD),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", ctypes.wintypes.DWORD),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", ctypes.wintypes.DWORD),
+        ("SchedulingClass", ctypes.wintypes.DWORD),
+    ]
+
+
+class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+        ("IoInfo", _IO_COUNTERS),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+def _bind_kill_on_close_job(process: subprocess.Popen) -> None:
+    """Attach child worker process to a Windows Job Object so it terminates with the GUI."""
+    global _WORKER_JOB_HANDLE
+    if os.name != "nt":
+        return
+    try:
+        kernel32 = ctypes.windll.kernel32
+        if _WORKER_JOB_HANDLE is None:
+            handle = kernel32.CreateJobObjectW(None, None)
+            if not handle:
+                return
+            info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            ok = kernel32.SetInformationJobObject(handle, 9, ctypes.byref(info), ctypes.sizeof(info))
+            if not ok:
+                kernel32.CloseHandle(handle)
+                return
+            _WORKER_JOB_HANDLE = handle
+        proc_handle = getattr(process, "_handle", None)
+        if proc_handle:
+            kernel32.AssignProcessToJobObject(_WORKER_JOB_HANDLE, int(proc_handle))
+    except Exception:
+        pass
 MAX_LOG_LINES = 1500
 AUDIO_TYPES = (
     ("音频文件", "*.wav *.mp3 *.flac *.m4a *.aac *.ogg *.wma"),
@@ -1178,6 +1235,7 @@ class VoiceExtractorDesktop:
                 errors="replace",
                 creationflags=CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
             )
+            _bind_kill_on_close_job(self.worker_process)
         except OSError as exc:
             messagebox.showerror("无法启动任务", str(exc))
             return
@@ -1499,6 +1557,9 @@ class VoiceExtractorDesktop:
         if self.review_tab.export_busy or self.review_tab.corpus_tools.busy or self.review_tab.speaker_busy:
             messagebox.showinfo("正在处理", "数据集导出或角色探索尚未完成，请稍后再关闭窗口。", parent=self.root)
             return
+        if self.scan_running or self.boot_running:
+            if not messagebox.askyesno("退出确认", "环境检测或组件安装正在进行中，确定中止并退出吗？", parent=self.root):
+                return
         if self.running_job:
             if not messagebox.askyesno("退出确认", "提取任务仍在运行，确定中止任务并退出吗？"):
                 return
