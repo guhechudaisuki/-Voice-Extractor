@@ -45,11 +45,36 @@ class IdentityOutput:
 
 
 def certify_exact(pipeline, candidates, rejected, verifier, profile, waveform, exclusions,
-                  *, ledger=None, origin='exact_final_audio', scored=None):
+                  *, ledger=None, origin='exact_final_audio', scored=None, fast_direct=False):
     """No boundary edit, parent score or context prior can skip this review."""
     threshold = max(pipeline.options.speaker_threshold, profile.primary.suggested_threshold)
     blocks = [*pipeline._raw_blocked_spans,
               *(TimeSpan(*s) for s in pipeline.options.user_excluded_spans)]
+    if fast_direct:
+        for candidate in candidates:
+            span = TimeSpan(candidate.start, candidate.end)
+            invalid = not (0 <= span.start < span.end <= len(waveform) / 16000 + 1e-6)
+            blocked = any(min(span.end, b.end) > max(span.start, b.start) for b in blocks)
+            too_short = span.duration + 1e-6 < getattr(pipeline.options, 'min_output_seconds', 0.)
+            if not invalid and not blocked:
+                if scored is not None:
+                    scored.append((span, candidate, None))
+                if ledger is not None:
+                    interval = ledger.source.from_seconds(span.start, span.end)
+                    proposal = Candidate(ledger.source.source_sha256, 16000, interval, interval,
+                                         (interval,), origin)
+                    candidate.diagnostics['ledger_candidate_key'] = ledger.add(proposal)
+            else:
+                candidate.accepted = False
+                candidate.reject_reason = ('污染边界否决' if blocked else '无效音频区间' if invalid
+                                           else '说话回合过短')
+                candidate.audio_file = candidate.text_file = candidate.video_file = ''
+                if not any(old is candidate for old in rejected):
+                    rejected.append(candidate)
+                if ledger is not None and invalid:
+                    candidate.diagnostics['invalid_proposal'] = {'reason': 'outside_decoded_audio'}
+            _ = too_short
+        return []
     retained = []
     for candidate in candidates:
         span = TimeSpan(candidate.start, candidate.end)
@@ -154,9 +179,14 @@ class ContinuousIdentityStage(Stage[IdentityInput, IdentityOutput]):
             'speech_ratio':speech_ratio(value.vad,s.start,s.end),
             'speech_seconds':speech_ratio(value.vad,s.start,s.end)*s.duration}) for s in value.spans]
         value.progress(.63, f'连续证据场：登记 {len(proposals)} 个独立区间')
+        direct_enforce = (
+            not getattr(p.options, 'branch_validation', True)
+            and getattr(p.options, 'cluster_identity_mode', '') == 'enforce'
+        )
         scored = []
         accepted = certify_exact(p,proposals,value.rejected,value.verifier,value.profile,
-            value.waveform,value.exclusions,ledger=ledger,origin='initial_exact_audio',scored=scored)
+            value.waveform,value.exclusions,ledger=ledger,origin='initial_exact_audio',
+            scored=scored,fast_direct=direct_enforce)
         record_step('initial_exact', accepted)
         from .sentence_recovery import recover_sentences
         analysis_spans = recover_sentences(value,accepted,scored,ledger)

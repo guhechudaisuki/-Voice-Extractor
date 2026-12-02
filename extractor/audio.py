@@ -17,6 +17,71 @@ import torchaudio
 from .config import FFMPEG, FFPROBE, UVR_MODEL, UVR_ROOT
 from .types import TimeSpan
 from .stem_stitching import write_stitched_stem
+try:
+    from launcher.media_probe import (
+        probe_media_streams as _probe_media_streams_fn,
+        select_default_audio_stream,
+        select_best_embedded_subtitle,
+    )
+except ImportError:
+    _probe_media_streams_fn = None
+
+    def select_default_audio_stream(audio_streams):
+        return audio_streams[0] if audio_streams else None
+
+    def select_best_embedded_subtitle(sub_streams):
+        text = [s for s in sub_streams if s.get("is_text")]
+        return text[0] if text else None
+
+
+def probe_media_streams(path: Path) -> dict[str, list[dict]]:
+    if _probe_media_streams_fn is not None:
+        return _probe_media_streams_fn(path, ffprobe_path=FFPROBE)
+    return {"audio": [], "subtitles": []}
+
+
+def extract_embedded_subtitle(source: Path, destination_dir: Path, stream_index: int | None = None) -> Path | None:
+    """Extract a text-based embedded subtitle track from a container into destination_dir."""
+    info = probe_media_streams(source)
+    chosen = None
+    if stream_index is not None:
+        for item in info.get("subtitles", ()):
+            if int(item.get("stream_index", -1)) == int(stream_index) and item.get("is_text"):
+                chosen = item
+                break
+    if chosen is None:
+        chosen = select_best_embedded_subtitle(info.get("subtitles", ()))
+    if chosen is None:
+        return None
+    ext = str(chosen.get("ext") or ".srt")
+    if ext not in {".ass", ".ssa", ".srt", ".vtt"}:
+        ext = ".srt"
+    destination_dir.mkdir(parents=True, exist_ok=True)
+    out_path = destination_dir / f"embedded_sub_{int(chosen['stream_index'])}{ext}"
+    try:
+        _run(
+            [
+                str(FFMPEG),
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-i",
+                str(source),
+                "-map",
+                f"0:{int(chosen['stream_index'])}",
+                "-c:s",
+                "copy",
+                str(out_path),
+            ]
+        )
+        from .subtitles import read_subtitles
+        cues = read_subtitles(out_path)
+        if cues:
+            return out_path
+    except Exception:
+        out_path.unlink(missing_ok=True)
+    return None
 
 
 def _run(command: list[str]) -> subprocess.CompletedProcess[str]:
@@ -78,38 +143,55 @@ def has_video_stream(path: Path) -> bool:
     return bool(result.stdout.strip())
 
 
-def normalize_audio(source: Path, destination: Path, sample_rate: int = 44100, stereo: bool = True) -> Path:
+def normalize_audio(
+    source: Path,
+    destination: Path,
+    sample_rate: int = 44100,
+    stereo: bool = True,
+    *,
+    audio_stream_index: int | None = None,
+) -> Path:
     destination.parent.mkdir(parents=True, exist_ok=True)
     channels = "2" if stereo else "1"
-    _run(
-        [
-            str(FFMPEG),
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-i",
-            str(source),
-            "-vn",
-            "-ac",
-            channels,
-            "-ar",
-            str(sample_rate),
-            "-c:a",
-            "pcm_s16le",
-            str(destination),
-        ]
-    )
+    cmd = [
+        str(FFMPEG),
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(source),
+    ]
+    if audio_stream_index is not None:
+        cmd.extend(["-map", f"0:{int(audio_stream_index)}"])
+    cmd.extend([
+        "-vn",
+        "-ac",
+        channels,
+        "-ar",
+        str(sample_rate),
+        "-c:a",
+        "pcm_s16le",
+        str(destination),
+    ])
+    _run(cmd)
     return destination
 
 
-def extract_audio_range(source: Path, destination: Path, start: float, end: float) -> Path:
+def extract_audio_range(
+    source: Path,
+    destination: Path,
+    start: float,
+    end: float,
+    *,
+    audio_stream_index: int | None = None,
+) -> Path:
     """Decode one bounded range for long-audio processing."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     if not math.isfinite(start) or not math.isfinite(end) or end <= max(0., start):
         raise ValueError("Invalid audio range")
     try:
-        handle = sf.SoundFile(str(source))
+        handle = None if audio_stream_index is not None else sf.SoundFile(str(source))
     except (OSError, RuntimeError):
         handle = None
     if handle is not None:
@@ -129,29 +211,32 @@ def extract_audio_range(source: Path, destination: Path, start: float, end: floa
             data = torchaudio.functional.resample(torch.from_numpy(data.T), rate, 44100).T.numpy()
         sf.write(str(destination), data, 44100, subtype="PCM_16")
         return destination
-    _run(
-        [
-            str(FFMPEG),
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-ss",
-            f"{max(0.0, start):.3f}",
-            "-i",
-            str(source),
-            "-t",
-            f"{max(0.01, end - start):.3f}",
-            "-vn",
-            "-ac",
-            "2",
-            "-ar",
-            "44100",
-            "-c:a",
-            "pcm_s16le",
-            str(destination),
-        ]
-    )
+    cmd = [
+        str(FFMPEG),
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-ss",
+        f"{max(0.0, start):.3f}",
+        "-i",
+        str(source),
+        "-t",
+        f"{max(0.01, end - start):.3f}",
+    ]
+    if audio_stream_index is not None:
+        cmd.extend(["-map", f"0:{int(audio_stream_index)}"])
+    cmd.extend([
+        "-vn",
+        "-ac",
+        "2",
+        "-ar",
+        "44100",
+        "-c:a",
+        "pcm_s16le",
+        str(destination),
+    ])
+    _run(cmd)
     return destination
 
 
@@ -226,6 +311,89 @@ def is_effectively_silent(path: Path, threshold_db: float = -55.0) -> bool:
     return float(db) < threshold_db
 
 
+def _k_weight_signal(samples: np.ndarray, sample_rate: int) -> np.ndarray:
+    """Apply ITU-R BS.1770 K-weighting filters using pure SciPy signal processing."""
+    from scipy.signal import bilinear, lfilter
+
+    # Stage 1: pre-filter high shelf (+4 dB around 1682 Hz)
+    db = 3.999843853973347
+    f0 = 1681.974450955533
+    q = 0.7071752369554196
+    vh = 10.0 ** (db / 20.0)
+    vb = vh ** 0.4996667741545416
+    a0 = 1.0
+    w0_1 = 2.0 * math.pi * f0
+    b_a1 = np.array([vh, vb * w0_1 / q, w0_1 * w0_1], dtype=np.float64)
+    a_a1 = np.array([a0, w0_1 / q, w0_1 * w0_1], dtype=np.float64)
+    b1, a1 = bilinear(b_a1, a_a1, fs=float(sample_rate))
+
+    # Stage 2: RLB high-pass (~38.14 Hz)
+    f2 = 38.13547087602444
+    q2 = 0.5003270373238773
+    w0_2 = 2.0 * math.pi * f2
+    b_a2 = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    a_a2 = np.array([1.0, w0_2 / q2, w0_2 * w0_2], dtype=np.float64)
+    b2, a2 = bilinear(b_a2, a_a2, fs=float(sample_rate))
+
+    y = lfilter(b1, a1, np.asarray(samples, dtype=np.float64), axis=0)
+    y = lfilter(b2, a2, y, axis=0)
+    return y
+
+
+def normalize_lufs_waveform(
+    samples: np.ndarray,
+    sample_rate: int,
+    *,
+    target_lufs: float = -23.0,
+    true_peak_db: float = -1.0,
+) -> np.ndarray:
+    """Fast pure-SciPy ITU-R BS.1770 LUFS loudness leveling + true-peak limiting."""
+    from scipy.signal import resample_poly
+
+    data = np.nan_to_num(np.asarray(samples, dtype=np.float32), copy=True)
+    if data.size == 0:
+        return data
+    mono_in = data.ndim == 1
+    arr = data[:, None] if mono_in else data
+    weighted = _k_weight_signal(arr, sample_rate)
+    block = max(1, round(0.40 * sample_rate))
+    hop = max(1, round(0.10 * sample_rate))
+    energies: list[float] = []
+    if weighted.shape[0] >= block:
+        for start in range(0, weighted.shape[0] - block + 1, hop):
+            seg = weighted[start : start + block]
+            ch_pow = float(np.sum(np.mean(seg * seg, axis=0)))
+            if ch_pow > 0.0:
+                lu = -0.691 + 10.0 * math.log10(ch_pow)
+                if lu > -70.0:
+                    energies.append(ch_pow)
+    if energies:
+        mean_abs = float(np.mean(energies))
+        rel_gate_lu = -0.691 + 10.0 * math.log10(mean_abs) - 10.0
+        gated = [e for e in energies if (-0.691 + 10.0 * math.log10(e)) >= rel_gate_lu]
+        integrated_pow = float(np.mean(gated)) if gated else mean_abs
+        measured_lufs = -0.691 + 10.0 * math.log10(max(integrated_pow, 1e-12))
+    else:
+        mean_pow = float(np.sum(np.mean(weighted * weighted, axis=0)))
+        if mean_pow <= 1e-11:
+            return data
+        measured_lufs = -0.691 + 10.0 * math.log10(mean_pow)
+    gain_db = float(np.clip(float(target_lufs) - measured_lufs, -18.0, 24.0))
+    scaled = arr.astype(np.float64) * (10.0 ** (gain_db / 20.0))
+    # True-peak check with 4x oversampling
+    max_amp = float(np.max(np.abs(scaled)))
+    limit = 10.0 ** (float(true_peak_db) / 20.0)
+    try:
+        over = resample_poly(scaled, 4, 1, axis=0)
+        tp = max(max_amp, float(np.max(np.abs(over))))
+    except Exception:
+        tp = max_amp
+    if tp > limit > 0.0:
+        scaled *= limit / tp
+    out = np.clip(scaled, -1.0, 1.0).astype(np.float32)
+    return out[:, 0] if mono_in else out
+
+
 def write_clip(
     source: Path,
     destination: Path,
@@ -236,6 +404,7 @@ def write_clip(
     target_rms_db: float = -20.0,
     max_gain_db: float = 18.0,
     peak_db: float = -1.0,
+    target_lufs: float | None = None,
 ) -> Path:
     with sf.SoundFile(str(source), mode="r") as handle:
         sr = handle.samplerate
@@ -251,7 +420,9 @@ def write_clip(
         tensor = torchaudio.functional.resample(tensor, sr, sample_rate)
         clip = tensor.T.numpy()
         sr = sample_rate
-    if normalize_level:
+    if target_lufs is not None:
+        clip = normalize_lufs_waveform(clip, sr, target_lufs=float(target_lufs), true_peak_db=float(peak_db))
+    elif normalize_level:
         # Training clips benefit from a consistent floor, but normal clips
         # should not be attenuated. Cap gain by both a conservative maximum and
         # the available peak headroom to avoid amplifying separator artifacts.
@@ -283,11 +454,14 @@ def write_video_clip(
     destination: Path,
     start: float,
     end: float,
+    *,
+    audio_stream_index: int | None = None,
 ) -> Path:
     """Render an accurately bounded clip from a source video."""
 
     duration = max(0.01, end - start)
     destination.parent.mkdir(parents=True, exist_ok=True)
+    audio_map = f"0:{int(audio_stream_index)}?" if audio_stream_index is not None else "0:a:0?"
     _run(
         [
             str(FFMPEG),
@@ -304,7 +478,7 @@ def write_video_clip(
             "-map",
             "0:v:0?",
             "-map",
-            "0:a:0?",
+            audio_map,
             "-sn",
             "-dn",
             "-c:v",

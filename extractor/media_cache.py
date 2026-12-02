@@ -46,10 +46,13 @@ def _audio_info(path: Path, duration: float, *, raw: bool = False):
 
 def media_cache_key(source_sha256: str, singing_threshold: float,
                     use_singing: bool, use_overlap: bool, *,
-                    uvr_model_sha256: str = "", overlap_threshold: float = .35) -> str:
+                    uvr_model_sha256: str = "", overlap_threshold: float = .35,
+                    audio_stream_index: int | None = None) -> str:
     payload = [SCHEMA_VERSION, source_sha256, uvr_model_sha256,
                round(singing_threshold, 4), bool(use_singing),
                round(overlap_threshold, 4), bool(use_overlap)]
+    if audio_stream_index is not None:
+        payload.append(int(audio_stream_index))
     return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest()
 
 

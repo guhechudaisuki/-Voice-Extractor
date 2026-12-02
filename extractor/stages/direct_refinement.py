@@ -100,6 +100,7 @@ def refine_direct_selections(
     speaker_threshold: float = 0.68,
     min_output_seconds: float = 0.35,
     max_sentence_seconds: float = 15.0,
+    precomputed_anime: dict | None = None,
 ) -> tuple[list[CandidateSentence], list[dict]]:
     """Self-calibrated boundary purification, shard filtering, and complete-sentence restoration."""
     import numpy as np
@@ -157,7 +158,16 @@ def refine_direct_selections(
     char_cent = va_cent = None
     neg_char_cents: list[np.ndarray] = []
     neg_va_cents: list[np.ndarray] = []
-    if anime_pair and kept_refs:
+    if precomputed_anime and precomputed_anime.get("char_cent") is not None and precomputed_anime.get("va_cent") is not None:
+        char_cent = precomputed_anime["char_cent"]
+        va_cent = precomputed_anime["va_cent"]
+        neg_char_cents = list(precomputed_anime.get("neg_char_cents") or ())
+        neg_va_cents = list(precomputed_anime.get("neg_va_cents") or ())
+        if ac_floor is None and precomputed_anime.get("ac_floor") is not None:
+            ac_floor = float(precomputed_anime["ac_floor"])
+        if av_floor is None and precomputed_anime.get("av_floor") is not None:
+            av_floor = float(precomputed_anime["av_floor"])
+    elif anime_pair and kept_refs:
         ref_waves = [load_mono(p, 16000) for p in kept_refs]
         ref_ap = anime_batch(anime_pair, ref_waves) if ref_waves else []
         valid_ref = [x for x in ref_ap if x is not None]
@@ -351,6 +361,100 @@ def refine_direct_selections(
         anime_span_cache[key] = res_ap
         return res_ap
 
+    def prefetch_anime_spans(intervals) -> None:
+        if anime_pair is None or char_cent is None or va_cent is None:
+            return
+        pending_keys: list[tuple[int, int]] = []
+        pending_waves = []
+        seen_keys: set[tuple[int, int]] = set()
+        for ia, ib in intervals:
+            s0, s1 = max(0, round(ia * 16000)), min(len(waveform), round(ib * 16000))
+            key = (s0, s1)
+            if key in anime_span_cache or key in seen_keys:
+                continue
+            seen_keys.add(key)
+            sub = waveform[s0:s1]
+            if sub.numel() < 5600:
+                anime_span_cache[key] = (0.0, 0.0, -1.0, -1.0)
+            else:
+                pending_keys.append(key)
+                pending_waves.append(sub)
+        if not pending_waves:
+            return
+        aps = anime_batch(anime_pair, pending_waves)
+        for key, ap in zip(pending_keys, aps):
+            if ap is None:
+                anime_span_cache[key] = (0.0, 0.0, -1.0, -1.0)
+            else:
+                ac = float(ap[0] @ char_cent)
+                av = float(ap[1] @ va_cent)
+                ac_neg = max((float(ap[0] @ nc) for nc in neg_char_cents), default=-1.0)
+                av_neg = max((float(ap[1] @ nv) for nv in neg_va_cents), default=-1.0)
+                anime_span_cache[key] = (ac, av, ac_neg, av_neg)
+
+    def _build_span_result(rms: float, p_emb, s_emb) -> dict:
+        p = float(p_emb @ profile.primary.centroid)
+        s = float(s_emb @ sec_profile.centroid)
+        p_neg = -1.0
+        excl = False
+        if exclusions:
+            t_p_max = float((profile.primary.embeddings @ p_emb).max())
+            t_s_max = float((sec_profile.embeddings @ s_emb).max())
+            for e in exclusions:
+                if getattr(getattr(e, "primary", None), "centroid", None) is None:
+                    continue
+                np_sc = float(p_emb @ e.primary.centroid)
+                if np_sc > p_neg:
+                    p_neg = np_sc
+                if getattr(getattr(e, "secondary", None), "centroid", None) is None:
+                    continue
+                ns_sc = float(s_emb @ e.secondary.centroid)
+                np_max = float((e.primary.embeddings @ p_emb).max())
+                ns_max = float((e.secondary.embeddings @ s_emb).max())
+                if (
+                    p - np_sc <= 0.02
+                    and t_p_max - np_max <= 0.02
+                    and s - ns_sc <= 0.02
+                    and t_s_max - ns_max <= 0.02
+                ):
+                    excl = True
+        return {
+            "voiced": True,
+            "rms": rms,
+            "p": p,
+            "s": s,
+            "p_neg": p_neg,
+            "excl": excl,
+        }
+
+    def prefetch_measure_spans(intervals) -> None:
+        if not can_fast_embed:
+            return
+        pending: list[tuple[tuple[int, int], float, torch.Tensor]] = []
+        seen_keys: set[tuple[int, int]] = set()
+        for ia, ib in intervals:
+            s0, s1 = max(0, round(ia * 16000)), min(len(waveform), round(ib * 16000))
+            key = (s0, s1)
+            if key in span_cache or key in seen_keys:
+                continue
+            seen_keys.add(key)
+            sub = waveform[s0:s1]
+            if sub.numel() < 5600:
+                span_cache[key] = {"voiced": False, "rms": 0.0}
+                continue
+            rms = float(torch.sqrt(sub.square().mean() + 1e-12))
+            if rms < 0.004:
+                span_cache[key] = {"voiced": False, "rms": rms}
+                continue
+            pending.append((key, rms, sub))
+        if len(pending) < 2:
+            return
+        waves = [item[2] for item in pending]
+        p_embs = verifier.primary._embeddings_from_waveforms(waves, batch_size=24)
+        s_embs = verifier.secondary._embeddings_from_waveforms(waves, batch_size=24)
+        for (key, rms, _), p_emb, s_emb in zip(pending, p_embs, s_embs):
+            span_cache[key] = _build_span_result(rms, p_emb, s_emb)
+
     def measure_span(a: float, b: float) -> dict:
         s0, s1 = max(0, round(a * 16000)), min(len(waveform), round(b * 16000))
         key = (s0, s1)
@@ -372,29 +476,9 @@ def refine_direct_selections(
         if can_fast_embed:
             p_emb = verifier.primary._embeddings_from_waveforms([sub])[0]
             s_emb = verifier.secondary._embeddings_from_waveforms([sub])[0]
-            p = float(p_emb @ profile.primary.centroid)
-            s = float(s_emb @ sec_profile.centroid)
-            if exclusions:
-                t_p_max = float((profile.primary.embeddings @ p_emb).max())
-                t_s_max = float((sec_profile.embeddings @ s_emb).max())
-                for e in exclusions:
-                    if getattr(getattr(e, "primary", None), "centroid", None) is None:
-                        continue
-                    np_sc = float(p_emb @ e.primary.centroid)
-                    if np_sc > p_neg:
-                        p_neg = np_sc
-                    if getattr(getattr(e, "secondary", None), "centroid", None) is None:
-                        continue
-                    ns_sc = float(s_emb @ e.secondary.centroid)
-                    np_max = float((e.primary.embeddings @ p_emb).max())
-                    ns_max = float((e.secondary.embeddings @ s_emb).max())
-                    if (
-                        p - np_sc <= 0.02
-                        and t_p_max - np_max <= 0.02
-                        and s - ns_sc <= 0.02
-                        and t_s_max - ns_max <= 0.02
-                    ):
-                        excl = True
+            res = _build_span_result(rms, p_emb, s_emb)
+            span_cache[key] = res
+            return res
         else:
             match = verifier.verify_waveform(sub, profile, threshold=speaker_threshold, duration=(s1 - s0) / 16000)
             p = float(match.primary.score)
@@ -550,6 +634,44 @@ def refine_direct_selections(
     effective_max_seconds = max(1.0, float(max_sentence_seconds))
     post_trim_min_seconds = max(0.35, min(0.50, float(min_output_seconds)))
 
+    # Pre-batch initial candidate & overhang spans before entering per-clip refinement loops.
+    prebatch_spans: list[tuple[float, float]] = []
+    prebatch_anime: list[tuple[float, float]] = []
+    for c_item in candidates:
+        ca, cb = float(c_item.start), float(c_item.end)
+        prebatch_spans.append((ca, cb))
+        if cb - ca < 0.95:
+            prebatch_anime.append((ca, cb))
+        u_info = (c_item.diagnostics or {}).get("timeline_union") or {}
+        r_parts = [
+            tuple(part["span"])
+            for part in (u_info.get("parts") or ())
+            if isinstance(part, dict) and isinstance(part.get("span"), (list, tuple)) and len(part["span"]) == 2
+        ] or [(ca, cb)]
+        if len(r_parts) > 1:
+            for cut_a in sorted({round(x[0], 4) for x in r_parts if x[0] - ca >= 0.35}):
+                if cb - cut_a >= 0.45:
+                    prebatch_spans.extend([(ca, cut_a), (cut_a, cb)])
+                    prebatch_anime.extend([(ca, cut_a), (cut_a, cb)])
+            for cut_b in sorted({round(x[1], 4) for x in r_parts if cb - x[1] >= 0.35}, reverse=True):
+                if cut_b - ca >= 0.45:
+                    prebatch_spans.extend([(cut_b, cb), (ca, cut_b)])
+                    prebatch_anime.extend([(cut_b, cb), (ca, cut_b)])
+        if any(
+            pa - 0.05 <= ca < cb <= pb + 0.05
+            and (is_raw or len(set(c_item.diagnostics.get("track_sources") or ())) <= 1)
+            for pa, pb, is_raw in rival_raw_parents
+        ):
+            for k in range(max(1, int((cb - ca - 0.45) / 0.2) + 1)):
+                ma = ca + 0.2 * k
+                mb = min(audio_duration, ma + 0.5)
+                if mb - ma >= 0.35:
+                    prebatch_anime.append((ma, mb))
+    if prebatch_spans:
+        prefetch_measure_spans(prebatch_spans)
+    if prebatch_anime:
+        prefetch_anime_spans(prebatch_anime)
+
     for idx_cand, candidate in enumerate(candidates):
         orig_a, orig_b = float(candidate.start), float(candidate.end)
         a, b = orig_a, orig_b
@@ -568,21 +690,23 @@ def refine_direct_selections(
             for pa, pb, is_raw in rival_raw_parents
         ):
             avf = av_floor if av_floor is not None else 0.26
-            micro_waves = [
-                waveform[max(0, round((a + 0.2 * k) * 16000)) : min(len(waveform), round((a + 0.2 * k + 0.5) * 16000))]
+            micro_bounds = [
+                (a + 0.2 * k, min(audio_duration, a + 0.2 * k + 0.5))
                 for k in range(max(1, int((b - a - 0.45) / 0.2) + 1))
             ]
-            micro_waves = [mw for mw in micro_waves if mw.numel() >= 5600]
+            micro_bounds = [(ma, mb) for ma, mb in micro_bounds if round(mb * 16000) - max(0, round(ma * 16000)) >= 5600]
             child_locally_supported = True
-            if micro_waves and anime_pair is not None and va_cent is not None:
-                m_aps = [x for x in anime_batch(anime_pair, micro_waves) if x is not None]
-                max_m_av = max((float(x[1] @ va_cent) for x in m_aps), default=-1.0)
+            if micro_bounds and anime_pair is not None and va_cent is not None:
+                m_aps = [measure_anime(ma, mb) for ma, mb in micro_bounds]
+                max_m_av = max((ap[1] for ap in m_aps if ap[1] != 0.0 or ap[0] != 0.0), default=-1.0)
                 child_locally_supported = max_m_av >= avf
-            elif micro_waves and can_fast_embed:
+            elif micro_bounds and can_fast_embed:
+                micro_waves = [waveform[max(0, round(ma * 16000)) : min(len(waveform), round(mb * 16000))] for ma, mb in micro_bounds]
                 m_ps = (verifier.primary._embeddings_from_waveforms(micro_waves) @ profile.primary.centroid).tolist()
                 m_ss = (verifier.secondary._embeddings_from_waveforms(micro_waves) @ sec_profile.centroid).tolist()
                 child_locally_supported = min(m_ps) >= p_floor and min(m_ss) >= s_floor
-            elif micro_waves:
+            elif micro_bounds:
+                micro_waves = [waveform[max(0, round(ma * 16000)) : min(len(waveform), round(mb * 16000))] for ma, mb in micro_bounds]
                 m_ps = [
                     float(verifier.verify_waveform(mw, profile, threshold=speaker_threshold, duration=0.5).primary.score)
                     for mw in micro_waves
@@ -969,6 +1093,19 @@ def refine_direct_selections(
     # 7. Intra-monologue gap healing: rejoin fragments of the same target parent turn across short pure interior speech
     if len(refined) >= 2 and target_parent_turns:
         refined.sort(key=lambda item: (item.start, item.end))
+        gap_batch_spans: list[tuple[float, float]] = []
+        for gi in range(len(refined) - 1):
+            l_c, r_c = refined[gi], refined[gi + 1]
+            ga1, gb1, ga2, gb2 = float(l_c.start), float(l_c.end), float(r_c.start), float(r_c.end)
+            ggap = ga2 - gb1
+            if 0.0 < ggap <= 2.0 and gb2 - ga1 <= effective_max_seconds:
+                gap_batch_spans.extend([(gb1, ga2), (ga1, gb2)])
+                if ggap >= 0.80:
+                    gmid = (gb1 + ga2) * 0.5
+                    gap_batch_spans.extend([(gb1, gmid), (gmid, ga2)])
+        if gap_batch_spans:
+            prefetch_measure_spans(gap_batch_spans)
+            prefetch_anime_spans(gap_batch_spans)
         acf = ac_floor if ac_floor is not None else 0.32
         avf = av_floor if av_floor is not None else 0.26
         idx_heal = 0

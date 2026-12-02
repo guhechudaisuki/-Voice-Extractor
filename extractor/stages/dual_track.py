@@ -30,6 +30,8 @@ def cue_units(guide, waveform, *, vad_tools=None, acoustic_vad=(), audit=None):
         bounds = (max(0.,a-.25),min(duration,b+.25))
         a,b = snap_crop_boundaries_to_valley(wave,a,b,max_shift=.25,pad_seconds=.04,
             hard_bounds=bounds)
+        a = max(0.0, min(duration, round(a * 100.0) / 100.0))
+        b = max(0.0, min(duration, round(b * 100.0) / 100.0))
         if b-a >= .35:
             unit = TimeSpan(a,b)
             units.append(unit)
@@ -53,6 +55,8 @@ def cue_units(guide, waveform, *, vad_tools=None, acoustic_vad=(), audit=None):
                 a,b = min(s.start,min(v.start for v in support)),max(s.end,max(v.end for v in support))
                 a,b = snap_crop_boundaries_to_valley(wave,a,b,max_shift=.025,pad_seconds=.04,
                     hard_bounds=(lo,hi))
+                a = max(lo, min(hi, round(a * 100.0) / 100.0))
+                b = max(lo, min(hi, round(b * 100.0) / 100.0))
                 replacements[s] = TimeSpan(min(a,s.start),max(b,s.end))
         units = [replacements.get(s,s) for s in units]
         if audit is not None:
@@ -161,6 +165,7 @@ def _finalize_direct_selection(value, first_accepted, second_accepted, *, guide,
             speaker_threshold=p.options.speaker_threshold,
             min_output_seconds=getattr(p.options, 'min_output_seconds', 0.35),
             max_sentence_seconds=getattr(p.options, 'max_sentence_seconds', 15.0),
+            precomputed_anime=getattr(p, '_last_anime_ref_centroids', None),
         )
         if refine_audit:
             merge_audit = [*merge_audit, *refine_audit]
@@ -168,7 +173,39 @@ def _finalize_direct_selection(value, first_accepted, second_accepted, *, guide,
 
 
 def run_tracks(value, guide, pre_singing, *, vad_tools=None,
-               track1_singing=None, track1_overlap=None):
+               track1_singing=None, track1_overlap=None,
+               precomputed_cue_spans=None, precomputed_cue_audit=None,
+               track2_extra_singing=None, track2_extra_overlap=None):
+    from .. import pipeline_common as common
+    p = value.pipeline
+    p._episode_shared_caches = {}
+    p._last_anime_ref_centroids = None
+    try:
+        return _run_tracks_inner(
+            value, guide, pre_singing,
+            vad_tools=vad_tools,
+            track1_singing=track1_singing,
+            track1_overlap=track1_overlap,
+            precomputed_cue_spans=precomputed_cue_spans,
+            precomputed_cue_audit=precomputed_cue_audit,
+            track2_extra_singing=track2_extra_singing,
+            track2_extra_overlap=track2_extra_overlap,
+        )
+    finally:
+        shared = getattr(p, '_episode_shared_caches', None)
+        if isinstance(shared, dict):
+            vt_grid = shared.pop('vt_grid', None)
+            if vt_grid is not None and hasattr(vt_grid, 'clear'):
+                vt_grid.clear()
+            shared.clear()
+        p._episode_shared_caches = None
+        p._last_anime_ref_centroids = None
+
+
+def _run_tracks_inner(value, guide, pre_singing, *, vad_tools=None,
+                      track1_singing=None, track1_overlap=None,
+                      precomputed_cue_spans=None, precomputed_cue_audit=None,
+                      track2_extra_singing=None, track2_extra_overlap=None):
     from .. import pipeline_common as common
     p = value.pipeline
     p._subtitle_guide = None
@@ -216,8 +253,13 @@ def run_tracks(value, guide, pre_singing, *, vad_tools=None,
     p._verified_fallback_anchors = []
     p._stage_audit = {'schema_version':1,'stages':{},'source_duration_seconds':len(value.waveform)/16000}
     track_rejected = []
-    cue_spans = cue_units(guide,value.waveform,vad_tools=vad_tools,
-        acoustic_vad=value.vad,audit=p._stage_audit)
+    if precomputed_cue_spans is not None:
+        cue_spans = list(precomputed_cue_spans)
+        if precomputed_cue_audit is not None and 'subtitle_vad_retry' in precomputed_cue_audit:
+            p._stage_audit['subtitle_vad_retry'] = dict(precomputed_cue_audit['subtitle_vad_retry'])
+    else:
+        cue_spans = cue_units(guide,value.waveform,vad_tools=vad_tools,
+            acoustic_vad=value.vad,audit=p._stage_audit)
     p._candidate_cut_anchors = tuple(sorted(set(shared_anchors)
         | {t for s in cue_spans for t in (s.start,s.end)}))
     p._trace_spans('subtitle_cue_units',cue_spans)
@@ -225,7 +267,12 @@ def run_tracks(value, guide, pre_singing, *, vad_tools=None,
     singing_evidence = list(pre_singing)
     overlap_evidence = []
     if clean and p.options.use_singing_detector:
-        if track1_singing is not None:
+        if track2_extra_singing is not None:
+            if track1_singing is not None:
+                singing_evidence.extend(track1_singing)
+            singing_evidence.extend(track2_extra_singing)
+            new_singing_spans = []
+        elif track1_singing is not None:
             singing_evidence.extend(track1_singing)
             new_singing_spans = _uncovered_spans(clean, value.vad)
         else:
@@ -240,7 +287,12 @@ def run_tracks(value, guide, pre_singing, *, vad_tools=None,
             minimum_overlap_seconds=.20,waveform=value.waveform)
         track_rejected.extend(CandidateSentence(s.start,s.end,'',reject_reason='检测到有人唱歌') for s in removed)
     if clean and p.options.use_overlap_detector:
-        if track1_overlap is not None:
+        if track2_extra_overlap is not None:
+            if track1_overlap is not None:
+                overlap_evidence.extend(track1_overlap)
+            overlap_evidence.extend(track2_extra_overlap)
+            new_overlap_spans = []
+        elif track1_overlap is not None:
             overlap_evidence.extend(track1_overlap)
             new_overlap_spans = _uncovered_spans(cue_spans, value.vad)
         else:

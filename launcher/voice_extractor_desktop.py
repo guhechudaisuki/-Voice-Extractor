@@ -182,6 +182,8 @@ class VoiceExtractorDesktop:
         self.references: list[str] = []
         self.targets: list[str] = []
         self.subtitles: dict[str, str] = {}
+        self.audio_tracks: dict[str, int] = {}
+        self.media_probes: dict[str, dict[str, list[dict]]] = {}
         self.negative_roles: list[list[str]] = []
 
         initial_install_root = suggested_install_root()
@@ -220,6 +222,7 @@ class VoiceExtractorDesktop:
         self.cleanup_work_var = tk.BooleanVar(value=bool(prefs.get("cleanup_work", False)))
         self.export_rate_var = tk.StringVar(value=str(prefs.get("export_sample_rate", 16000)))
         self.cluster_bootstrap_var = tk.BooleanVar(value=False)
+        self.normalize_lufs_var = tk.BooleanVar(value=bool(prefs.get("normalize_lufs", True)))
         self.subtitle_status_var = tk.StringVar(value="字幕：未绑定（同目录同名自动发现）")
 
         apply_studio_theme(self.root)
@@ -459,8 +462,10 @@ class VoiceExtractorDesktop:
 
         subtitle_row = ttk.Frame(target_frame, style="Card.TFrame")
         subtitle_row.pack(fill="x", pady=(6, 0))
+        ttk.Button(subtitle_row, text="导入文件夹", command=self._add_target_folder).pack(side="left", padx=(0, 6))
         ttk.Button(subtitle_row, text="绑定字幕 (ASS/SRT)", command=self._bind_subtitle).pack(side="left")
         ttk.Button(subtitle_row, text="移除字幕", command=self._remove_subtitles).pack(side="left", padx=6)
+        ttk.Button(subtitle_row, text="切换音轨", command=self._select_target_audio_track).pack(side="left")
         ttk.Label(target_frame, textvariable=self.subtitle_status_var, style="CardMuted.TLabel", anchor="w").pack(
             fill="x", pady=(4, 0)
         )
@@ -530,7 +535,12 @@ class VoiceExtractorDesktop:
             options,
             text="单集自适应扩充参考（簇级迭代，耗时增加）",
             variable=self.cluster_bootstrap_var,
-        ).grid(row=5, column=0, columnspan=4, sticky="w", pady=(8, 0))
+        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        ttk.Checkbutton(
+            options,
+            text="响度标准化 (-23 LUFS / -1 dBTP，推荐直出训练)",
+            variable=self.normalize_lufs_var,
+        ).grid(row=5, column=2, columnspan=2, sticky="w", pady=(8, 0))
 
         output_frame = ttk.Frame(options, style="Card.TFrame")
         output_frame.grid(row=6, column=0, columnspan=4, sticky="ew", pady=(10, 0))
@@ -571,6 +581,10 @@ class VoiceExtractorDesktop:
         btn_row.grid(row=2, column=0, columnspan=3, sticky="ew")
         self.run_button = ttk.Button(btn_row, text="▶ 开始提取", style="Accent.TButton", command=self._start_job)
         self.run_button.pack(side="left")
+        self.resume_button = ttk.Button(
+            btn_row, text="▶ 继续未完成批次", command=self._resume_incomplete_batch
+        )
+        self.resume_button.pack(side="left", padx=(8, 0))
         self.cancel_button = ttk.Button(
             btn_row, text="■ 中止任务", style="Danger.TButton", command=self._cancel_job, state="disabled"
         )
@@ -1014,17 +1028,117 @@ class VoiceExtractorDesktop:
         self._refresh_counts()
         self.main_notebook.select(0)
 
+    def _probe_targets(self, paths: list[str]) -> None:
+        from launcher.media_probe import (
+            CONTAINER_MEDIA_SUFFIXES,
+            probe_media_streams,
+            select_default_audio_stream,
+        )
+
+        ffprobe = self.context.ffprobe if self.context is not None else None
+        for raw_path in paths:
+            p = Path(raw_path)
+            if p.suffix.lower() not in CONTAINER_MEDIA_SUFFIXES:
+                continue
+            if raw_path in self.media_probes:
+                continue
+            info = probe_media_streams(p, ffprobe_path=ffprobe)
+            self.media_probes[raw_path] = info
+            audio_streams = info.get("audio") or []
+            if len(audio_streams) > 1 and raw_path not in self.audio_tracks:
+                chosen = select_default_audio_stream(audio_streams)
+                if chosen is not None:
+                    self.audio_tracks[raw_path] = int(chosen["stream_index"])
+
     def _add_targets(self) -> None:
+        before = len(self.targets)
         self._add_paths(self.targets, self.target_list, MEDIA_TYPES)
+        if len(self.targets) > before:
+            self._probe_targets(self.targets[before:])
         self._refresh_target_list()
         self._refresh_counts()
+
+    def _add_target_folder(self) -> None:
+        folder = filedialog.askdirectory(title="选择包含待提取音频/视频的文件夹")
+        if not folder:
+            return
+        exts = {ext.lstrip("*").lower() for ext in MEDIA_TYPES[0][1].split()}
+        found = [
+            str(p.resolve())
+            for p in sorted(Path(folder).iterdir(), key=lambda x: x.name.lower())
+            if p.is_file() and p.suffix.lower() in exts
+        ]
+        added: list[str] = []
+        for normal in found:
+            if normal not in self.targets:
+                self.targets.append(normal)
+                added.append(normal)
+        if added:
+            self._probe_targets(added)
+        self._refresh_target_list()
+        self._refresh_counts()
+
+    def _select_target_audio_track(self) -> None:
+        selection = self.target_list.curselection()
+        if len(selection) != 1:
+            messagebox.showinfo("选择目标文件", "请先选中一个多音轨视频文件，再切换音轨。")
+            return
+        target = self.targets[selection[0]]
+        self._probe_targets([target])
+        info = self.media_probes.get(target) or {}
+        audio_streams = info.get("audio") or []
+        if len(audio_streams) <= 1:
+            messagebox.showinfo("单音轨文件", f"{Path(target).name} 只有 {len(audio_streams)} 条音轨，无需切换。")
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title(f"选择音轨 · {Path(target).name}")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        dialog.configure(bg=COLORS["bg"])
+        ttk.Label(dialog, text="请选择用于人声提取的音轨（默认优先日语正片轨）：", style="CardText.TLabel").pack(
+            anchor="w", padx=14, pady=(12, 6)
+        )
+        lb = tk.Listbox(dialog, width=68, height=min(8, max(3, len(audio_streams))), relief="flat", font=(FONT_UI, 9))
+        lb.pack(fill="both", expand=True, padx=14, pady=4)
+        current_idx = self.audio_tracks.get(target)
+        sel_pos = 0
+        for pos, s in enumerate(audio_streams):
+            lb.insert("end", str(s.get("label") or f"#{s['stream_index']}"))
+            if current_idx is not None and int(s["stream_index"]) == int(current_idx):
+                sel_pos = pos
+        lb.selection_set(sel_pos)
+
+        def confirm() -> None:
+            cur = lb.curselection()
+            if cur:
+                self.audio_tracks[target] = int(audio_streams[cur[0]]["stream_index"])
+                self._refresh_target_list()
+            dialog.destroy()
+
+        btn = ttk.Frame(dialog, style="Card.TFrame")
+        btn.pack(fill="x", padx=14, pady=(8, 12))
+        ttk.Button(btn, text="确定", style="Accent.TButton", command=confirm).pack(side="right")
+        ttk.Button(btn, text="取消", command=dialog.destroy).pack(side="right", padx=(0, 8))
+        lb.bind("<Double-1>", lambda _e: confirm())
 
     def _refresh_target_list(self) -> None:
         selection = self.target_list.curselection()
         self.target_list.delete(0, "end")
         for path in self.targets:
-            marker = "[字幕] " if path in self.subtitles else ""
-            self.target_list.insert("end", marker + Path(path).name)
+            tags: list[str] = []
+            if path in self.subtitles:
+                tags.append("字幕")
+            else:
+                subs = (self.media_probes.get(path) or {}).get("subtitles") or []
+                if any(s.get("is_text") for s in subs):
+                    tags.append("内封字幕")
+            aud_streams = (self.media_probes.get(path) or {}).get("audio") or []
+            if path in self.audio_tracks:
+                tags.append(f"音轨#{self.audio_tracks[path]}")
+            elif len(aud_streams) > 1:
+                tags.append(f"{len(aud_streams)}音轨")
+            prefix = f"[{'/'.join(tags)}] " if tags else ""
+            self.target_list.insert("end", prefix + Path(path).name)
         for index in selection:
             if index < len(self.targets):
                 self.target_list.selection_set(index)
@@ -1033,11 +1147,17 @@ class VoiceExtractorDesktop:
     def _refresh_subtitle_status(self) -> None:
         selection = self.target_list.curselection()
         if len(selection) != 1:
-            self.subtitle_status_var.set(f"字幕：手动绑定 {len(self.subtitles)}/{len(self.targets)}（未绑定时自动发现同名）")
+            self.subtitle_status_var.set(f"字幕：手动绑定 {len(self.subtitles)}/{len(self.targets)}（未绑定时自动发现同名/内封）")
             return
-        path = self.subtitles.get(self.targets[selection[0]])
-        name = Path(path).name if path else "未手动绑定（自动发现同名）"
-        self.subtitle_status_var.set("字幕：" + (name if len(name) <= 30 else name[:13] + "…" + name[-13:]))
+        target = self.targets[selection[0]]
+        path = self.subtitles.get(target)
+        if path:
+            name = Path(path).name
+        else:
+            subs = [s for s in ((self.media_probes.get(target) or {}).get("subtitles") or ()) if s.get("is_text")]
+            name = f"将自动提取内封字幕 ({len(subs)} 路)" if subs else "未手动绑定（自动发现同名）"
+        track_note = f"  |  音轨 #{self.audio_tracks[target]}" if target in self.audio_tracks else ""
+        self.subtitle_status_var.set("字幕：" + (name if len(name) <= 28 else name[:12] + "…" + name[-12:]) + track_note)
 
     def _bind_subtitle(self) -> None:
         selection = self.target_list.curselection()
@@ -1060,13 +1180,19 @@ class VoiceExtractorDesktop:
         self._refresh_target_list()
 
     def _remove_targets(self) -> None:
-        self._remove_subtitles()
+        for index in self.target_list.curselection():
+            target = self.targets[index]
+            self.subtitles.pop(target, None)
+            self.audio_tracks.pop(target, None)
+            self.media_probes.pop(target, None)
         self._remove_selected(self.target_list, self.targets)
-        self._refresh_subtitle_status()
+        self._refresh_target_list()
         self._refresh_counts()
 
     def _clear_targets(self) -> None:
         self.subtitles.clear()
+        self.audio_tracks.clear()
+        self.media_probes.clear()
         self._clear_paths(self.target_list, self.targets)
         self._refresh_subtitle_status()
         self._refresh_counts()
@@ -1173,6 +1299,7 @@ class VoiceExtractorDesktop:
             "references": list(self.references),
             "targets": list(self.targets),
             "subtitles": dict(self.subtitles),
+            "audio_tracks": dict(self.audio_tracks),
             "negative_groups": [list(group) for group in self.negative_roles if group],
             "output_root": str(output_root),
             "options": {
@@ -1186,30 +1313,25 @@ class VoiceExtractorDesktop:
                 "export_video_clips": bool(self.video_segments_var.get()),
                 "export_sample_rate": int(self.export_rate_var.get()),
                 "cluster_bootstrap": bool(self.cluster_bootstrap_var.get()),
+                "normalize_lufs": bool(self.normalize_lufs_var.get()),
                 "cleanup_work": bool(self.cleanup_work_var.get()),
                 "cluster_identity_mode": "enforce",
             },
         }
 
-    def _start_job(self) -> None:
-        if self.running_job or self.context is None:
-            return
-        if self.review_tab.export_busy or self.review_tab.corpus_tools.busy or self.review_tab.speaker_busy:
-            messagebox.showinfo("操作冲突", "请先等待当前导出或批次合并任务完成。")
-            return
-        request = self._validate_job()
-        if request is None:
-            return
+    def _launch_worker_request(self, request: dict[str, object], *, clear_results: bool = True) -> None:
+        assert self.context is not None
         self.job_log_path = self.context.layout.logs / (
             f"job_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}.log"
         )
-        self.last_result = {}
-        self.result_tree.delete(*self.result_tree.get_children())
-        self.kpi_accepted.set("0")
-        self.kpi_duration.set("0.0s")
-        self.kpi_rejected.set("0")
-        self.kpi_elapsed.set("0s")
-        self.goto_review_button.configure(state="disabled")
+        if clear_results:
+            self.last_result = {}
+            self.result_tree.delete(*self.result_tree.get_children())
+            self.kpi_accepted.set("0")
+            self.kpi_duration.set("0.0s")
+            self.kpi_rejected.set("0")
+            self.kpi_elapsed.set("0s")
+            self.goto_review_button.configure(state="disabled")
 
         self.context.layout.requests.mkdir(parents=True, exist_ok=True)
         request_path = (
@@ -1242,6 +1364,7 @@ class VoiceExtractorDesktop:
         self.running_job = True
         self._job_started_at = time.monotonic()
         self.run_button.configure(state="disabled")
+        self.resume_button.configure(state="disabled")
         self.cancel_button.configure(state="normal")
         self.job_progress.configure(value=0)
         self.main_status_var.set("任务已启动，正在初始化提取引擎……")
@@ -1269,6 +1392,54 @@ class VoiceExtractorDesktop:
 
         threading.Thread(target=reader, name="desktop-job-reader", daemon=True).start()
 
+    def _start_job(self) -> None:
+        if self.running_job or self.context is None:
+            return
+        if self.review_tab.export_busy or self.review_tab.corpus_tools.busy or self.review_tab.speaker_busy:
+            messagebox.showinfo("操作冲突", "请先等待当前导出或批次合并任务完成。")
+            return
+        request = self._validate_job()
+        if request is None:
+            return
+        self._launch_worker_request(request, clear_results=True)
+
+    def _resume_incomplete_batch(self) -> None:
+        if self.running_job or self.context is None:
+            return
+        output_root = self._current_output_root()
+        candidates: list[tuple[float, Path, dict]] = []
+        if output_root.is_dir():
+            for state_file in output_root.glob("*/batch_state.json"):
+                try:
+                    data = json.loads(state_file.read_text(encoding="utf-8"))
+                    if isinstance(data, dict) and data.get("status") != "completed" and data.get("targets"):
+                        candidates.append((state_file.stat().st_mtime, state_file.parent, data))
+                except (OSError, ValueError):
+                    continue
+        if not candidates:
+            messagebox.showinfo("没有可继续的批次", f"在 {output_root} 中未找到未完成的多集断点记录。")
+            return
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        _, batch_dir, state = candidates[0]
+        done = len(state.get("completed_indexes") or ())
+        total = int(state.get("target_count") or len(state.get("targets") or ()))
+        if not messagebox.askyesno(
+            "继续未完成批次",
+            f"发现未完成批次 {batch_dir.name}（已完成 {done}/{total} 集）。\n确定从第 {done + 1} 集断点继续提取吗？",
+        ):
+            return
+        request = {
+            "references": state.get("references", []),
+            "targets": state.get("targets", []),
+            "subtitles": state.get("subtitles", {}),
+            "audio_tracks": state.get("audio_tracks", {}),
+            "negative_groups": state.get("negative_groups", []),
+            "output_root": str(output_root.resolve()),
+            "options": state.get("options", {}),
+            "resume_batch_dir": str(batch_dir),
+        }
+        self._launch_worker_request(request, clear_results=True)
+
     def _cancel_job(self) -> None:
         process = self.worker_process
         if process is None or process.poll() is not None:
@@ -1294,8 +1465,41 @@ class VoiceExtractorDesktop:
             self.job_progress.configure(value=value * 100)
             self.main_status_var.set(f"{value * 100:.1f}%  ·  {message}")
             self._append_job_log(f"[{value * 100:5.1f}%] {message}")
+        elif event_type == "episode_complete":
+            self.last_result = {"output_dir": event.get("output_dir", "")}
+            for row in event.get("rows", []):
+                if not isinstance(row, dict):
+                    continue
+                dur = float(row.get("duration", 0.0))
+                self.result_tree.insert(
+                    "",
+                    "end",
+                    values=(
+                        row.get("target", ""),
+                        row.get("text", ""),
+                        row.get("language", ""),
+                        f"{dur:.2f}s",
+                        f"{float(row.get('speaker_score', 0.0)):.3f}",
+                    ),
+                    tags=(str(row.get("audio_file", "")),),
+                )
+            cur_acc = int(self.kpi_accepted.get() or 0) + int(event.get("accepted_count", 0))
+            cur_rej = int(self.kpi_rejected.get() or 0) + int(event.get("rejected_count", 0))
+            cur_dur = float((self.kpi_duration.get() or "0").rstrip("s") or 0.0) + sum(
+                float(r.get("duration", 0.0)) for r in (event.get("rows") or ()) if isinstance(r, dict)
+            )
+            self.kpi_accepted.set(str(cur_acc))
+            self.kpi_duration.set(f"{cur_dur:.1f}s")
+            self.kpi_rejected.set(str(cur_rej))
+            self.goto_review_button.configure(state="normal")
+            self._append_job_log(
+                f"已完成 {event.get('episode_index')}/{event.get('target_count')} "
+                f"[{event.get('target')}]: 保留 {event.get('accepted_count')} 句"
+            )
+            self.review_tab.refresh_batches()
         elif event_type == "complete":
             self.last_result = event
+            self.result_tree.delete(*self.result_tree.get_children())
             total_dur = 0.0
             for row in event.get("rows", []):
                 if not isinstance(row, dict):
@@ -1338,6 +1542,7 @@ class VoiceExtractorDesktop:
             return
         self.running_job = False
         self.run_button.configure(state="normal")
+        self.resume_button.configure(state="normal")
         self.cancel_button.configure(state="disabled")
         if self._job_started_at > 0:
             self.kpi_elapsed.set(self._format_elapsed(time.monotonic() - self._job_started_at))

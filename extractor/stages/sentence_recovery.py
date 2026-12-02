@@ -12,6 +12,28 @@ def recover_sentences(value, accepted, scored, ledger):
     blocks = list(p._raw_blocked_spans)
     analysis_spans = list(value.spans)
 
+    if (
+        not getattr(p.options, 'branch_validation', True)
+        and getattr(p.options, 'cluster_identity_mode', '') == 'enforce'
+    ):
+        for parent in list(scored):
+            span, candidate, _match = parent
+            points = [t for t in p._speaker_change_points if span.start < t < span.end]
+            if not points:
+                continue
+            cuts = [span.start, *points, span.end]
+            children = [TimeSpan(a, b) for a, b in zip(cuts, cuts[1:]) if b - a >= .35]
+            accepted[:] = [c for c in accepted if c is not candidate]
+            value.rejected[:] = [c for c in value.rejected if c is not candidate]
+            candidate.accepted = False
+            candidate.reject_reason = '已在确诊换人点拆分，父句不导出'
+            candidate.diagnostics = {'surgical_parent': True, 'span': [span.start, span.end],
+                                     'initial_evidence': dict(candidate.diagnostics)}
+            value.rejected.append(candidate)
+            analysis_spans = [s for s in analysis_spans if s != span]
+            analysis_spans.extend(children)
+        return sorted(analysis_spans, key=lambda s: (s.start, s.end))
+
     # Surgery follows a confirmed dual-encoder change, never a subtitle or shot
     # alone. The entire parent was scored first; every child is scored afresh.
     for parent in list(scored):

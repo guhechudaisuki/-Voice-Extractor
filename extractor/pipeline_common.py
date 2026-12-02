@@ -20,11 +20,14 @@ import torch
 
 from .audio import (
     UVR5Separator,
+    extract_embedded_subtitle,
     load_mono,
     mute_spans,
     normalize_audio,
     pad_for_separator,
     probe_duration,
+    probe_media_streams,
+    select_default_audio_stream,
     speech_ratio,
     trim_audio_in_place,
     write_clip,
@@ -52,7 +55,7 @@ from .speaker import (
 )
 from .transcription import FunASRTools, WhisperSegmenter
 from .acoustic_qc import (
-    detect_speaker_change_valleys, evaluate_clip_acoustics,
+    acoustic_qc_flags, detect_speaker_change_valleys, evaluate_clip_acoustics,
     snap_crop_boundaries_to_valley, split_overlong_sentences,
 )
 from .media_cache import (media_cache_hit, media_cache_dir,
@@ -120,6 +123,8 @@ class PipelineOptions:
     branch_validation: bool = False
     export_video_clips: bool = False
     export_sample_rate: int = 16000
+    normalize_lufs: bool = False
+    target_lufs: float = -23.0
     cleanup_work: bool = False
     # Research switch only.  Keep the shipped one-click rules unchanged until
     # short-scene and independent human reviews establish a real improvement.
@@ -138,6 +143,8 @@ class PipelineOptions:
     def __post_init__(self) -> None:
         if self.export_sample_rate not in {16000, 24000, 32000, 44100, 48000}:
             raise ValueError('导出采样率必须为 16000、24000、32000、44100 或 48000')
+        if not -36.0 <= float(self.target_lufs) <= -12.0:
+            raise ValueError('target_lufs 必须在 -36 到 -12 LUFS 之间')
         if self.cluster_identity_mode not in {"off", "audit", "enforce"}:
             raise ValueError("cluster_identity_mode 必须为 off、audit 或 enforce")
         if not 0.0 <= self.cluster_target_margin <= 1.0:
@@ -205,11 +212,40 @@ def _manifest_record(candidate: CandidateSentence) -> dict:
     return record
 
 
-def _record_acoustic_quality(candidate: CandidateSentence, audio_path: Path) -> None:
+def _record_acoustic_quality(
+    candidate: CandidateSentence,
+    audio_path: Path,
+    *,
+    raw_waveform=None,
+    raw_sample_rate: int = 16000,
+) -> None:
     # Inspect the actual export, including normalization/resampling/clipping.
     import soundfile as sf
     wave, rate = sf.read(str(audio_path), dtype="float32")
     if wave.ndim > 1:
         wave = wave.mean(axis=1)
-    candidate.diagnostics["acoustic_qc"] = evaluate_clip_acoustics(
-        wave, rate, candidate.speaker_score, candidate.window_min_score)
+    raw_slice = None
+    if raw_waveform is not None:
+        raw_np = (
+            raw_waveform.detach().float().cpu().numpy()
+            if hasattr(raw_waveform, "detach")
+            else raw_waveform
+        )
+        r0 = max(0, int(round(candidate.start * raw_sample_rate)))
+        r1 = min(len(raw_np), int(round(candidate.end * raw_sample_rate)))
+        if r1 > r0:
+            seg = raw_np[r0:r1]
+            if raw_sample_rate != rate and len(seg) > 16:
+                import torchaudio
+                seg = torchaudio.functional.resample(
+                    torch.from_numpy(seg).float(), raw_sample_rate, rate
+                ).numpy()
+            raw_slice = seg
+    qc = evaluate_clip_acoustics(
+        wave, rate, candidate.speaker_score, candidate.window_min_score,
+        raw_waveform=raw_slice,
+    )
+    candidate.diagnostics["acoustic_qc"] = qc
+    flags = acoustic_qc_flags(qc)
+    if flags:
+        candidate.diagnostics["acoustic_qc_flags"] = flags

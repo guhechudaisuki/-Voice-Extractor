@@ -85,7 +85,13 @@ class DesktopCorpusTools:
         lufs, peak = tk.StringVar(value="-23"), tk.StringVar(value="-1")
         for title, value in (("目标响度 LUFS", lufs), ("真峰值 dBTP", peak)):
             ttk.Label(row, text=title).pack(side="left")
-            ttk.Entry(row, textvariable=value, width=8).pack(side="left", padx=(6, 16))
+            ttk.Entry(row, textvariable=value, width=8).pack(side="left", padx=(6, 12))
+        fmt_var = tk.StringVar(value="standard")
+        mode_var = tk.StringVar(value="zip")
+        ttk.Label(row, text="格式").pack(side="left")
+        ttk.Combobox(row, textvariable=fmt_var, state="readonly", values=("standard", "gpt_sovits", "cosyvoice2", "fish_speech", "f5_tts", "rvc"), width=11).pack(side="left", padx=(4, 10))
+        ttk.Label(row, text="输出").pack(side="left")
+        ttk.Combobox(row, textvariable=mode_var, state="readonly", values=("zip", "folder"), width=7).pack(side="left", padx=(4, 0))
 
         def export():
             selected = [choices[i] for i in listing.curselection()]
@@ -97,12 +103,16 @@ class DesktopCorpusTools:
             except ValueError:
                 messagebox.showerror("参数错误", "响度和真峰值必须是有效数字。", parent=dialog)
                 return
-            destination = filedialog.asksaveasfilename(
-                parent=dialog,
-                defaultextension=".zip",
-                initialfile="reviewed_corpus.zip",
-                filetypes=[("数据集 ZIP", "*.zip")],
-            )
+            out_mode = mode_var.get()
+            if out_mode == "folder":
+                destination = filedialog.askdirectory(parent=dialog, title="选择合并数据集导出文件夹")
+            else:
+                destination = filedialog.asksaveasfilename(
+                    parent=dialog,
+                    defaultextension=".zip",
+                    initialfile="reviewed_corpus.zip",
+                    filetypes=[("数据集 ZIP", "*.zip")],
+                )
             if not destination:
                 return
             try:
@@ -114,6 +124,7 @@ class DesktopCorpusTools:
                 return
             speaker, language = self.review.export_speaker.get(), self.review.export_language.get()
             quality = {"Gold": "Gold", "Silver": "Silver"}.get(self.review.quality_var.get())
+            export_fmt = fmt_var.get()
             dialog.destroy()
             self.review.current_status_var.set("正在合并多批次、去重并统一响度…")
             payload = {
@@ -125,6 +136,8 @@ class DesktopCorpusTools:
                     target_lufs=target,
                     true_peak=ceiling,
                     min_quality_grade=quality,
+                    export_format=export_fmt,
+                    output_mode=out_mode,
                 ),
             }
             operation = invoke if getattr(sys, "frozen", False) else execute

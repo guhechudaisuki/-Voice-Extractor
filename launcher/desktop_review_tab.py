@@ -74,7 +74,9 @@ class DesktopReviewTab:
         self.speaker_busy = False
         self._temp_playback_files: set[Path] = set()
         self._active_keep_temp: Path | None = None
+        self._active_play_temp: Path | None = None
         self._transcript_save_after: str | None = None
+        self._undo_stack: list[tuple[list[tuple[str, dict | None]], int]] = []
 
         prefs = load_settings()
         self.tab_frame = ttk.Frame(self.notebook, padding=10)
@@ -86,7 +88,13 @@ class DesktopReviewTab:
         self.current_index: int = -1
         self.reviews: dict[str, dict] = {}
         self.filter_var = tk.StringVar(value="全部可审片段")
+        self.search_var = tk.StringVar(value="")
+        self.speed_var = tk.StringVar(value="1.0x")
+        self.boundary_label_var = tk.StringVar(value="边界: ±0.00s")
         self.gpt_list_var = tk.BooleanVar(value=True)
+        self.export_format_var = tk.StringVar(value="标准 / GPT-SoVITS")
+        self.output_mode_var = tk.StringVar(value="ZIP 压缩包")
+        self.condition_duration_var = tk.BooleanVar(value=False)
         self.quality_var = tk.StringVar(value="全部质量")
         self.blind_mode_var = tk.BooleanVar(value=bool(prefs.get("blind_mode", True)))
         self.auto_next_var = tk.BooleanVar(value=bool(prefs.get("auto_next_on_rate", True)))
@@ -166,14 +174,19 @@ class DesktopReviewTab:
             filter_row,
             state="readonly",
             textvariable=self.filter_var,
-            values=("全部可审片段", "高信息量"),
+            values=("全部可审片段", "高信息量", "未审", "已标目标", "部分混入", "Gold", "Silver", "Review"),
+            width=14,
         )
-        self.filter_combo.pack(side="left", fill="x", expand=True)
+        self.filter_combo.pack(side="left", fill="x", expand=True, padx=(0, 6))
         self.filter_combo.bind("<<ComboboxSelected>>", lambda _e: self._render_tree())
+        self.search_entry = ttk.Entry(filter_row, textvariable=self.search_var, width=14)
+        self.search_entry.pack(side="right", fill="x", expand=True)
+        self.search_entry.bind("<KeyRelease>", lambda _e: self._render_tree())
 
         quick_row = ttk.Frame(left_card, style="Card.TFrame")
         quick_row.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, 8))
         ttk.Button(quick_row, text="一键信任主输出", command=self.trust_main_output).pack(side="left")
+        ttk.Button(quick_row, text="撤销 [Ctrl+Z]", command=self.undo_last_action).pack(side="left", padx=(6, 0))
         self.borderline_button = ttk.Button(quick_row, text="采纳高分候选", command=self.trust_borderline)
 
         progress_row = ttk.Frame(left_card, style="Card.TFrame")
@@ -247,24 +260,42 @@ class DesktopReviewTab:
         self.diag_label.pack(anchor="w")
 
         # Interactive Waveform Card
-        wave_box = ttk.LabelFrame(right_card, text=" 音频波形 · 左键拖拽标记他人混入区间 / 右键删除 ", padding=10)
+        wave_box = ttk.LabelFrame(right_card, text=" 音频波形 · 点击跳转 · 拖左右端杆可 ±0.8s 扩/剪 · 中间拖拽标混入 ", padding=10)
         wave_box.pack(fill="x", pady=(0, 10))
-        self.waveform = WaveformCanvas(wave_box, on_intervals_changed=self._on_waveform_intervals, height=scaled(self.root, 106))
+        self.waveform = WaveformCanvas(
+            wave_box,
+            on_intervals_changed=self._on_waveform_intervals,
+            on_seek=self._on_waveform_seek,
+            on_boundary_changed=self._on_boundary_changed,
+            height=scaled(self.root, 106),
+        )
         self.waveform.pack(fill="x", expand=True)
 
         transport = ttk.Frame(wave_box, style="Card.TFrame")
         transport.pack(fill="x", pady=(8, 0))
         left_ctrl = ttk.Frame(transport, style="Card.TFrame")
         left_ctrl.pack(side="left")
-        ttk.Button(left_ctrl, text="◀ 上一句 [W]", command=self.prev_segment).pack(side="left", padx=(0, 6))
+        ttk.Button(left_ctrl, text="◀ 上一句 [W]", command=self.prev_segment).pack(side="left", padx=(0, 5))
         ttk.Button(left_ctrl, text="▶ 播放 / 停止 [Space]", style="Accent.TButton", command=self.toggle_play).pack(
-            side="left", padx=(0, 6)
+            side="left", padx=(0, 5)
         )
-        ttk.Button(left_ctrl, text="↺ 重播 [R]", command=self.replay_current).pack(side="left", padx=(0, 6))
-        ttk.Button(left_ctrl, text="下一句 [S] ▶", command=self.next_segment).pack(side="left")
+        ttk.Button(left_ctrl, text="↺ 重播 [R]", command=self.replay_current).pack(side="left", padx=(0, 5))
+        ttk.Button(left_ctrl, text="下一句 [S] ▶", command=self.next_segment).pack(side="left", padx=(0, 8))
+        ttk.Combobox(
+            left_ctrl,
+            textvariable=self.speed_var,
+            state="readonly",
+            values=("1.0x", "1.25x", "1.5x"),
+            width=5,
+        ).pack(side="left")
 
         right_ctrl = ttk.Frame(transport, style="Card.TFrame")
         right_ctrl.pack(side="right")
+        ttk.Label(right_ctrl, textvariable=self.boundary_label_var, style="CardMuted.TLabel").pack(side="left", padx=(0, 6))
+        self.reset_boundary_button = ttk.Button(
+            right_ctrl, text="重置边界", command=self._reset_boundary_adjust, state="disabled"
+        )
+        self.reset_boundary_button.pack(side="left", padx=(0, 6))
         self.keep_play_button = ttk.Button(
             right_ctrl, text="▶ 试听保留段", command=self.play_keep_segment, state="disabled"
         )
@@ -275,7 +306,7 @@ class DesktopReviewTab:
         self.clear_partial_button.pack(side="left")
 
         # STT Transcript editor
-        stt_box = ttk.LabelFrame(right_card, text=" 识别文本（标为目标匹配后可直接修订，400ms 自动防抖保存） ", padding=10)
+        stt_box = ttk.LabelFrame(right_card, text=" 识别文本（标为目标匹配或部分混入后可直接修订，400ms 自动防抖保存） ", padding=10)
         stt_box.pack(fill="x", pady=(0, 10))
         self.stt_var = tk.StringVar(value="")
         self.stt_display = ttk.Entry(stt_box, textvariable=self.stt_var, font=(FONT_UI, 11), state="readonly")
@@ -315,24 +346,44 @@ class DesktopReviewTab:
         export_box.pack(fill="x", pady=(0, 8))
 
         row1 = ttk.Frame(export_box, style="Card.TFrame")
-        row1.pack(fill="x", pady=(0, 8))
+        row1.pack(fill="x", pady=(0, 6))
         self.export_speaker = tk.StringVar(value="target")
         self.export_language = tk.StringVar(value="JA")
-        ttk.Label(row1, text="说话人名:", style="CardText.TLabel").pack(side="left")
-        ttk.Entry(row1, textvariable=self.export_speaker, width=16).pack(side="left", padx=(6, 14))
-        ttk.Label(row1, text="默认语言:", style="CardText.TLabel").pack(side="left")
+        ttk.Label(row1, text="说话人:", style="CardText.TLabel").pack(side="left")
+        ttk.Entry(row1, textvariable=self.export_speaker, width=12).pack(side="left", padx=(4, 10))
+        ttk.Label(row1, text="语言:", style="CardText.TLabel").pack(side="left")
         ttk.Combobox(
             row1,
             textvariable=self.export_language,
             state="readonly",
             values=("JA", "ZH", "EN", "KO", "YUE"),
-            width=6,
-        ).pack(side="left", padx=(6, 14))
-        ttk.Label(row1, text="最低质量:", style="CardText.TLabel").pack(side="left")
+            width=5,
+        ).pack(side="left", padx=(4, 10))
+        ttk.Label(row1, text="质量:", style="CardText.TLabel").pack(side="left")
         ttk.Combobox(
-            row1, textvariable=self.quality_var, state="readonly", values=("全部质量", "Silver", "Gold"), width=10
-        ).pack(side="left", padx=(6, 14))
-        ttk.Checkbutton(row1, text="附带 GPT-SoVITS train.list", variable=self.gpt_list_var).pack(side="left")
+            row1, textvariable=self.quality_var, state="readonly", values=("全部质量", "Silver", "Gold"), width=9
+        ).pack(side="left", padx=(4, 10))
+        ttk.Label(row1, text="格式:", style="CardText.TLabel").pack(side="left")
+        ttk.Combobox(
+            row1,
+            textvariable=self.export_format_var,
+            state="readonly",
+            values=("标准 / GPT-SoVITS", "CosyVoice2", "Fish-Speech", "F5-TTS", "RVC (免文本)", "含清洗SRT"),
+            width=16,
+        ).pack(side="left", padx=(4, 0))
+
+        row1b = ttk.Frame(export_box, style="Card.TFrame")
+        row1b.pack(fill="x", pady=(0, 8))
+        ttk.Label(row1b, text="输出:", style="CardText.TLabel").pack(side="left")
+        ttk.Combobox(
+            row1b,
+            textvariable=self.output_mode_var,
+            state="readonly",
+            values=("ZIP 压缩包", "文件夹直出"),
+            width=11,
+        ).pack(side="left", padx=(4, 12))
+        ttk.Checkbutton(row1b, text="3–10s 智能切拼", variable=self.condition_duration_var).pack(side="left", padx=(0, 12))
+        ttk.Checkbutton(row1b, text="附带 GPT-SoVITS train.list", variable=self.gpt_list_var).pack(side="left")
 
         row2 = ttk.Frame(export_box, style="Card.TFrame")
         row2.pack(fill="x")
@@ -340,7 +391,7 @@ class DesktopReviewTab:
             side="left", anchor="w"
         )
         self.export_button = ttk.Button(
-            row2, text="📦 导出数据集 ZIP", style="Success.TButton", command=self.export_verified_zip
+            row2, text="📦 导出数据集", style="Success.TButton", command=self.export_verified_zip
         )
         self.export_button.pack(side="right", padx=(6, 0))
         ttk.Button(row2, text="保存标注", command=self.save_review).pack(side="right", padx=(6, 0))
@@ -391,6 +442,8 @@ class DesktopReviewTab:
                 manifest = {}
 
         self.reviews = {}
+        if hasattr(self, "_undo_stack"):
+            self._undo_stack.clear()
         summaries = []
         for report_file in sorted(self.current_batch_path.rglob("cluster_report.json")):
             try:
@@ -493,7 +546,7 @@ class DesktopReviewTab:
 
         self.manifest = manifest
         views = {self._segment_view(seg) for seg in self.segments}
-        filters = ["全部可审片段", "高信息量"]
+        filters = ["全部可审片段", "高信息量", "未审", "已标目标", "部分混入", "Gold", "Silver", "Review"]
         if len(views) > 1 and "A" in views:
             filters.append("主输出")
         if "remaining" in views:
@@ -536,12 +589,37 @@ class DesktopReviewTab:
         if hasattr(self, "review_progress"):
             self.review_progress.configure(value=(reviewed * 100.0 / total) if total else 0.0)
 
+    def _segment_matches_filter(self, seg: dict) -> bool:
+        view = self.filter_var.get()
+        view_filter = {"主输出": "A", "其余单句": "remaining", "已保存候选": "B", "已撤下片段": "removed"}.get(view)
+        if view_filter and self._segment_view(seg) != view_filter:
+            return False
+        rev = self.reviews.get(str(seg["ordinal"]), {})
+        lbl = rev.get("label") or ""
+        if view in {"高信息量", "未审"} and lbl:
+            return False
+        if view == "已标目标" and lbl != "correct":
+            return False
+        if view == "部分混入" and lbl != "partial":
+            return False
+        if view in {"Gold", "Silver", "Review"}:
+            qc = ((seg.get("row") or {}).get("diagnostics") or {}).get("acoustic_qc") or {}
+            if qc.get("quality_grade") != view:
+                return False
+        q = (self.search_var.get() if hasattr(self, "search_var") else "").strip().lower()
+        if q:
+            hay = f"{seg.get('ordinal', '')} {seg.get('filename', '')} {seg.get('raw_text', '')} {rev.get('revised_text') or ''} {rev.get('partial_text') or ''}".lower()
+            if q not in hay:
+                return False
+        return True
+
     def _update_tree_row(self, idx: int) -> None:
         """O(1) single-row update instead of rebuilding the entire Treeview."""
         iid = str(idx)
         row_exists = self.tree.exists(iid) if hasattr(self.tree, "exists") else (iid in self.tree.get_children())
         if 0 <= idx < len(self.segments) and row_exists:
-            if self.filter_var.get() == "高信息量" and self.reviews.get(str(self.segments[idx]["ordinal"]), {}).get("label"):
+            view = self.filter_var.get()
+            if view in {"高信息量", "未审", "已标目标", "部分混入"} and not self._segment_matches_filter(self.segments[idx]):
                 self.tree.delete(iid)
             else:
                 self.tree.item(iid, values=self._row_values(self.segments[idx]))
@@ -557,10 +635,7 @@ class DesktopReviewTab:
         elif view_filter == "B":
             indexed.sort(key=lambda item: review_rank(item[1].get("row", {})), reverse=True)
         for idx, seg in indexed:
-            if view_filter and self._segment_view(seg) != view_filter:
-                continue
-            rev = self.reviews.get(str(seg["ordinal"]), {})
-            if view == "高信息量" and rev.get("label"):
+            if not self._segment_matches_filter(seg):
                 continue
             self.tree.insert("", "end", iid=str(idx), values=self._row_values(seg))
 
@@ -574,6 +649,37 @@ class DesktopReviewTab:
             self.current_audio_file = None
             self.stop_playback()
         self._update_progress_banner()
+
+    def _push_undo(self, ordinals: list[str] | tuple[str, ...]) -> None:
+        if not hasattr(self, "_undo_stack"):
+            self._undo_stack = []
+        snapshot = [
+            (str(ord_key), copy.deepcopy(self.reviews.get(str(ord_key))))
+            for ord_key in ordinals
+        ]
+        if snapshot:
+            self._undo_stack.append((snapshot, self.current_index))
+            if len(self._undo_stack) > 50:
+                del self._undo_stack[0]
+
+    def undo_last_action(self) -> None:
+        stack = getattr(self, "_undo_stack", None)
+        if not stack:
+            if hasattr(self, "current_status_var"):
+                self.current_status_var.set("没有可撤销的标注操作")
+            return
+        snapshot, restore_idx = stack.pop()
+        for ord_key, old_val in snapshot:
+            if old_val is None:
+                self.reviews.pop(ord_key, None)
+            else:
+                self.reviews[ord_key] = old_val
+        self._render_tree()
+        if hasattr(self, "tree") and 0 <= restore_idx < len(self.segments) and self.tree.exists(str(restore_idx)):
+            self.select_segment(restore_idx)
+        self._sync_decision_highlight()
+        self.save_review(show_prompt=False)
+        self.current_status_var.set("已撤销上一次标注操作")
 
     def trust_main_output(self) -> None:
         if not self.segments:
@@ -593,6 +699,7 @@ class DesktopReviewTab:
             parent=self.root,
         ):
             return
+        self._push_undo([str(seg["ordinal"]) for seg in pending])
         for seg in pending:
             self.reviews[str(seg["ordinal"])] = {
                 "ordinal": seg["ordinal"],
@@ -614,6 +721,7 @@ class DesktopReviewTab:
         if not pending:
             messagebox.showinfo("高分候选", "当前没有待采纳的高分候选片段。", parent=self.root)
             return
+        self._push_undo([str(seg["ordinal"]) for seg in pending])
         for seg in pending:
             self.reviews[str(seg["ordinal"])] = dict(
                 ordinal=seg["ordinal"], filename=seg["filename"], label="correct"
@@ -710,9 +818,11 @@ class DesktopReviewTab:
             self.waveform.set_intervals(prev_intervals)
             self.current_status_var.set(f"区间无效：{exc}")
             return False
+        self._push_undo([ordinal_str])
         self.reviews[ordinal_str] = {
             "revised_text": previous.get("revised_text"),
             "partial_text": previous.get("partial_text", ""),
+            "boundary_adjust": previous.get("boundary_adjust"),
             "ordinal": seg["ordinal"],
             "filename": seg["filename"],
             "label": "partial",
@@ -720,6 +830,7 @@ class DesktopReviewTab:
         }
         self._update_tree_row(self.current_index)
         self._sync_decision_highlight()
+        self.stt_display.configure(state="normal")
         self.keep_play_button.configure(state="normal")
         self.clear_partial_button.configure(state="normal")
         self.save_review(show_prompt=False)
@@ -734,6 +845,7 @@ class DesktopReviewTab:
         ordinal_str = str(seg["ordinal"])
         review = self.reviews.get(ordinal_str)
         if review and review.get("label") == "partial":
+            self._push_undo([ordinal_str])
             self.reviews.pop(ordinal_str, None)
             self.save_review(show_prompt=False)
         self.waveform.set_intervals([])
@@ -855,11 +967,13 @@ class DesktopReviewTab:
         review = self.reviews.get(str(seg["ordinal"]), {})
         row = seg.get("row", {})
         self.stt_var.set(
-            review.get("revised_text")
+            (review.get("partial_text") or "")
+            if review.get("label") == "partial" and review.get("partial_text") is not None and review.get("partial_text") != ""
+            else review.get("revised_text")
             if review.get("revised_text") is not None
             else row.get("text") or row.get("whisper_text") or seg.get("raw_text", "")
         )
-        self.stt_display.configure(state="normal" if review.get("label") == "correct" else "readonly")
+        self.stt_display.configure(state="normal" if review.get("label") in {"correct", "partial"} else "readonly")
 
         self._refresh_diagnostics_panel()
         self._sync_decision_highlight()
@@ -869,8 +983,24 @@ class DesktopReviewTab:
             if review.get("label") == "partial" and review.get("partial_end", 0) > (review.get("partial_start") or 0)
             else []
         )
-        self.waveform.load_audio(seg["file"], duration_hint=seg["duration"], intervals=intervals)
-        if self.waveform._duration > seg["duration"]:
+        stem_path, core_start, core_end, pad_max = self._stem_context_for_seg(seg)
+        adj = review.get("boundary_adjust") if isinstance(review.get("boundary_adjust"), dict) else {}
+        l_del = float(adj.get("left_delta", 0.0) or 0.0)
+        r_del = float(adj.get("right_delta", 0.0) or 0.0)
+        self.waveform.load_audio(
+            seg["file"],
+            duration_hint=seg["duration"],
+            intervals=intervals,
+            context_source=stem_path,
+            core_start=core_start,
+            core_end=core_end,
+            pad_left=pad_max if stem_path is not None else 0.0,
+            pad_right=pad_max if stem_path is not None else 0.0,
+            left_delta=l_del,
+            right_delta=r_del,
+        )
+        self._update_boundary_status(l_del, r_del)
+        if self.waveform._duration > seg["duration"] and stem_path is None:
             seg["duration"] = self.waveform._duration
             self.current_title_label.configure(text=f"#{seg['ordinal']:03d}  {seg['filename']}  ({seg['duration']:.2f}s)")
         has_partial = review.get("label") == "partial" and bool(intervals)
@@ -879,16 +1009,142 @@ class DesktopReviewTab:
         if self.notebook.select() == str(self.tab_frame):
             self.play_current()
 
-    def play_current(self) -> None:
-        if not self.current_audio_file or not self.current_audio_file.exists():
-            return
-        if HAS_WINSOUND:
+    def _stem_context_for_seg(self, seg: dict) -> tuple[Path | None, float, float, float]:
+        row = seg.get("row") or {}
+        diag = row.get("diagnostics") or {}
+        if not isinstance(diag, dict):
+            diag = {}
+        src_span = diag.get("source_span") or [row.get("start", 0.0), row.get("end", 0.0)]
+        try:
+            c_start, c_end = float(src_span[0]), float(src_span[1])
+        except (TypeError, ValueError, IndexError):
+            return None, 0.0, 0.0, 0.0
+        if c_end <= c_start:
+            return None, 0.0, 0.0, 0.0
+        pad_max = float(diag.get("context_pad_max_seconds") or 0.8)
+        candidates: list[Path] = []
+        raw_master = diag.get("aligned_vocal_audio")
+        if raw_master:
+            candidates.append(Path(str(raw_master)))
+        seg_file = seg.get("file")
+        if isinstance(seg_file, Path):
+            candidates.append(seg_file.parent.parent / "_masters" / "target_vocals.wav")
+        if self.current_batch_path is not None:
+            candidates.append(self.current_batch_path / "_masters" / "target_vocals.wav")
+        for cand in candidates:
             try:
-                winsound.PlaySound(str(self.current_audio_file), winsound.SND_FILENAME | winsound.SND_ASYNC)
-                duration = self.segments[self.current_index]["duration"]
-                self.playing_until = time.monotonic() + duration if duration > 0 else float("inf")
-                self.waveform.start_playhead(duration)
-                self.current_status_var.set(f"正在播放 #{self.segments[self.current_index]['ordinal']:03d}")
+                if cand.is_file():
+                    return cand, c_start, c_end, pad_max
+            except OSError:
+                continue
+        return None, 0.0, 0.0, 0.0
+
+    def _update_boundary_status(self, l_del: float, r_del: float) -> None:
+        has_adj = abs(l_del) > 1e-4 or abs(r_del) > 1e-4
+        if hasattr(self, "boundary_label_var"):
+            self.boundary_label_var.set(
+                f"边界: {l_del:+.2f}s / {r_del:+.2f}s" if has_adj else "边界: 原始 ±0.00s"
+            )
+        if hasattr(self, "reset_boundary_button"):
+            self.reset_boundary_button.configure(state="normal" if has_adj else "disabled")
+
+    def _on_boundary_changed(self, left_delta: float, right_delta: float) -> None:
+        if not 0 <= self.current_index < len(self.segments):
+            return
+        seg = self.segments[self.current_index]
+        ordinal_str = str(seg["ordinal"])
+        self._push_undo([ordinal_str])
+        prev = self.reviews.get(ordinal_str)
+        entry = dict(prev) if isinstance(prev, dict) else {
+            "ordinal": seg["ordinal"],
+            "filename": seg["filename"],
+            "label": "correct",
+        }
+        entry["boundary_adjust"] = {"left_delta": round(float(left_delta), 4), "right_delta": round(float(right_delta), 4)}
+        self.reviews[ordinal_str] = entry
+        self._update_boundary_status(float(left_delta), float(right_delta))
+        self._update_tree_row(self.current_index)
+        self._sync_decision_highlight()
+        self.stt_display.configure(state="normal" if entry.get("label") in {"correct", "partial"} else "readonly")
+        self.save_review(show_prompt=False)
+        self.play_current(0.0)
+
+    def _reset_boundary_adjust(self) -> None:
+        if not 0 <= self.current_index < len(self.segments):
+            return
+        seg = self.segments[self.current_index]
+        ordinal_str = str(seg["ordinal"])
+        prev = self.reviews.get(ordinal_str)
+        if not prev or "boundary_adjust" not in prev:
+            return
+        self._push_undo([ordinal_str])
+        prev.pop("boundary_adjust", None)
+        self.waveform.set_boundary_deltas(0.0, 0.0)
+        self._update_boundary_status(0.0, 0.0)
+        self.save_review(show_prompt=False)
+        self.play_current(0.0)
+
+    def _on_waveform_seek(self, offset_sec: float) -> None:
+        self.play_current(seek_offset=max(0.0, float(offset_sec)))
+
+    def _current_speed(self) -> float:
+        try:
+            return float(str(self.speed_var.get() if hasattr(self, "speed_var") else "1.0x").rstrip("xX"))
+        except ValueError:
+            return 1.0
+
+    def play_current(self, seek_offset: float = 0.0) -> None:
+        if not 0 <= self.current_index < len(self.segments) or not self.current_audio_file or not self.current_audio_file.exists():
+            return
+        seg = self.segments[self.current_index]
+        review = self.reviews.get(str(seg["ordinal"]), {})
+        adj = review.get("boundary_adjust") if isinstance(review.get("boundary_adjust"), dict) else {}
+        l_del = float(adj.get("left_delta", 0.0) or 0.0)
+        r_del = float(adj.get("right_delta", 0.0) or 0.0)
+        speed = self._current_speed()
+        seek = max(0.0, float(seek_offset))
+        has_adj = abs(l_del) > 1e-4 or abs(r_del) > 1e-4
+
+        if HAS_WINSOUND:
+            self.stop_playback()
+            try:
+                if not has_adj and seek <= 1e-3 and abs(speed - 1.0) < 1e-3:
+                    winsound.PlaySound(str(self.current_audio_file), winsound.SND_FILENAME | winsound.SND_ASYNC)
+                    duration = seg["duration"]
+                    self.playing_until = time.monotonic() + duration if duration > 0 else float("inf")
+                    self.waveform.start_playhead(duration, offset=0.0, speed=1.0)
+                    self.current_status_var.set(f"正在播放 #{seg['ordinal']:03d}")
+                    return
+
+                from launcher.audio_export import prepare_playback_wav
+                stem_path, c_start, c_end, _ = self._stem_context_for_seg(seg)
+                if stem_path is not None and c_end > c_start:
+                    src = stem_path
+                    slice_start = max(0.0, c_start + l_del + seek)
+                    slice_end = max(slice_start + 0.05, c_end + r_del)
+                else:
+                    src = self.current_audio_file
+                    slice_start = max(0.0, max(0.0, l_del) + seek)
+                    slice_end = max(slice_start + 0.05, seg["duration"] + min(0.0, r_del))
+
+                if getattr(self, "_active_play_temp", None) is not None:
+                    try:
+                        self._active_play_temp.unlink(missing_ok=True)
+                        self._temp_playback_files.discard(self._active_play_temp)
+                    except OSError:
+                        pass
+                handle, name = tempfile.mkstemp(prefix="voice_play_", suffix=".wav")
+                os.close(handle)
+                temp_path = Path(name)
+                self._temp_playback_files.add(temp_path)
+                self._active_play_temp = temp_path
+                wall_dur = prepare_playback_wav(src, temp_path, start=slice_start, end=slice_end, speed=speed)
+                winsound.PlaySound(name, winsound.SND_FILENAME | winsound.SND_ASYNC)
+                self.playing_until = time.monotonic() + wall_dur if wall_dur > 0 else float("inf")
+                self.waveform.start_playhead(wall_dur, offset=seek, speed=speed)
+                self.current_status_var.set(
+                    f"正在播放 #{seg['ordinal']:03d} ({speed:.2g}x" + (f" · 从 {seek:.2f}s" if seek > 0 else "") + ")"
+                )
             except Exception as exc:
                 self.current_status_var.set(f"播放失败：{exc}")
 
@@ -933,11 +1189,15 @@ class DesktopReviewTab:
             return
         if self.notebook.select() != str(self.tab_frame) or event.widget.winfo_toplevel() != self.root:
             return
-        if event.widget.winfo_class() in {"Entry", "TEntry", "Text", "TCombobox", "Spinbox", "TSpinbox"} or (
+        wclass = event.widget.winfo_class()
+        key = event.keysym.lower()
+        if (event.state & 0x4) and not (event.state & 0x20008) and key == "z" and wclass not in {"Entry", "TEntry", "Text"}:
+            self.undo_last_action()
+            return "break"
+        if wclass in {"Entry", "TEntry", "Text", "TCombobox", "Spinbox", "TSpinbox"} or (
             event.state & 0x2000C
         ):
             return
-        key = event.keysym.lower()
         labels = dict(zip("123456", ("correct", "wrong", "partial", "singing", "overlap", "skip")))
         actions = {
             "space": self.toggle_play,
@@ -1011,8 +1271,11 @@ class DesktopReviewTab:
             except ValueError as exc:
                 messagebox.showerror("污染区间无效", str(exc), parent=self.root)
                 return
+        prev_rev = self.reviews.get(ordinal_str, {})
+        self._push_undo([ordinal_str])
         self.reviews[ordinal_str] = {
-            "revised_text": self.reviews.get(ordinal_str, {}).get("revised_text"),
+            "revised_text": prev_rev.get("revised_text"),
+            **({"boundary_adjust": prev_rev["boundary_adjust"]} if "boundary_adjust" in prev_rev else {}),
             "ordinal": seg["ordinal"],
             "filename": seg["filename"],
             "label": label,
@@ -1036,7 +1299,7 @@ class DesktopReviewTab:
             if self.current_index >= 0
             else {}
         )
-        self.stt_display.configure(state="normal" if current_review.get("label") == "correct" else "readonly")
+        self.stt_display.configure(state="normal" if current_review.get("label") in {"correct", "partial"} else "readonly")
         if label == "partial" and partial.get("partial_intervals"):
             self.waveform.set_intervals(partial["partial_intervals"])
             self.keep_play_button.configure(state="normal")
@@ -1070,8 +1333,11 @@ class DesktopReviewTab:
         if not 0 <= self.current_index < len(self.segments):
             return
         review = self.reviews.get(str(self.segments[self.current_index]["ordinal"]))
-        if review and review.get("label") == "correct":
-            review["revised_text"] = self.stt_var.get()
+        if review and review.get("label") in {"correct", "partial"}:
+            if review.get("label") == "correct":
+                review["revised_text"] = self.stt_var.get()
+            else:
+                review["partial_text"] = self.stt_var.get()
             self._update_tree_row(self.current_index)
             if self._transcript_save_after is not None:
                 try:
@@ -1138,14 +1404,33 @@ class DesktopReviewTab:
         if not self.save_review(show_prompt=False):
             return
         annotation_file = review_path(self.current_batch_path)
-        destination = filedialog.asksaveasfilename(
-            parent=self.root,
-            title="导出干净数据集 ZIP",
-            initialdir=str(annotation_file.parent),
-            defaultextension=".zip",
-            initialfile=f"{self.current_batch_path.name}_reviewed.zip",
-            filetypes=[("数据集 ZIP", "*.zip")],
-        )
+        fmt_map = {
+            "标准 / GPT-SoVITS": "gpt_sovits" if bool(self.gpt_list_var.get()) else "standard",
+            "CosyVoice2": "cosyvoice2",
+            "Fish-Speech": "fish_speech",
+            "F5-TTS": "f5_tts",
+            "RVC (免文本)": "rvc",
+            "含清洗SRT": "cleaned_srt",
+        }
+        export_fmt = fmt_map.get(self.export_format_var.get(), "standard")
+        output_mode = "folder" if self.output_mode_var.get() == "文件夹直出" else "zip"
+        condition_dur = bool(self.condition_duration_var.get())
+
+        if output_mode == "folder":
+            destination = filedialog.askdirectory(
+                parent=self.root,
+                title="选择数据集导出目标文件夹",
+                initialdir=str(annotation_file.parent),
+            )
+        else:
+            destination = filedialog.asksaveasfilename(
+                parent=self.root,
+                title="导出干净数据集 ZIP",
+                initialdir=str(annotation_file.parent),
+                defaultextension=".zip",
+                initialfile=f"{self.current_batch_path.name}_reviewed.zip",
+                filetypes=[("数据集 ZIP", "*.zip")],
+            )
         if not destination:
             return
         batch = self.current_batch_path
@@ -1174,6 +1459,9 @@ class DesktopReviewTab:
                                 "min_quality_grade": min_quality,
                                 "speaker": speaker,
                                 "language": language,
+                                "export_format": export_fmt,
+                                "output_mode": output_mode,
+                                "condition_duration": condition_dur,
                             },
                         },
                     )
@@ -1193,11 +1481,15 @@ class DesktopReviewTab:
                         speaker=speaker,
                         language=language,
                         stats=stats,
+                        export_format=export_fmt,
+                        output_mode=output_mode,
+                        condition_duration=condition_dur,
                     )
+                mode_label = "文件夹直出" if output_mode == "folder" else "ZIP 内"
                 message = (
-                    f"已导出 {count} 段合格干声音频\n"
+                    f"已导出 {count} 段合格干声音频（格式：{export_fmt}）\n"
                     f"有效训练条数：{stats['valid_count']}；总净时长：{stats['total_duration_seconds']:.2f} 秒\n"
-                    f"清单（ZIP 内）：\n{stats['slicer_opt_path']}\n{stats['metadata_path']}\n{destination}"
+                    f"清单（{mode_label}）：\n{stats['slicer_opt_path']}\n{stats['metadata_path']}\n{destination}"
                 )
                 self.export_events.put((True, message))
             except Exception as exc:

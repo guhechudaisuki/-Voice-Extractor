@@ -71,6 +71,8 @@ def main() -> int:
             export_all_sentences=bool(options_data.get("export_all_sentences", False)),
             export_video_clips=bool(options_data.get("export_video_clips", False)),
             export_sample_rate=int(options_data.get('export_sample_rate', 16000)),
+            normalize_lufs=bool(options_data.get("normalize_lufs", False)),
+            target_lufs=float(options_data.get("target_lufs", -23.0)),
             cleanup_work=bool(options_data.get("cleanup_work", False)),
         )
 
@@ -81,12 +83,18 @@ def main() -> int:
                 message=str(message),
             )
 
+        def on_episode_complete(payload: dict) -> None:
+            emit("episode_complete", **payload)
+
         batch = ExtractionPipeline(options=options).run_many(
             references,
             targets,
             negative_references=negative_groups,
             progress=progress,
             subtitles=request.get("subtitles", {}),
+            resume_batch_dir=request.get("resume_batch_dir"),
+            audio_tracks=request.get("audio_tracks"),
+            on_episode_complete=on_episode_complete,
         )
         rows: list[dict[str, object]] = []
         for target, result in zip(targets, batch.results):

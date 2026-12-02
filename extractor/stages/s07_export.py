@@ -16,6 +16,7 @@ class S07ExportMethods:
         *,
         create_archive: bool = True,
         source_media: common.Path | None = None,
+        audio_stream_index: int | None = None,
     ) -> tuple[common.Path, common.Path, common.Path]:
         # Recovery can move the same object through several pools. Normalize
         # that state before any audio is written, so a stale accepted flag in
@@ -40,6 +41,8 @@ class S07ExportMethods:
             if raw_master:
                 candidate.diagnostics['aligned_raw_audio'] = str(raw_master.resolve())
             candidate.diagnostics['export_sample_rate'] = export_rate
+            candidate.diagnostics['source_span'] = [round(candidate.start, 4), round(candidate.end, 4)]
+            candidate.diagnostics['context_pad_max_seconds'] = 0.8
         cluster_report = getattr(self, "_cluster_report", None)
         if cluster_report is not None:
             cluster_report["final_output_count"] = len(accepted)
@@ -104,6 +107,12 @@ class S07ExportMethods:
                     video_dir.mkdir(exist_ok=True)
             except (OSError, RuntimeError) as exc:
                 common.LOGGER.warning("视频流检测失败，跳过视频片段：%s", exc)
+        raw_episode_wave = getattr(self, "_raw_target_waveform", None)
+        lufs_opt = (
+            float(getattr(self.options, "target_lufs", -23.0))
+            if getattr(self.options, "normalize_lufs", False)
+            else None
+        )
         for index, candidate in enumerate(accepted, start=1):
             stem_name = f"{index:04d}_{common._safe_name(candidate.text or candidate.whisper_text)}"
             audio_path = audio_dir / f"{stem_name}.wav"
@@ -115,8 +124,9 @@ class S07ExportMethods:
                 candidate.end,
                 sample_rate=export_rate,
                 normalize_level=True,
+                target_lufs=lufs_opt,
             )
-            common._record_acoustic_quality(candidate, audio_path)
+            common._record_acoustic_quality(candidate, audio_path, raw_waveform=raw_episode_wave)
             text_path.write_text(candidate.text or candidate.whisper_text, encoding="utf-8")
             candidate.audio_file = str(audio_path.relative_to(output_dir))
             candidate.text_file = str(text_path.relative_to(output_dir))
@@ -127,6 +137,7 @@ class S07ExportMethods:
                     video_path,
                     candidate.start,
                     candidate.end,
+                    audio_stream_index=audio_stream_index,
                 )
                 candidate.video_file = str(video_path.relative_to(output_dir))
             progress(0.94 + 0.05 * index / max(1, len(accepted)), f"导出句子 {index}/{len(accepted)}")
@@ -257,8 +268,15 @@ class S07ExportMethods:
         negative_references: common.Iterable[common.Iterable[str | common.Path]] | None = None,
         progress: common.ProgressCallback | None = None,
         subtitles: dict[str | common.Path, str | common.Path] | None = None,
+        *,
+        resume_batch_dir: str | common.Path | None = None,
+        audio_tracks: dict[str | common.Path, int] | None = None,
+        on_episode_complete=None,
     ) -> common.BatchPipelineResult:
-        """Process target files sequentially and create one batch download."""
+        """Process target files sequentially with cross-episode memory and incremental checkpoints."""
+        import os
+        from ..nextgen import bootstrap_bank
+
         progress = progress or common._noop_progress
         reference_paths = [common.Path(path) for path in references if path]
         negative_reference_groups = [
@@ -277,13 +295,195 @@ class S07ExportMethods:
         if missing:
             raise FileNotFoundError("待提取音频不存在：" + "，".join(missing))
         subtitle_paths = common.validate_subtitle_bindings(target_paths, subtitles)
+        audio_track_map: dict[common.Path, int] = {}
+        for k, v in (audio_tracks or {}).items():
+            if k is not None and v is not None:
+                audio_track_map[common.Path(k).resolve()] = int(v)
 
-        batch_id = common.time.strftime("%Y%m%d_%H%M%S") + "_batch_" + common.uuid.uuid4().hex[:6]
-        batch_dir = common.OUTPUT_ROOT / batch_id
-        batch_dir.mkdir(parents=True, exist_ok=False)
+        resuming = False
+        completed_state: dict[int, dict] = {}
+        accumulated_cross: list[bootstrap_bank.BootstrapVector] = []
+        if resume_batch_dir is not None:
+            batch_dir = common.Path(resume_batch_dir).resolve()
+            batch_id = batch_dir.name
+            batch_dir.mkdir(parents=True, exist_ok=True)
+            state_path = batch_dir / "batch_state.json"
+            if state_path.is_file():
+                resuming = True
+                try:
+                    saved_state = common.json.loads(state_path.read_text(encoding="utf-8"))
+                    for idx_val in saved_state.get("completed_indexes") or ():
+                        completed_state[int(idx_val)] = {}
+                except (OSError, ValueError):
+                    completed_state = {}
+            cross_path = batch_dir / "_cross_bank.npz"
+            if self.options.cluster_cross_episode_pool and cross_path.is_file():
+                try:
+                    _, accumulated_cross = bootstrap_bank.load(cross_path)
+                except (OSError, ValueError):
+                    accumulated_cross = []
+        else:
+            batch_id = common.time.strftime("%Y%m%d_%H%M%S") + "_batch_" + common.uuid.uuid4().hex[:6]
+            batch_dir = common.OUTPUT_ROOT / batch_id
+            batch_dir.mkdir(parents=True, exist_ok=False)
+
         results: list[common.PipelineResult] = []
         target_count = len(target_paths)
+        manifest_path = batch_dir / "batch_manifest.json"
+        csv_path = batch_dir / "batch_manifest.csv"
+        transcript_path = batch_dir / "batch_transcript.srt"
+        state_path = batch_dir / "batch_state.json"
+        cross_path = batch_dir / "_cross_bank.npz"
 
+        def _atomic_write_text(dest: common.Path, text: str, encoding: str = "utf-8") -> None:
+            tmp = dest.with_name(dest.name + ".tmp")
+            tmp.write_text(text, encoding=encoding)
+            os.replace(tmp, dest)
+
+        def _write_batch_snapshot(status: str, completed_indexes: list[int]) -> tuple[list[dict], list[dict]]:
+            records: list[dict] = []
+            target_summaries: list[dict] = []
+            srt_parts: list[str] = []
+            srt_index = 1
+            for target_item, res in zip(target_paths, results):
+                target_summaries.append(
+                    {
+                        "target": target_item.name,
+                        "output_dir": res.output_dir.name,
+                        "accepted_count": len(res.accepted),
+                        "remaining_count": sum(bool(c.diagnostics.get('remaining_sentence_export'))
+                                               for c in res.rejected),
+                        "rejected_count": len(res.rejected),
+                        "reject_summary": {
+                            reason: sum((item.reject_reason or "未知原因") == reason for item in res.rejected)
+                            for reason in sorted({item.reject_reason or "未知原因" for item in res.rejected})
+                        },
+                    }
+                )
+                for sentence in [*res.accepted, *res.rejected]:
+                    record = common._manifest_record(sentence)
+                    record["target"] = target_item.name
+                    records.append(record)
+                for sentence in res.accepted:
+                    srt_parts.append(
+                        f"{srt_index}\n{common._srt_time(sentence.start)} --> {common._srt_time(sentence.end)}\n"
+                        f"[{target_item.name}] {sentence.text or sentence.whisper_text}\n"
+                    )
+                    srt_index += 1
+            _atomic_write_text(
+                manifest_path,
+                common.json.dumps(
+                    {
+                        "batch_id": batch_id,
+                        "target_count": target_count,
+                        "accepted_count": sum(len(r.accepted) for r in results),
+                        "remaining_count": sum(
+                            bool(c.diagnostics.get('remaining_sentence_export'))
+                            for r in results for c in r.rejected
+                        ),
+                        "rejected_count": sum(len(r.rejected) for r in results),
+                        "options": common.asdict(self.options),
+                        "targets": target_summaries,
+                        "sentences": records,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+            )
+            fields = [
+                "target", "audio_file", "text_file", "video_file", "text", "language",
+                "start", "end", "speaker_score", "window_min_score", "window_p20_score",
+                "speaker_vote_ratio", "window_vote_ratio", "speaker_threshold",
+                "overlap_score", "singing_score", "quality_grade", "snr_db",
+                "accepted", "reject_reason",
+            ]
+            csv_tmp = csv_path.with_name(csv_path.name + ".tmp")
+            with csv_tmp.open("w", encoding="utf-8-sig", newline="") as handle:
+                writer = common.csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
+                writer.writeheader()
+                writer.writerows(records)
+            os.replace(csv_tmp, csv_path)
+            _atomic_write_text(transcript_path, "\n".join(srt_parts))
+            _atomic_write_text(
+                state_path,
+                common.json.dumps(
+                    {
+                        "batch_id": batch_id,
+                        "status": status,
+                        "target_count": target_count,
+                        "completed_indexes": completed_indexes,
+                        "references": [str(p) for p in reference_paths],
+                        "targets": [str(p) for p in target_paths],
+                        "subtitles": {str(k): str(v) for k, v in subtitle_paths.items()},
+                        "negative_groups": [[str(p) for p in grp] for grp in negative_reference_groups],
+                        "audio_tracks": {str(k): v for k, v in audio_track_map.items()},
+                        "options": common.asdict(self.options),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+            )
+            return records, target_summaries
+
+        def _load_completed_child(destination: common.Path, target_index: int) -> common.PipelineResult | None:
+            child_manifest = destination / "manifest.json"
+            if not child_manifest.is_file():
+                return None
+            try:
+                data = common.json.loads(child_manifest.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return None
+            dest_name = destination.name
+            accepted_list: list[common.CandidateSentence] = []
+            rejected_list: list[common.CandidateSentence] = []
+            for row in data.get("sentences") or ():
+                if not isinstance(row, dict):
+                    continue
+                af = str(row.get("audio_file") or "")
+                tf = str(row.get("text_file") or "")
+                vf = str(row.get("video_file") or "")
+                if af and not af.startswith(dest_name + "/") and not af.startswith(dest_name + "\\"):
+                    af = str(common.Path(dest_name) / af)
+                if tf and not tf.startswith(dest_name + "/") and not tf.startswith(dest_name + "\\"):
+                    tf = str(common.Path(dest_name) / tf)
+                if vf and not vf.startswith(dest_name + "/") and not vf.startswith(dest_name + "\\"):
+                    vf = str(common.Path(dest_name) / vf)
+                sent = common.CandidateSentence(
+                    start=float(row.get("start", 0.0)),
+                    end=float(row.get("end", 0.0)),
+                    whisper_text=str(row.get("whisper_text") or row.get("text") or ""),
+                    text=str(row.get("text") or ""),
+                    language=str(row.get("language") or "unknown"),
+                    speaker_score=float(row.get("speaker_score", 0.0)),
+                    window_min_score=float(row.get("window_min_score", 0.0)),
+                    window_p20_score=float(row.get("window_p20_score", 0.0)),
+                    speaker_vote_ratio=float(row.get("speaker_vote_ratio", 0.0)),
+                    window_vote_ratio=float(row.get("window_vote_ratio", 0.0)),
+                    speaker_threshold=float(row.get("speaker_threshold", 0.68)),
+                    overlap_score=float(row.get("overlap_score", 0.0)),
+                    singing_score=float(row.get("singing_score", 0.0)),
+                    accepted=bool(row.get("accepted", False)),
+                    reject_reason=str(row.get("reject_reason") or ""),
+                    audio_file=af,
+                    text_file=tf,
+                    video_file=vf,
+                    diagnostics=dict(row.get("diagnostics") or {}),
+                )
+                if sent.accepted:
+                    accepted_list.append(sent)
+                else:
+                    rejected_list.append(sent)
+            return common.PipelineResult(
+                f"{batch_id}_{target_index:03d}",
+                destination,
+                common.OUTPUT_ROOT / f"{batch_id}_{target_index:03d}.zip",
+                accepted_list,
+                rejected_list,
+                child_manifest,
+                destination / "transcript.srt",
+            )
+
+        completed_indexes: list[int] = []
         try:
             for target_index, target in enumerate(target_paths, start=1):
                 prefix = f"目标文件 {target_index}/{target_count} [{target.name}]"
@@ -292,9 +492,20 @@ class S07ExportMethods:
                     overall = ((target_index - 1) + min(1.0, max(0.0, value))) / target_count
                     progress(overall, f"{_prefix} · {message}")
 
-                report_target(0.0, "准备处理")
                 destination_name = f"{target_index:03d}_{common._safe_name(target.stem, 'target')}"
                 destination = batch_dir / destination_name
+                reused_result = (
+                    _load_completed_child(destination, target_index)
+                    if target_index in completed_state
+                    else None
+                )
+                if reused_result is not None:
+                    results.append(reused_result)
+                    completed_indexes.append(target_index)
+                    report_target(1.0, f"断点恢复：跳过已完成，保留 {len(reused_result.accepted)} 句")
+                    continue
+
+                report_target(0.0, "准备处理")
                 child_job_id = f"{batch_id}_{target_index:03d}"
                 result = self.run(
                     reference_paths,
@@ -304,6 +515,8 @@ class S07ExportMethods:
                     job_id=child_job_id,
                     create_archive=False,
                     subtitle=subtitle_paths.get(target.resolve()),
+                    cross_bank=tuple(accumulated_cross) if self.options.cluster_cross_episode_pool else (),
+                    audio_stream_index=audio_track_map.get(target.resolve()),
                 )
                 if destination.exists():
                     common.shutil.rmtree(destination)
@@ -352,87 +565,53 @@ class S07ExportMethods:
                         pass
                 result.archive_path.unlink(missing_ok=True)
                 results.append(result)
+                completed_indexes.append(target_index)
+
+                if self.options.cluster_cross_episode_pool:
+                    new_cross = getattr(self, "_last_episode_cross_vectors", ()) or ()
+                    if new_cross:
+                        accumulated_cross = bootstrap_bank.deduplicate(
+                            [*accumulated_cross, *new_cross], max_items=128
+                        )
+                        try:
+                            bootstrap_bank.save(
+                                cross_path,
+                                accumulated_cross,
+                                source_ids=[v.source_sha256 for v in accumulated_cross],
+                            )
+                        except (OSError, ValueError):
+                            pass
+
+                _write_batch_snapshot("running" if target_index < target_count else "finalizing", completed_indexes)
+                if on_episode_complete is not None:
+                    ep_rows = []
+                    for sentence in result.accepted:
+                        ap = (batch_dir / sentence.audio_file) if sentence.audio_file else None
+                        vp = (batch_dir / sentence.video_file) if sentence.video_file else None
+                        ep_rows.append({
+                            "target": target.name,
+                            "text": sentence.text or sentence.whisper_text,
+                            "language": sentence.language,
+                            "start": round(sentence.start, 3),
+                            "end": round(sentence.end, 3),
+                            "duration": round(sentence.duration, 3),
+                            "speaker_score": round(sentence.speaker_score, 4),
+                            "audio_file": str(ap) if ap else "",
+                            "video_file": str(vp) if vp else "",
+                        })
+                    on_episode_complete({
+                        "batch_id": batch_id,
+                        "output_dir": str(batch_dir),
+                        "episode_index": target_index,
+                        "target_count": target_count,
+                        "target": target.name,
+                        "accepted_count": len(result.accepted),
+                        "rejected_count": len(result.rejected),
+                        "rows": ep_rows,
+                    })
                 report_target(1.0, f"文件完成，保留 {len(result.accepted)} 句")
 
-            records: list[dict] = []
-            target_summaries: list[dict] = []
-            srt_parts: list[str] = []
-            srt_index = 1
-            for target, result in zip(target_paths, results):
-                target_summaries.append(
-                    {
-                        "target": target.name,
-                        "output_dir": result.output_dir.name,
-                        "accepted_count": len(result.accepted),
-                        "remaining_count": sum(bool(c.diagnostics.get('remaining_sentence_export'))
-                                               for c in result.rejected),
-                        "rejected_count": len(result.rejected),
-                        "reject_summary": {
-                            reason: sum((item.reject_reason or "未知原因") == reason for item in result.rejected)
-                            for reason in sorted({item.reject_reason or "未知原因" for item in result.rejected})
-                        },
-                    }
-                )
-                for sentence in [*result.accepted, *result.rejected]:
-                    record = common._manifest_record(sentence)
-                    record["target"] = target.name
-                    records.append(record)
-                for sentence in result.accepted:
-                    srt_parts.append(
-                        f"{srt_index}\n{common._srt_time(sentence.start)} --> {common._srt_time(sentence.end)}\n"
-                        f"[{target.name}] {sentence.text or sentence.whisper_text}\n"
-                    )
-                    srt_index += 1
-
-            manifest_path = batch_dir / "batch_manifest.json"
-            manifest_path.write_text(
-                common.json.dumps(
-                    {
-                        "batch_id": batch_id,
-                        "target_count": target_count,
-                        "accepted_count": sum(len(result.accepted) for result in results),
-                        "remaining_count": sum(bool(c.diagnostics.get('remaining_sentence_export'))
-                            for result in results for c in result.rejected),
-                        "rejected_count": sum(len(result.rejected) for result in results),
-                        "options": common.asdict(self.options),
-                        "targets": target_summaries,
-                        "sentences": records,
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
-            csv_path = batch_dir / "batch_manifest.csv"
-            fields = [
-                "target",
-                "audio_file",
-                "text_file",
-                "video_file",
-                "text",
-                "language",
-                "start",
-                "end",
-                "speaker_score",
-                "window_min_score",
-                "window_p20_score",
-                "speaker_vote_ratio",
-                "window_vote_ratio",
-                "speaker_threshold",
-                "overlap_score",
-                "singing_score",
-                "quality_grade",
-                "snr_db",
-                "accepted",
-                "reject_reason",
-            ]
-            with csv_path.open("w", encoding="utf-8-sig", newline="") as handle:
-                writer = common.csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
-                writer.writeheader()
-                writer.writerows(records)
-
-            transcript_path = batch_dir / "batch_transcript.srt"
-            transcript_path.write_text("\n".join(srt_parts), encoding="utf-8")
+            _write_batch_snapshot("completed", completed_indexes)
             archive_path = common.OUTPUT_ROOT / f"{batch_id}.zip"
             temporary_archive = archive_path.with_suffix(".zip.tmp")
             temporary_archive.unlink(missing_ok=True)
@@ -442,6 +621,7 @@ class S07ExportMethods:
                     # never nest a child archive or full-episode _masters WAV inside it.
                     rel_parts = file.relative_to(batch_dir).parts
                     if (file.is_file() and file.suffix.lower() != ".zip"
+                            and file.name not in {"batch_state.json", "_cross_bank.npz"}
                             and '_training' not in rel_parts and '_masters' not in rel_parts):
                         archive.write(file, file.relative_to(batch_dir))
             with common.zipfile.ZipFile(temporary_archive, "r") as check:
@@ -459,7 +639,7 @@ class S07ExportMethods:
                 transcript_path=transcript_path,
             )
         except Exception:
-            if not results:
+            if not results and not resuming:
                 common.shutil.rmtree(batch_dir, ignore_errors=True)
             raise
 

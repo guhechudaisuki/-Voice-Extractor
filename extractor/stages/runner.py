@@ -16,8 +16,12 @@ class RunnerMethods:
         job_id: str | None = None,
         create_archive: bool = True,
         subtitle: str | common.Path | None = None,
+        cross_bank: tuple = (),
+        audio_stream_index: int | None = None,
     ) -> common.PipelineResult:
         progress = progress or common._noop_progress
+        self._active_cross_bank = tuple(cross_bank or ())
+        self._last_episode_cross_vectors = ()
         references = [common.Path(path) for path in references if path]
         negative_reference_groups = [
             [common.Path(path) for path in group if path]
@@ -43,12 +47,28 @@ class RunnerMethods:
             self._local_identity_reject_threshold = None
             self._local_identity_model_sha256 = ""
             self._reference_sha256 = reference_sha256
+        job_id = job_id or common.time.strftime("%Y%m%d_%H%M%S") + "_" + common.uuid.uuid4().hex[:6]
+        paths = self._job_paths(job_id)
+        paths["root"].mkdir(parents=True, exist_ok=True)
+        if audio_stream_index is None and target.suffix.lower() in {".mkv", ".mp4", ".m4v", ".mov", ".webm", ".avi", ".ts", ".m2ts"}:
+            stream_info = common.probe_media_streams(target)
+            audio_streams = stream_info.get("audio") or []
+            if len(audio_streams) > 1:
+                chosen_audio = common.select_default_audio_stream(audio_streams)
+                if chosen_audio is not None:
+                    audio_stream_index = int(chosen_audio["stream_index"])
+                    progress(0.01, f"多音轨媒体：自动选择音轨 #{audio_stream_index}（{chosen_audio.get('label', '')}）")
         if subtitle is None:
             # Prefer a matching subtitle alongside the source media.
             discovered = common.discover_subtitle_for_target(target)
             if discovered is not None:
                 progress(0.01, f"自动发现同目录字幕：{discovered.name}")
                 subtitle = discovered
+            elif target.suffix.lower() in {".mkv", ".mp4", ".m4v", ".mov", ".webm"}:
+                embedded = common.extract_embedded_subtitle(target, paths["root"])
+                if embedded is not None:
+                    progress(0.01, f"自动提取容器内封字幕：{embedded.name}")
+                    subtitle = embedded
         self._subtitle_guide = common.SubtitleGuide.load(common.Path(subtitle)) if subtitle else None
         guide_for_tracks = self._subtitle_guide
         self._pitch_guard = None
@@ -58,9 +78,6 @@ class RunnerMethods:
         self._candidate_cut_anchors = ()
         self._stage_audit = {"schema_version": 1, "stages": {}}
         self._cluster_report = None
-        job_id = job_id or common.time.strftime("%Y%m%d_%H%M%S") + "_" + common.uuid.uuid4().hex[:6]
-        paths = self._job_paths(job_id)
-        paths["root"].mkdir(parents=True, exist_ok=True)
         singing_detector: common.SingingDetector | None = None
         verifier: common.DualSpeakerVerifier | None = None
         feature_context = common.ExitStack()
@@ -86,6 +103,7 @@ class RunnerMethods:
             cache_settings = {
                 "uvr_model_sha256": uvr_model_sha256,
                 "overlap_threshold": self.options.overlap_threshold,
+                "audio_stream_index": audio_stream_index,
             }
             cache_args = (source_sha, self.options.singing_threshold,
                           self.options.use_singing_detector, self.options.use_overlap_detector)
@@ -108,8 +126,13 @@ class RunnerMethods:
                 pre_singing_spans = [common.TimeSpan(*span) for span in cache_data['pre_singing_spans']]
                 progress(0.16, "媒体缓存命中：已恢复音轨与检测结果")
             else:
-                target_normalized = common.normalize_audio(
-                    target, paths["normalized_target"], sample_rate=44100, stereo=True)
+                if audio_stream_index is not None:
+                    target_normalized = common.normalize_audio(
+                        target, paths["normalized_target"], sample_rate=44100, stereo=True,
+                        audio_stream_index=audio_stream_index)
+                else:
+                    target_normalized = common.normalize_audio(
+                        target, paths["normalized_target"], sample_rate=44100, stereo=True)
                 target_duration = common.probe_duration(target_normalized)
                 # Preserve the original identity channel before separation.
                 raw_original = common.normalize_audio(
@@ -365,6 +388,26 @@ class RunnerMethods:
                         reference_clips[i] for i in kept_idxs if 0 <= i < len(reference_clips)
                     ] or list(reference_clips)
                     self._tail_scorer_cache = None
+                    short_refs = [
+                        common.Path(clip).name for clip in reference_clips
+                        if common.probe_duration(common.Path(clip)) < 0.8
+                    ]
+                    dropped_count = max(0, len(reference_clips) - len(kept_idxs)) if kept_idxs else 0
+                    ref_warnings = []
+                    if dropped_count:
+                        ref_warnings.append(f"参考音频体检：剔除 {dropped_count} 条离群参考切片")
+                    if short_refs:
+                        ref_warnings.append(f"参考音频体检：{len(short_refs)} 条有效讲话不足 0.8s")
+                    if len(self._reference_audio_paths) <= 2:
+                        ref_warnings.append(f"参考音频体检：有效参考仅 {len(self._reference_audio_paths)} 条，已自动降阶校准")
+                    self._stage_audit["reference_audit"] = {
+                        "total_clips": len(reference_clips),
+                        "kept_clips": len(self._reference_audio_paths),
+                        "short_clips": short_refs,
+                        "warnings": ref_warnings,
+                    }
+                    if ref_warnings:
+                        progress(0.49, "；".join(ref_warnings))
                 exclusion_profiles: list[common.ExclusionSpeakerProfile] = []
                 if negative_reference_clips:
                     progress(
@@ -548,6 +591,38 @@ class RunnerMethods:
                         transcript,
                     )
 
+                # Pre-run uncovered Track 2 singing/overlap checks BEFORE evicting
+                # front-stage detectors from GPU so Track 2 never reloads them.
+                precomputed_cue_spans = None
+                precomputed_cue_audit = None
+                track2_extra_singing = None
+                track2_extra_overlap = None
+                if subtitle_track_enabled:
+                    from .dual_track import cue_units, _uncovered_spans
+                    precomputed_cue_audit = {}
+                    precomputed_cue_spans = cue_units(
+                        guide_for_tracks, target_waveform,
+                        vad_tools=vad_tools, acoustic_vad=vad_spans,
+                        audit=precomputed_cue_audit,
+                    )
+                    uncovered_cues = _uncovered_spans(precomputed_cue_spans, vad_spans)
+                    if uncovered_cues:
+                        if self.options.use_singing_detector and not reuse_evidence and singing_detector is not None:
+                            _, track2_extra_singing = singing_detector.clean_spans(
+                                stem, uncovered_cues, self.options.singing_threshold,
+                                progress=lambda value, message: progress(0.545 + 0.002 * value, '字幕预检：' + message),
+                            )
+                        if self.options.use_overlap_detector and not reuse_evidence and overlap_detector is not None:
+                            _, track2_extra_overlap = overlap_detector.clean_spans(
+                                stem, uncovered_cues, self.options.overlap_threshold,
+                                padding=0.0,
+                                progress=lambda value, message: progress(0.547 + 0.002 * value, '字幕预检：' + message),
+                                waveform=target_waveform,
+                            )
+                    elif not reuse_evidence:
+                        track2_extra_singing = [] if self.options.use_singing_detector else None
+                        track2_extra_overlap = [] if self.options.use_overlap_detector else None
+
                 # Offload front-stage singing/overlap detectors before multi-encoder
                 # speaker & WavLM stages so 4 GB GPUs keep all speaker models resident.
                 common.MODEL_POOL.evict_all_gpu()
@@ -559,7 +634,11 @@ class RunnerMethods:
                     negative_reference_clips, target, source_sha, job_id, progress),
                     guide_for_tracks, pre_singing_spans, vad_tools=vad_tools,
                     track1_singing=residual_singing if ran_track1_singing else None,
-                    track1_overlap=overlap_evidence if ran_track1_overlap else None)
+                    track1_overlap=overlap_evidence if ran_track1_overlap else None,
+                    precomputed_cue_spans=precomputed_cue_spans,
+                    precomputed_cue_audit=precomputed_cue_audit,
+                    track2_extra_singing=track2_extra_singing,
+                    track2_extra_overlap=track2_extra_overlap)
                 self._subtitle_guide = guide_for_tracks
                 accepted_turns = identity_result.accepted
                 review_pool.extend(identity_result.review_spans)
@@ -689,6 +768,7 @@ class RunnerMethods:
                 progress,
                 create_archive=create_archive,
                 source_media=target,
+                audio_stream_index=audio_stream_index,
             )
             progress(1.0, f"完成：保留 {len(accepted)} 句，舍弃 {len(rejected)} 句")
             return common.PipelineResult(job_id, paths["output"], archive, accepted, rejected, manifest, transcript)

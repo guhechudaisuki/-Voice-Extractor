@@ -36,6 +36,7 @@ a = Analysis(
         "launcher.review_store",
         "launcher.training_material",
         "launcher.audio_export",
+        "launcher.media_probe",
         "extractor",
         "extractor.model_store",
         "extractor.recall",

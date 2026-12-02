@@ -13,7 +13,7 @@ class MemoryUVR:
         self._pool_gpu_dtype = torch.float16
 
     def separate(self, samples, sample_rate):
-        import librosa
+        import torchaudio
         from lib.lib_v5 import spec_utils
         from lib.utils import inference
 
@@ -23,8 +23,18 @@ class MemoryUVR:
             parameters = bands[band]
             source = samples.T if band == len(bands) else waves[band + 1]
             rate = sample_rate if band == len(bands) else bands[band + 1]['sr']
-            waves[band] = (source if rate == parameters['sr'] else librosa.resample(
-                source, orig_sr=rate, target_sr=parameters['sr'], res_type=parameters['res_type']))
+            if rate == parameters['sr']:
+                waves[band] = source
+            else:
+                try:
+                    t_src = torch.from_numpy(np.ascontiguousarray(source, dtype=np.float32))
+                    waves[band] = torchaudio.functional.resample(
+                        t_src, orig_freq=int(rate), new_freq=int(parameters['sr'])
+                    ).numpy()
+                except Exception:
+                    import librosa
+                    waves[band] = librosa.resample(
+                        source, orig_sr=rate, target_sr=parameters['sr'], res_type=parameters['res_type'])
             if waves[band].shape[0] == 1:
                 waves[band] = np.repeat(waves[band], 2, axis=0)
             spectra[band] = spec_utils.wave_to_spectrogram_mt(

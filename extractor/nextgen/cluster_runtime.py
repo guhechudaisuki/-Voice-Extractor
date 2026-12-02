@@ -109,14 +109,25 @@ class ClusterAnalyzer:
     def __init__(self, stem, references, negative_groups=(), *, device="cuda",
                  cache_enabled=True, encoders=None, progress=None,
                  tertiary_encoder=None, quaternary_encoder=None, raw_stem=None, anime_encoders=None,
-                 role_key=None, geometry_guard=None):
+                 role_key=None, geometry_guard=None, shared_caches=None):
+        from collections import OrderedDict
         from ..config import ASSET_ROOT, CACHE_ROOT, SV_MODEL, CAMPLUS_MODEL
         from ..speaker import SpeakerVerifier, CAMPlusVerifier
         self.stem = Path(stem)
         self.references = sorted(map(Path, references))
+        self._shared_caches = shared_caches
+        self._shared_caches_borrowed = shared_caches is not None
         if geometry_guard is not None:
             self._geometry_guard = geometry_guard
-        self._geometry_cache = {}
+        self._geometry_cache = (
+            shared_caches.setdefault("geometry", {})
+            if shared_caches is not None else {}
+        )
+        if shared_caches is not None:
+            self._prosody_cache = shared_caches.setdefault("prosody", {})
+            self._energy_cache = shared_caches.setdefault("energy", {})
+            if "vt_grid" in shared_caches:
+                self._vt_grid = shared_caches["vt_grid"]
         from ..model_store import reference_key
         self.role_key = role_key or reference_key(file_digest(p) for p in self.references)
         self.negative_groups = sorted(
@@ -137,6 +148,8 @@ class ClusterAnalyzer:
         self.model_hash = hashlib.sha256((self.inputs[1]["sha256"] + self.inputs[2]["sha256"]
                                          + self.encoding_version).encode()).hexdigest()
         self.cache = EmbeddingCache(CACHE_ROOT / "cluster_embeddings", enabled=cache_enabled)
+        if shared_caches is not None:
+            self.cache.memory = shared_caches.setdefault("dual_memory", OrderedDict())
         self.owns_encoders = encoders is None
         self.encoders = encoders or (SpeakerVerifier(device=device), CAMPlusVerifier(device=device))
         self.waveform = None
@@ -146,6 +159,8 @@ class ClusterAnalyzer:
         self.anime_cache = None
         self._init_anime(ASSET_ROOT / "models", CACHE_ROOT,
                          cache_enabled=cache_enabled, device=device)
+        if shared_caches is not None and self.anime_cache is not None:
+            self.anime_cache.memory = shared_caches.setdefault("anime_memory", OrderedDict())
         # Auxiliary models have independent cache namespaces and weight digests.
         self.tertiary = tertiary_encoder
         self.owns_tertiary = False
@@ -159,6 +174,8 @@ class ClusterAnalyzer:
             self.tertiary_hash = hashlib.sha256((digest + getattr(self.tertiary, "feature_version", "")).encode()).hexdigest()
             self.tertiary_cache = EmbeddingCache(CACHE_ROOT / "wavlm_embeddings",
                                                  enabled=cache_enabled)
+            if shared_caches is not None:
+                self.tertiary_cache.memory = shared_caches.setdefault("tertiary_memory", OrderedDict())
         self.quaternary = quaternary_encoder
         self.quaternary_floor = 0.0
         # Aligned raw audio can recover speech distorted by source separation.
@@ -171,6 +188,8 @@ class ClusterAnalyzer:
             self.raw_hash = file_digest(self.raw_stem)[:16]
             self.raw_cache = EmbeddingCache(CACHE_ROOT / "raw_embeddings",
                                             enabled=cache_enabled)
+            if shared_caches is not None:
+                self.raw_cache.memory = shared_caches.setdefault("raw_memory", OrderedDict())
         for encoder in (*self.encoders, *(self.anime_encoders or ()), self.tertiary, self.quaternary):
             shared_cache = getattr(encoder, 'feature_cache', None)
             if shared_cache is not None:
@@ -199,16 +218,26 @@ class ClusterAnalyzer:
             miner.manifold.clear_whitening()
             miner.quality_cache.clear()
         self._temporal_miner = None
+        borrowed = getattr(self, '_shared_caches_borrowed', False)
+        shared = getattr(self, '_shared_caches', None)
         vt_grid = getattr(self, '_vt_grid', None)
         if vt_grid is not None:
-            vt_grid.clear()
+            if borrowed and isinstance(shared, dict):
+                shared["vt_grid"] = vt_grid
+            else:
+                vt_grid.clear()
             self._vt_grid = None
-        for cache_attr in ("cache", "tertiary_cache", "anime_cache", "raw_cache"):
-            cobj = getattr(self, cache_attr, None)
-            if cobj is not None and hasattr(cobj, "memory"):
-                cobj.memory.clear()
-        for dict_attr in ("_temporal_embeddings", "_geometry_cache"):
-            dobj = getattr(self, dict_attr, None)
+        if not borrowed:
+            for cache_attr in ("cache", "tertiary_cache", "anime_cache", "raw_cache"):
+                cobj = getattr(self, cache_attr, None)
+                if cobj is not None and hasattr(cobj, "memory"):
+                    cobj.memory.clear()
+            for dict_attr in ("_temporal_embeddings", "_geometry_cache"):
+                dobj = getattr(self, dict_attr, None)
+                if isinstance(dobj, dict):
+                    dobj.clear()
+        else:
+            dobj = getattr(self, "_temporal_embeddings", None)
             if isinstance(dobj, dict):
                 dobj.clear()
         if self.owns_encoders:
@@ -376,21 +405,42 @@ class ClusterAnalyzer:
         pc, sc = unit(p_clean.mean(axis=0)), unit(s_clean.mean(axis=0))
         self.purified_reference_indexes = tuple(
             int(i) for i, ok in enumerate(keep_mask) if ok)
+        self.reference_warnings = []
+        dropped_refs = [
+            self.references[i].name
+            for i, ok in enumerate(keep_mask)
+            if not ok
+        ]
+        if dropped_refs:
+            msg = f"参考音频体检：自动剔除 {len(dropped_refs)} 条离群参考（{', '.join(dropped_refs[:3])}）"
+            self.reference_warnings.append(msg)
+            self.progress(msg)
+        raw_p_floor = float(np.clip(np.quantile(p_clean @ pc, 0.10) - 0.22, 0.52, 0.68))
+        raw_s_floor = float(np.clip(np.quantile(s_clean @ sc, 0.10) - 0.26, 0.48, 0.64))
+        if len(p_clean) == 1:
+            raw_p_floor = min(raw_p_floor, 0.58)
+            raw_s_floor = min(raw_s_floor, 0.52)
+            self.reference_warnings.append("参考音频体检：仅 1 条有效参考，已自动启用单参考宽松底线校准")
+        elif len(p_clean) == 2:
+            raw_p_floor = min(raw_p_floor, 0.62)
+            raw_s_floor = min(raw_s_floor, 0.56)
         profile = TargetProfile(
             pc, sc,
-            float(np.clip(np.quantile(p_clean @ pc, 0.10) - 0.22, 0.52, 0.68)),
-            float(np.clip(np.quantile(s_clean @ sc, 0.10) - 0.26, 0.48, 0.64)),
+            raw_p_floor,
+            raw_s_floor,
             primary_references=p_clean, secondary_references=s_clean,
         )
         target_views = {"primary": p_clean, "secondary": s_clean}
         if self.tertiary is not None:
             tv = np.stack([unit(self._file_embedding3(path)) for path in self.references])[keep_mask]
             tc = unit(tv.mean(axis=0))
+            t_floor = float(np.clip(np.quantile(tv @ tc, 0.10) - 0.06, 0.74, 0.88))
+            if len(tv) == 1:
+                t_floor = min(t_floor, 0.78)
             profile = replace(
                 profile,
                 tertiary_centroid=tc,
-                tertiary_reference_floor=float(np.clip(
-                    np.quantile(tv @ tc, 0.10) - 0.06, 0.74, 0.88)),
+                tertiary_reference_floor=t_floor,
                 tertiary_references=tv,
             )
             target_views["tertiary"] = tv
@@ -398,22 +448,37 @@ class ClusterAnalyzer:
             import torch
             from ..audio import load_mono
             clean_paths = [path for path, keep in zip(self.references, keep_mask) if keep]
-            qv = self.quaternary.embeddings_from_waveforms(
-                [load_mono(path, 16000) for path in clean_paths])
-            qv = torch.nn.functional.normalize(qv, dim=1)
-            self.quaternary_centroid = torch.nn.functional.normalize(qv.mean(dim=0), dim=0)
-            self.quaternary_floor = float(np.clip(
-                (qv @ self.quaternary_centroid).min().item() - .06, .58, .66))
+            shared = getattr(self, "_shared_caches", None)
+            q_cache = shared.setdefault("quaternary_profile", {}) if isinstance(shared, dict) else {}
+            q_key = (self.role_key, tuple(str(path) for path in clean_paths))
+            if q_key in q_cache:
+                self.quaternary_centroid, self.quaternary_floor = q_cache[q_key]
+            else:
+                qv = self.quaternary.embeddings_from_waveforms(
+                    [load_mono(path, 16000) for path in clean_paths])
+                qv = torch.nn.functional.normalize(qv, dim=1)
+                self.quaternary_centroid = torch.nn.functional.normalize(qv.mean(dim=0), dim=0)
+                q_floor = float(np.clip(
+                    (qv @ self.quaternary_centroid).min().item() - .06, .58, .66))
+                if len(clean_paths) == 1:
+                    q_floor = min(q_floor, 0.60)
+                self.quaternary_floor = q_floor
+                q_cache[q_key] = (self.quaternary_centroid, self.quaternary_floor)
             profile = replace(profile,
                 quaternary_centroid=self.quaternary_centroid.detach().cpu().numpy(),
                 quaternary_reference_floor=self.quaternary_floor)
         if anime is not None:
             char, va = (matrix[keep_mask] for matrix in anime)
             cc, vc = unit(char.mean(axis=0)), unit(va.mean(axis=0))
+            ac_floor = float(np.clip(np.quantile(char @ cc, .10) - .30, .35, .55))
+            av_floor = float(np.clip(np.quantile(va @ vc, .10) - .35, .25, .50))
+            if len(char) == 1:
+                ac_floor = min(ac_floor, 0.38)
+                av_floor = min(av_floor, 0.30)
             profile = replace(profile,
                 anime_char_centroid=cc, anime_va_centroid=vc,
-                anime_char_reference_floor=float(np.clip(np.quantile(char @ cc, .10) - .30, .35, .55)),
-                anime_va_reference_floor=float(np.clip(np.quantile(va @ vc, .10) - .35, .25, .50)),
+                anime_char_reference_floor=ac_floor,
+                anime_va_reference_floor=av_floor,
                 anime_char_references=char, anime_va_references=va)
         negatives = []
         self.exclusion_audit = {}
@@ -748,6 +813,11 @@ class ClusterAnalyzer:
     def evidence(self, spans):
         turns = []
         use_tertiary = self.tertiary is not None
+        usable_spans = [(start, end) for start, end in spans if end - start >= .35 - 1e-9]
+        if (usable_spans and getattr(self, 'encoders', None)
+                and hasattr(self, '_prefetch_vectors')
+                and hasattr(getattr(self, 'cache', None), 'get_many')):
+            self.prefetch(usable_spans, tertiary_filter=(lambda _a, _b: True) if use_tertiary else None)
         for index, (start, end) in enumerate(spans):
             usable = end - start >= .35 - 1e-9
             p, s = self.embed(start, end) if usable else (np.zeros(192), np.zeros(512))
@@ -778,6 +848,19 @@ class ClusterAnalyzer:
 
     def analyze(self, spans, *, margin=0.06, temporal=True, keep_narration=True, require_dominant=True):
         turns = self.evidence(spans)
+        if getattr(self, "_auto_whole_dual_verified", False):
+            verified_spans = set(getattr(self, "whole_dual_verified_spans", ()) or ())
+            for turn in turns:
+                if not turn.usable or not self._rescue_eligible(turn):
+                    continue
+                scores, negs = self.scores(turn.primary, turn.secondary)
+                if (
+                    scores[0] >= self.profile.primary_reference_floor + 0.04
+                    and scores[1] >= self.profile.secondary_reference_floor + 0.02
+                    and all(scores[0] - np_sc >= 0.04 and scores[1] - ns_sc >= 0.04 for _, np_sc, ns_sc in negs)
+                ):
+                    verified_spans.add((turn.start, turn.end))
+            self.whole_dual_verified_spans = verified_spans
         clusters = cluster_turns(turns)
         exclusions = [(role, p) for role, p, _ in self.negatives]
         secondaries = [(role, s) for role, _, s in self.negatives]
@@ -1005,4 +1088,5 @@ class ClusterAnalyzer:
                              "cache_misses": self.tertiary_cache.misses if self.tertiary_cache else 0},
                 "bootstrap": self.bootstrap_provenance,
                 "physiology": self.physiology_diagnostics(),
-                "cross_bank_size": len(self.cross_bank)}
+                "cross_bank_size": len(self.cross_bank),
+                "reference_warnings": list(getattr(self, "reference_warnings", ()))}

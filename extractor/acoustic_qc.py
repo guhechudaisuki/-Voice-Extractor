@@ -494,17 +494,41 @@ def split_overlong_sentences(
     return output
 
 
+def _effective_bandwidth_khz(wave: np.ndarray, sample_rate: int, frame_rms: np.ndarray, starts: np.ndarray, frame: int) -> float:
+    if len(wave) < 64 or sample_rate <= 0:
+        return 0.0
+    if len(frame_rms):
+        peak_rms = float(np.max(frame_rms))
+        active_idx = [int(i) for i, r in enumerate(frame_rms) if r >= max(0.005, peak_rms * 0.25)]
+    else:
+        active_idx = []
+    if active_idx:
+        chunks = [wave[int(starts[i]) : min(len(wave), int(starts[i]) + frame)] for i in active_idx[:120]]
+        seg = np.concatenate([c for c in chunks if len(c) > 0])
+    else:
+        seg = wave
+    if len(seg) < 64:
+        return 0.0
+    spec = np.abs(np.fft.rfft((seg - seg.mean()) * np.hanning(len(seg)))) ** 2
+    if len(spec) < 2:
+        return 0.0
+    spec[0] = 0.0
+    total = float(np.sum(spec))
+    if total <= 1e-20:
+        return 0.0
+    cdf = np.cumsum(spec) / total
+    idx95 = int(np.searchsorted(cdf, 0.95))
+    freqs = np.fft.rfftfreq(len(seg), d=1.0 / sample_rate)
+    return round(float(freqs[min(idx95, len(freqs) - 1)]) / 1000.0, 2)
+
+
 def evaluate_clip_acoustics(
     waveform: np.ndarray, sample_rate: int = 16000,
     speaker_score: float = 0., window_min: float = 0.,
+    *,
+    raw_waveform: np.ndarray | None = None,
 ) -> dict:
-    """Estimate SNR, clipping and speech duration; grade the actual exported WAV.
-
-    SNR is a no-reference estimate. With observed pauses it uses the measured
-    lower envelope, floored at -60 dBFS. Without pauses, spectral flatness gives
-    a conservative noise estimate (a steady vowel/tone must not score 0 dB,
-    but steady white noise must not receive an invented high SNR).
-    """
+    """Estimate SNR, clipping, BGM residual, bandwidth and speech duration; grade the actual exported WAV."""
     if sample_rate <= 0:
         raise ValueError("sample_rate must be positive")
     raw = _wave(waveform)
@@ -535,11 +559,45 @@ def evaluate_clip_acoustics(
         threshold = max(10 ** (-50 / 20), signal * 10 ** (-18 / 20))
         effective = sum(min(frame, len(wave) - int(start))
                         for start, energy in zip(starts, rms) if energy > threshold) / sample_rate
+    bw_khz = _effective_bandwidth_khz(wave, sample_rate, rms, starts, frame)
+    raw_clipping = 0.0
+    bgm_residual = 0.0
+    qc_flags: list[str] = []
+    if bw_khz > 0.0 and bw_khz < 4.5:
+        qc_flags.append("narrow_bandwidth")
+    if raw_waveform is not None and len(wave):
+        raw_arr = np.nan_to_num(_wave(raw_waveform), nan=0., posinf=0., neginf=0.)
+        n_common = min(len(wave), len(raw_arr))
+        if n_common > 0:
+            raw_clipping = float(np.mean(np.abs(raw_arr[:n_common]) >= .985))
+            if raw_clipping >= 0.002:
+                qc_flags.append("raw_clipping")
+            w_c = wave[:n_common]
+            r_c = raw_arr[:n_common]
+            stem_energy = float(np.dot(w_c, w_c))
+            if stem_energy > 1e-8:
+                alpha = float(np.clip(np.dot(r_c, w_c) / stem_energy, 0.1, 10.0))
+                proj = alpha * w_c
+                residual = r_c - proj
+                med_rms = float(np.median(rms)) if len(rms) else 0.0
+                active_mask = np.zeros(n_common, dtype=bool)
+                for idx_s, start in enumerate(starts):
+                    s0 = int(start)
+                    if s0 >= n_common:
+                        break
+                    if rms[idx_s] >= max(0.004, med_rms):
+                        active_mask[s0 : min(n_common, s0 + frame)] = True
+                if np.any(active_mask):
+                    proj_rms = float(np.sqrt(np.mean(proj[active_mask] ** 2)))
+                    res_rms = float(np.sqrt(np.mean(residual[active_mask] ** 2)))
+                    bgm_residual = float(res_rms / max(proj_rms, 1e-6))
+                    if bgm_residual >= 0.65:
+                        qc_flags.append("high_bgm_bleed")
     grade = "Review"
     if not invalid and effective >= .15:
         if (speaker_score >= .70 and window_min >= .60 and snr >= 18
                 and clipping < .001 and 1.5 <= duration <= 10.):
-            grade = "Gold"
+            grade = "Silver" if (raw_clipping >= 0.005 or bgm_residual >= 0.85) else "Gold"
         elif speaker_score >= .55 and snr >= 12 and clipping < .005 and duration >= .25:
             grade = "Silver"
     return {
@@ -550,4 +608,19 @@ def evaluate_clip_acoustics(
         "quality_grade": grade,
         "duration_seconds": round(duration, 3),
         "peak_dbfs": round(float(20 * np.log10(max(peak, 1e-10))), 2),
+        "effective_bandwidth_khz": bw_khz,
+        "raw_clipping_ratio": round(raw_clipping, 6),
+        "bgm_residual_ratio": round(bgm_residual, 4),
     }
+
+
+def acoustic_qc_flags(qc: dict) -> list[str]:
+    flags: list[str] = []
+    bw = float(qc.get("effective_bandwidth_khz") or 0.0)
+    if 0.0 < bw < 4.5:
+        flags.append("narrow_bandwidth")
+    if float(qc.get("raw_clipping_ratio") or 0.0) >= 0.002:
+        flags.append("raw_clipping")
+    if float(qc.get("bgm_residual_ratio") or 0.0) >= 0.65:
+        flags.append("high_bgm_bleed")
+    return flags

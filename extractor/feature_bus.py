@@ -79,14 +79,6 @@ class EpisodeFeatureBus:
     def frames(self, start, end, compute, version):
         if not 0 <= start < end <= len(self.waveform) or end - start < self.SUPPORT:
             raise ValueError('Frame query outside source or shorter than its support')
-        if start % self.HOP != 0:
-            count = 1 + (end - start - self.SUPPORT) // self.HOP
-            finish = start + (count - 1) * self.HOP + self.SUPPORT
-            values = compute(self.waveform[start:finish])
-            if len(values) != count:
-                raise ValueError('Feature backend does not satisfy the 25/10 ms frame contract')
-            self.computed_frames += count
-            return values
         pieces = [blk[index:index + take]
                   for _key, blk, index, take in self._pieces(start, end, compute, version)]
         return pieces[0] if len(pieces) == 1 else torch.cat(pieces)
@@ -146,8 +138,6 @@ def shared_fbank_centered(wave, compute, version):
         bounds = bus.bounds(wave)
         if bounds is not None and len(wave) >= bus.SUPPORT:
             frames = bus.frames(*bounds, compute, version)
-            if bounds[0] % bus.HOP != 0:
-                return frames - frames.double().mean(dim=0, keepdim=True).float()
             moments = bus.pool(*bounds, compute, version)
             return frames - moments[:frames.shape[-1]]
     frames = compute(wave)

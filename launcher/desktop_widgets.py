@@ -157,70 +157,101 @@ class DecisionCardButton(tk.Frame):
         )
 
 
-def _read_wav_peaks(path: Path, bins: int = 240) -> tuple[list[float], float]:
-    """Read PCM WAV amplitude peaks using pure stdlib (zero numpy required)."""
-    with wave.open(str(path), "rb") as handle:
-        channels = handle.getnchannels()
-        width = handle.getsampwidth()
-        rate = handle.getframerate()
-        total_frames = handle.getnframes()
-        if rate <= 0 or total_frames <= 0:
-            return [], 0.0
-        duration = total_frames / rate
-        bins = max(24, min(bins, total_frames))
-        frames_per_bin = max(1, total_frames // bins)
-        peaks: list[float] = []
-        # Sample at most ~120 frames per bin for <5ms decoding even on long clips.
-        stride = max(1, frames_per_bin // 80)
-        scale = float((1 << (8 * width - 1)) if width > 1 else 128)
-        for index in range(bins):
-            raw = handle.readframes(frames_per_bin)
-            if not raw:
-                break
-            frame_bytes = channels * width
-            count = len(raw) // frame_bytes
-            if count <= 0:
-                peaks.append(0.0)
-                continue
-            peak = 0.0
-            if width == 2:
-                step = stride * channels
-                samples = struct.unpack(f"<{count * channels}h", raw[: count * frame_bytes])
-                for pos in range(0, len(samples), step):
-                    val = abs(samples[pos])
-                    if val > peak:
-                        peak = val
-            elif width == 1:
-                step = stride * channels
-                for pos in range(0, count * channels, step):
-                    val = abs(raw[pos] - 128)
-                    if val > peak:
-                        peak = val
-            elif width == 4:
-                step = stride * channels
-                samples = struct.unpack(f"<{count * channels}i", raw[: count * frame_bytes])
-                for pos in range(0, len(samples), step):
-                    val = abs(samples[pos])
-                    if val > peak:
-                        peak = val
-            elif width == 3:
-                for pos in range(0, count, stride):
-                    base = pos * frame_bytes
-                    b0, b1, b2 = raw[base], raw[base + 1], raw[base + 2]
-                    signed = b0 | (b1 << 8) | (b2 << 16)
-                    if signed & 0x800000:
-                        signed -= 0x1000000
-                    val = abs(signed)
-                    if val > peak:
-                        peak = val
-            peaks.append(min(1.0, peak / scale))
+def _decode_pcm_peaks(handle: wave.Wave_read, start_frame: int, frame_count: int, rate: int,
+                      channels: int, width: int, bins: int = 240) -> tuple[list[float], float]:
+    """Decode PCM WAV peak buckets over [start_frame, start_frame + frame_count) using pure stdlib."""
+    if rate <= 0 or frame_count <= 0 or channels <= 0 or width not in (1, 2, 3, 4):
+        return [], 0.0
+    duration = frame_count / rate
+    bins = max(24, min(bins, frame_count))
+    frames_per_bin = max(1, frame_count // bins)
+    stride = max(1, frames_per_bin // 80)
+    scale = float((1 << (8 * width - 1)) if width > 1 else 128)
+    handle.setpos(max(0, start_frame))
+    peaks: list[float] = []
+    remaining = frame_count
+    frame_bytes = channels * width
+    for _ in range(bins):
+        take = min(frames_per_bin, remaining)
+        if take <= 0:
+            break
+        raw = handle.readframes(take)
+        remaining -= take
+        if not raw:
+            break
+        count = len(raw) // frame_bytes
+        if count <= 0:
+            peaks.append(0.0)
+            continue
+        peak = 0.0
+        if width == 2:
+            step = stride * channels
+            samples = struct.unpack(f"<{count * channels}h", raw[: count * frame_bytes])
+            for pos in range(0, len(samples), step):
+                val = abs(samples[pos])
+                if val > peak:
+                    peak = val
+        elif width == 1:
+            step = stride * channels
+            for pos in range(0, count * channels, step):
+                val = abs(raw[pos] - 128)
+                if val > peak:
+                    peak = val
+        elif width == 4:
+            step = stride * channels
+            samples = struct.unpack(f"<{count * channels}i", raw[: count * frame_bytes])
+            for pos in range(0, len(samples), step):
+                val = abs(samples[pos])
+                if val > peak:
+                    peak = val
+        elif width == 3:
+            for pos in range(0, count, stride):
+                base = pos * frame_bytes
+                b0, b1, b2 = raw[base], raw[base + 1], raw[base + 2]
+                signed = b0 | (b1 << 8) | (b2 << 16)
+                if signed & 0x800000:
+                    signed -= 0x1000000
+                val = abs(signed)
+                if val > peak:
+                    peak = val
+        peaks.append(min(1.0, peak / scale))
     return peaks, duration
 
 
-class WaveformCanvas(tk.Canvas):
-    """Interactive studio waveform viewer with playhead and drag-to-mark contamination."""
+def _read_wav_peaks(path: Path, bins: int = 240) -> tuple[list[float], float]:
+    """Read PCM WAV amplitude peaks using pure stdlib (zero numpy required)."""
+    with wave.open(str(path), "rb") as handle:
+        return _decode_pcm_peaks(
+            handle, 0, handle.getnframes(),
+            handle.getframerate(), handle.getnchannels(), handle.getsampwidth(), bins=bins,
+        )
 
-    def __init__(self, parent, *, on_intervals_changed=None, height: int = 104) -> None:
+
+def _read_wav_slice_peaks(path: Path, start_sec: float, end_sec: float, bins: int = 260) -> tuple[list[float], float]:
+    """Read PCM WAV amplitude peaks over [start_sec, end_sec] for ±0.8s reversible context viewing."""
+    with wave.open(str(path), "rb") as handle:
+        rate = handle.getframerate()
+        total = handle.getnframes()
+        f0 = max(0, min(total, round(float(start_sec) * rate)))
+        f1 = max(f0, min(total, round(float(end_sec) * rate)))
+        return _decode_pcm_peaks(
+            handle, f0, f1 - f0,
+            rate, handle.getnchannels(), handle.getsampwidth(), bins=bins,
+        )
+
+
+class WaveformCanvas(tk.Canvas):
+    """Interactive studio waveform viewer with playhead, click-to-seek, ±0.8s handles, and contamination marking."""
+
+    def __init__(
+        self,
+        parent,
+        *,
+        on_intervals_changed=None,
+        on_seek=None,
+        on_boundary_changed=None,
+        height: int = 104,
+    ) -> None:
         super().__init__(
             parent,
             height=height,
@@ -230,13 +261,22 @@ class WaveformCanvas(tk.Canvas):
             cursor="crosshair",
         )
         self.on_intervals_changed = on_intervals_changed
+        self.on_seek = on_seek
+        self.on_boundary_changed = on_boundary_changed
         self._peaks: list[float] = []
         self._duration: float = 0.0
+        self._pad_left: float = 0.0
+        self._pad_right: float = 0.0
+        self._left_delta: float = 0.0
+        self._right_delta: float = 0.0
         self._intervals: list[list[float]] = []
+        self._drag_mode: str | None = None
         self._drag_start_x: float | None = None
         self._drag_cur_x: float | None = None
         self._play_started: float = 0.0
         self._play_duration: float = 0.0
+        self._play_offset: float = 0.0
+        self._play_speed: float = 1.0
         self._play_segments: list[tuple[float, float]] = []
         self._play_gap: float = 0.15
         self._play_after_id: str | None = None
@@ -247,19 +287,76 @@ class WaveformCanvas(tk.Canvas):
         self.bind("<ButtonRelease-1>", self._on_release)
         self.bind("<Button-3>", self._on_right_click)
 
-    def load_audio(self, path: Path | None, duration_hint: float = 0.0, intervals=None) -> None:
+    def _window_bounds(self) -> tuple[float, float, float]:
+        win_start = -self._pad_left
+        win_end = self._duration + self._pad_right
+        return win_start, win_end, max(1e-6, win_end - win_start)
+
+    def load_audio(
+        self,
+        path: Path | None,
+        duration_hint: float = 0.0,
+        intervals=None,
+        *,
+        context_source: Path | None = None,
+        core_start: float = 0.0,
+        core_end: float | None = None,
+        pad_left: float = 0.0,
+        pad_right: float = 0.0,
+        left_delta: float = 0.0,
+        right_delta: float = 0.0,
+    ) -> None:
         self.stop_playhead()
         self._intervals = [list(pair) for pair in (intervals or ())]
         self._peaks = []
         self._duration = max(0.0, float(duration_hint or 0.0))
-        if path is not None and path.is_file():
+        self._pad_left = 0.0
+        self._pad_right = 0.0
+        self._left_delta = 0.0
+        self._right_delta = 0.0
+
+        loaded_context = False
+        if context_source is not None and Path(context_source).is_file() and (pad_left > 0.0 or pad_right > 0.0):
+            try:
+                with wave.open(str(context_source), "rb") as stem_w:
+                    stem_dur = stem_w.getnframes() / max(1, stem_w.getframerate())
+                c_start = max(0.0, float(core_start))
+                c_end = min(stem_dur, float(core_end if core_end is not None else c_start + self._duration))
+                if c_end > c_start + 0.1:
+                    eff_pad_l = min(float(pad_left), c_start)
+                    eff_pad_r = min(float(pad_right), max(0.0, stem_dur - c_end))
+                    peaks, _ = _read_wav_slice_peaks(
+                        Path(context_source), c_start - eff_pad_l, c_end + eff_pad_r, bins=260
+                    )
+                    if peaks:
+                        self._peaks = peaks
+                        self._duration = c_end - c_start
+                        self._pad_left = eff_pad_l
+                        self._pad_right = eff_pad_r
+                        self._left_delta = max(-eff_pad_l, float(left_delta))
+                        self._right_delta = min(eff_pad_r, float(right_delta))
+                        loaded_context = True
+            except (OSError, EOFError, wave.Error, struct.error):
+                loaded_context = False
+
+        if not loaded_context and path is not None and path.is_file():
             try:
                 peaks, dur = _read_wav_peaks(path, bins=260)
                 self._peaks = peaks
                 if dur > 0:
                     self._duration = dur
+                self._left_delta = max(0.0, float(left_delta))
+                self._right_delta = min(0.0, float(right_delta))
             except (OSError, EOFError, wave.Error, struct.error):
                 self._peaks = []
+        self.redraw()
+
+    def set_boundary_deltas(self, left_delta: float, right_delta: float) -> None:
+        self._left_delta = max(-self._pad_left, float(left_delta))
+        self._right_delta = min(self._pad_right, float(right_delta))
+        if self._duration + self._right_delta - self._left_delta < 0.35:
+            self._left_delta = 0.0
+            self._right_delta = 0.0
         self.redraw()
 
     def set_intervals(self, intervals: list[list[float]]) -> None:
@@ -271,9 +368,12 @@ class WaveformCanvas(tk.Canvas):
         duration: float | None = None,
         keep_segments: list[tuple[float, float]] | list[list[float]] | None = None,
         gap: float = 0.15,
+        *,
+        offset: float = 0.0,
+        speed: float = 1.0,
     ) -> None:
         self.stop_playhead()
-        dur = float(duration if duration is not None else self._duration)
+        dur = float(duration if duration is not None else max(0.1, (self._duration + self._right_delta - self._left_delta - offset) / max(0.5, float(speed))))
         if dur <= 0:
             return
         self._play_segments = [
@@ -282,6 +382,8 @@ class WaveformCanvas(tk.Canvas):
             if float(b) > float(a)
         ]
         self._play_gap = max(0.0, float(gap))
+        self._play_offset = max(0.0, float(offset))
+        self._play_speed = max(0.5, float(speed or 1.0))
         self._play_started = time.monotonic()
         self._play_duration = dur
         self._tick_playhead()
@@ -294,13 +396,16 @@ class WaveformCanvas(tk.Canvas):
                 pass
             self._play_after_id = None
         self._play_duration = 0.0
+        self._play_offset = 0.0
+        self._play_speed = 1.0
         self._play_segments = []
         self.delete("playhead")
 
     def _elapsed_to_waveform_sec(self, elapsed: float) -> float:
+        scaled_elapsed = elapsed * self._play_speed
         if not self._play_segments:
-            return elapsed
-        cursor = elapsed
+            return self._left_delta + self._play_offset + scaled_elapsed
+        cursor = scaled_elapsed
         for idx, (seg_a, seg_b) in enumerate(self._play_segments):
             if idx > 0:
                 if cursor < self._play_gap:
@@ -322,7 +427,7 @@ class WaveformCanvas(tk.Canvas):
         w = max(1, self.winfo_width())
         h = max(1, self.winfo_height())
         sec = self._elapsed_to_waveform_sec(elapsed)
-        x = (sec / max(1e-6, self._duration or self._play_duration)) * w
+        x = self._sec_to_x(sec)
         self.delete("playhead")
         self.create_line(x, 0, x, h - 18, fill="#60A5FA", width=2, tags="playhead")
         self.create_text(
@@ -337,24 +442,54 @@ class WaveformCanvas(tk.Canvas):
 
     def _x_to_sec(self, x: float) -> float:
         w = max(1, self.winfo_width())
-        return max(0.0, min(self._duration, (x / w) * self._duration))
+        win_start, win_end, span = self._window_bounds()
+        return max(win_start, min(win_end, win_start + (x / w) * span))
 
     def _sec_to_x(self, sec: float) -> float:
         w = max(1, self.winfo_width())
-        if self._duration <= 0:
+        win_start, win_end, span = self._window_bounds()
+        if span <= 0:
             return 0.0
-        return max(0.0, min(float(w), (sec / self._duration) * w))
+        return max(0.0, min(float(w), ((sec - win_start) / span) * w))
 
     def _on_press(self, event) -> None:
         if self._duration <= 0:
             return
-        self._drag_start_x = float(event.x)
-        self._drag_cur_x = float(event.x)
+        ex = float(event.x)
+        lx = self._sec_to_x(self._left_delta)
+        rx = self._sec_to_x(self._duration + self._right_delta)
+        if self.on_boundary_changed is not None:
+            if abs(ex - lx) <= 8.0 and (rx - lx) > 20.0:
+                self._drag_mode = "left_handle"
+                self._drag_start_x = ex
+                self._drag_cur_x = ex
+                return
+            if abs(ex - rx) <= 8.0 and (rx - lx) > 20.0:
+                self._drag_mode = "right_handle"
+                self._drag_start_x = ex
+                self._drag_cur_x = ex
+                return
+        self._drag_mode = "mark"
+        self._drag_start_x = ex
+        self._drag_cur_x = ex
 
     def _on_drag(self, event) -> None:
         if self._drag_start_x is None or self._duration <= 0:
             return
-        self._drag_cur_x = float(event.x)
+        ex = float(event.x)
+        self._drag_cur_x = ex
+        if self._drag_mode == "left_handle":
+            sec = self._x_to_sec(ex)
+            max_left = (self._duration + self._right_delta) - 0.35
+            self._left_delta = max(-self._pad_left, min(max_left, sec))
+            self.redraw()
+            return
+        if self._drag_mode == "right_handle":
+            sec = self._x_to_sec(ex)
+            min_right = -(self._duration - self._left_delta - 0.35)
+            self._right_delta = max(min_right, min(self._pad_right, sec - self._duration))
+            self.redraw()
+            return
         self._draw_drag_overlay()
 
     def _draw_drag_overlay(self) -> None:
@@ -379,14 +514,27 @@ class WaveformCanvas(tk.Canvas):
     def _on_release(self, event) -> None:
         if self._drag_start_x is None or self._duration <= 0:
             return
+        mode = self._drag_mode
         x0, x1 = self._drag_start_x, float(event.x)
+        self._drag_mode = None
         self._drag_start_x = None
         self._drag_cur_x = None
         self.delete("drag_overlay")
-        if abs(x1 - x0) < 6:
+        if mode in {"left_handle", "right_handle"}:
+            self.redraw()
+            if self.on_boundary_changed is not None:
+                self.on_boundary_changed(round(self._left_delta, 3), round(self._right_delta, 3))
             return
-        start = round(self._x_to_sec(min(x0, x1)), 2)
-        end = round(self._x_to_sec(max(x0, x1)), 2)
+        if abs(x1 - x0) < 6:
+            if self.on_seek is not None:
+                clicked = self._x_to_sec(x1)
+                active_a = self._left_delta
+                active_b = self._duration + self._right_delta
+                if active_a <= clicked <= active_b:
+                    self.on_seek(max(0.0, clicked - active_a))
+            return
+        start = round(max(0.0, min(self._duration, self._x_to_sec(min(x0, x1)))), 2)
+        end = round(max(0.0, min(self._duration, self._x_to_sec(max(x0, x1)))), 2)
         if end - start >= 0.05:
             previous = [list(pair) for pair in self._intervals]
             merged = self._merge_intervals([*self._intervals, [start, end]])
@@ -438,13 +586,24 @@ class WaveformCanvas(tk.Canvas):
             self.create_text(
                 w / 2,
                 mid,
-                text="选择左侧片段后自动显示波形 · 拖拽可标记他人混入区间（右键删除）",
+                text="选择片段后自动显示波形 · 点击跳转 · 拖左右端杆可微调首尾 · 拖中间可标混入",
                 fill=COLORS["text_muted"],
                 font=(FONT_UI, 9),
             )
             return
 
-        # Draw marked contamination intervals first as shaded bands.
+        win_start, win_end, win_span = self._window_bounds()
+        active_a = self._left_delta
+        active_b = self._duration + self._right_delta
+        ax0, ax1 = self._sec_to_x(active_a), self._sec_to_x(active_b)
+
+        # Dimmed outside context zones when padded/trimmed
+        if ax0 > 1.0:
+            self.create_rectangle(0, 0, ax0, wave_h, fill="#0B1220", outline="")
+        if ax1 < w - 1.0:
+            self.create_rectangle(ax1, 0, w, wave_h, fill="#0B1220", outline="")
+
+        # Draw marked contamination intervals as shaded bands.
         for a, b in self._intervals:
             x0, x1 = self._sec_to_x(a), self._sec_to_x(b)
             self.create_rectangle(x0, 0, x1, wave_h, fill="#4C1D2A", outline=COLORS["rose_border"], width=1)
@@ -464,13 +623,26 @@ class WaveformCanvas(tk.Canvas):
         for i, peak in enumerate(self._peaks):
             x = i * step + step / 2.0
             amp = max(1.5, peak * (wave_h * 0.44))
-            sec = (i / max(1, n)) * self._duration
-            tainted = any(a <= sec <= b for a, b in self._intervals)
-            fill = COLORS["rose_fg"] if tainted else "#38BDF8"
+            sec = win_start + (i / max(1, n)) * win_span
+            outside = sec < active_a or sec > active_b
+            tainted = (not outside) and any(a <= sec <= b for a, b in self._intervals)
+            fill = "#475569" if outside else (COLORS["rose_fg"] if tainted else "#38BDF8")
             self.create_line(x, mid - amp, x, mid + amp, fill=fill, width=bar_w)
 
+        # Boundary handles (draggable when on_boundary_changed is wired)
+        if self.on_boundary_changed is not None:
+            for hx, tag_txt in ((ax0, "◀"), (ax1, "▶")):
+                self.create_line(hx, 0, hx, wave_h, fill=COLORS["emerald_fg"], width=2)
+                self.create_text(
+                    min(w - 8, max(8, hx + (6 if tag_txt == "◀" else -6))),
+                    10,
+                    text=tag_txt,
+                    fill=COLORS["emerald_fg"],
+                    font=(FONT_UI, 8, "bold"),
+                )
+
         # Active drag selection overlay.
-        if self._drag_start_x is not None and self._drag_cur_x is not None:
+        if self._drag_mode == "mark" and self._drag_start_x is not None and self._drag_cur_x is not None:
             x0, x1 = min(self._drag_start_x, self._drag_cur_x), max(self._drag_start_x, self._drag_cur_x)
             self.create_rectangle(x0, 0, x1, wave_h, fill="", outline=COLORS["amber_fg"], width=2, dash=(4, 2))
             self.create_text(
@@ -486,13 +658,13 @@ class WaveformCanvas(tk.Canvas):
         for i in range(tick_count + 1):
             frac = i / tick_count
             x = frac * w
-            sec = frac * self._duration
+            sec = win_start + frac * win_span
             anchor = "w" if i == 0 else ("e" if i == tick_count else "center")
             pad = 4 if i == 0 else (-4 if i == tick_count else 0)
             self.create_text(
                 x + pad,
                 wave_h + 10,
-                text=f"{sec:.1f}s",
+                text=f"{sec:+.1f}s" if (self._pad_left > 0 or self._pad_right > 0) else f"{sec:.1f}s",
                 fill=COLORS["text_muted"],
                 font=(FONT_MONO, 8),
                 anchor=anchor,

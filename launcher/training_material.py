@@ -462,13 +462,40 @@ def validated_rows(batch_dir: Path, manifest: dict, reviews: dict, *, require_al
     return result
 
 
+def _clean_boundary_adjust(value) -> dict | None:
+    if not isinstance(value, dict):
+        return None
+    left = value.get("left_delta", 0.0)
+    right = value.get("right_delta", 0.0)
+    if not isinstance(left, (int, float)) or not isinstance(right, (int, float)):
+        return None
+    if not (math.isfinite(left) and math.isfinite(right)):
+        return None
+    return {
+        "left_delta": round(max(-0.8, min(0.8, float(left))), 4),
+        "right_delta": round(max(-0.8, min(0.8, float(right))), 4),
+    }
+
+
 def clean_reviews(reviews: dict) -> dict:
     if not isinstance(reviews, dict):
         raise ValueError('标注格式无效')
     fields = {"ordinal", "filename", "label", "partial_start", "partial_end",
-              "partial_text", "partial_intervals", "partial_texts", "notes", "revised_text"}
-    return {key: {name: value for name, value in item.items() if name in fields}
-            for key, item in reviews.items() if isinstance(item, dict)}
+              "partial_text", "partial_intervals", "partial_texts", "notes",
+              "revised_text", "boundary_adjust"}
+    cleaned = {}
+    for key, item in reviews.items():
+        if not isinstance(item, dict):
+            continue
+        row = {name: value for name, value in item.items() if name in fields}
+        if "boundary_adjust" in row:
+            norm = _clean_boundary_adjust(row["boundary_adjust"])
+            if norm is None:
+                row.pop("boundary_adjust", None)
+            else:
+                row["boundary_adjust"] = norm
+        cleaned[key] = row
+    return cleaned
 
 
 def export_package(batch_dir: Path, manifest: dict, reviews: dict, destination: Path,

@@ -8,7 +8,9 @@ import tempfile
 import zipfile
 import numpy as np
 import soundfile as sf
-from launcher.review_export import export_review_zip, _audio_identity, _dataset_report, _finite, _report_markdown, _quality, save_file
+from launcher.review_export import (export_review_zip, _audio_identity, _dataset_report, _finite,
+                                    _report_markdown, _quality, save_file,
+                                    _FolderSink, _write_framework_manifests, VALID_EXPORT_FORMATS)
 from launcher.training_material import write_training_manifests
 
 
@@ -82,22 +84,32 @@ def master_loudness(source, destination, *, target_lufs=-23., true_peak=-1.):
 
 
 def merge_datasets(batches, destination, *, speaker='target', language='JA', target_lufs=-23.,
-                   true_peak=-1., min_quality_grade=None, restore_high_frequencies=False, progress=None):
+                   true_peak=-1., min_quality_grade=None, restore_high_frequencies=False,
+                   export_format='standard', output_mode='zip', progress=None):
     """batches contains (directory, manifest, reviews); never modifies source audio."""
+    import shutil
     if not batches:
         raise ValueError('请选择至少一个已复核批次')
+    if export_format not in VALID_EXPORT_FORMATS:
+        raise ValueError(f'不支持的导出格式：{export_format}')
+    if output_mode not in {'zip', 'folder'}:
+        raise ValueError('output_mode 必须为 zip 或 folder')
     progress = progress or (lambda _: None)
     records, seen, duplicates, sources, skipped_quality = [], set(), [], [], []
+    destination = Path(destination)
     with tempfile.TemporaryDirectory(prefix='voice_corpus_') as tmp:
         root = Path(tmp)
         package = root / 'corpus.zip'
-        with zipfile.ZipFile(package, 'w', zipfile.ZIP_DEFLATED) as archive:
+        folder_stage = root / 'folder_out'
+
+        def _run_merge(archive):
             for index, (batch, manifest, reviews) in enumerate(batches):
                 batch = Path(batch)
                 progress(f'总装 {index+1}/{len(batches)}：{batch.name}')
                 reviewed = root / f'batch_{index}.zip'
                 export_review_zip(batch, manifest, reviews, reviewed, speaker=speaker, language=language,
-                    min_quality_grade=min_quality_grade, restore_high_frequencies=restore_high_frequencies)
+                    min_quality_grade=min_quality_grade, restore_high_frequencies=restore_high_frequencies,
+                    export_format=export_format)
                 with zipfile.ZipFile(reviewed) as incoming:
                     report = json.loads(incoming.read('dataset_report.json'))
                     sources.append({'batch_id': batch.name, 'selected': report['total_sentences'],
@@ -145,12 +157,14 @@ def merge_datasets(batches, destination, *, speaker='target', language='JA', tar
             archive.writestr('train.list', ''.join(
                 f"{r['path']}|{speaker}|{r['language']}|{r['text']}\n"
                 for r in records if r['valid_text']))
+            _write_framework_manifests(archive, records, speaker, export_format)
             skipped_empty_text = [{'batch_id': r['batch_id'], 'ordinal': r['ordinal']}
                                   for r in records if not r['valid_text']]
             report = _dataset_report(records, {'duplicate_clips': duplicates, 'duplicate_ordinals': duplicates,
                 'skipped_empty_text': skipped_empty_text, 'skipped_quality': skipped_quality,
                 'skipped_partial': []}, True, min_quality_grade)
             report.update(batches=sources, target_lufs=target_lufs, true_peak_dbtp=true_peak,
+                          export_format=export_format,
                           lufs_min=min(r['loudness']['output_lufs'] for r in records),
                           lufs_max=max(r['loudness']['output_lufs'] for r in records),
                           loudness_target_misses=[r['path'] for r in records if not r['loudness']['target_reached']])
@@ -158,7 +172,16 @@ def merge_datasets(batches, destination, *, speaker='target', language='JA', tar
             report['curation'] = write_curation(archive,records,speaker)
             archive.writestr('dataset_report.json', json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
             archive.writestr('dataset_report.md', _report_markdown(report))
-        save_file(package, Path(destination))
+            return stats, skipped_empty_text, report
+
+        if output_mode == 'folder':
+            stats, skipped_empty_text, report = _run_merge(_FolderSink(folder_stage))
+            destination.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(folder_stage, destination, dirs_exist_ok=True)
+        else:
+            with zipfile.ZipFile(package, 'w', zipfile.ZIP_DEFLATED) as archive:
+                stats, skipped_empty_text, report = _run_merge(archive)
+            save_file(package, destination)
     return {**stats, 'batch_count': len(batches), 'duplicate_count': len(duplicates),
             'audio_count': len(records), 'total_audio_duration_seconds': report['total_duration_seconds'],
             'skipped_empty_text': skipped_empty_text, 'skipped_quality': skipped_quality,

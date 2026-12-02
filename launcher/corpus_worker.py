@@ -104,6 +104,11 @@ def execute(operation: str, payload: dict) -> dict:
             speaker=str(options.get("speaker", "target")),
             language=str(options.get("language", "JA")),
             stats=stats,
+            export_format=str(options.get("export_format", "standard")),
+            output_mode=str(options.get("output_mode", "zip")),
+            condition_duration=bool(options.get("condition_duration", False)),
+            min_duration=float(options.get("min_duration", 3.0)),
+            max_duration=float(options.get("max_duration", 10.0)),
         )
         return {"count": count, "stats": stats}
 

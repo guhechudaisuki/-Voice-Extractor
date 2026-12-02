@@ -260,7 +260,31 @@ class IdentitySupportMethods:
                 quaternary_encoder=quaternary,
                 raw_stem=raw_stem,
                 geometry_guard=self._pitch_guard,
+                shared_caches=getattr(self, '_episode_shared_caches', None),
             )
+            if getattr(self, '_last_anime_ref_centroids', None) is None:
+                import numpy as np
+                an_prof = getattr(analyzer, 'profile', None)
+                char_c = getattr(an_prof, 'anime_char_centroid', None)
+                va_c = getattr(an_prof, 'anime_va_centroid', None)
+                if isinstance(char_c, np.ndarray) and isinstance(va_c, np.ndarray):
+                    neg_char_cents, neg_va_cents = [], []
+                    if getattr(analyzer, 'anime_encoders', None) is not None and hasattr(analyzer, '_file_embedding_anime'):
+                        for neg_group in getattr(analyzer, 'negative_groups', ()):
+                            vecs = [analyzer._file_embedding_anime(path) for path in neg_group]
+                            if vecs:
+                                nc = np.mean([v[0] for v in vecs], axis=0)
+                                nv = np.mean([v[1] for v in vecs], axis=0)
+                                neg_char_cents.append(nc / max(float(np.linalg.norm(nc)), 1e-12))
+                                neg_va_cents.append(nv / max(float(np.linalg.norm(nv)), 1e-12))
+                    self._last_anime_ref_centroids = {
+                        'char_cent': char_c,
+                        'va_cent': va_c,
+                        'neg_char_cents': neg_char_cents,
+                        'neg_va_cents': neg_va_cents,
+                        'ac_floor': getattr(an_prof, 'anime_char_reference_floor', None),
+                        'av_floor': getattr(an_prof, 'anime_va_reference_floor', None),
+                    }
             if getattr(self, '_episode_waveform', None) is not None:
                 analyzer.waveform = self._episode_waveform
             if raw_stem is not None and getattr(self, '_raw_target_waveform', None) is not None:
@@ -295,6 +319,13 @@ class IdentitySupportMethods:
                     (c.start, c.end) for c in accepted_turns
                     if c.diagnostics.get('exact_audio_verified')
                     and c.diagnostics.get('acoustic_identity_audit', {}).get('span') == [c.start, c.end]}
+                analyzer._auto_whole_dual_verified = bool(
+                    not accepted_turns
+                    and not getattr(self.options, 'branch_validation', True)
+                    and self.options.cluster_identity_mode == 'enforce'
+                )
+                if self.options.cluster_cross_episode_pool:
+                    analyzer.cross_bank = tuple(getattr(self, '_active_cross_bank', ()) or ())
                 if self.options.cluster_bootstrap:
                     from ..nextgen.bootstrap_training import analyze_with_bootstrap
                     # Training is stricter than export: even small detected
@@ -459,6 +490,18 @@ class IdentitySupportMethods:
                              f"目标簇 {cluster_result.target_cluster_id}，"
                              f"通过 {sum(cluster_result.membership)} 轮，撤下 {changes['removed']} 段，"
                              f"身份未决 {changes.get('borderline', 0)} 段不导出")
+                if self.options.cluster_cross_episode_pool and self._subtitle_guide is None:
+                    miner = getattr(analyzer, '_temporal_miner', None)
+                    protos_raw = getattr(miner, 'prototypes', None)
+                    if isinstance(protos_raw, (list, tuple)):
+                        protos = [
+                            v for v in protos_raw
+                            if float(getattr(v, 'confidence', 0.0) or 0.0) >= 0.65
+                            and float(getattr(v, 'duration', 0.0) or 0.0) >= 1.2
+                        ]
+                        if protos:
+                            from ..nextgen.bootstrap_bank import deduplicate as _dedup_bank
+                            self._last_episode_cross_vectors = tuple(_dedup_bank(protos, max_items=64))
             finally:
                 analyzer.close()
 
