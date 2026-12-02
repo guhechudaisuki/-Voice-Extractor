@@ -17,6 +17,9 @@ class S07ExportMethods:
         create_archive: bool = True,
         source_media: common.Path | None = None,
         audio_stream_index: int | None = None,
+        preloaded_stem: tuple | None = None,
+        shared_master_paths: tuple | None = None,
+        export_video_override: bool | None = None,
     ) -> tuple[common.Path, common.Path, common.Path]:
         # Recovery can move the same object through several pools. Normalize
         # that state before any audio is written, so a stale accepted flag in
@@ -32,10 +35,13 @@ class S07ExportMethods:
         output_dir = paths["output"]
         output_dir.mkdir(parents=True, exist_ok=True)
         common.annotate_raw_recovery([*accepted, *rejected], getattr(self, '_raw_vad_recovered', ()))
-        from ..audio_mastering import prepare_masters
-        export_stem, raw_master, export_rate = prepare_masters(
-            stem, source_media, output_dir, self.options.export_sample_rate,
-            preserve_stem=bool(getattr(self.options, 'cleanup_work', False)))
+        if shared_master_paths is not None:
+            export_stem, raw_master, export_rate = shared_master_paths
+        else:
+            from ..audio_mastering import prepare_masters
+            export_stem, raw_master, export_rate = prepare_masters(
+                stem, source_media, output_dir, self.options.export_sample_rate,
+                preserve_stem=bool(getattr(self.options, 'cleanup_work', False)))
         for candidate in [*accepted, *rejected]:
             candidate.diagnostics['aligned_vocal_audio'] = str(export_stem.resolve())
             if raw_master:
@@ -100,7 +106,8 @@ class S07ExportMethods:
         audio_dir.mkdir(exist_ok=True)
         text_dir.mkdir(exist_ok=True)
         video_source = None
-        if self.options.export_video_clips and source_media is not None:
+        want_video = self.options.export_video_clips if export_video_override is None else bool(export_video_override)
+        if want_video and source_media is not None:
             try:
                 if common.has_video_stream(source_media):
                     video_source = source_media
@@ -113,34 +120,92 @@ class S07ExportMethods:
             if getattr(self.options, "normalize_lufs", False)
             else None
         )
-        for index, candidate in enumerate(accepted, start=1):
-            stem_name = f"{index:04d}_{common._safe_name(candidate.text or candidate.whisper_text)}"
-            audio_path = audio_dir / f"{stem_name}.wav"
-            text_path = text_dir / f"{stem_name}.txt"
-            common.write_clip(
-                export_stem,
-                audio_path,
-                candidate.start,
-                candidate.end,
-                sample_rate=export_rate,
-                normalize_level=True,
-                target_lufs=lufs_opt,
-            )
-            common._record_acoustic_quality(candidate, audio_path, raw_waveform=raw_episode_wave)
-            text_path.write_text(candidate.text or candidate.whisper_text, encoding="utf-8")
-            candidate.audio_file = str(audio_path.relative_to(output_dir))
-            candidate.text_file = str(text_path.relative_to(output_dir))
-            if video_source is not None:
-                video_path = video_dir / f"{stem_name}.mp4"
-                common.write_video_clip(
-                    video_source,
-                    video_path,
-                    candidate.start,
-                    candidate.end,
-                    audio_stream_index=audio_stream_index,
-                )
-                candidate.video_file = str(video_path.relative_to(output_dir))
-            progress(0.94 + 0.05 * index / max(1, len(accepted)), f"导出句子 {index}/{len(accepted)}")
+        stem_wave_sr = preloaded_stem
+        if stem_wave_sr is None and len(accepted) >= 4 and common.Path(export_stem).is_file():
+            try:
+                import soundfile as sf
+                stem_data, stem_sr = sf.read(str(export_stem), dtype="float32", always_2d=True)
+                stem_wave_sr = (stem_data, int(stem_sr))
+            except Exception:
+                stem_wave_sr = None
+
+        if accepted:
+            from concurrent.futures import ThreadPoolExecutor
+
+            prepared_items = []
+            for index, candidate in enumerate(accepted, start=1):
+                stem_name = f"{index:04d}_{common._safe_name(candidate.text or candidate.whisper_text)}"
+                audio_path = audio_dir / f"{stem_name}.wav"
+                text_path = text_dir / f"{stem_name}.txt"
+                prepared_items.append((index, candidate, stem_name, audio_path, text_path))
+
+            def _export_one(item):
+                _idx, candidate, _stem_name, audio_path, text_path = item
+                if stem_wave_sr is not None:
+                    wave_2d, src_sr = stem_wave_sr
+                    _, clip_mono, clip_sr = common.write_clip_from_waveform(
+                        wave_2d,
+                        src_sr,
+                        audio_path,
+                        candidate.start,
+                        candidate.end,
+                        sample_rate=export_rate,
+                        normalize_level=True,
+                        target_lufs=lufs_opt,
+                    )
+                    common._record_acoustic_quality(
+                        candidate,
+                        audio_path,
+                        raw_waveform=raw_episode_wave,
+                        clip_waveform=clip_mono,
+                        clip_sample_rate=clip_sr,
+                    )
+                else:
+                    common.write_clip(
+                        export_stem,
+                        audio_path,
+                        candidate.start,
+                        candidate.end,
+                        sample_rate=export_rate,
+                        normalize_level=True,
+                        target_lufs=lufs_opt,
+                    )
+                    common._record_acoustic_quality(candidate, audio_path, raw_waveform=raw_episode_wave)
+                text_path.write_text(candidate.text or candidate.whisper_text, encoding="utf-8")
+                candidate.audio_file = str(audio_path.relative_to(output_dir))
+                candidate.text_file = str(text_path.relative_to(output_dir))
+                return item
+
+            if len(prepared_items) >= 4:
+                with ThreadPoolExecutor(max_workers=min(4, len(prepared_items))) as pool:
+                    for done_idx, item in enumerate(pool.map(_export_one, prepared_items), start=1):
+                        _idx, candidate, stem_name, _ap, _tp = item
+                        if video_source is not None:
+                            video_path = video_dir / f"{stem_name}.mp4"
+                            common.write_video_clip(
+                                video_source,
+                                video_path,
+                                candidate.start,
+                                candidate.end,
+                                audio_stream_index=audio_stream_index,
+                            )
+                            candidate.video_file = str(video_path.relative_to(output_dir))
+                        progress(0.94 + 0.05 * done_idx / len(prepared_items), f"导出句子 {done_idx}/{len(prepared_items)}")
+            else:
+                for done_idx, item in enumerate(prepared_items, start=1):
+                    _export_one(item)
+                    _idx, candidate, stem_name, _ap, _tp = item
+                    if video_source is not None:
+                        video_path = video_dir / f"{stem_name}.mp4"
+                        common.write_video_clip(
+                            video_source,
+                            video_path,
+                            candidate.start,
+                            candidate.end,
+                            audio_stream_index=audio_stream_index,
+                        )
+                        candidate.video_file = str(video_path.relative_to(output_dir))
+                    progress(0.94 + 0.05 * done_idx / len(prepared_items), f"导出句子 {done_idx}/{len(prepared_items)}")
 
         remaining = [c for c in rejected if self.options.export_all_sentences
                      and c.diagnostics.get('remaining_sentence_export')]

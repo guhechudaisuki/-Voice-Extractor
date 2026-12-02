@@ -88,6 +88,9 @@ class DesktopReviewTab:
         self.current_index: int = -1
         self.reviews: dict[str, dict] = {}
         self.filter_var = tk.StringVar(value="全部可审片段")
+        self.speaker_filter_var = tk.StringVar(value="全部人物")
+        self._speaker_display_to_label: dict[str, str] = {"全部人物": ""}
+        self._speaker_labels: list[str] = []
         self.search_var = tk.StringVar(value="")
         self.speed_var = tk.StringVar(value="1.0x")
         self.boundary_label_var = tk.StringVar(value="边界: ±0.00s")
@@ -244,9 +247,24 @@ class DesktopReviewTab:
         ).pack(side="left", padx=(0, 10))
         ttk.Checkbutton(toggles, text="标注后自动下一句", variable=self.auto_next_var).pack(side="left")
 
-        ttk.Label(right_card, textvariable=self.cluster_summary_var, style="CardMuted.TLabel", wraplength=740).pack(
-            anchor="w", pady=(0, 8)
+        self.speaker_bar = ttk.Frame(right_card, style="Card.TFrame")
+        ttk.Label(self.speaker_bar, text="当前人物:", style="CardText.TLabel").pack(side="left", padx=(0, 6))
+        self.speaker_combo = ttk.Combobox(
+            self.speaker_bar,
+            textvariable=self.speaker_filter_var,
+            state="readonly",
+            values=("全部人物",),
+            width=26,
         )
+        self.speaker_combo.pack(side="left")
+        self.speaker_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_speaker_selected())
+        ttk.Button(self.speaker_bar, text="重命名人物", command=self.rename_current_speaker).pack(side="left", padx=(8, 0))
+        ttk.Button(self.speaker_bar, text="合并到…", command=self.merge_current_speaker).pack(side="left", padx=(6, 0))
+
+        self.cluster_summary_label = ttk.Label(
+            right_card, textvariable=self.cluster_summary_var, style="CardMuted.TLabel", wraplength=740
+        )
+        self.cluster_summary_label.pack(anchor="w", pady=(0, 8))
 
         # Segment title & pill badges
         title_box = ttk.Frame(right_card, style="Card.TFrame")
@@ -486,6 +504,8 @@ class DesktopReviewTab:
                     view = "removed"
                 prefix = {"A": "", "B": "[⚡候选] ", "remaining": "[其余] ", "removed": "[已撤下] "}[view]
                 raw_text = row.get("text") or row.get("whisper_text", "")
+                spk_label = str(row.get("speaker_label") or diagnostics.get("speaker_label") or "").strip()
+                spk_kind = str(row.get("speaker_kind") or diagnostics.get("speaker_kind") or "").strip()
                 self.segments.append(
                     {
                         "ordinal": ordinal,
@@ -503,6 +523,8 @@ class DesktopReviewTab:
                             "簇级判决" if diagnostics.get("cluster_identity") else "双路合流",
                         ),
                         "score": row.get("speaker_score"),
+                        "speaker_label": spk_label,
+                        "speaker_kind": spk_kind,
                     }
                 )
         else:
@@ -545,6 +567,7 @@ class DesktopReviewTab:
             }
 
         self.manifest = manifest
+        self._refresh_speaker_controls(manifest)
         views = {self._segment_view(seg) for seg in self.segments}
         filters = ["全部可审片段", "高信息量", "未审", "已标目标", "部分混入", "Gold", "Silver", "Review"]
         if len(views) > 1 and "A" in views:
@@ -568,6 +591,227 @@ class DesktopReviewTab:
         else:
             self.waveform.load_audio(None)
 
+    def _selected_speaker_label(self) -> str:
+        display_map = getattr(self, "_speaker_display_to_label", None) or {}
+        if hasattr(self, "speaker_filter_var"):
+            return display_map.get(self.speaker_filter_var.get(), "")
+        return ""
+
+    def _refresh_speaker_controls(self, manifest: dict) -> None:
+        counts: dict[str, int] = {}
+        durs: dict[str, float] = {}
+        for seg in self.segments:
+            lbl = str(seg.get("speaker_label") or "").strip()
+            if lbl:
+                counts[lbl] = counts.get(lbl, 0) + 1
+                durs[lbl] = durs.get(lbl, 0.0) + float(seg.get("duration") or 0.0)
+        ordered: list[str] = []
+        for sp in manifest.get("speakers") or ():
+            if isinstance(sp, dict):
+                lbl = str(sp.get("speaker_label") or "").strip()
+                if lbl and lbl in counts and lbl not in ordered:
+                    ordered.append(lbl)
+        for lbl in counts:
+            if lbl not in ordered:
+                ordered.append(lbl)
+        self._speaker_labels = ordered
+        prev_label = self._selected_speaker_label()
+        self._speaker_display_to_label = {"全部人物": ""}
+        displays = ["全部人物"]
+        selected_disp = "全部人物"
+        for lbl in ordered:
+            disp = f"{lbl} ({counts[lbl]}句 / {durs[lbl]:.1f}s)"
+            self._speaker_display_to_label[disp] = lbl
+            displays.append(disp)
+            if prev_label and lbl == prev_label:
+                selected_disp = disp
+        if not hasattr(self, "speaker_combo") or not hasattr(self, "speaker_bar"):
+            return
+        self.speaker_combo.configure(values=displays)
+        self.speaker_filter_var.set(selected_disp)
+        is_multi = len(ordered) >= 2 or (
+            manifest.get("mode") in {"zero_ref", "multi_target", "target_plus_all"} and bool(ordered)
+        )
+        if is_multi:
+            if not self.speaker_bar.winfo_ismapped():
+                self.speaker_bar.pack(fill="x", pady=(0, 8), before=self.cluster_summary_label)
+        else:
+            if self.speaker_bar.winfo_ismapped():
+                self.speaker_bar.pack_forget()
+            self.speaker_filter_var.set("全部人物")
+
+    def _on_speaker_selected(self) -> None:
+        selected = self._selected_speaker_label()
+        if selected and hasattr(self, "export_speaker"):
+            self.export_speaker.set(selected)
+        self._render_tree()
+
+    def _apply_speaker_rename_manifest(self, batch_dir: Path, manifest: dict, old_label: str, new_label: str) -> dict:
+        clean_new = re.sub(r'[<>:"/\\|?*]+', "_", str(new_label or "").strip()).strip(" .")
+        if not clean_new or clean_new in {"其他人物", "_minor_speakers", "_excluded"}:
+            raise ValueError("新人物名称无效或为系统保留名称")
+        if clean_new == old_label:
+            return manifest
+        existing_labels = {
+            str(r.get("speaker_label") or (r.get("diagnostics") or {}).get("speaker_label") or "").strip()
+            for r in (manifest.get("sentences") or ())
+            if isinstance(r, dict)
+        }
+        if clean_new in existing_labels:
+            raise ValueError(f"人物「{clean_new}」已存在；如需合并请点击「合并到…」")
+
+        updated = copy.deepcopy(manifest)
+        old_rel_dir = ""
+        new_rel_dir = ""
+        for sp in updated.get("speakers") or ():
+            if isinstance(sp, dict) and sp.get("speaker_label") == old_label:
+                old_rel_dir = str(sp.get("rel_dir") or "").replace("\\", "/").strip("/")
+                sp["speaker_label"] = clean_new
+                if old_rel_dir:
+                    parent_rel = Path(old_rel_dir).parent
+                    new_rel = (parent_rel / clean_new) if str(parent_rel) != "." else Path(clean_new)
+                    new_rel_dir = new_rel.as_posix().strip("/")
+                    src_dir = (batch_dir / old_rel_dir).resolve()
+                    dst_dir = (batch_dir / new_rel_dir).resolve()
+                    if src_dir.is_dir() and not dst_dir.exists() and batch_dir.resolve() in dst_dir.parents:
+                        dst_dir.parent.mkdir(parents=True, exist_ok=True)
+                        src_dir.rename(dst_dir)
+                        sp["rel_dir"] = new_rel_dir
+                        for seed in sp.get("top_seeds") or ():
+                            if isinstance(seed, dict) and str(seed.get("audio_file") or "").startswith(old_rel_dir + "/"):
+                                seed["audio_file"] = new_rel_dir + seed["audio_file"][len(old_rel_dir):]
+                    else:
+                        new_rel_dir = ""
+
+        for row in updated.get("sentences") or ():
+            if not isinstance(row, dict):
+                continue
+            diag = row.setdefault("diagnostics", {})
+            row_spk = str(row.get("speaker_label") or diag.get("speaker_label") or "").strip()
+            if row_spk == old_label:
+                row["speaker_label"] = clean_new
+                diag["speaker_label"] = clean_new
+                if old_rel_dir and new_rel_dir:
+                    for key in ("audio_file", "text_file", "video_file"):
+                        val = str(row.get(key) or "").replace("\\", "/")
+                        if val.startswith(old_rel_dir + "/"):
+                            row[key] = new_rel_dir + val[len(old_rel_dir):]
+
+        m_path = batch_dir / "batch_manifest.json"
+        if not m_path.is_file():
+            m_path = batch_dir / "manifest.json"
+        tmp = m_path.with_name(m_path.name + ".tmp")
+        tmp.write_text(json.dumps(updated, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, m_path)
+        return updated
+
+    def _apply_speaker_merge_manifest(self, batch_dir: Path, manifest: dict, source_label: str, target_label: str) -> dict:
+        if not source_label or not target_label or source_label == target_label:
+            raise ValueError("请选择两个不同的人物进行合并")
+        updated = copy.deepcopy(manifest)
+        for row in updated.get("sentences") or ():
+            if not isinstance(row, dict):
+                continue
+            diag = row.setdefault("diagnostics", {})
+            row_spk = str(row.get("speaker_label") or diag.get("speaker_label") or "").strip()
+            if row_spk == source_label:
+                row["speaker_label"] = target_label
+                diag["speaker_label"] = target_label
+
+        src_entry = None
+        dst_entry = None
+        remaining_sp: list[dict] = []
+        for sp in updated.get("speakers") or ():
+            if not isinstance(sp, dict):
+                continue
+            lbl = str(sp.get("speaker_label") or "").strip()
+            if lbl == source_label:
+                src_entry = sp
+            elif lbl == target_label:
+                dst_entry = sp
+                remaining_sp.append(sp)
+            else:
+                remaining_sp.append(sp)
+        if dst_entry is not None and src_entry is not None:
+            dst_entry["accepted_count"] = int(dst_entry.get("accepted_count", 0)) + int(src_entry.get("accepted_count", 0))
+            dst_entry["total_duration"] = round(
+                float(dst_entry.get("total_duration", 0.0)) + float(src_entry.get("total_duration", 0.0)), 3
+            )
+        updated["speakers"] = remaining_sp
+        m_path = batch_dir / "batch_manifest.json"
+        if not m_path.is_file():
+            m_path = batch_dir / "manifest.json"
+        tmp = m_path.with_name(m_path.name + ".tmp")
+        tmp.write_text(json.dumps(updated, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, m_path)
+        return updated
+
+    def rename_current_speaker(self) -> None:
+        if not self.current_batch_path:
+            return
+        selected = self._selected_speaker_label()
+        if not selected:
+            messagebox.showinfo("重命名人物", "请先在「当前人物」下拉框中选择一个具体人物，再进行重命名。", parent=self.root)
+            return
+        new_name = simpledialog.askstring("重命名人物", f"将「{selected}」重命名为：", initialvalue=selected, parent=self.root)
+        if not new_name:
+            return
+        self.flush_pending_save()
+        try:
+            self._apply_speaker_rename_manifest(self.current_batch_path, self.manifest, selected, new_name)
+        except Exception as exc:
+            messagebox.showerror("重命名失败", str(exc), parent=self.root)
+            return
+        self.load_current_batch()
+        for disp, lbl in self._speaker_display_to_label.items():
+            if lbl == new_name.strip():
+                self.speaker_filter_var.set(disp)
+                self._on_speaker_selected()
+                break
+
+    def merge_current_speaker(self) -> None:
+        if not self.current_batch_path:
+            return
+        source_label = self._selected_speaker_label()
+        if not source_label:
+            messagebox.showinfo("合并人物", "请先在「当前人物」下拉框中选择要被合并的源人物。", parent=self.root)
+            return
+        others = [lbl for lbl in self._speaker_labels if lbl != source_label]
+        if not others:
+            messagebox.showinfo("合并人物", "当前批次没有可合并的其它人物。", parent=self.root)
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title("合并同一人物簇")
+        dialog.configure(bg=COLORS["bg"])
+        dialog.geometry("380x160")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        apply_dark_titlebar(dialog)
+        ttk.Label(dialog, text=f"将「{source_label}」的所有片段合并到：", padding=(14, 12)).pack(anchor="w")
+        choice_var = tk.StringVar(value=others[0])
+        ttk.Combobox(dialog, textvariable=choice_var, state="readonly", values=others, width=28).pack(fill="x", padx=14, pady=(0, 12))
+        btn_row = ttk.Frame(dialog, style="Card.TFrame")
+        btn_row.pack(fill="x", padx=14, pady=(0, 12))
+
+        def _confirm():
+            target_label = choice_var.get()
+            dialog.destroy()
+            self.flush_pending_save()
+            try:
+                self._apply_speaker_merge_manifest(self.current_batch_path, self.manifest, source_label, target_label)
+            except Exception as exc:
+                messagebox.showerror("合并失败", str(exc), parent=self.root)
+                return
+            self.load_current_batch()
+            for disp, lbl in self._speaker_display_to_label.items():
+                if lbl == target_label:
+                    self.speaker_filter_var.set(disp)
+                    self._on_speaker_selected()
+                    break
+
+        ttk.Button(btn_row, text="确定合并", style="Accent.TButton", command=_confirm).pack(side="right")
+        ttk.Button(btn_row, text="取消", command=dialog.destroy).pack(side="right", padx=(0, 8))
+
     def _segment_view(self, seg: dict) -> str:
         return seg.get("view") or "A"
 
@@ -575,11 +819,16 @@ class DesktopReviewTab:
         rev = self.reviews.get(str(seg["ordinal"]), {})
         status_text = LABEL_MAP.get(rev.get("label", ""), "待审")
         dur = f"{seg['duration']:.2f}s" if seg["duration"] else ""
-        shown_text = (
+        base_text = (
             (seg.get("prefix", "") + str(rev["revised_text"]))
             if rev.get("revised_text") is not None
             else seg["stt_text"]
         )
+        spk_lbl = str(seg.get("speaker_label") or "").strip()
+        if spk_lbl and len(getattr(self, "_speaker_labels", ())) >= 2 and not self._selected_speaker_label():
+            shown_text = f"[{spk_lbl}] {base_text}"
+        else:
+            shown_text = base_text
         return (seg["ordinal"], status_text, dur, shown_text)
 
     def _update_progress_banner(self) -> None:
@@ -590,6 +839,9 @@ class DesktopReviewTab:
             self.review_progress.configure(value=(reviewed * 100.0 / total) if total else 0.0)
 
     def _segment_matches_filter(self, seg: dict) -> bool:
+        selected_spk = self._selected_speaker_label()
+        if selected_spk and str(seg.get("speaker_label") or "").strip() != selected_spk:
+            return False
         view = self.filter_var.get()
         view_filter = {"主输出": "A", "其余单句": "remaining", "已保存候选": "B", "已撤下片段": "removed"}.get(view)
         if view_filter and self._segment_view(seg) != view_filter:
@@ -622,7 +874,8 @@ class DesktopReviewTab:
             if view in {"高信息量", "未审", "已标目标", "部分混入"} and not self._segment_matches_filter(self.segments[idx]):
                 self.tree.delete(iid)
             else:
-                self.tree.item(iid, values=self._row_values(self.segments[idx]))
+                if hasattr(self.tree, "item"):
+                    self.tree.item(iid, values=self._row_values(self.segments[idx]))
         self._update_progress_banner()
 
     def _render_tree(self) -> None:
@@ -658,7 +911,7 @@ class DesktopReviewTab:
             for ord_key in ordinals
         ]
         if snapshot:
-            self._undo_stack.append((snapshot, self.current_index))
+            self._undo_stack.append((snapshot, getattr(self, "current_index", -1)))
             if len(self._undo_stack) > 50:
                 del self._undo_stack[0]
 
@@ -1435,6 +1688,10 @@ class DesktopReviewTab:
             return
         batch = self.current_batch_path
         manifest, reviews = copy.deepcopy(self.manifest), copy.deepcopy(self.reviews)
+        selected_spk = self._selected_speaker_label()
+        if selected_spk:
+            seg_spk = {str(seg["ordinal"]): str(seg.get("speaker_label") or "").strip() for seg in self.segments}
+            reviews = {k: v for k, v in reviews.items() if seg_spk.get(str(k)) == selected_spk}
         include_gpt_list = bool(self.gpt_list_var.get())
         min_quality = self.quality_var.get() if self.quality_var.get() != "全部质量" else None
         speaker, language = self.export_speaker.get(), self.export_language.get()

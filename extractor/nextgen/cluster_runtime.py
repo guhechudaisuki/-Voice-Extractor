@@ -115,12 +115,14 @@ class ClusterAnalyzer:
         from ..speaker import SpeakerVerifier, CAMPlusVerifier
         self.stem = Path(stem)
         self.references = sorted(map(Path, references))
+        from ..model_store import reference_key
+        self.role_key = role_key or reference_key(file_digest(p) for p in self.references)
         self._shared_caches = shared_caches
         self._shared_caches_borrowed = shared_caches is not None
         if geometry_guard is not None:
             self._geometry_guard = geometry_guard
         self._geometry_cache = (
-            shared_caches.setdefault("geometry", {})
+            shared_caches.setdefault("geometry_by_role", {}).setdefault(self.role_key, {})
             if shared_caches is not None else {}
         )
         if shared_caches is not None:
@@ -128,8 +130,6 @@ class ClusterAnalyzer:
             self._energy_cache = shared_caches.setdefault("energy", {})
             if "vt_grid" in shared_caches:
                 self._vt_grid = shared_caches["vt_grid"]
-        from ..model_store import reference_key
-        self.role_key = role_key or reference_key(file_digest(p) for p in self.references)
         self.negative_groups = sorted(
             [sorted(map(Path, group)) for group in negative_groups if group],
             key=lambda group: tuple(str(p.resolve()) for p in group),

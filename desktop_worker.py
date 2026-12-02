@@ -47,6 +47,21 @@ def main() -> int:
             for group in request.get("negative_groups", [])
             if group
         ]
+        raw_target_roles = request.get("target_roles")
+        if isinstance(raw_target_roles, list):
+            active_roles = [
+                {
+                    "name": str(role.get("name") or f"角色_{idx}"),
+                    "references": [Path(p) for p in (role.get("references") or ()) if p],
+                }
+                for idx, role in enumerate(raw_target_roles, start=1)
+                if isinstance(role, dict) and any(role.get("references") or ())
+            ]
+        elif references:
+            active_roles = [{"name": "角色 1", "references": references}]
+        else:
+            active_roles = []
+        export_all_speakers = bool(request.get("export_all_speakers", False))
         options_data = request.get("options", {})
         options = PipelineOptions(
             cluster_identity_mode=str(options_data.get("cluster_identity_mode",
@@ -86,51 +101,120 @@ def main() -> int:
         def on_episode_complete(payload: dict) -> None:
             emit("episode_complete", **payload)
 
-        batch = ExtractionPipeline(options=options).run_many(
-            references,
-            targets,
-            negative_references=negative_groups,
-            progress=progress,
-            subtitles=request.get("subtitles", {}),
-            resume_batch_dir=request.get("resume_batch_dir"),
-            audio_tracks=request.get("audio_tracks"),
-            on_episode_complete=on_episode_complete,
-        )
-        rows: list[dict[str, object]] = []
-        for target, result in zip(targets, batch.results):
-            for sentence in result.accepted:
-                audio_path = (
-                    batch.output_dir / sentence.audio_file
-                    if sentence.audio_file
-                    else None
-                )
-                video_path = (
-                    batch.output_dir / sentence.video_file
-                    if sentence.video_file
-                    else None
-                )
-                rows.append(
-                    {
-                        "target": target.name,
-                        "text": sentence.text or sentence.whisper_text,
-                        "language": sentence.language,
-                        "start": round(sentence.start, 3),
-                        "end": round(sentence.end, 3),
-                        "duration": round(sentence.duration, 3),
-                        "speaker_score": round(sentence.speaker_score, 4),
-                        "audio_file": str(audio_path) if audio_path else "",
-                        "video_file": str(video_path) if video_path else "",
-                    }
-                )
+        pipeline = ExtractionPipeline(options=options)
+        if len(active_roles) == 1 and not export_all_speakers:
+            batch = pipeline.run_many(
+                active_roles[0]["references"],
+                targets,
+                negative_references=negative_groups,
+                progress=progress,
+                subtitles=request.get("subtitles", {}),
+                resume_batch_dir=request.get("resume_batch_dir"),
+                audio_tracks=request.get("audio_tracks"),
+                on_episode_complete=on_episode_complete,
+            )
+            rows: list[dict[str, object]] = []
+            for target, result in zip(targets, batch.results):
+                for sentence in result.accepted:
+                    audio_path = (
+                        batch.output_dir / sentence.audio_file
+                        if sentence.audio_file
+                        else None
+                    )
+                    video_path = (
+                        batch.output_dir / sentence.video_file
+                        if sentence.video_file
+                        else None
+                    )
+                    rows.append(
+                        {
+                            "target": target.name,
+                            "text": sentence.text or sentence.whisper_text,
+                            "language": sentence.language,
+                            "start": round(sentence.start, 3),
+                            "end": round(sentence.end, 3),
+                            "duration": round(sentence.duration, 3),
+                            "speaker_score": round(sentence.speaker_score, 4),
+                            "audio_file": str(audio_path) if audio_path else "",
+                            "video_file": str(video_path) if video_path else "",
+                        }
+                    )
+        else:
+            batch = pipeline.run_multi_many(
+                active_roles,
+                targets,
+                negative_references=negative_groups,
+                progress=progress,
+                subtitles=request.get("subtitles", {}),
+                export_all_speakers=export_all_speakers,
+                resume_batch_dir=request.get("resume_batch_dir"),
+                audio_tracks=request.get("audio_tracks"),
+                on_episode_complete=on_episode_complete,
+            )
+            rows = []
+            for result in batch.results:
+                for sentence in result.accepted:
+                    audio_path = (
+                        batch.output_dir / sentence.audio_file
+                        if sentence.audio_file
+                        else None
+                    )
+                    video_path = (
+                        batch.output_dir / sentence.video_file
+                        if sentence.video_file
+                        else None
+                    )
+                    diag = sentence.diagnostics or {}
+                    rows.append(
+                        {
+                            "speaker_label": str(diag.get("speaker_label") or ""),
+                            "speaker_kind": str(diag.get("speaker_kind") or ""),
+                            "target": str(diag.get("target_name") or ""),
+                            "text": sentence.text or sentence.whisper_text,
+                            "language": sentence.language,
+                            "start": round(sentence.start, 3),
+                            "end": round(sentence.end, 3),
+                            "duration": round(sentence.duration, 3),
+                            "speaker_score": round(sentence.speaker_score, 4),
+                            "audio_file": str(audio_path) if audio_path else "",
+                            "video_file": str(video_path) if video_path else "",
+                        }
+                    )
+            if not rows and batch.manifest_path.is_file():
+                try:
+                    mdata = json.loads(batch.manifest_path.read_text(encoding="utf-8"))
+                    for rec in mdata.get("sentences") or ():
+                        if isinstance(rec, dict) and rec.get("accepted"):
+                            af = str(rec.get("audio_file") or "")
+                            vf = str(rec.get("video_file") or "")
+                            rows.append(
+                                {
+                                    "speaker_label": str(rec.get("speaker_label") or ""),
+                                    "speaker_kind": str(rec.get("speaker_kind") or ""),
+                                    "target": str(rec.get("target") or ""),
+                                    "text": str(rec.get("text") or rec.get("whisper_text") or ""),
+                                    "language": str(rec.get("language") or "auto"),
+                                    "start": round(float(rec.get("start", 0.0)), 3),
+                                    "end": round(float(rec.get("end", 0.0)), 3),
+                                    "duration": round(max(0.0, float(rec.get("end", 0.0)) - float(rec.get("start", 0.0))), 3),
+                                    "speaker_score": round(float(rec.get("speaker_score", 0.0)), 4),
+                                    "audio_file": str(batch.output_dir / af) if af else "",
+                                    "video_file": str(batch.output_dir / vf) if vf else "",
+                                }
+                            )
+                except (OSError, ValueError):
+                    pass
 
         emit(
             "complete",
             batch_id=batch.batch_id,
+            mode=getattr(batch, "mode", "single"),
+            speakers=list(getattr(batch, "speakers", ()) or ()),
             output_dir=str(batch.output_dir),
             archive_path=str(batch.archive_path),
             manifest_path=str(batch.manifest_path),
             transcript_path=str(batch.transcript_path),
-            accepted_count=len(batch.accepted),
+            accepted_count=len(rows) if getattr(batch, "mode", "single") != "single" else len(batch.accepted),
             rejected_count=len(batch.rejected),
             remaining_count=sum(bool(sentence.diagnostics.get("remaining_sentence_export")
                                      and sentence.audio_file) for sentence in batch.rejected),

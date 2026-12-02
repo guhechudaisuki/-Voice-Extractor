@@ -179,7 +179,9 @@ class VoiceExtractorDesktop:
         self._job_started_at: float = 0.0
         self._main_sash_initialized = False
 
-        self.references: list[str] = []
+        self.target_roles: list[dict[str, object]] = [{"name": "角色 1", "references": []}]
+        self.active_target_role_idx: int = 0
+        self.references: list[str] = self.target_roles[0]["references"]  # type: ignore[assignment]
         self.targets: list[str] = []
         self.subtitles: dict[str, str] = {}
         self.audio_tracks: dict[str, int] = {}
@@ -223,6 +225,10 @@ class VoiceExtractorDesktop:
         self.export_rate_var = tk.StringVar(value=str(prefs.get("export_sample_rate", 16000)))
         self.cluster_bootstrap_var = tk.BooleanVar(value=False)
         self.normalize_lufs_var = tk.BooleanVar(value=bool(prefs.get("normalize_lufs", True)))
+        self.export_all_speakers_var = tk.BooleanVar(value=bool(prefs.get("export_all_speakers", False)))
+        self.role_name_var = tk.StringVar(value="角色 1")
+        self.role_selector_var = tk.StringVar(value="1. 角色 1 (0 段)")
+        self.ref_mode_hint_var = tk.StringVar(value="留空 = 无参考自动发现全片非排除人物；“排除人物”栏仍有效且全局硬剔除")
         self.subtitle_status_var = tk.StringVar(value="字幕：未绑定（同目录同名自动发现）")
 
         apply_studio_theme(self.root)
@@ -440,13 +446,36 @@ class VoiceExtractorDesktop:
 
         self.reference_list, ref_frame = self._list_card(
             parent,
-            "目标人物参考音频",
+            "目标人物参考音频（留空 = 无参考自动发现）",
             self.ref_count_var,
             self._add_references,
-            lambda: (self._remove_selected(self.reference_list, self.references), self._refresh_counts()),
-            lambda: (self._clear_paths(self.reference_list, self.references), self._refresh_counts()),
+            self._remove_references,
+            self._clear_references,
         )
         ref_frame.grid(row=0, column=0, sticky="nsew", pady=(0, 12))
+        role_bar = ttk.Frame(ref_frame, style="Card.TFrame")
+        role_bar.pack(fill="x", pady=(6, 0))
+        ttk.Label(role_bar, text="角色名", style="CardMuted.TLabel").pack(side="left", padx=(0, 4))
+        self.role_name_entry = ttk.Entry(role_bar, textvariable=self.role_name_var, width=11)
+        self.role_name_entry.pack(side="left", padx=(0, 6))
+        self.role_name_entry.bind("<FocusOut>", lambda _e: self._commit_role_name())
+        self.role_name_entry.bind("<Return>", lambda _e: self._commit_role_name())
+        self.role_name_entry.bind("<KeyRelease>", lambda _e: self._commit_role_name())
+        self.role_selector_combo = ttk.Combobox(
+            role_bar,
+            textvariable=self.role_selector_var,
+            state="readonly",
+            width=16,
+        )
+        self.role_selector_combo.bind("<<ComboboxSelected>>", self._on_target_role_selected)
+        ttk.Button(role_bar, text="+ 再抽一个角色", command=self._add_target_role).pack(side="left")
+        self.delete_role_button = ttk.Button(
+            role_bar, text="删当前角色", command=self._delete_target_role, state="disabled"
+        )
+        self.delete_role_button.pack(side="left", padx=(6, 0))
+        ttk.Label(ref_frame, textvariable=self.ref_mode_hint_var, style="CardMuted.TLabel", anchor="w").pack(
+            fill="x", pady=(4, 0)
+        )
 
         self.target_list, target_frame = self._list_card(
             parent,
@@ -541,9 +570,16 @@ class VoiceExtractorDesktop:
             text="响度标准化 (-23 LUFS / -1 dBTP，推荐直出训练)",
             variable=self.normalize_lufs_var,
         ).grid(row=5, column=2, columnspan=2, sticky="w", pady=(8, 0))
+        self.export_all_check = ttk.Checkbutton(
+            options,
+            text="同时导出其余所有人物（除目标外，其余配角一并分类导出）",
+            variable=self.export_all_speakers_var,
+            command=self._update_run_mode_ui,
+        )
+        self.export_all_check.grid(row=6, column=0, columnspan=4, sticky="w", pady=(6, 0))
 
         output_frame = ttk.Frame(options, style="Card.TFrame")
-        output_frame.grid(row=6, column=0, columnspan=4, sticky="ew", pady=(10, 0))
+        output_frame.grid(row=7, column=0, columnspan=4, sticky="ew", pady=(10, 0))
         output_frame.columnconfigure(0, weight=1)
         ttk.Label(output_frame, text="结果保存位置", style="CardText.TLabel").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 3))
         ttk.Entry(output_frame, textvariable=self.output_root_var).grid(row=1, column=0, sticky="ew", padx=(0, 6))
@@ -579,7 +615,12 @@ class VoiceExtractorDesktop:
         )
         btn_row = ttk.Frame(status_box, style="Card.TFrame")
         btn_row.grid(row=2, column=0, columnspan=3, sticky="ew")
-        self.run_button = ttk.Button(btn_row, text="▶ 开始提取", style="Accent.TButton", command=self._start_job)
+        self.run_button = ttk.Button(
+            btn_row,
+            text="🔍 无参考 · 自动发现全片人物",
+            style="Accent.TButton",
+            command=self._start_job,
+        )
         self.run_button.pack(side="left")
         self.resume_button = ttk.Button(
             btn_row, text="▶ 继续未完成批次", command=self._resume_incomplete_batch
@@ -712,8 +753,16 @@ class VoiceExtractorDesktop:
         self.review_tab.set_base_output_dir(default_dir)
 
     def _refresh_counts(self) -> None:
-        self.ref_count_var.set(f"{len(self.references)} 段")
+        refs = self._active_role_refs()
+        total_refs = sum(len(r["references"]) for r in self.target_roles)
+        active_roles = sum(1 for r in self.target_roles if r["references"])
+        if len(self.target_roles) > 1:
+            self.ref_count_var.set(f"{len(refs)} 段（共 {active_roles}/{len(self.target_roles)} 角色 · {total_refs} 段）")
+        else:
+            self.ref_count_var.set(f"{len(refs)} 段")
         self.target_count_var.set(f"{len(self.targets)} 个")
+        self._refresh_role_selector()
+        self._update_run_mode_ui()
 
     def _start_scan(self) -> None:
         if self.scan_running or self.boot_running:
@@ -1016,14 +1065,130 @@ class VoiceExtractorDesktop:
                 values.append(normal)
                 listbox.insert("end", Path(normal).name)
 
+    def _active_role_refs(self) -> list[str]:
+        if not self.target_roles:
+            self.target_roles = [{"name": "角色 1", "references": []}]
+            self.active_target_role_idx = 0
+        self.active_target_role_idx = max(0, min(self.active_target_role_idx, len(self.target_roles) - 1))
+        refs = self.target_roles[self.active_target_role_idx]["references"]
+        self.references = refs  # type: ignore[assignment]
+        return refs  # type: ignore[return-value]
+
+    def _refresh_role_selector(self) -> None:
+        if not hasattr(self, "role_selector_combo"):
+            return
+        values = [
+            f"{i}. {r['name']} ({len(r['references'])} 段)"
+            for i, r in enumerate(self.target_roles, start=1)
+        ]
+        self.role_selector_combo.configure(values=values)
+        self.role_selector_var.set(values[self.active_target_role_idx])
+        if len(self.target_roles) >= 2:
+            if not self.role_selector_combo.winfo_ismapped():
+                self.role_selector_combo.pack(side="left", padx=(0, 6))
+            self.delete_role_button.configure(state="normal")
+        else:
+            if self.role_selector_combo.winfo_ismapped():
+                self.role_selector_combo.pack_forget()
+            self.delete_role_button.configure(state="disabled")
+
+    def _reload_active_role_view(self) -> None:
+        refs = self._active_role_refs()
+        self.role_name_var.set(str(self.target_roles[self.active_target_role_idx]["name"]))
+        self.reference_list.delete(0, "end")
+        for p in refs:
+            self.reference_list.insert("end", Path(p).name)
+        self._refresh_counts()
+
+    def _commit_role_name(self) -> None:
+        if not self.target_roles:
+            return
+        name = self.role_name_var.get().strip() or f"角色 {self.active_target_role_idx + 1}"
+        self.target_roles[self.active_target_role_idx]["name"] = name
+        self._refresh_role_selector()
+        self._update_run_mode_ui()
+
+    def _add_target_role(self) -> None:
+        self._commit_role_name()
+        next_idx = len(self.target_roles) + 1
+        self.target_roles.append({"name": f"角色 {next_idx}", "references": []})
+        self.active_target_role_idx = len(self.target_roles) - 1
+        self._reload_active_role_view()
+
+    def _delete_target_role(self) -> None:
+        if len(self.target_roles) <= 1:
+            return
+        del self.target_roles[self.active_target_role_idx]
+        self.active_target_role_idx = min(self.active_target_role_idx, len(self.target_roles) - 1)
+        self._reload_active_role_view()
+
+    def _on_target_role_selected(self, _event=None) -> None:
+        self._commit_role_name()
+        idx = self.role_selector_combo.current()
+        if 0 <= idx < len(self.target_roles):
+            self.active_target_role_idx = idx
+            self._reload_active_role_view()
+
+    def _update_run_mode_ui(self) -> None:
+        if not hasattr(self, "run_button"):
+            return
+        active_roles = [r for r in self.target_roles if r["references"]]
+        export_all = bool(self.export_all_speakers_var.get())
+        if not active_roles:
+            self.run_button.configure(text="🔍 无参考 · 自动发现全片人物")
+            if hasattr(self, "export_all_check"):
+                self.export_all_check.configure(
+                    state="disabled",
+                    text="同时导出其余所有人物（无参考模式自动导出全片）",
+                )
+            self.ref_mode_hint_var.set("留空 = 无参考自动发现全片非排除人物；“排除人物”栏仍有效且全局硬剔除")
+        elif len(active_roles) == 1:
+            if hasattr(self, "export_all_check"):
+                self.export_all_check.configure(
+                    state="normal",
+                    text="同时导出其余所有人物（除目标外，其余配角一并分类导出）",
+                )
+            self.run_button.configure(
+                text="▶ 开始提取（目标 + 其余人物）" if export_all else "▶ 开始提取"
+            )
+            self.ref_mode_hint_var.set("单角色高精度提取；点「+ 再抽一个角色」可同遍多抽")
+        else:
+            if hasattr(self, "export_all_check"):
+                self.export_all_check.configure(
+                    state="normal",
+                    text="同时导出其余所有人物（除目标外，其余配角一并分类导出）",
+                )
+            self.run_button.configure(
+                text=(
+                    f"▶ 开始提取（{len(active_roles)} 个角色 + 其余人物）"
+                    if export_all
+                    else f"▶ 开始提取（{len(active_roles)} 个角色）"
+                )
+            )
+            self.ref_mode_hint_var.set(
+                f"单遍多角色模式：已配 {len(active_roles)} 个目标角色（共用全片干声与特征，自动互为排除项）"
+            )
+
     def _add_references(self) -> None:
-        self._add_paths(self.references, self.reference_list, AUDIO_TYPES)
+        refs = self._active_role_refs()
+        self._add_paths(refs, self.reference_list, AUDIO_TYPES)
+        self._refresh_counts()
+
+    def _remove_references(self) -> None:
+        refs = self._active_role_refs()
+        self._remove_selected(self.reference_list, refs)
+        self._refresh_counts()
+
+    def _clear_references(self) -> None:
+        refs = self._active_role_refs()
+        self._clear_paths(self.reference_list, refs)
         self._refresh_counts()
 
     def _use_discovered_references(self, paths) -> None:
-        self.references[:] = list(dict.fromkeys(str(path) for path in paths))
+        refs = self._active_role_refs()
+        refs[:] = list(dict.fromkeys(str(path) for path in paths))
         self.reference_list.delete(0, "end")
-        for path in self.references:
+        for path in refs:
             self.reference_list.insert("end", Path(path).name)
         self._refresh_counts()
         self.main_notebook.select(0)
@@ -1264,9 +1429,7 @@ class VoiceExtractorDesktop:
             self.role_file_list.insert("end", Path(path).name)
 
     def _validate_job(self) -> dict[str, object] | None:
-        if not self.references:
-            messagebox.showwarning("缺少参考音频", "请至少添加一段目标人物参考音频。")
-            return None
+        self._commit_role_name()
         if not self.targets:
             messagebox.showwarning("缺少目标文件", "请至少添加一个待提取音频或视频。")
             return None
@@ -1295,8 +1458,19 @@ class VoiceExtractorDesktop:
         output_root = output_root.resolve()
         self.output_root_var.set(str(output_root))
         self.review_tab.set_base_output_dir(output_root)
+        active_roles = [
+            {
+                "name": str(role.get("name") or f"角色 {idx}").strip() or f"角色 {idx}",
+                "references": list(role.get("references") or ()),
+            }
+            for idx, role in enumerate(self.target_roles, start=1)
+            if role.get("references")
+        ]
+        export_all_speakers = bool(self.export_all_speakers_var.get() or not active_roles)
         return {
-            "references": list(self.references),
+            "references": list(active_roles[0]["references"]) if active_roles else [],
+            "target_roles": active_roles,
+            "export_all_speakers": export_all_speakers,
             "targets": list(self.targets),
             "subtitles": dict(self.subtitles),
             "audio_tracks": dict(self.audio_tracks),
@@ -1430,6 +1604,8 @@ class VoiceExtractorDesktop:
             return
         request = {
             "references": state.get("references", []),
+            "target_roles": state.get("target_roles", []),
+            "export_all_speakers": bool(state.get("export_all_speakers", False)),
             "targets": state.get("targets", []),
             "subtitles": state.get("subtitles", {}),
             "audio_tracks": state.get("audio_tracks", {}),
@@ -1471,11 +1647,14 @@ class VoiceExtractorDesktop:
                 if not isinstance(row, dict):
                     continue
                 dur = float(row.get("duration", 0.0))
+                spk = str(row.get("speaker_label") or "").strip()
+                tgt = str(row.get("target", ""))
+                disp_target = f"[{spk}] {tgt}" if spk else tgt
                 self.result_tree.insert(
                     "",
                     "end",
                     values=(
-                        row.get("target", ""),
+                        disp_target,
                         row.get("text", ""),
                         row.get("language", ""),
                         f"{dur:.2f}s",
@@ -1506,11 +1685,14 @@ class VoiceExtractorDesktop:
                     continue
                 dur = float(row.get("duration", 0.0))
                 total_dur += dur
+                spk = str(row.get("speaker_label") or "").strip()
+                tgt = str(row.get("target", ""))
+                disp_target = f"[{spk}] {tgt}" if spk else tgt
                 self.result_tree.insert(
                     "",
                     "end",
                     values=(
-                        row.get("target", ""),
+                        disp_target,
                         row.get("text", ""),
                         row.get("language", ""),
                         f"{dur:.2f}s",

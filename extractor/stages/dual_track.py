@@ -175,10 +175,12 @@ def _finalize_direct_selection(value, first_accepted, second_accepted, *, guide,
 def run_tracks(value, guide, pre_singing, *, vad_tools=None,
                track1_singing=None, track1_overlap=None,
                precomputed_cue_spans=None, precomputed_cue_audit=None,
-               track2_extra_singing=None, track2_extra_overlap=None):
+               track2_extra_singing=None, track2_extra_overlap=None,
+               preserve_shared_caches: bool = False):
     from .. import pipeline_common as common
     p = value.pipeline
-    p._episode_shared_caches = {}
+    if not (preserve_shared_caches and isinstance(getattr(p, '_episode_shared_caches', None), dict)):
+        p._episode_shared_caches = {}
     p._last_anime_ref_centroids = None
     try:
         return _run_tracks_inner(
@@ -192,13 +194,14 @@ def run_tracks(value, guide, pre_singing, *, vad_tools=None,
             track2_extra_overlap=track2_extra_overlap,
         )
     finally:
-        shared = getattr(p, '_episode_shared_caches', None)
-        if isinstance(shared, dict):
-            vt_grid = shared.pop('vt_grid', None)
-            if vt_grid is not None and hasattr(vt_grid, 'clear'):
-                vt_grid.clear()
-            shared.clear()
-        p._episode_shared_caches = None
+        if not preserve_shared_caches:
+            shared = getattr(p, '_episode_shared_caches', None)
+            if isinstance(shared, dict):
+                vt_grid = shared.pop('vt_grid', None)
+                if vt_grid is not None and hasattr(vt_grid, 'clear'):
+                    vt_grid.clear()
+                shared.clear()
+            p._episode_shared_caches = None
         p._last_anime_ref_centroids = None
 
 

@@ -131,7 +131,10 @@ class SentenceAssemblyMethods:
                 f"短静音声纹核验：ERes2Net {completed}/{total}",
             ),
         )
-        verifier._ensure_secondary(profile)
+        if profile is not None:
+            verifier._ensure_secondary(profile)
+        elif verifier.secondary is None:
+            verifier.secondary = verifier._boundary_secondary_factory()
         assert verifier.secondary is not None
         progress(0.50, f"短静音声纹核验：CAM++ 0/{len(parts)}")
         secondary_embeddings = verifier.secondary._embeddings_from_waveforms(

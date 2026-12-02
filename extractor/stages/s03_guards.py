@@ -56,7 +56,7 @@ class S03GuardsMethods:
         for index, span in enumerate(spans):
             points = common.detect_speaker_change_valleys(
                 waveform, span.start, span.end, embed_windows=embed_windows,
-                target_centroid=profile.primary.centroid)
+                target_centroid=(profile.primary.centroid if profile is not None else None))
             points = sorted(set(points) | {point for point in getattr(self,'_candidate_cut_anchors',())
                 if span.start < point < span.end})
             points = splitter.confirm_boundary_proposals(waveform, span, points)

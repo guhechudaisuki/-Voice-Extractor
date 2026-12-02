@@ -31,6 +31,7 @@ from .audio import (
     speech_ratio,
     trim_audio_in_place,
     write_clip,
+    write_clip_from_waveform,
     has_video_stream,
     write_video_clip,
 )
@@ -66,7 +67,7 @@ from .subtitles import (
 from .subtitle_assistance import (
     restore_subtitle_sentences, retry_subtitle_vad, split_at_subtitle_pauses,
 )
-from .types import BatchPipelineResult, CandidateSentence, PipelineResult, TimeSpan
+from .types import BatchPipelineResult, CandidateSentence, PipelineResult, TargetRoleSpec, TimeSpan
 from .recall import MIN_TARGET_SECONDS, recover_raw_vad, annotate_raw_recovery
 from .sentence_continuity import has_exact_target_certificate, merge_certified_contiguous
 
@@ -218,12 +219,21 @@ def _record_acoustic_quality(
     *,
     raw_waveform=None,
     raw_sample_rate: int = 16000,
+    clip_waveform=None,
+    clip_sample_rate: int | None = None,
 ) -> None:
     # Inspect the actual export, including normalization/resampling/clipping.
-    import soundfile as sf
-    wave, rate = sf.read(str(audio_path), dtype="float32")
-    if wave.ndim > 1:
-        wave = wave.mean(axis=1)
+    if clip_waveform is not None and clip_sample_rate is not None:
+        import numpy as np
+        wave = np.asarray(clip_waveform, dtype=np.float32)
+        if wave.ndim > 1:
+            wave = wave.mean(axis=1)
+        rate = int(clip_sample_rate)
+    else:
+        import soundfile as sf
+        wave, rate = sf.read(str(audio_path), dtype="float32")
+        if wave.ndim > 1:
+            wave = wave.mean(axis=1)
     raw_slice = None
     if raw_waveform is not None:
         raw_np = (

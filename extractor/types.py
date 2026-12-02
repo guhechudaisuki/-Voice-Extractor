@@ -57,6 +57,12 @@ class PipelineResult:
     transcript_path: Path
 
 
+@dataclass(frozen=True)
+class TargetRoleSpec:
+    name: str
+    references: tuple[Path, ...]
+
+
 @dataclass
 class BatchPipelineResult:
     batch_id: str
@@ -65,6 +71,8 @@ class BatchPipelineResult:
     results: list[PipelineResult]
     manifest_path: Path
     transcript_path: Path
+    speakers: tuple[dict[str, Any], ...] = ()
+    mode: str = "single"
 
     @property
     def accepted(self) -> list[CandidateSentence]:

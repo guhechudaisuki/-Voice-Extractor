@@ -394,34 +394,30 @@ def normalize_lufs_waveform(
     return out[:, 0] if mono_in else out
 
 
-def write_clip(
-    source: Path,
+def _process_and_write_clip(
+    clip: np.ndarray,
+    sr: int,
     destination: Path,
-    start: float,
-    end: float,
+    *,
     sample_rate: int | None = None,
     normalize_level: bool = False,
     target_rms_db: float = -20.0,
     max_gain_db: float = 18.0,
     peak_db: float = -1.0,
     target_lufs: float | None = None,
-) -> Path:
-    with sf.SoundFile(str(source), mode="r") as handle:
-        sr = handle.samplerate
-        begin = max(0, int(round(start * sr)))
-        finish = min(len(handle), int(round(end * sr)))
-        if finish <= begin:
-            raise ValueError(f"无效裁切范围：{start:.3f}-{end:.3f}")
-        handle.seek(begin)
-        data = handle.read(finish - begin, dtype="float32", always_2d=True)
-    clip = data
+) -> tuple[Path, np.ndarray, int]:
+    clip = np.asarray(clip, dtype=np.float32)
+    if clip.ndim == 1:
+        clip = clip[:, None]
     if sample_rate is not None and sample_rate != sr:
-        tensor = torch.from_numpy(clip.T)
+        tensor = torch.from_numpy(clip.T.copy())
         tensor = torchaudio.functional.resample(tensor, sr, sample_rate)
         clip = tensor.T.numpy()
         sr = sample_rate
     if target_lufs is not None:
         clip = normalize_lufs_waveform(clip, sr, target_lufs=float(target_lufs), true_peak_db=float(peak_db))
+        if clip.ndim == 1:
+            clip = clip[:, None]
     elif normalize_level:
         # Training clips benefit from a consistent floor, but normal clips
         # should not be attenuated. Cap gain by both a conservative maximum and
@@ -442,11 +438,81 @@ def write_clip(
     fade = max(1, int(round(0.015 * sr)))
     if clip.shape[0] > 2 * fade:
         ramp = 0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, fade, dtype=np.float32))
+        clip = clip.copy()
         clip[:fade] *= ramp[:, None]
         clip[-fade:] *= ramp[::-1][:, None]
     destination.parent.mkdir(parents=True, exist_ok=True)
     sf.write(str(destination), clip, sr, subtype="PCM_16")
-    return destination
+    mono = clip.mean(axis=1).astype(np.float32, copy=False) if clip.shape[1] > 1 else clip[:, 0].astype(np.float32, copy=False)
+    return destination, mono, sr
+
+
+def write_clip(
+    source: Path,
+    destination: Path,
+    start: float,
+    end: float,
+    sample_rate: int | None = None,
+    normalize_level: bool = False,
+    target_rms_db: float = -20.0,
+    max_gain_db: float = 18.0,
+    peak_db: float = -1.0,
+    target_lufs: float | None = None,
+) -> Path:
+    with sf.SoundFile(str(source), mode="r") as handle:
+        sr = handle.samplerate
+        begin = max(0, int(round(start * sr)))
+        finish = min(len(handle), int(round(end * sr)))
+        if finish <= begin:
+            raise ValueError(f"无效裁切范围：{start:.3f}-{end:.3f}")
+        handle.seek(begin)
+        data = handle.read(finish - begin, dtype="float32", always_2d=True)
+    out_path, _, _ = _process_and_write_clip(
+        data,
+        sr,
+        destination,
+        sample_rate=sample_rate,
+        normalize_level=normalize_level,
+        target_rms_db=target_rms_db,
+        max_gain_db=max_gain_db,
+        peak_db=peak_db,
+        target_lufs=target_lufs,
+    )
+    return out_path
+
+
+def write_clip_from_waveform(
+    waveform: np.ndarray,
+    source_rate: int,
+    destination: Path,
+    start: float,
+    end: float,
+    sample_rate: int | None = None,
+    normalize_level: bool = False,
+    target_rms_db: float = -20.0,
+    max_gain_db: float = 18.0,
+    peak_db: float = -1.0,
+    target_lufs: float | None = None,
+) -> tuple[Path, np.ndarray, int]:
+    """Slice from an in-memory episode waveform, process, write PCM-16 WAV, and return mono waveform."""
+    begin = max(0, int(round(start * source_rate)))
+    finish = min(int(waveform.shape[0]), int(round(end * source_rate)))
+    if finish <= begin:
+        raise ValueError(f"无效裁切范围：{start:.3f}-{end:.3f}")
+    segment = np.asarray(waveform[begin:finish], dtype=np.float32)
+    if segment.ndim == 1:
+        segment = segment[:, None]
+    return _process_and_write_clip(
+        segment,
+        source_rate,
+        destination,
+        sample_rate=sample_rate,
+        normalize_level=normalize_level,
+        target_rms_db=target_rms_db,
+        max_gain_db=max_gain_db,
+        peak_db=peak_db,
+        target_lufs=target_lufs,
+    )
 
 
 def write_video_clip(
