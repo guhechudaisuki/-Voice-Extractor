@@ -25,11 +25,59 @@ def positive_conflict(rows, start, end, change_points=()):
     return False
 
 
+def _has_voiced_interior_collapse(rows, start, end) -> bool:
+    """Detect a sustained voiced impostor dip strictly inside a longer turn."""
+    micros = []
+    for r in rows:
+        if r.get('scale') != 'micro':
+            continue
+        sp = r.get('span') or (0.0, 0.0)
+        if not isinstance(sp, (list, tuple)) or len(sp) != 2:
+            continue
+        ra, rb = float(sp[0]), float(sp[1])
+        if (end - start) - (rb - ra) >= 0.05 and start - 1e-3 <= ra < rb <= end + 1e-3:
+            micros.append((ra, rb, r))
+    if len(micros) < 4:
+        return False
+    micros.sort(key=lambda item: (item[0], item[1]))
+    run: list[tuple[float, float]] = []
+    for ra, rb, r in micros:
+        rel_e = r.get('relative_energy')
+        voiced_rel = True if rel_e is None else float(rel_e) >= 0.45
+        p_sc = r.get('primary')
+        s_sc = r.get('secondary')
+        ac = r.get('anime_char_score')
+        av = r.get('anime_va_score')
+        anime_low = True if (ac is None or av is None) else (float(ac) < 0.25 and float(av) < 0.15)
+        is_collapse = (
+            not r.get('accepted')
+            and voiced_rel
+            and s_sc is not None and float(s_sc) <= 0.10
+            and p_sc is not None and float(p_sc) <= 0.35
+            and anime_low
+        )
+        if is_collapse:
+            run.append((ra, rb))
+            if len(run) >= 4:
+                run_start, run_end = run[0][0], run[-1][1]
+                if (
+                    run_end - run_start >= 0.75
+                    and run_start >= start + 0.50
+                    and run_end <= end - 0.50
+                ):
+                    return True
+        else:
+            run.clear()
+    return False
+
+
 def whole_sentence_evidence(rows, start, end, *, blocked=(), change_points=()):
     """Uncertain phonemes abstain; any positive impostor evidence wins."""
     if any(min(end, b) > max(start, a) for a, b in blocked):
         return None
     if positive_conflict(rows, start, end, change_points):
+        return None
+    if _has_voiced_interior_collapse(rows, start, end):
         return None
     local_parts = []
     for r in rows:

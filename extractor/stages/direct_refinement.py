@@ -103,6 +103,7 @@ def refine_direct_selections(
     precomputed_anime: dict | None = None,
 ) -> tuple[list[CandidateSentence], list[dict]]:
     """Self-calibrated boundary purification, shard filtering, and complete-sentence restoration."""
+    from copy import deepcopy
     import numpy as np
     import torch
     from ..acoustic_qc import snap_crop_boundaries_to_valley
@@ -609,6 +610,7 @@ def refine_direct_selections(
 
     refined: list[CandidateSentence] = []
     refinement_audit: list[dict] = []
+    freshly_verified_ids: set[int] = set()
     threshold = max(
         speaker_threshold,
         float(getattr(getattr(profile, "primary", None), "suggested_threshold", 0.0) or 0.0),
@@ -657,9 +659,10 @@ def refine_direct_selections(
                 if cut_b - ca >= 0.45:
                     prebatch_spans.extend([(cut_b, cb), (ca, cut_b)])
                     prebatch_anime.extend([(cut_b, cb), (ca, cut_b)])
+        in_any_target_parent_pre = any(pa - 0.08 <= ca and cb <= pb + 0.08 for pa, pb in target_parent_turns)
         if any(
             pa - 0.05 <= ca < cb <= pb + 0.05
-            and (is_raw or len(set(c_item.diagnostics.get("track_sources") or ())) <= 1)
+            and (is_raw or not in_any_target_parent_pre)
             for pa, pb, is_raw in rival_raw_parents
         ):
             for k in range(max(1, int((cb - ca - 0.45) / 0.2) + 1)):
@@ -683,10 +686,11 @@ def refine_direct_selections(
         ] or [(a, b)]
 
         # 1. Structural cluster-ownership & sub-turn zero-local-support guard
+        in_any_target_parent = any(pa - 0.08 <= a and b <= pb + 0.08 for pa, pb in target_parent_turns)
         rival_cluster_hijack = False
         if any(
             pa - 0.05 <= a < b <= pb + 0.05
-            and (is_raw or len(set(candidate.diagnostics.get("track_sources") or ())) <= 1)
+            and (is_raw or not in_any_target_parent)
             for pa, pb, is_raw in rival_raw_parents
         ):
             avf = av_floor if av_floor is not None else 0.26
@@ -883,6 +887,67 @@ def refine_direct_selections(
                     trimmed_right = True
                     break
 
+        # 3b. Cross-cue short overhang [0.20s, 0.35s) guard using 0.40s boundary-anchored acoustics
+        if len(raw_parts) > 1 and speech_cues:
+            acf = ac_floor if ac_floor is not None else 0.32
+            avf = av_floor if av_floor is not None else 0.26
+            if not trimmed_left:
+                for cut_a in sorted({round(x[0], 4) for x in raw_parts if 0.20 <= x[0] - a < 0.35}):
+                    if b - cut_a < 0.60:
+                        continue
+                    if not any(
+                        min(cut_a, cb) - max(a, ca) >= 0.12 and min(b, cb) - max(cut_a, ca) <= 0.10
+                        for ca, cb in speech_cues
+                    ):
+                        continue
+                    pa, pb = a, min(b, a + 0.40)
+                    pm = measure_span(pa, pb)
+                    if not pm.get("voiced"):
+                        continue
+                    anime_collapse = True
+                    if char_cent is not None:
+                        p_ac, p_av, _, _ = measure_anime(pa, pb)
+                        anime_collapse = p_ac < acf - 0.15 and p_av < avf - 0.15
+                    if pm["s"] < s_floor - 0.25 and pm["p"] < p_floor and anime_collapse:
+                        steps.append(
+                            {
+                                "kind": "trim_left_short_overhang",
+                                "removed": [round(a, 4), round(cut_a, 4)],
+                                "reason": "cross_cue_short_overhang",
+                            }
+                        )
+                        a = cut_a
+                        trimmed_left = True
+                        break
+            if not trimmed_right:
+                for cut_b in sorted({round(x[1], 4) for x in raw_parts if 0.20 <= b - x[1] < 0.35}, reverse=True):
+                    if cut_b - a < 0.60:
+                        continue
+                    if not any(
+                        min(b, cb) - max(cut_b, ca) >= 0.12 and min(cut_b, cb) - max(a, ca) <= 0.10
+                        for ca, cb in speech_cues
+                    ):
+                        continue
+                    pa, pb = max(a, b - 0.40), b
+                    pm = measure_span(pa, pb)
+                    if not pm.get("voiced"):
+                        continue
+                    anime_collapse = True
+                    if char_cent is not None:
+                        p_ac, p_av, _, _ = measure_anime(pa, pb)
+                        anime_collapse = p_ac < acf - 0.15 and p_av < avf - 0.15
+                    if pm["s"] < s_floor - 0.25 and pm["p"] < p_floor and anime_collapse:
+                        steps.append(
+                            {
+                                "kind": "trim_right_short_overhang",
+                                "removed": [round(cut_b, 4), round(b, 4)],
+                                "reason": "cross_cue_short_overhang",
+                            }
+                        )
+                        b = cut_b
+                        trimmed_right = True
+                        break
+
         # 4. Subtitle handoff & acoustic pause relative-drop edge trim
         if b - a >= 1.35:
             cue_atomics = (
@@ -940,6 +1005,112 @@ def refine_direct_selections(
                         trimmed_right = True
                         changed = True
                         break
+
+        # 4b. Interior impostor excision between disjoint raw_parts
+        if len(raw_parts) >= 2 and b - a >= 2.2:
+            sub_parts: list[list[float]] = []
+            for rp_a, rp_b in sorted(
+                (max(a, float(rp[0])), min(b, float(rp[1])))
+                for rp in raw_parts
+                if (float(rp[1]) - float(rp[0])) < 0.90 * (b - a)
+            ):
+                if rp_b <= rp_a + 0.05:
+                    continue
+                if sub_parts and rp_a <= sub_parts[-1][1] + 0.05:
+                    sub_parts[-1][1] = max(sub_parts[-1][1], rp_b)
+                else:
+                    sub_parts.append([rp_a, rp_b])
+            if len(sub_parts) >= 2:
+                s0_clip, s1_clip = max(0, round(a * 16000)), min(len(wave_np), round(b * 16000))
+                clip_seg = wave_np[s0_clip:s1_clip]
+                clip_rms = float(np.sqrt(np.mean(clip_seg * clip_seg) + 1e-12)) if len(clip_seg) > 0 else 0.0
+                bad_gaps: list[tuple[float, float]] = []
+                for k_sub in range(len(sub_parts) - 1):
+                    ga, gb = float(sub_parts[k_sub][1]), float(sub_parts[k_sub + 1][0])
+                    if gb - ga < 0.50 or ga < a + 0.60 or gb > b - 0.60:
+                        continue
+                    s0_g, s1_g = max(0, round(ga * 16000)), min(len(wave_np), round(gb * 16000))
+                    gap_seg = wave_np[s0_g:s1_g]
+                    gap_rms = float(np.sqrt(np.mean(gap_seg * gap_seg) + 1e-12)) if len(gap_seg) > 0 else 0.0
+                    if gap_rms < max(0.015, 0.35 * clip_rms):
+                        continue
+                    gap_m = measure_span(ga, gb)
+                    gap_info = eval_subspan(
+                        ga, gb, body_a=a, body_b=ga, clip_abuts_block=abuts_block, in_overhang=True
+                    )
+                    if gap_info.get("impostor") and float(gap_m.get("s") or 0.0) < s_floor - 0.30:
+                        bad_gaps.append((ga, gb))
+                if bad_gaps:
+                    snapped_gaps: list[tuple[float, float]] = []
+                    cur_left = a
+                    for ga, gb in bad_gaps:
+                        _, s_ga = snap_crop_boundaries_to_valley(
+                            wave_np, cur_left, ga, max_shift=0.14, pad_seconds=0.03,
+                            hard_bounds=(cur_left + 0.35, min(gb - 0.10, ga + 0.14)),
+                        )
+                        s_gb, _ = snap_crop_boundaries_to_valley(
+                            wave_np, gb, b, max_shift=0.14, pad_seconds=0.03,
+                            hard_bounds=(max(s_ga + 0.10, gb - 0.14), b - 0.35),
+                        )
+                        snapped_gaps.append((round(s_ga, 4), round(s_gb, 4)))
+                        cur_left = s_gb
+                    piece_bounds: list[tuple[float, float]] = []
+                    cursor_p = a
+                    for s_ga, s_gb in snapped_gaps:
+                        if s_ga - cursor_p >= post_trim_min_seconds:
+                            piece_bounds.append((round(cursor_p, 4), round(s_ga, 4)))
+                        cursor_p = s_gb
+                    if b - cursor_p >= post_trim_min_seconds:
+                        piece_bounds.append((round(cursor_p, 4), round(b, 4)))
+                    for pa_p, pb_p in piece_bounds:
+                        sub_p = waveform[max(0, round(pa_p * 16000)) : min(len(waveform), round(pb_p * 16000))]
+                        fresh_p = verifier.verify_waveform(sub_p, profile, threshold=threshold, duration=pb_p - pa_p)
+                        excl_p = (
+                            (verifier.exclusion_audit(fresh_p, profile, exclusions) or {})
+                            if (exclusions and hasattr(verifier, "exclusion_audit"))
+                            else {}
+                        )
+                        post_drop_p = float(fresh_p.primary.score) < max(0.38, p_floor - 0.12)
+                        piece_cand = deepcopy(candidate)
+                        piece_cand.start = pa_p
+                        piece_cand.end = pb_p
+                        if excl_p.get("excluded_role_rejected") or post_drop_p:
+                            piece_cand.accepted = False
+                            piece_cand.reject_reason = (
+                                "裁切后命中排除角色" if excl_p.get("excluded_role_rejected") else "裁切后声纹支持不足"
+                            )
+                            if rejected is not None:
+                                rejected.append(piece_cand)
+                            continue
+                        piece_cand.accepted = True
+                        piece_cand.reject_reason = ""
+                        _apply_fresh_metrics(piece_cand, pa_p, pb_p, fresh_p)
+                        freshly_verified_ids.add(id(piece_cand))
+                        piece_cand.diagnostics["direct_refinement"] = {
+                            "original_span": [orig_a, orig_b],
+                            "refined_span": [pa_p, pb_p],
+                            "steps": [
+                                *steps,
+                                {
+                                    "kind": "excise_interior_impostor",
+                                    "removed": [[x, y] for x, y in snapped_gaps],
+                                },
+                            ],
+                        }
+                        refined.append(piece_cand)
+                    candidate.accepted = False
+                    candidate.reject_reason = "中段混入非目标角色已拆分"
+                    if rejected is not None:
+                        rejected.append(candidate)
+                    refinement_audit.append(
+                        {
+                            "original_span": [orig_a, orig_b],
+                            "excised_gaps": [[x, y] for x, y in snapped_gaps],
+                            "pieces": [[pa_p, pb_p] for pa_p, pb_p in piece_bounds],
+                            "decision": "excised_interior_impostor",
+                        }
+                    )
+                    continue
 
         # 5. Complete-sentence restoration: recover soft trailing/leading words inside a clean single-sentence envelope
         if not trimmed_left and not trimmed_right and 0.45 <= b - a <= min(3.5, effective_max_seconds):
@@ -1078,6 +1249,7 @@ def refine_direct_selections(
                     refinement_audit.append({"span": [orig_a, orig_b], "decision": "rejected_post_trim_identity", "steps": steps})
                     continue
             _apply_fresh_metrics(candidate, a, b, fresh)
+            freshly_verified_ids.add(id(candidate))
             candidate.diagnostics["direct_refinement"] = {
                 "original_span": [orig_a, orig_b],
                 "refined_span": [a, b],
@@ -1140,11 +1312,12 @@ def refine_direct_selections(
             if not gap_dual_ok and char_cent is not None:
                 g_ac, g_av, g_ac_neg, g_av_neg = measure_anime(b1, a2)
                 gap_anime_ok = (
-                    g_ac >= acf + 0.12
-                    and g_av >= avf + 0.12
-                    and (not neg_char_cents or g_ac - g_ac_neg >= 0.12)
-                    and (not neg_va_cents or g_av - g_av_neg >= 0.12)
-                    and max(gap_m["p"], gap_m["s"]) >= min(p_floor, s_floor)
+                    g_ac >= acf + 0.08
+                    and g_av >= avf + 0.06
+                    and (not neg_char_cents or g_ac - g_ac_neg >= 0.10)
+                    and (not neg_va_cents or g_av - g_av_neg >= 0.10)
+                    and max(gap_m["p"], gap_m["s"]) >= max(p_floor, s_floor)
+                    and min(gap_m["p"], gap_m["s"]) >= min(p_floor, s_floor) - 0.05
                 )
             if not (gap_dual_ok or gap_anime_ok):
                 idx_heal += 1
@@ -1206,6 +1379,7 @@ def refine_direct_selections(
                 if right_parts:
                     left.diagnostics["timeline_union"].setdefault("parts", []).extend(right_parts)
             _apply_fresh_metrics(left, a1, b2, fresh)
+            freshly_verified_ids.add(id(left))
             left.diagnostics.setdefault("healed_monologue_gaps", []).append([round(b1, 4), round(a2, 4)])
             refinement_audit.append(
                 {
@@ -1216,5 +1390,91 @@ def refine_direct_selections(
                 }
             )
             del refined[idx_heal + 1]
+
+    # 8. Enforce configured min_output_seconds AFTER restoration and monologue healing
+    effective_min_output = max(0.35, float(min_output_seconds))
+    kept_after_min: list[CandidateSentence] = []
+    for cand in refined:
+        if (float(cand.end) - float(cand.start)) + 1e-6 < effective_min_output:
+            cand.accepted = False
+            cand.reject_reason = "说话回合过短"
+            if rejected is not None and not any(old is cand for old in rejected):
+                rejected.append(cand)
+            refinement_audit.append(
+                {
+                    "span": [round(float(cand.start), 4), round(float(cand.end), 4)],
+                    "decision": "rejected_below_min_output_seconds",
+                }
+            )
+            continue
+        kept_after_min.append(cand)
+    refined = kept_after_min
+
+    # 9. Hydrate exact primary metrics on unchanged clips for accurate Gold/Silver/Review QC
+    pending_hydrate = [cand for cand in refined if id(cand) not in freshly_verified_ids]
+    if pending_hydrate and can_fast_embed and getattr(profile.primary, "embeddings", None) is not None:
+        window_size = int(1.8 * 16000)
+        hop_samples = int(0.9 * 16000)
+        wave_batch: list[torch.Tensor] = []
+        hydrate_plan: list[tuple[CandidateSentence, int, list[int]]] = []
+        for cand in pending_hydrate:
+            ca, cb = float(cand.start), float(cand.end)
+            sub = waveform[max(0, round(ca * 16000)) : min(len(waveform), round(cb * 16000))]
+            if sub.numel() <= 0:
+                continue
+            whole_idx = len(wave_batch)
+            wave_batch.append(sub)
+            if sub.numel() <= window_size:
+                win_indices = [whole_idx]
+            else:
+                starts = list(range(0, max(1, sub.numel() - window_size + 1), hop_samples))
+                last = sub.numel() - window_size
+                if not starts or starts[-1] != last:
+                    starts.append(last)
+                win_indices = []
+                for w_st in starts:
+                    part = sub[w_st : w_st + window_size]
+                    rms_w = torch.sqrt(torch.mean(part.square()) + 1e-12)
+                    if float(20.0 * torch.log10(rms_w + 1e-12)) > -48.0:
+                        win_indices.append(len(wave_batch))
+                        wave_batch.append(part)
+                if not win_indices:
+                    win_indices = [whole_idx]
+            hydrate_plan.append((cand, whole_idx, win_indices))
+        if hydrate_plan:
+            embs = torch.as_tensor(
+                verifier.primary._embeddings_from_waveforms(wave_batch, batch_size=24),
+                dtype=torch.float32,
+            )
+            centroid_t = torch.as_tensor(profile.primary.centroid, dtype=torch.float32)
+            ref_embs_t = torch.as_tensor(profile.primary.embeddings, dtype=torch.float32)
+            for cand, whole_idx, win_indices in hydrate_plan:
+                whole_emb = embs[whole_idx]
+                score_w = float(whole_emb @ centroid_t)
+                ref_scores_t = ref_embs_t @ whole_emb
+                vote_ratio_w = float((ref_scores_t >= threshold - 0.10).float().mean())
+                win_tensor = torch.tensor(
+                    [float(embs[wi] @ centroid_t) for wi in win_indices],
+                    dtype=torch.float32,
+                )
+                cand.speaker_score = round(score_w, 5)
+                cand.window_min_score = round(float(win_tensor.min()), 5)
+                cand.window_p20_score = round(float(torch.quantile(win_tensor, 0.20)), 5)
+                cand.speaker_vote_ratio = round(vote_ratio_w, 5)
+                cand.window_vote_ratio = round(float((win_tensor >= threshold - 0.12).float().mean()), 5)
+                cand.speaker_threshold = round(threshold, 5)
+    elif pending_hydrate and hasattr(verifier, "verify_waveform"):
+        for cand in pending_hydrate:
+            ca, cb = float(cand.start), float(cand.end)
+            sub = waveform[max(0, round(ca * 16000)) : min(len(waveform), round(cb * 16000))]
+            if sub.numel() <= 0:
+                continue
+            fresh = verifier.verify_waveform(sub, profile, threshold=threshold, duration=cb - ca)
+            if (
+                fresh is not None
+                and getattr(fresh, "primary", None) is not None
+                and hasattr(fresh.primary, "vote_ratio")
+            ):
+                _apply_fresh_metrics(cand, ca, cb, fresh)
 
     return refined, refinement_audit

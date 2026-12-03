@@ -195,10 +195,12 @@ class OverlapDetector:
                 continue
             cursor = span.start
             while cursor < span.end:
-                end = min(span.end, cursor + 10.0)
-                plans.append((cursor, end))
-                if end >= span.end:
+                if cursor + 10.0 >= span.end:
+                    start_w = max(span.start, span.end - 10.0)
+                    if not plans or plans[-1] != (start_w, span.end):
+                        plans.append((start_w, span.end))
                     break
+                plans.append((cursor, cursor + 10.0))
                 cursor += hop_seconds
 
         dirty: list[TimeSpan] = []

@@ -857,9 +857,15 @@ class ClusterAnalyzer:
                 if (
                     scores[0] >= self.profile.primary_reference_floor + 0.04
                     and scores[1] >= self.profile.secondary_reference_floor + 0.02
-                    and all(scores[0] - np_sc >= 0.04 and scores[1] - ns_sc >= 0.04 for _, np_sc, ns_sc in negs)
                 ):
-                    verified_spans.add((turn.start, turn.end))
+                    beaten_by_neg = any(
+                        (scores[0] - np_sc < 0.04 and scores[1] - ns_sc < 0.04)
+                        or (ns_sc - scores[1] >= 0.04)
+                        or (np_sc - scores[0] >= 0.08 and scores[1] - ns_sc < 0.15)
+                        for _, np_sc, ns_sc in negs
+                    )
+                    if not beaten_by_neg:
+                        verified_spans.add((turn.start, turn.end))
             self.whole_dual_verified_spans = verified_spans
         clusters = cluster_turns(turns)
         exclusions = [(role, p) for role, p, _ in self.negatives]
