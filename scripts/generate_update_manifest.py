@@ -18,10 +18,10 @@ if str(ROOT) not in sys.path:
 from launcher.app_updater import APP_BUILD, APP_VERSION, GITHUB_REPO, SKIP_MANIFEST_SYNC_FILES
 
 DEFAULT_CHANGELOG = [
-    "新增统一 0/1/N 角色工作台：支持单遍多说话人并发提取、零参考音频聚类发现、跨集断点续传、全局强排除及声纹/特征/媒体复用缓存",
-    "升级质控与导出能力：新增 MKV 封装、Gold/Silver/Review 声学质控分级、LUFS 响度归一化、TTS 数据集导出及内置审听工作台",
-    "修复全集基准提取与质控回归：拦截短误报与异角色抢句，修复按排除角色独立评估的短句救回门控，并在字幕第二路新增双端死静音/微弱串音通用修边",
-    "精简桌面端设置与提取界面：移除静音上下限输入框，仅保留声纹阈值入口并锁定标定默认静音切分参数（0.20s / 0.85s），兼容旧配置",
+    "修复无参考与多说话人发现汇总 _minor_speakers 时的 NumPy 布尔判断崩溃，并修复完成事件 rejected_count 与清单统计一致",
+    "无参考发现新增对齐字幕纯歌词剔除（同时保护重叠对白），消除 OP/ED 歌曲误出为独立人物（EP01 实测 19 → 0）",
+    "无参考发现新增字幕原子切分、无字幕停顿换人切分与双端死静音修边，消除跨人台词粘连（EP01 主簇多 cue 35/66 → 0/34，双模型纯度 72.7% → 100%）",
+    "无参考聚类新增三模型反链式跨簇归并与离群句重分配；审听工作台支持无参考批次角色探索、参考种子导出及合簇后自动迁移音频并清理空源目录",
 ]
 
 
@@ -156,7 +156,7 @@ def generate(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", default="v1.2.0", help="GitHub Release tag for asset URLs")
+    parser.add_argument("--tag", default="v1.2.1", help="GitHub Release tag for asset URLs")
     parser.add_argument("--dist", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
     dist_dir = args.dist.resolve()

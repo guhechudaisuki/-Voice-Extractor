@@ -18,8 +18,8 @@ import urllib.error
 import urllib.request
 import zipfile
 
-APP_VERSION = "1.2.0"
-APP_BUILD = 2026120401
+APP_VERSION = "1.2.1"
+APP_BUILD = 2026120501
 GITHUB_REPO = "guhechudaisuki/-Voice-Extractor"
 DEFAULT_MANIFEST_URLS: tuple[str, ...] = (
     f"https://github.com/{GITHUB_REPO}/releases/latest/download/update_manifest.json",

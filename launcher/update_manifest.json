@@ -1,33 +1,33 @@
 {
   "schema": 1,
-  "version": "1.2.0",
-  "build": 2026120401,
-  "release_tag": "v1.2.0",
-  "published_at": "2026-12-04T19:16:10+08:00",
-  "commit": "e61dc37e8e74",
+  "version": "1.2.1",
+  "build": 2026120501,
+  "release_tag": "v1.2.1",
+  "published_at": "2026-12-05T02:06:43+08:00",
+  "commit": "9e21bf15e38b",
   "changelog": [
-    "新增统一 0/1/N 角色工作台：支持单遍多说话人并发提取、零参考音频聚类发现、跨集断点续传、全局强排除及声纹/特征/媒体复用缓存",
-    "升级质控与导出能力：新增 MKV 封装、Gold/Silver/Review 声学质控分级、LUFS 响度归一化、TTS 数据集导出及内置审听工作台",
-    "修复全集基准提取与质控回归：拦截短误报与异角色抢句，修复按排除角色独立评估的短句救回门控，并在字幕第二路新增双端死静音/微弱串音通用修边",
-    "精简桌面端设置与提取界面：移除静音上下限输入框，仅保留声纹阈值入口并锁定标定默认静音切分参数（0.20s / 0.85s），兼容旧配置"
+    "修复无参考与多说话人发现汇总 _minor_speakers 时的 NumPy 布尔判断崩溃，并修复完成事件 rejected_count 与清单统计一致",
+    "无参考发现新增对齐字幕纯歌词剔除（同时保护重叠对白），消除 OP/ED 歌曲误出为独立人物（EP01 实测 19 → 0）",
+    "无参考发现新增字幕原子切分、无字幕停顿换人切分与双端死静音修边，消除跨人台词粘连（EP01 主簇多 cue 35/66 → 0/34，双模型纯度 72.7% → 100%）",
+    "无参考聚类新增三模型反链式跨簇归并与离群句重分配；审听工作台支持无参考批次角色探索、参考种子导出及合簇后自动迁移音频并清理空源目录"
   ],
   "raw_base_url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main",
   "exe": {
-    "version": "1.2.0",
-    "build": 2026120401,
-    "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.2.0/VoiceExtractor.exe",
-    "sha256": "a42d916c47cb3ae3860519445351396dfdd5bed949be7f1d414899383560153b",
-    "size": 10039412
+    "version": "1.2.1",
+    "build": 2026120501,
+    "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.2.1/VoiceExtractor.exe",
+    "sha256": "3c6d1b4225f2184da82fbc46c53d7f71a54a6c35f098448959de81819d0273c4",
+    "size": 10045295
   },
   "patch_archive": {
-    "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.2.0/VoiceExtractor_patch.zip",
-    "sha256": "4a9738069206c3bc1cddb3fc22eadb9815c53da99aeb80f01e2626b2525ecbbd",
-    "size": 648516
+    "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.2.1/VoiceExtractor_patch.zip",
+    "sha256": "4690ec934bf04988420db96ff86c678db24508192c38fbb5169e1c82a564ac01",
+    "size": 656318
   },
   "resource_archive": {
-    "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.2.0/VoiceExtractor_resources.zip",
-    "sha256": "9ec3a32e04d6790f85bc0218ffa6cf76701cb2cbe6b9efaf6541e0c822c5702b",
-    "size": 226001467
+    "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.2.1/VoiceExtractor_resources.zip",
+    "sha256": "105600884d03bf511aaad7b387060b23310084d1e035cbf5dddbdfcfd4cc85af",
+    "size": 226009269
   },
   "files": {
     "LICENSE": {
@@ -333,8 +333,8 @@
       "in_patch": true
     },
     "desktop_worker.py": {
-      "sha256": "81da2c4b7101c3e4abd0fbeef2079425aa17b3545fc15127a92c839ebac6f9b4",
-      "size": 11221,
+      "sha256": "79356fcc5f70422275db4b458bdba7e22b9eb4dfc0b81a686ad5b431fddbf74b",
+      "size": 11722,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/desktop_worker.py"
     },
@@ -735,8 +735,8 @@
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/extractor/stages/local_islands.py"
     },
     "extractor/stages/multi_speaker.py": {
-      "sha256": "05037965217e0ed55f812a553fb3af17219c9c1b4c725d71e5f3d9357c15acbb",
-      "size": 84688,
+      "sha256": "f5165b86d6ba17e44ce6db29f41e5ba5a32c284de19eb4faeeb07faf6e8b02c7",
+      "size": 95392,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/extractor/stages/multi_speaker.py"
     },
@@ -831,8 +831,8 @@
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/extractor/subtitle_assistance.py"
     },
     "extractor/subtitles.py": {
-      "sha256": "21106524028766d6f38aedd3131c82367c2ea1987c6e886533a090d9c4d9af9b",
-      "size": 19166,
+      "sha256": "54903bf939a592069288d63773c7b5b56558b171c4f8ac09df715c97da32874d",
+      "size": 21422,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/extractor/subtitles.py"
     },
@@ -903,7 +903,7 @@
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/app_entry.py"
     },
     "launcher/app_updater.py": {
-      "sha256": "4b1531e1f3235db231084e33f6c31acc055c54948619f001308d306719724b51",
+      "sha256": "3aa6989d597a7cf82ed15f86adf4db62c0da350b7018959c7cda5610142fc35a",
       "size": 35983,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/app_updater.py"
@@ -945,8 +945,8 @@
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/desktop_corpus.py"
     },
     "launcher/desktop_review_tab.py": {
-      "sha256": "cedb96b87a5855a1dd3d634cf21f6ca6b79f45e7a639cc9308d6a0181c8001aa",
-      "size": 83460,
+      "sha256": "5a67dd41158b855cc866102ee392e2393b14b0375c758582afb1e4e1517d71dc",
+      "size": 90665,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/desktop_review_tab.py"
     },
@@ -1011,8 +1011,8 @@
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/review_store.py"
     },
     "launcher/training_material.py": {
-      "sha256": "476366c34803069ab238abcb9aef6642e1117325dcd4735ea9e13ea0f1fc1882",
-      "size": 38041,
+      "sha256": "adb7e266923ed0a37af377e635345fe0922c9282f1a80dd1ee1254f7b0529572",
+      "size": 51618,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/training_material.py"
     },
