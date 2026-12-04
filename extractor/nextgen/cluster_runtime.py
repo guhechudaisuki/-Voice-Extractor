@@ -914,7 +914,8 @@ class ClusterAnalyzer:
                             )
                             anime_rescue_ok = False
                             if not strict_ok and all(
-                                scores[0] - np_sc >= -0.03 and scores[1] - ns_sc >= 0.12
+                                (scores[0] - np_sc >= 0.04 and scores[1] - ns_sc >= 0.04)
+                                or (scores[0] - np_sc >= -0.03 and scores[1] - ns_sc >= 0.12)
                                 for _, np_sc, ns_sc in negs
                             ):
                                 ac_floor = getattr(self.profile, "anime_char_reference_floor", None)
