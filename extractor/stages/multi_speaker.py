@@ -10,6 +10,8 @@ from typing import Iterable, Sequence
 import numpy as np
 
 from .. import pipeline_common as common
+from ..nextgen.identity_cluster import trimmed_centroid
+from .dual_track import _trim_cue_dead_silence_edges
 
 
 def _l2_normalize(vec: np.ndarray) -> np.ndarray:
@@ -58,6 +60,46 @@ def _unique_role_specs(
         used_names.add(candidate)
         specs.append(common.TargetRoleSpec(name=candidate, references=refs))
     return specs
+
+
+@dataclass
+class _DiscoveryGroup:
+    cluster_id: int
+    member_ids: list[int]
+    p_vecs: np.ndarray
+    s_vecs: np.ndarray
+    ac_vecs: np.ndarray | None
+    p_cent: np.ndarray
+    s_cent: np.ndarray
+    ac_cent: np.ndarray | None
+
+    @classmethod
+    def from_members(cls, cluster_id, member_ids, vectors):
+        member_ids = sorted(member_ids)
+        p = np.stack([vectors[m][0] for m in member_ids])
+        s = np.stack([vectors[m][1] for m in member_ids])
+        ac = [vectors[m][2] for m in member_ids if vectors[m][2] is not None]
+        return cls(cluster_id, member_ids, p, s, np.stack(ac) if ac else None,
+                   trimmed_centroid(p), trimmed_centroid(s), _mean_unit(ac))
+
+    def merge_score(self, other) -> float | None:
+        cent_p = float(self.p_cent @ other.p_cent)
+        cent_s = float(self.s_cent @ other.s_cent)
+        if cent_p < 0.78 or cent_s < 0.75:
+            return None
+        avg_p = float((self.p_vecs @ other.p_vecs.T).mean())
+        avg_s = float((self.s_vecs @ other.s_vecs.T).mean())
+        if avg_p < 0.50 or avg_s < 0.32:
+            return None
+        if self.ac_cent is None or other.ac_cent is None:
+            score = 0.55 * cent_p + 0.45 * cent_s
+            return score if score >= 0.78 else None
+        cent_ac = float(self.ac_cent @ other.ac_cent)
+        avg_ac = float((self.ac_vecs @ other.ac_vecs.T).mean())
+        if avg_ac < 0.38 or (cent_ac < 0.62 and not (cent_p >= 0.84 and cent_s >= 0.80 and cent_ac >= 0.58)):
+            return None
+        score = 0.40 * cent_p + 0.35 * cent_s + 0.25 * cent_ac
+        return score if score >= 0.75 else None
 
 
 @dataclass
@@ -270,6 +312,161 @@ class MultiSpeakerMethods:
             remaining.append(span)
         return remaining
 
+    def _prepare_discovery_pool_spans(
+        self, remaining_pool, target_waveform, verifier, guide, discovery_rejected, *, min_output_seconds,
+    ) -> list[common.TimeSpan]:
+        duration = len(target_waveform) / 16000
+        pool = [common.TimeSpan(max(0.0, sp.start), min(duration, sp.end)) for sp in remaining_pool]
+        pool = [sp for sp in pool if sp.duration >= min_output_seconds]
+        if not pool:
+            return []
+        if guide is None or not guide.aligned:
+            return self._split_unaligned_pause_changes(pool, target_waveform, verifier, min_output_seconds)
+
+        if self.options.use_singing_detector:
+            lyrics = guide.lyrics_spans()
+            if lyrics:
+                pool, removed = common.carve_tainted_spans(
+                    pool, lyrics, target_waveform, minimum_seconds=min_output_seconds, padding=0.0,
+                )
+                discovery_rejected.extend(common.CandidateSentence(
+                    sp.start, sp.end, "", reject_reason="检测到字幕纯歌词区间",
+                ) for sp in removed)
+
+        wave = common.torch.as_tensor(target_waveform).detach().cpu().numpy()
+        clean = []
+        for sp in common.subtitle_atomic_spans(guide, pool):
+            if sp.duration < min_output_seconds:
+                continue
+            start, end = common.snap_crop_boundaries_to_valley(
+                wave, sp.start, sp.end, hard_bounds=(sp.start, sp.end), pad_seconds=0.0,
+            )
+            a, b = _trim_cue_dead_silence_edges(wave, start, end)
+            piece = common.TimeSpan(max(start, a), min(end, b))
+            if piece.duration >= min_output_seconds:
+                clean.append(piece)
+        return clean
+
+    @staticmethod
+    def _split_unaligned_pause_changes(spans, target_waveform, verifier, min_output_seconds):
+        """Confirm both sides of an internal pause using local, non-overlapping voice samples."""
+        audio = common.torch.as_tensor(target_waveform).detach().cpu()
+        wave = audio.numpy()
+        rate, frame = 16000, 320
+        cuts = [[] for _ in spans]
+        candidates, probes = [], []
+        for idx, sp in enumerate(spans):
+            if sp.duration < 2.0:
+                continue
+            first, last = round(sp.start * rate), round(sp.end * rate)
+            segment = wave[first:last]
+            n_frames = len(segment) // frame
+            frames = segment[:n_frames * frame].reshape(-1, frame)
+            rms = np.sqrt(np.mean(frames ** 2, axis=1))
+            silent = rms < max(1e-4, 0.06 * float(rms.max()))
+            edges = np.flatnonzero(np.diff(silent, prepend=False, append=False)).reshape(-1, 2)
+            valleys = edges[edges[:, 1] - edges[:, 0] >= 11] * frame
+            for k, (lo, hi) in enumerate(valleys):
+                midpoint = first + (lo + hi) // 2
+                if min(midpoint - first, last - midpoint) < round(0.65 * rate):
+                    continue
+                # Listen just outside the silence, without crossing another possible handoff.
+                left = max(lo - round(1.5 * rate), valleys[k - 1][1] if k else 0)
+                right = min(hi + round(1.5 * rate), valleys[k + 1][0] if k + 1 < len(valleys) else len(segment))
+                if lo == left or hi >= n_frames * frame or right <= hi:
+                    continue
+                probes.extend((audio[first + left:first + lo], audio[first + hi:first + right]))
+                candidates.append((idx, midpoint / rate))
+
+        if not probes:
+            return list(spans)
+        if verifier.secondary is None:
+            verifier.secondary = verifier._boundary_secondary_factory()
+
+        def similarities(encoder):
+            vectors = encoder._embeddings_from_waveforms(probes)
+            return common.torch.nn.functional.cosine_similarity(vectors[::2], vectors[1::2]).tolist()
+
+        for (idx, midpoint), p_sim, s_sim in zip(candidates, similarities(verifier.primary),
+                                                 similarities(verifier.secondary)):
+            if p_sim < 0.68 or s_sim < 0.52:
+                cuts[idx].append(midpoint)
+        pieces = []
+        for sp, boundaries in zip(spans, cuts):
+            if not boundaries:
+                pieces.append(sp)
+                continue
+            endpoints = [sp.start, *boundaries, sp.end]
+            for start, end in zip(endpoints, endpoints[1:]):
+                # A midpoint leaves at least half of a 220 ms pause at the edge.
+                a, b = _trim_cue_dead_silence_edges(wave, start, end, min_gap_seconds=0.10)
+                piece = common.TimeSpan(max(start, a), min(end, b))
+                if piece.duration >= min_output_seconds:
+                    pieces.append(piece)
+        return pieces
+
+    @staticmethod
+    def _consolidate_discovered_clusters(groups, vectors) -> list[_DiscoveryGroup]:
+        groups = list(groups)
+        while len(groups) > 1:
+            best_score, best_pair = -1.0, None
+            for i, left in enumerate(groups):
+                for j in range(i + 1, len(groups)):
+                    score = left.merge_score(groups[j])
+                    if score is not None and score > best_score:
+                        best_score, best_pair = score, (i, j)
+            if best_pair is None:
+                break
+            i, j = best_pair
+            left, right = groups[i], groups.pop(j)
+            groups[i] = _DiscoveryGroup.from_members(left.cluster_id, left.member_ids + right.member_ids, vectors)
+        return groups
+
+    @staticmethod
+    def _reassign_cluster_outliers(groups, vectors, spans, *, minor_min_turns, minor_min_seconds):
+        for _ in range(2):
+            major = [g for g in groups if len(g.member_ids) >= minor_min_turns
+                     or sum(spans[m].duration for m in g.member_ids) >= minor_min_seconds]
+            if len(major) < 2:
+                break
+            moves = {}
+            for source in major:
+                for m in source.member_ids:
+                    p, s, ac = vectors[m]
+                    alternatives = []
+                    for dest in major:
+                        if dest is source:
+                            continue
+                        p_alt, s_alt = float(p @ dest.p_cent), float(s @ dest.s_cent)
+                        if p_alt >= 0.62 and s_alt >= 0.48:
+                            alternatives.append((dest, p_alt, s_alt))
+                    if not alternatives:
+                        continue
+                    own = source
+                    if len(source.member_ids) > 1:
+                        own = _DiscoveryGroup.from_members(source.cluster_id, [i for i in source.member_ids if i != m], vectors)
+                    p_own, s_own = float(p @ own.p_cent), float(s @ own.s_cent)
+                    best_margin = 0.0
+                    for dest, p_alt, s_alt in alternatives:
+                        dp, ds = p_alt - p_own, s_alt - s_own
+                        if dp < 0.06 or ds < 0.06:
+                            continue
+                        if ac is not None and own.ac_cent is not None and dest.ac_cent is not None:
+                            if float(ac @ dest.ac_cent) < float(ac @ own.ac_cent) + 0.02:
+                                continue
+                        if dp + ds > best_margin:
+                            best_margin = dp + ds
+                            moves[m] = dest.cluster_id
+            if not moves:
+                break
+            # Apply the pass simultaneously so later decisions see the same evidence.
+            members = {g.cluster_id: [] for g in groups}
+            for g in groups:
+                for m in g.member_ids:
+                    members[moves.get(m, g.cluster_id)].append(m)
+            groups = [_DiscoveryGroup.from_members(cid, ids, vectors) for cid, ids in members.items() if ids]
+        return groups
+
     def _discover_remaining_speakers(
         self,
         remaining_spans: Sequence[common.TimeSpan],
@@ -376,6 +573,7 @@ class MultiSpeakerMethods:
         minor_ac: list[np.ndarray] = []
         minor_scores: list[float] = []
 
+        groups = []
         for cluster in raw_clusters:
             member_ids = [m for m in cluster.members if 0 <= m < len(surviving_spans)]
             if not member_ids:
@@ -399,9 +597,17 @@ class MultiSpeakerMethods:
                         )
                     )
                 continue
+            groups.append(_DiscoveryGroup.from_members(cluster.cluster_id, member_ids, surviving_vecs))
 
+        groups = self._consolidate_discovered_clusters(groups, surviving_vecs)
+        groups = self._reassign_cluster_outliers(
+            groups, surviving_vecs, surviving_spans, minor_min_turns=minor_min_turns, minor_min_seconds=minor_min_seconds,
+        )
+        for cluster in groups:
+            member_ids = cluster.member_ids
+            p_cent, s_cent, ac_cent = cluster.p_cent, cluster.s_cent, cluster.ac_cent
             c_spans = [surviving_spans[m] for m in member_ids]
-            c_scores = [float(_l2_normalize(surviving_vecs[m][0]) @ p_cent) for m in member_ids]
+            c_scores = (cluster.p_vecs @ p_cent).tolist()
             speech_sum = sum(sp.duration for sp in c_spans)
             is_major = (len(c_spans) >= minor_min_turns) or (speech_sum >= minor_min_seconds)
             if is_major:
@@ -438,12 +644,14 @@ class MultiSpeakerMethods:
 
         major_clusters.sort(key=lambda item: item.total_speech_seconds, reverse=True)
         if minor_spans:
+            minor_p_cent = _mean_unit(minor_p)
+            minor_s_cent = _mean_unit(minor_s)
             major_clusters.append(
                 _DiscoveredSpeakerCluster(
                     cluster_id=999999,
                     spans=minor_spans,
-                    primary_centroid=_mean_unit(minor_p) or np.zeros(1, dtype=np.float32),
-                    secondary_centroid=_mean_unit(minor_s) or np.zeros(1, dtype=np.float32),
+                    primary_centroid=minor_p_cent if minor_p_cent is not None else np.zeros(1, dtype=np.float32),
+                    secondary_centroid=minor_s_cent if minor_s_cent is not None else np.zeros(1, dtype=np.float32),
                     anime_char_centroid=_mean_unit(minor_ac),
                     total_speech_seconds=round(sum(sp.duration for sp in minor_spans), 4),
                     member_scores=minor_scores,
@@ -1103,6 +1311,8 @@ class MultiSpeakerMethods:
                     )
                     exclusion_bank = self._build_global_exclusion_bank(verifier, neg_clips)
 
+                    if not role_specs and subtitle_track_enabled:
+                        self._subtitle_guide = guide_for_tracks
                     clean_joined = self._merge_short_silence_same_speaker(
                         clean_atomic_spans, verifier, base_profile, target_waveform,
                         progress=lambda v, m: report_ep(0.53 + 0.01 * v, m),
@@ -1281,6 +1491,10 @@ class MultiSpeakerMethods:
                                 ]
                             remaining_pool = self._subtract_claimed_spans(
                                 pool_spans, named_claimed_spans, self.options.min_output_seconds
+                            )
+                            remaining_pool = self._prepare_discovery_pool_spans(
+                                remaining_pool, target_waveform, verifier, guide_for_tracks, discovery_rejected,
+                                min_output_seconds=self.options.min_output_seconds,
                             )
                             discovered_clusters = self._discover_remaining_speakers(
                                 remaining_pool,

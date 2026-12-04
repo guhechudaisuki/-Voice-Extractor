@@ -311,6 +311,57 @@ class SubtitleGuide:
         local = (left_shift + right_shift) / 2
         return TimeSpan(max(0.0, cue.start + local), max(0.0, cue.end + local))
 
+    def lyrics_spans(self, *, merge_gap: float = 0.50, dialogue_guard_seconds: float = 0.15) -> list[TimeSpan]:
+        """Return aligned lyrics intervals after protecting any simultaneous dialogue."""
+        if not self.aligned:
+            return []
+        lyrics = []
+        for cue in self.cues:
+            if cue.kind != "lyrics":
+                continue
+            center = (cue.start + cue.end) / 2
+            nearby = [shift for time, shift in self.anchors if abs(time - center) <= 45]
+            local = median(nearby) if len(nearby) >= 2 else self.offset
+            shift = local if abs(local - self.offset) <= 0.25 else self.offset
+            start, end = max(0.0, cue.start + shift), cue.end + shift
+            if end > start:
+                lyrics.append(TimeSpan(start, end))
+        if not lyrics:
+            return []
+
+        merged = []
+        for span in sorted(lyrics, key=lambda s: s.start):
+            if merged and span.start <= merged[-1].end + merge_gap:
+                merged[-1] = TimeSpan(merged[-1].start, max(merged[-1].end, span.end))
+            else:
+                merged.append(span)
+
+        dialogue = []
+        for cue in self.cues:
+            if cue.kind == "speech":
+                span = self.cue_span(cue) or TimeSpan(max(0.0, cue.start + self.offset), cue.end + self.offset)
+                if span.duration > 0:
+                    dialogue.append(TimeSpan(span.start - dialogue_guard_seconds, span.end + dialogue_guard_seconds))
+        dialogue.sort(key=lambda s: s.start)
+        pure = []
+        first = 0
+        for song in merged:
+            cursor = song.start
+            while first < len(dialogue) and dialogue[first].end <= cursor:
+                first += 1
+            for i in range(first, len(dialogue)):
+                speech = dialogue[i]
+                if speech.start >= song.end:
+                    break
+                if speech.start - cursor >= 0.20 - 1e-9:
+                    pure.append(TimeSpan(cursor, speech.start))
+                cursor = max(cursor, speech.end)
+                if cursor >= song.end:
+                    break
+            if song.end - cursor >= 0.20 - 1e-9:
+                pure.append(TimeSpan(cursor, song.end))
+        return pure
+
     def cue_indices_for_span(self, span: TimeSpan) -> frozenset[int]:
         """Identify dialogue ownership without treating missing alignment as permission to join."""
         indices = set()

@@ -205,6 +205,14 @@ def main() -> int:
                 except (OSError, ValueError):
                     pass
 
+        manifest_rejected_count = 0
+        if getattr(batch, "mode", "single") != "single" and batch.manifest_path.is_file():
+            try:
+                mdata = json.loads(batch.manifest_path.read_text(encoding="utf-8"))
+                manifest_rejected_count = int(mdata.get("rejected_count", 0) or 0)
+            except (OSError, ValueError):
+                manifest_rejected_count = 0
+
         emit(
             "complete",
             batch_id=batch.batch_id,
@@ -215,7 +223,7 @@ def main() -> int:
             manifest_path=str(batch.manifest_path),
             transcript_path=str(batch.transcript_path),
             accepted_count=len(rows) if getattr(batch, "mode", "single") != "single" else len(batch.accepted),
-            rejected_count=len(batch.rejected),
+            rejected_count=max(len(batch.rejected), manifest_rejected_count) if getattr(batch, "mode", "single") != "single" else len(batch.rejected),
             remaining_count=sum(bool(sentence.diagnostics.get("remaining_sentence_export")
                                      and sentence.audio_file) for sentence in batch.rejected),
             rows=rows,
