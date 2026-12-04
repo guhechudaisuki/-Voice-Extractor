@@ -848,25 +848,6 @@ class ClusterAnalyzer:
 
     def analyze(self, spans, *, margin=0.06, temporal=True, keep_narration=True, require_dominant=True):
         turns = self.evidence(spans)
-        if getattr(self, "_auto_whole_dual_verified", False):
-            verified_spans = set(getattr(self, "whole_dual_verified_spans", ()) or ())
-            for turn in turns:
-                if not turn.usable or not self._rescue_eligible(turn):
-                    continue
-                scores, negs = self.scores(turn.primary, turn.secondary)
-                if (
-                    scores[0] >= self.profile.primary_reference_floor + 0.04
-                    and scores[1] >= self.profile.secondary_reference_floor + 0.02
-                ):
-                    beaten_by_neg = any(
-                        (scores[0] - np_sc < 0.04 and scores[1] - ns_sc < 0.04)
-                        or (ns_sc - scores[1] >= 0.04)
-                        or (np_sc - scores[0] >= 0.08 and scores[1] - ns_sc < 0.15)
-                        for _, np_sc, ns_sc in negs
-                    )
-                    if not beaten_by_neg:
-                        verified_spans.add((turn.start, turn.end))
-            self.whole_dual_verified_spans = verified_spans
         clusters = cluster_turns(turns)
         exclusions = [(role, p) for role, p, _ in self.negatives]
         secondaries = [(role, s) for role, _, s in self.negatives]
@@ -894,6 +875,78 @@ class ClusterAnalyzer:
                     narration.append(turn.index)
             result = replace(result, membership=tuple(membership), diagnostics={
                 **result.diagnostics, "narration_candidates": narration})
+        if getattr(self, "_auto_whole_dual_verified", False):
+            verified_spans = set(getattr(self, "whole_dual_verified_spans", ()) or ())
+            tertiary_negs = getattr(self, "tertiary_negatives", ()) or ()
+            for turn in turns:
+                if not turn.usable or not self._rescue_eligible(turn):
+                    continue
+                scores, negs = self.scores(turn.primary, turn.secondary)
+                if not (
+                    scores[0] >= self.profile.primary_reference_floor + 0.04
+                    and scores[1] >= self.profile.secondary_reference_floor + 0.02
+                ):
+                    continue
+                if turn.duration >= 1.80:
+                    beaten_by_neg = any(
+                        (scores[0] - np_sc < 0.04 and scores[1] - ns_sc < 0.04)
+                        or (ns_sc - scores[1] >= 0.04)
+                        or (np_sc - scores[0] >= 0.08 and scores[1] - ns_sc < 0.15)
+                        for _, np_sc, ns_sc in negs
+                    )
+                else:
+                    is_target_member = bool(
+                        0 <= turn.index < len(result.membership)
+                        and result.membership[turn.index]
+                    )
+                    min_t_margin = None
+                    t_vec = getattr(turn, "tertiary", None)
+                    if self.tertiary is not None and t_vec is not None and tertiary_negs:
+                        t_score = self.tertiary_score(turn)
+                        if t_score is not None:
+                            u_t = unit(t_vec)
+                            min_t_margin = min(t_score - float(u_t @ nc) for _, nc in tertiary_negs)
+                    if not is_target_member:
+                        if negs:
+                            strict_ok = all(
+                                scores[0] - np_sc >= 0.04 and scores[1] - ns_sc >= 0.04
+                                for _, np_sc, ns_sc in negs
+                            )
+                            anime_rescue_ok = False
+                            if not strict_ok and all(
+                                scores[0] - np_sc >= -0.03 and scores[1] - ns_sc >= 0.12
+                                for _, np_sc, ns_sc in negs
+                            ):
+                                ac_floor = getattr(self.profile, "anime_char_reference_floor", None)
+                                av_floor = getattr(self.profile, "anime_va_reference_floor", None)
+                                anime = self.anime_scores(turn.start, turn.end) if hasattr(self, "anime_scores") else None
+                                anime_rescue_ok = bool(
+                                    anime is not None
+                                    and ac_floor is not None
+                                    and av_floor is not None
+                                    and anime[0] >= ac_floor + 0.10
+                                    and anime[1] >= av_floor + 0.10
+                                )
+                            beaten_by_neg = not (strict_ok or anime_rescue_ok)
+                        else:
+                            beaten_by_neg = False
+                        if min_t_margin is not None and min_t_margin <= -0.10:
+                            beaten_by_neg = True
+                    else:
+                        beaten_by_neg = any(
+                            (scores[0] - np_sc < 0.04 and scores[1] - ns_sc < 0.04)
+                            or (ns_sc - scores[1] >= 0.04)
+                            or (np_sc - scores[0] >= 0.04 and scores[1] - ns_sc < 0.15)
+                            for _, np_sc, ns_sc in negs
+                        )
+                        if (not beaten_by_neg
+                                and any(scores[0] - np_sc < 0.04 for _, np_sc, _ in negs)
+                                and min_t_margin is not None
+                                and min_t_margin <= -0.10):
+                            beaten_by_neg = True
+                if not beaten_by_neg:
+                    verified_spans.add((turn.start, turn.end))
+            self.whole_dual_verified_spans = verified_spans
         if temporal:
             result, local = self.verify_temporal(turns, result, margin=margin)
         return turns, result, local

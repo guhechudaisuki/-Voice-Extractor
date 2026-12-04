@@ -1,6 +1,7 @@
 """Self-calibrated boundary purification, shard filtering, and complete-sentence restoration."""
 from __future__ import annotations
 
+from ..sentence_policy import has_strong_meso_consensus
 from ..types import CandidateSentence
 
 
@@ -294,7 +295,12 @@ def refine_direct_selections(
                             and (pb - pa) - (float(cs[1]) - float(cs[0])) >= 0.50
                             for cs in (clean_map.get(m_idx) or ())
                         )
-                        if is_raw or has_partial_clean:
+                        has_short_rival_clean = (
+                            m_idx not in tertiary_promoted_set
+                            and (pb - pa) < 1.80
+                            and bool(clean_map.get(m_idx))
+                        )
+                        if is_raw or has_partial_clean or has_short_rival_clean:
                             rival_raw_parents.append((pa, pb, is_raw))
         for tk, spans in clean_map.items():
             if str(tk) in raw_rescued_set:
@@ -322,9 +328,9 @@ def refine_direct_selections(
                     and (float(r["span"][1]) - float(r["span"][0])) <= 1.85
                     and sa - 0.05 <= float(r["span"][0]) < float(r["span"][1]) <= sb + 0.05
                 ]
-                if any((float(r["span"][1]) - float(r["span"][0])) >= 1.20 for r in subturn_r) and not any(
-                    r.get("accepted") for r in subturn_r
-                ):
+                if (any((float(r["span"][1]) - float(r["span"][0])) >= 1.20 for r in subturn_r)
+                        and not any(r.get("accepted") for r in subturn_r)
+                        and not has_strong_meso_consensus(subturn_r)):
                     zero_local_spans.append((sa, sb))
 
     can_fast_embed = (
@@ -1384,6 +1390,100 @@ def refine_direct_selections(
             refinement_audit.append(
                 {
                     "decision": "healed_monologue_gap",
+                    "from": [[round(a1, 4), round(b1, 4)], [round(a2, 4), round(b2, 4)]],
+                    "span": [round(a1, 4), round(b2, 4)],
+                    "gap": [round(b1, 4), round(a2, 4)],
+                }
+            )
+            del refined[idx_heal + 1]
+
+    # 7b. Short quiet inter-clause pause healing (<=0.32s pause between adjacent short clauses <=5.5s combined)
+    if len(refined) >= 2:
+        refined.sort(key=lambda item: (item.start, item.end))
+        short_heal_max_seconds = min(5.5, effective_max_seconds)
+        short_gap_spans: list[tuple[float, float]] = []
+        for gi in range(len(refined) - 1):
+            l_c, r_c = refined[gi], refined[gi + 1]
+            ga1, gb1, ga2, gb2 = float(l_c.start), float(l_c.end), float(r_c.start), float(r_c.end)
+            ggap = ga2 - gb1
+            if (
+                0.0 < ggap <= 0.32
+                and (gb1 - ga1) <= 3.0
+                and (gb2 - ga2) <= 3.0
+                and gb2 - ga1 <= short_heal_max_seconds
+            ):
+                short_gap_spans.append((ga1, gb2))
+        if short_gap_spans:
+            prefetch_measure_spans(short_gap_spans)
+            prefetch_anime_spans(short_gap_spans)
+        acf = ac_floor if ac_floor is not None else 0.32
+        avf = av_floor if av_floor is not None else 0.26
+        idx_heal = 0
+        while idx_heal + 1 < len(refined):
+            left, right = refined[idx_heal], refined[idx_heal + 1]
+            a1, b1 = float(left.start), float(left.end)
+            a2, b2 = float(right.start), float(right.end)
+            gap = a2 - b1
+            if not (
+                0.0 < gap <= 0.32
+                and (b1 - a1) <= 3.0
+                and (b2 - a2) <= 3.0
+                and b2 - a1 <= short_heal_max_seconds
+            ):
+                idx_heal += 1
+                continue
+            if (
+                any(min(b2, bb) > max(a1, ba) for ba, bb in blocks)
+                or any(min(b2, ob) > max(a1, oa) for oa, ob in cue_overlaps)
+                or any(a1 < cp < b2 for cp in change_points)
+                or any(pa - 0.05 <= a1 and b2 <= pb + 0.05 for pa, pb, _ in rival_raw_parents)
+            ):
+                idx_heal += 1
+                continue
+            gap_seg = wave_np[max(0, round(b1 * 16000)) : min(len(wave_np), round(a2 * 16000))]
+            gap_rms = float(np.sqrt(np.mean(gap_seg * gap_seg) + 1e-12)) if len(gap_seg) > 0 else 0.0
+            if gap_rms >= 0.015:
+                idx_heal += 1
+                continue
+            full_m = measure_span(a1, b2)
+            full_ok = bool(
+                full_m.get("voiced")
+                and not full_m.get("excl")
+                and full_m["p"] >= p_floor + 0.05
+                and full_m["s"] >= s_floor + 0.05
+            )
+            if full_ok and char_cent is not None:
+                f_ac, f_av, _, _ = measure_anime(a1, b2)
+                full_ok = f_ac >= acf + 0.05 and f_av >= avf + 0.05
+            if not full_ok:
+                idx_heal += 1
+                continue
+            sub = waveform[max(0, round(a1 * 16000)) : min(len(waveform), round(b2 * 16000))]
+            fresh = verifier.verify_waveform(sub, profile, threshold=threshold, duration=b2 - a1)
+            excl_res = (
+                (verifier.exclusion_audit(fresh, profile, exclusions) or {})
+                if (exclusions and hasattr(verifier, "exclusion_audit"))
+                else {}
+            )
+            if excl_res.get("excluded_role_rejected"):
+                idx_heal += 1
+                continue
+            merged_sources = sorted(
+                set(left.diagnostics.get("track_sources", ())) | set(right.diagnostics.get("track_sources", ()))
+            )
+            if merged_sources:
+                left.diagnostics["track_sources"] = merged_sources
+                left.diagnostics["track_provenance"] = "dual_track_merged" if len(merged_sources) > 1 else merged_sources[0]
+            if isinstance(left.diagnostics.get("timeline_union"), dict):
+                right_parts = (right.diagnostics.get("timeline_union") or {}).get("parts") or ()
+                if right_parts:
+                    left.diagnostics["timeline_union"].setdefault("parts", []).extend(right_parts)
+            _apply_fresh_metrics(left, a1, b2, fresh)
+            freshly_verified_ids.add(id(left))
+            left.diagnostics.setdefault("healed_short_pause_gaps", []).append([round(b1, 4), round(a2, 4)])
+            refinement_audit.append(
+                {
+                    "decision": "healed_short_pause_gap",
                     "from": [[round(a1, 4), round(b1, 4)], [round(a2, 4), round(b2, 4)]],
                     "span": [round(a1, 4), round(b2, 4)],
                     "gap": [round(b1, 4), round(a2, 4)],

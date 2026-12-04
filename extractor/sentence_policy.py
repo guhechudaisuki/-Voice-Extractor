@@ -71,6 +71,52 @@ def _has_voiced_interior_collapse(rows, start, end) -> bool:
     return False
 
 
+def _is_finite_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def has_strong_meso_consensus(local_parts) -> bool:
+    """Return True if at least one sub-turn meso window has unanimous 5-model consensus."""
+    for r in local_parts or ():
+        if not isinstance(r, dict):
+            continue
+        sp = r.get('span')
+        if r.get('scale') == 'meso':
+            pass
+        elif (not r.get('scale')
+              and isinstance(sp, (list, tuple))
+              and len(sp) == 2
+              and 1.20 <= float(sp[1]) - float(sp[0]) <= 1.85):
+            pass
+        else:
+            continue
+        ie = r.get('identity_evidence') or {}
+        if (r.get('exclusion_conflict')
+                or (ie.get('exclusion_evidence') or {}).get('conflict')
+                or (ie.get('same_va') or {}).get('conflict')
+                or (ie.get('vocal_geometry') or {}).get('extreme_conflict')):
+            continue
+        cm_p, cm_s = r.get('cm_p'), r.get('cm_s')
+        if not (_is_finite_number(cm_p) and _is_finite_number(cm_s)):
+            continue
+        if float(cm_p) < 0.05 or float(cm_s) < 0.05:
+            continue
+        primary, secondary = r.get('primary'), r.get('secondary')
+        if not (_is_finite_number(primary) and _is_finite_number(secondary)):
+            continue
+        if float(primary) < 0.58 or float(secondary) < 0.62:
+            continue
+        ac, av = r.get('anime_char_score'), r.get('anime_va_score')
+        if _is_finite_number(ac) and _is_finite_number(av):
+            if float(ac) < 0.45 or float(av) < 0.40:
+                continue
+        tertiary = r.get('tertiary') if r.get('tertiary') is not None else r.get('tertiary_score')
+        if _is_finite_number(tertiary) and float(tertiary) < 0.88:
+            continue
+        return True
+    return False
+
+
 def whole_sentence_evidence(rows, start, end, *, blocked=(), change_points=()):
     """Uncertain phonemes abstain; any positive impostor evidence wins."""
     if any(min(end, b) > max(start, a) for a, b in blocked):
@@ -92,6 +138,7 @@ def whole_sentence_evidence(rows, start, end, *, blocked=(), change_points=()):
         has_subturn_meso
         and not any(r.get('accepted') for r in local_parts)
     )
+    strong_meso_consensus = has_strong_meso_consensus(local_parts) if no_dry_local_support else False
     for row in rows:
         raw = row.get('raw_identity_audit') or {}
         raw_sp = raw.get('span') or (0.0, 0.0)
@@ -101,7 +148,9 @@ def whole_sentence_evidence(rows, start, end, *, blocked=(), change_points=()):
                         and abs(float(raw_sp[1]) - end) <= 1e-3
                         and raw.get('exclusion_checked') is True
                         and raw.get('competitors_checked') is True)
-        if no_dry_local_support and not raw_verified:
+        if no_dry_local_support and not raw_verified and not (
+            row.get('formal_whole_verified') is True and strong_meso_consensus
+        ):
             continue
         row_sp = row.get('span') or (0.0, 0.0)
         if (row.get('scale') == 'whole'
