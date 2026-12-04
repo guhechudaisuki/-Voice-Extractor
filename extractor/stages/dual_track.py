@@ -2,9 +2,60 @@
 from dataclasses import replace
 import re
 
+import numpy as np
+
 from ..types import TimeSpan, CandidateSentence
 from ..sentence_policy import positive_conflict
 from .s05_identity import ContinuousIdentityStage, IdentityOutput, certify_exact
+
+
+def _trim_cue_dead_silence_edges(
+    wave, a, b, *, sample_rate=16000, frame_seconds=0.02, min_gap_seconds=0.50,
+    max_bleed_seconds=0.40, bleed_ratio=0.25, pad_seconds=0.08, min_body_seconds=0.45,
+) -> tuple[float, float]:
+    """Trim edge silence, including a short, faint tail isolated across the gap."""
+    seg = wave[max(0, round(a * sample_rate)):min(len(wave), round(b * sample_rate))]
+    step = max(1, round(sample_rate * frame_seconds))
+    n_f = len(seg) // step
+    if n_f < int(round((min_gap_seconds + min_body_seconds) / frame_seconds)) or not n_f:
+        return a, b
+    frames = seg[:n_f * step].reshape(n_f, step)
+    rms = np.sqrt(np.mean(np.square(frames), axis=1))
+    peak = float(rms.max())
+    if peak < 1e-3:
+        return a, b
+
+    silent = rms < max(0.0015, peak * 0.02)
+    # Each pair bounds a half-open run, including runs touching a cue boundary.
+    edges = np.flatnonzero(np.diff(silent, prepend=False, append=False)).reshape(-1, 2)
+    runs = edges[(edges[:, 1] - edges[:, 0]) * frame_seconds >= min_gap_seconds]
+    if not len(runs):
+        return a, b
+
+    def faint(edge, body):
+        return (edge.max() <= body.max() * bleed_ratio
+                and np.sqrt(np.mean(edge ** 2)) <= np.sqrt(np.mean(body ** 2)) * bleed_ratio)
+
+    new_a, new_b = a, b
+    r0, r1 = runs[0]
+    if (r0 * frame_seconds <= max_bleed_seconds and r1 < n_f
+            and (n_f - r1) * frame_seconds >= min_body_seconds
+            and (r0 == 0 or faint(rms[:r0], rms[r1:]))):
+        cand_a = max(a, a + r1 * frame_seconds - pad_seconds)
+        if b - cand_a >= min_body_seconds:
+            new_a = round(cand_a * 100.0) / 100.0
+
+    r0, r1 = runs[-1]
+    if ((n_f - r1) * frame_seconds <= max_bleed_seconds and r0 > 0
+            and r0 * frame_seconds >= min_body_seconds
+            and a + r0 * frame_seconds >= new_a + min_body_seconds):
+        # Only retained frames contribute to the trailing edge's reference level.
+        first_body = (round((new_a - a) * sample_rate) + step - 1) // step
+        if r1 == n_f or faint(rms[r1:], rms[first_body:r0]):
+            cand_b = min(b, a + r0 * frame_seconds + pad_seconds)
+            if cand_b - new_a >= min_body_seconds:
+                new_b = round(cand_b * 100.0) / 100.0
+    return new_a, new_b
 
 
 def cue_units(guide, waveform, *, vad_tools=None, acoustic_vad=(), audit=None):
@@ -15,6 +66,7 @@ def cue_units(guide, waveform, *, vad_tools=None, acoustic_vad=(), audit=None):
     duration = len(waveform)/16000
     wave = waveform.detach().float().cpu().numpy()
     units, limits = [], {}
+    trimmed_count = 0
     for cue in guide.cues:
         if cue.kind != 'speech':
             continue
@@ -32,10 +84,17 @@ def cue_units(guide, waveform, *, vad_tools=None, acoustic_vad=(), audit=None):
             hard_bounds=bounds)
         a = max(0.0, min(duration, round(a * 100.0) / 100.0))
         b = max(0.0, min(duration, round(b * 100.0) / 100.0))
+        trimmed = _trim_cue_dead_silence_edges(wave, a, b)
+        if trimmed != (a, b):
+            a, b = (max(0.0, min(duration, t)) for t in trimmed)
+            bounds = (max(0.0, a - 0.25), min(duration, b + 0.25))
+            trimmed_count += 1
         if b-a >= .35:
             unit = TimeSpan(a,b)
             units.append(unit)
             limits[unit] = bounds
+    if audit is not None and trimmed_count:
+        audit['subtitle_edge_silence_trimmed'] = trimmed_count
     if vad_tools is not None:
         import torch
         # Silence padding gives FSMN context for soft cues missed by the blind
