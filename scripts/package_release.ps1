@@ -14,4 +14,4 @@ $taskHashes = foreach ($taskFile in $taskFiles) {
     '{0}  {1}' -f $taskHash.Hash.ToLowerInvariant(), $taskFile
 }
 $taskHashes | Set-Content -LiteralPath (Join-Path $taskRoot 'dist\SHA256SUMS.txt') -Encoding ascii
-Write-Host 'Release v1.1 artifacts and SHA256SUMS.txt are ready in dist.'
+Write-Host 'Release v1.2.0 artifacts and SHA256SUMS.txt are ready in dist.'

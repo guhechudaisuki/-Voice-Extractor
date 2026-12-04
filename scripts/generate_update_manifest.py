@@ -18,10 +18,10 @@ if str(ROOT) not in sys.path:
 from launcher.app_updater import APP_BUILD, APP_VERSION, GITHUB_REPO, SKIP_MANIFEST_SYNC_FILES
 
 DEFAULT_CHANGELOG = [
-    "修复异角色长回合中非干声救回片段（如 accepted_by_cluster）漏过竞争簇拦截的问题，精确过滤非目标子句",
-    "修复紧邻他人的微窗切边与跨轨道覆盖裁切：支持向外贴合字幕/停顿谷边界并放宽完整句恢复至 0.45s 起步",
-    "修复原轨/字幕轨高置信目标簇成员在干声受压时跳过对齐原声复核的问题，并取消粗粒度竞争簇整段封杀",
-    "新增同目标回合内独白断口连续愈合与长独白跨 >45s 双侧零漂移锚点字幕对齐支持",
+    "新增统一 0/1/N 角色工作台：支持单遍多说话人并发提取、零参考音频聚类发现、跨集断点续传、全局强排除及声纹/特征/媒体复用缓存",
+    "升级质控与导出能力：新增 MKV 封装、Gold/Silver/Review 声学质控分级、LUFS 响度归一化、TTS 数据集导出及内置审听工作台",
+    "修复全集基准提取与质控回归：拦截短误报与异角色抢句，修复按排除角色独立评估的短句救回门控，并在字幕第二路新增双端死静音/微弱串音通用修边",
+    "精简桌面端设置与提取界面：移除静音上下限输入框，仅保留声纹阈值入口并锁定标定默认静音切分参数（0.20s / 0.85s），兼容旧配置",
 ]
 
 
@@ -156,7 +156,7 @@ def generate(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", default="v1.1", help="GitHub Release tag for asset URLs")
+    parser.add_argument("--tag", default="v1.2.0", help="GitHub Release tag for asset URLs")
     parser.add_argument("--dist", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
     dist_dir = args.dist.resolve()
