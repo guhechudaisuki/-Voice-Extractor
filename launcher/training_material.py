@@ -6,6 +6,8 @@ import json
 import math
 import os
 import re
+import shutil
+import statistics
 from pathlib import Path
 from extractor.model_store import reference_key
 import subprocess
@@ -168,38 +170,356 @@ def _speaker_operation_worker(batch: Path, operation: str, cluster_ids=None):
         raise RuntimeError('角色探索或种子导出返回了无效结果') from exc
 
 
+_WINDOWS_RESERVED_NAMES = frozenset({
+    'CON', 'PRN', 'AUX', 'NUL',
+    *(f'COM{i}' for i in range(1, 10)),
+    *(f'LPT{i}' for i in range(1, 10)),
+})
+
+
+def _safe_float(value, default: float = 0.0) -> float:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return float(value)
+    return default
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        isjunction = getattr(os.path, 'isjunction', None)
+        return bool(isjunction and isjunction(path))
+    except OSError:
+        return True
+
+
+def _has_unsafe_link_under(base: Path, relative: str) -> bool:
+    cur = base
+    for part in Path(relative).parts:
+        if part in ('', '.'):
+            continue
+        if part == '..':
+            return True
+        cur = cur / part
+        if _is_link_or_junction(cur):
+            return True
+    return False
+
+
+def _resolve_manifest_audio(root: Path, raw_audio: object) -> tuple[str, Path] | None:
+    rel = str(raw_audio or '').replace('\\', '/').strip()
+    if not rel:
+        return None
+    rel_path = Path(rel)
+    if rel_path.is_absolute() or _has_unsafe_link_under(root, rel):
+        return None
+    candidate = root / rel_path
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return None
+    if root not in resolved.parents or not resolved.is_file() or _is_link_or_junction(resolved):
+        return None
+    return resolved.relative_to(root).as_posix(), resolved
+
+
+def _normalize_manifest_seed(item: dict, norm_rel: str) -> dict:
+    diag = item.get('diagnostics') if isinstance(item.get('diagnostics'), dict) else {}
+    episode = str(
+        item.get('episode')
+        or item.get('target')
+        or diag.get('target_name')
+        or ''
+    ).strip()
+    start = _safe_float(item.get('start'), 0.0)
+    end = _safe_float(item.get('end'), start)
+    dur = _safe_float(item.get('duration'), max(0.0, end - start))
+    if dur <= 0.0 and end > start:
+        dur = end - start
+    elif end <= start and dur > 0.0:
+        end = start + dur
+    start = round(start, 3)
+    end = round(end, 3)
+    dur = round(max(0.0, dur), 3)
+    text = str(item.get('text') or item.get('whisper_text') or '').strip()
+    return {
+        'audio_file': norm_rel,
+        'episode': episode,
+        'start': start,
+        'end': end,
+        'span': [start, end],
+        'duration': dur,
+        'text': text,
+    }
+
+
+def _discover_manifest_speakers(root: Path) -> list[dict]:
+    manifest_path = next(
+        (p for p in (root / 'batch_manifest.json', root / 'manifest.json') if p.is_file()),
+        None,
+    )
+    if manifest_path is None:
+        return []
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(manifest, dict):
+        return []
+    raw_speakers = manifest.get('speakers')
+    if not isinstance(raw_speakers, list) or not raw_speakers:
+        return []
+
+    grouped_rows: dict[str, list[dict]] = {}
+    for row in manifest.get('sentences') or ():
+        if not isinstance(row, dict) or not row.get('accepted'):
+            continue
+        diag = row.get('diagnostics') if isinstance(row.get('diagnostics'), dict) else {}
+        row_label = str(row.get('speaker_label') or diag.get('speaker_label') or '').strip()
+        if row_label:
+            grouped_rows.setdefault(row_label, []).append(row)
+
+    speakers: list[dict] = []
+    used_cluster_ids: set[int] = set()
+    for idx, sp in enumerate(raw_speakers, 1):
+        if not isinstance(sp, dict):
+            continue
+        label = str(sp.get('speaker_label') or '').strip()
+        if not label:
+            continue
+        kind = str(sp.get('kind') or 'discovered').strip()
+        spk_rows = grouped_rows.get(label, [])
+        raw_acc = sp.get('accepted_count')
+        accepted_count = (
+            int(raw_acc)
+            if isinstance(raw_acc, (int, float)) and not isinstance(raw_acc, bool) and math.isfinite(raw_acc)
+            else 0
+        )
+        if len(spk_rows) == 0 and accepted_count <= 0:
+            continue
+
+        match = re.search(r'(?:^|_)speaker_(\d+)$', label)
+        if match is not None:
+            parsed_id = int(match.group(1))
+            cluster_id = parsed_id if parsed_id >= 0 and parsed_id not in used_cluster_ids else idx
+        else:
+            cluster_id = idx
+        while cluster_id in used_cluster_ids or cluster_id < 0:
+            cluster_id += 1
+        used_cluster_ids.add(cluster_id)
+
+        member_count = int(accepted_count or len(spk_rows))
+        raw_dur = _safe_float(sp.get('total_duration'), 0.0)
+        if raw_dur > 0.0:
+            total_speech_seconds = round(raw_dur, 3)
+        else:
+            total_speech_seconds = round(
+                sum(
+                    max(0.0, _safe_float(r.get('end'), 0.0) - _safe_float(r.get('start'), 0.0))
+                    for r in spk_rows
+                ),
+                3,
+            )
+
+        scores = [
+            float(r['speaker_score'])
+            for r in spk_rows
+            if isinstance(r.get('speaker_score'), (int, float))
+            and not isinstance(r.get('speaker_score'), bool)
+            and math.isfinite(r['speaker_score'])
+        ]
+        purity_score = (
+            round(max(0.0, min(1.0, float(statistics.median(scores)))), 4)
+            if scores
+            else 0.0
+        )
+
+        recommended_seeds: list[dict] = []
+        seen_seed_files: set[str] = set()
+        for seed in sp.get('top_seeds') or ():
+            if len(recommended_seeds) >= 4:
+                break
+            if not isinstance(seed, dict):
+                continue
+            resolved = _resolve_manifest_audio(root, seed.get('audio_file'))
+            if resolved is None:
+                continue
+            norm_rel, _ = resolved
+            if norm_rel in seen_seed_files:
+                continue
+            seen_seed_files.add(norm_rel)
+            recommended_seeds.append(_normalize_manifest_seed(seed, norm_rel))
+
+        if len(recommended_seeds) < 4 and spk_rows:
+            candidates: list[tuple[tuple[int, float, float], str, dict]] = []
+            for r in spk_rows:
+                resolved = _resolve_manifest_audio(root, r.get('audio_file'))
+                if resolved is None:
+                    continue
+                norm_rel, _ = resolved
+                if norm_rel in seen_seed_files:
+                    continue
+                dur = max(0.0, _safe_float(r.get('end'), 0.0) - _safe_float(r.get('start'), 0.0))
+                if dur <= 0.0:
+                    dur = _safe_float(r.get('duration'), 0.0)
+                score = _safe_float(r.get('speaker_score'), 0.0)
+                rank = (1 if 1.5 <= dur <= 6.0 else 0, score, min(dur, 6.0))
+                candidates.append((rank, norm_rel, r))
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            for _rank, norm_rel, r in candidates:
+                if len(recommended_seeds) >= 4:
+                    break
+                if norm_rel in seen_seed_files:
+                    continue
+                seen_seed_files.add(norm_rel)
+                recommended_seeds.append(_normalize_manifest_seed(r, norm_rel))
+
+        sample_texts: list[str] = []
+        for seed in recommended_seeds:
+            txt = str(seed.get('text') or '').strip()
+            if txt and txt not in sample_texts:
+                sample_texts.append(txt)
+            if len(sample_texts) >= 4:
+                break
+        if len(sample_texts) < 4:
+            for r in spk_rows:
+                txt = str(r.get('text') or r.get('whisper_text') or '').strip()
+                if txt and txt not in sample_texts:
+                    sample_texts.append(txt)
+                if len(sample_texts) >= 4:
+                    break
+
+        is_mixed = (kind == 'minor' or label == '_minor_speakers')
+        speakers.append({
+            'cluster_id': cluster_id,
+            'speaker_label': label,
+            'speaker_kind': kind,
+            'episode': '.',
+            'key': f'manifest::{label}',
+            'member_count': member_count,
+            'total_speech_seconds': total_speech_seconds,
+            'purity_score': purity_score,
+            'recommended_seeds': recommended_seeds,
+            'sample_texts': sample_texts,
+            'distinctiveness_margin': 0.0,
+            'is_target': kind == 'target',
+            'is_mixed': is_mixed,
+            'quality_flags': ('minor_speakers',) if is_mixed else (),
+        })
+    return speakers
+
+
+def _sanitize_seed_folder_name(label: str, cluster_id: int) -> str:
+    safe = re.sub(r'[<>:"/\\|?*]+', '_', label).strip(' .')
+    if not safe or safe.upper() in _WINDOWS_RESERVED_NAMES:
+        return f'cluster_{cluster_id:02d}'
+    return safe
+
+
+def _export_manifest_speaker_seeds(
+    root: Path,
+    manifest_speakers: list[dict],
+    explicit_request: bool,
+    exported: list[str],
+    warnings: list[str],
+) -> None:
+    dest_raw = root / 'discovered_seeds'
+    if _is_link_or_junction(dest_raw):
+        raise ValueError('种子导出目录越界')
+    destination = dest_raw.resolve()
+    if root not in destination.parents:
+        raise ValueError('种子导出目录越界')
+
+    for speaker in manifest_speakers:
+        label = str(speaker.get('speaker_label') or '').strip()
+        cluster_id = int(speaker['cluster_id'])
+        if cluster_id < 0:
+            raise ValueError('角色簇 ID 必须为非负整数')
+        if speaker.get('is_mixed'):
+            if explicit_request:
+                warnings.append(f"{label or speaker['key']} 为小簇汇总/混合角色，已跳过纯净种子导出")
+            continue
+
+        safe_folder_name = _sanitize_seed_folder_name(label, cluster_id)
+        destination.mkdir(parents=True, exist_ok=True)
+        seed_dir_raw = destination / safe_folder_name
+        if _is_link_or_junction(seed_dir_raw):
+            raise ValueError('种子角色目录越界')
+        seed_dir = seed_dir_raw.resolve()
+        if destination not in seed_dir.parents:
+            raise ValueError('种子角色目录越界')
+        seed_dir.mkdir(parents=True, exist_ok=True)
+        for existing in seed_dir.glob('*.wav'):
+            if _is_link_or_junction(existing) or seed_dir not in existing.resolve().parents:
+                raise ValueError('种子音频路径越界')
+
+        speaker_exported = 0
+        for number, seed in enumerate(speaker.get('recommended_seeds', ())[:4], 1):
+            if not isinstance(seed, dict):
+                continue
+            raw_audio = str(seed.get('audio_file') or '').replace('\\', '/').strip()
+            if not raw_audio or Path(raw_audio).is_absolute() or _has_unsafe_link_under(root, raw_audio):
+                warnings.append(f"{speaker['key']} 的种子 {number} 路径无效或越界")
+                continue
+            clip_raw = root / raw_audio
+            try:
+                clip = clip_raw.resolve()
+            except OSError:
+                warnings.append(f"{speaker['key']} 的种子 {number} 无法读取")
+                continue
+            if root not in clip.parents or not clip.is_file() or _is_link_or_junction(clip):
+                warnings.append(f"{speaker['key']} 的种子 {number} 缺少可用切片或路径越界")
+                continue
+            dest_wav_raw = seed_dir / f'seed_{number:02d}.wav'
+            if _is_link_or_junction(dest_wav_raw):
+                raise ValueError('种子音频路径越界')
+            dest_wav = dest_wav_raw.resolve()
+            if seed_dir not in dest_wav.parents:
+                raise ValueError('种子音频路径越界')
+            shutil.copy2(clip, dest_wav)
+            exported.append(str(dest_wav.resolve()))
+            speaker_exported += 1
+        if speaker_exported == 0:
+            warnings.append(f"{label or speaker['key']} 没有可导出的纯净切片种子")
+
+
 def discover_batch_speakers(batch: Path) -> list[dict]:
     """Adapt the public discovery contract for both UI clients, scoped by episode."""
     if getattr(sys, 'frozen', False):
         return _speaker_operation_worker(batch, 'discover')
-    from dataclasses import asdict, is_dataclass
-    from extractor.nextgen.speaker_discovery import discover_episode_speakers
     root = batch.resolve()
     speakers = []
-    for path in sorted(root.rglob('cluster_report.json')):
-        if root not in path.resolve().parents:
-            continue
-        report = json.loads(path.read_text(encoding='utf-8'))
-        episode = path.parent.relative_to(root).as_posix()
-        manifest, audio_base = _speaker_manifest(root, path.parent)
-        sentences = manifest.get('sentences', [])
-        if audio_base == root and path.parent != root:
-            sentences = [row for row in sentences if str(row.get('audio_file', '')).replace('\\', '/').startswith(episode + '/')]
-        for speaker in discover_episode_speakers(report, max_seeds=4):
-            data = asdict(speaker) if is_dataclass(speaker) else dict(speaker)
-            data.update(episode=episode, key=f"{episode}::{data['cluster_id']}")
-            if not data.get('sample_texts'):
-                previews = []
-                for seed in data.get('recommended_seeds', ()):
-                    start, end = seed.get('span') or (seed.get('start'), seed.get('end'))
-                    for row in sentences:
-                        text = str(row.get('text') or row.get('whisper_text') or '').strip()
-                        if (text and start is not None and end is not None
-                                and float(row.get('end', 0)) > start and float(row.get('start', 0)) < end
-                                and text not in previews):
-                            previews.append(text)
-                data['sample_texts'] = previews[:4]
-            speakers.append(data)
+    report_paths = [
+        path for path in sorted(root.rglob('cluster_report.json'))
+        if root in path.resolve().parents
+    ]
+    if report_paths:
+        from dataclasses import asdict, is_dataclass
+        from extractor.nextgen.speaker_discovery import discover_episode_speakers
+        for path in report_paths:
+            report = json.loads(path.read_text(encoding='utf-8'))
+            episode = path.parent.relative_to(root).as_posix()
+            manifest, audio_base = _speaker_manifest(root, path.parent)
+            sentences = manifest.get('sentences', [])
+            if audio_base == root and path.parent != root:
+                sentences = [row for row in sentences if str(row.get('audio_file', '')).replace('\\', '/').startswith(episode + '/')]
+            for speaker in discover_episode_speakers(report, max_seeds=4):
+                data = asdict(speaker) if is_dataclass(speaker) else dict(speaker)
+                data.update(episode=episode, key=f"{episode}::{data['cluster_id']}")
+                if not data.get('sample_texts'):
+                    previews = []
+                    for seed in data.get('recommended_seeds', ()):
+                        start, end = seed.get('span') or (seed.get('start'), seed.get('end'))
+                        for row in sentences:
+                            text = str(row.get('text') or row.get('whisper_text') or '').strip()
+                            if (text and start is not None and end is not None
+                                    and float(row.get('end', 0)) > start and float(row.get('start', 0)) < end
+                                    and text not in previews):
+                                previews.append(text)
+                    data['sample_texts'] = previews[:4]
+                speakers.append(data)
+    if not speakers:
+        speakers = _discover_manifest_speakers(root)
     return speakers
 
 
@@ -257,92 +577,122 @@ def export_batch_seeds(batch: Path, cluster_ids=None) -> dict:
     """Export selected episode-scoped roles; recover available seeds from clips."""
     if getattr(sys, 'frozen', False):
         return _speaker_operation_worker(batch, 'export', cluster_ids)
-    from extractor.nextgen.speaker_discovery import export_speaker_seeds
-    from launcher.audio_export import write_clip
     root = batch.resolve()
     speakers = discover_batch_speakers(root)
     selected = speakers
     if cluster_ids is not None:
         selected = []
         for identifier in cluster_ids:
-            matches = [speaker for speaker in speakers
-                       if speaker['key'] == str(identifier) or str(speaker['cluster_id']) == str(identifier)]
+            ident_str = str(identifier)
+            matches = [
+                speaker for speaker in speakers
+                if speaker['key'] == ident_str
+                or (speaker.get('speaker_label') and str(speaker.get('speaker_label')) == ident_str)
+                or str(speaker['cluster_id']) == ident_str
+            ]
             if len(matches) != 1:
                 raise ValueError(f'角色簇不存在或跨集重名，请使用完整角色键：{identifier}')
             if matches[0] not in selected:
                 selected.append(matches[0])
-    exported, warnings = [], []
-    for episode in dict.fromkeys(speaker['episode'] for speaker in selected):
-        folder = (root / episode).resolve()
+
+    manifest_selected: list[dict] = []
+    report_selected: list[dict] = []
+    for speaker in selected:
+        if str(speaker.get('key', '')).startswith('manifest::'):
+            manifest_selected.append(speaker)
+            continue
+        folder = (root / speaker['episode']).resolve()
         if folder != root and root not in folder.parents:
             raise ValueError('角色簇路径越界')
-        report = json.loads((folder / 'cluster_report.json').read_text(encoding='utf-8'))
-        roles = [speaker for speaker in selected if speaker['episode'] == episode and not speaker.get('is_mixed')]
-        ids = {int(speaker['cluster_id']) for speaker in roles}
-        if any(identifier < 0 for identifier in ids):
-            raise ValueError('角色簇 ID 必须为非负整数')
-        report = {**report, 'clusters': [cluster for cluster in report.get('clusters', []) if cluster.get('cluster_id') in ids]}
-        manifest, audio_base = _speaker_manifest(root, folder)
-        # A multi-episode batch's first input is not necessarily this episode.
-        use_manifest_provenance = audio_base == folder or len({speaker['episode'] for speaker in speakers}) == 1
-        provenance = (manifest if use_manifest_provenance else report).get('provenance')
-        inputs = (provenance or {}).get('inputs') or []
-        if not inputs:
-            inputs = (report.get('provenance') or {}).get('inputs') or []
-            use_manifest_provenance = False
-        source = inputs[0] if inputs else None
-        if isinstance(source, dict):
-            source = source.get('path') or source.get('file')
-        source = _resolve_portable_stem(root, folder, report, source, audio_base, use_manifest_provenance)
-        destination = root / 'discovered_seeds'
-        if episode != '.':
-            destination /= episode
-        destination = destination.resolve()
-        if root not in destination.parents:
-            raise ValueError('种子导出目录越界')
-        destination.mkdir(parents=True, exist_ok=True)
-        # A pre-existing junction must not redirect writes outside the batch.
-        for identifier in ids:
-            cluster_dir = (destination / f'cluster_{identifier:02d}').resolve()
-            if destination not in cluster_dir.parents:
-                raise ValueError('种子角色目录越界')
-            if any(cluster_dir not in path.resolve().parents for path in cluster_dir.glob('*.wav')):
-                raise ValueError('种子音频路径越界')
-        if source is not None and source.is_file():
-            try:
-                result = export_speaker_seeds(source, report, destination, max_clusters=max(1, len(ids)))
-                exported.extend(str(Path(path).resolve()) for paths in result.values() for path in paths[:4])
-                continue
-            except (OSError, ValueError, RuntimeError) as exc:
-                warnings.append(f'{episode} 原轨导出失败，改用已有切片：{exc}')
-        # The public exporter consumes an entire stem. When it is gone, use its
-        # discovery-selected absolute intervals and translate into saved clips.
-        rows = []
-        for row in manifest.get('sentences', []):
-            relative = str(row.get('audio_file') or '').replace('\\', '/')
-            clip = (audio_base / relative).resolve()
-            if relative and root in clip.parents and clip.is_file():
-                # Aggregate manifests use the original episode as a prefix.
-                if audio_base == root and folder != root and folder not in clip.parents:
+        if not (folder / 'cluster_report.json').is_file():
+            manifest_selected.append(speaker)
+        else:
+            report_selected.append(speaker)
+
+    exported, warnings = [], []
+    if manifest_selected:
+        _export_manifest_speaker_seeds(
+            root,
+            manifest_selected,
+            explicit_request=(cluster_ids is not None),
+            exported=exported,
+            warnings=warnings,
+        )
+
+    if report_selected:
+        from extractor.nextgen.speaker_discovery import export_speaker_seeds
+        from launcher.audio_export import write_clip
+        for episode in dict.fromkeys(speaker['episode'] for speaker in report_selected):
+            folder = (root / episode).resolve()
+            if folder != root and root not in folder.parents:
+                raise ValueError('角色簇路径越界')
+            report = json.loads((folder / 'cluster_report.json').read_text(encoding='utf-8'))
+            roles = [speaker for speaker in report_selected if speaker['episode'] == episode and not speaker.get('is_mixed')]
+            ids = {int(speaker['cluster_id']) for speaker in roles}
+            if any(identifier < 0 for identifier in ids):
+                raise ValueError('角色簇 ID 必须为非负整数')
+            report = {**report, 'clusters': [cluster for cluster in report.get('clusters', []) if cluster.get('cluster_id') in ids]}
+            manifest, audio_base = _speaker_manifest(root, folder)
+            # A multi-episode batch's first input is not necessarily this episode.
+            use_manifest_provenance = audio_base == folder or len({speaker['episode'] for speaker in speakers}) == 1
+            provenance = (manifest if use_manifest_provenance else report).get('provenance')
+            inputs = (provenance or {}).get('inputs') or []
+            if not inputs:
+                inputs = (report.get('provenance') or {}).get('inputs') or []
+                use_manifest_provenance = False
+            source = inputs[0] if inputs else None
+            if isinstance(source, dict):
+                source = source.get('path') or source.get('file')
+            source = _resolve_portable_stem(root, folder, report, source, audio_base, use_manifest_provenance)
+            destination = root / 'discovered_seeds'
+            if episode != '.':
+                destination /= episode
+            destination = destination.resolve()
+            if root not in destination.parents:
+                raise ValueError('种子导出目录越界')
+            destination.mkdir(parents=True, exist_ok=True)
+            # A pre-existing junction must not redirect writes outside the batch.
+            for identifier in ids:
+                cluster_dir = (destination / f'cluster_{identifier:02d}').resolve()
+                if destination not in cluster_dir.parents:
+                    raise ValueError('种子角色目录越界')
+                if any(cluster_dir not in path.resolve().parents for path in cluster_dir.glob('*.wav')):
+                    raise ValueError('种子音频路径越界')
+            if source is not None and source.is_file():
+                try:
+                    result = export_speaker_seeds(source, report, destination, max_clusters=max(1, len(ids)))
+                    exported.extend(str(Path(path).resolve()) for paths in result.values() for path in paths[:4])
                     continue
-                rows.append((row, clip))
-        for speaker in roles:
-            out = destination / f"cluster_{speaker['cluster_id']:02d}"
-            out.mkdir(parents=True, exist_ok=True)
-            for number, seed in enumerate(speaker.get('recommended_seeds', ())[:4], 1):
-                span = seed.get('span') or (seed.get('start'), seed.get('end'))
-                start, end = span
-                if not all(isinstance(value, (int, float)) and math.isfinite(value) for value in span) or end <= start:
-                    continue
-                match = next(((row, path) for row, path in rows
-                              if float(row.get('start', 0)) <= start and float(row.get('end', 0)) >= end), None)
-                if match is None:
-                    warnings.append(f"{speaker['key']} 的种子 {number} 缺少原轨和完整切片")
-                    continue
-                row, clip = match
-                path = out / f'seed_{number:02d}.wav'
-                write_clip(clip, path, start - float(row['start']), end - float(row['start']), normalize_level=True)
-                exported.append(str(path.resolve()))
+                except (OSError, ValueError, RuntimeError) as exc:
+                    warnings.append(f'{episode} 原轨导出失败，改用已有切片：{exc}')
+            # The public exporter consumes an entire stem. When it is gone, use its
+            # discovery-selected absolute intervals and translate into saved clips.
+            rows = []
+            for row in manifest.get('sentences', []):
+                relative = str(row.get('audio_file') or '').replace('\\', '/')
+                clip = (audio_base / relative).resolve()
+                if relative and root in clip.parents and clip.is_file():
+                    # Aggregate manifests use the original episode as a prefix.
+                    if audio_base == root and folder != root and folder not in clip.parents:
+                        continue
+                    rows.append((row, clip))
+            for speaker in roles:
+                out = destination / f"cluster_{speaker['cluster_id']:02d}"
+                out.mkdir(parents=True, exist_ok=True)
+                for number, seed in enumerate(speaker.get('recommended_seeds', ())[:4], 1):
+                    span = seed.get('span') or (seed.get('start'), seed.get('end'))
+                    start, end = span
+                    if not all(isinstance(value, (int, float)) and math.isfinite(value) for value in span) or end <= start:
+                        continue
+                    match = next(((row, path) for row, path in rows
+                                  if float(row.get('start', 0)) <= start and float(row.get('end', 0)) >= end), None)
+                    if match is None:
+                        warnings.append(f"{speaker['key']} 的种子 {number} 缺少原轨和完整切片")
+                        continue
+                    row, clip = match
+                    path = out / f'seed_{number:02d}.wav'
+                    write_clip(clip, path, start - float(row['start']), end - float(row['start']), normalize_level=True)
+                    exported.append(str(path.resolve()))
     return {'paths': list(dict.fromkeys(exported)), 'warnings': warnings,
             'output_dir': str(root / 'discovered_seeds')}
 

@@ -6,6 +6,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import sys
 import tempfile
 import threading
@@ -53,6 +54,36 @@ PROVENANCE_LABELS = {
     "track2_subtitle": "字幕第二路",
     "dual_track_merged": "双路合流",
 }
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        isjunction = getattr(os.path, "isjunction", None)
+        return bool(isjunction and isjunction(path))
+    except OSError:
+        return True
+
+
+def _has_unsafe_link_under(base: Path, relative: str) -> bool:
+    cur = base
+    for part in Path(relative).parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return True
+        cur = cur / part
+        if _is_link_or_junction(cur):
+            return True
+    return False
+
+
+def _normalize_rel_path(value: object) -> str:
+    text = str(value or "").replace("\\", "/").strip()
+    while text.startswith("./"):
+        text = text[2:]
+    return text
 
 
 class DesktopReviewTab:
@@ -709,14 +740,7 @@ class DesktopReviewTab:
         if not source_label or not target_label or source_label == target_label:
             raise ValueError("请选择两个不同的人物进行合并")
         updated = copy.deepcopy(manifest)
-        for row in updated.get("sentences") or ():
-            if not isinstance(row, dict):
-                continue
-            diag = row.setdefault("diagnostics", {})
-            row_spk = str(row.get("speaker_label") or diag.get("speaker_label") or "").strip()
-            if row_spk == source_label:
-                row["speaker_label"] = target_label
-                diag["speaker_label"] = target_label
+        root_dir = batch_dir.resolve()
 
         src_entry = None
         dst_entry = None
@@ -732,11 +756,130 @@ class DesktopReviewTab:
                 remaining_sp.append(sp)
             else:
                 remaining_sp.append(sp)
+
+        raw_src_dir = _normalize_rel_path(src_entry.get("rel_dir")) if src_entry else ""
+        raw_dst_dir = _normalize_rel_path(dst_entry.get("rel_dir")) if dst_entry else ""
+        src_rel_dir = "" if not raw_src_dir or Path(raw_src_dir).is_absolute() else raw_src_dir.strip("/")
+        dst_rel_dir = "" if not raw_dst_dir or Path(raw_dst_dir).is_absolute() else raw_dst_dir.strip("/")
+
+        can_move_files = False
+        src_base: Path | None = None
+        if src_rel_dir and dst_rel_dir and src_rel_dir != dst_rel_dir:
+            if not _has_unsafe_link_under(root_dir, src_rel_dir) and not _has_unsafe_link_under(root_dir, dst_rel_dir):
+                src_base_cand = (root_dir / src_rel_dir).resolve()
+                dst_base_cand = (root_dir / dst_rel_dir).resolve()
+                if root_dir in src_base_cand.parents and root_dir in dst_base_cand.parents:
+                    can_move_files = True
+                    src_base = src_base_cand
+
+        moved_map: dict[str, str] = {}
+        for row in updated.get("sentences") or ():
+            if not isinstance(row, dict):
+                continue
+            diag = row.setdefault("diagnostics", {})
+            row_spk = str(row.get("speaker_label") or diag.get("speaker_label") or "").strip()
+            if row_spk != source_label:
+                continue
+            row["speaker_label"] = target_label
+            diag["speaker_label"] = target_label
+
+            if not can_move_files:
+                continue
+            for key in ("audio_file", "text_file", "video_file"):
+                old_rel = _normalize_rel_path(row.get(key))
+                if not old_rel:
+                    continue
+                if old_rel in moved_map:
+                    row[key] = moved_map[old_rel]
+                    continue
+                if not old_rel.startswith(src_rel_dir + "/"):
+                    continue
+                sub_rel = old_rel[len(src_rel_dir) + 1 :]
+                if not sub_rel or Path(sub_rel).is_absolute():
+                    continue
+                dst_rel_candidate = f"{dst_rel_dir}/{sub_rel}"
+                if _has_unsafe_link_under(root_dir, old_rel) or _has_unsafe_link_under(root_dir, dst_rel_candidate):
+                    continue
+                src_path = (root_dir / old_rel).resolve()
+                dst_path = (root_dir / dst_rel_candidate).resolve()
+                if root_dir not in src_path.parents or root_dir not in dst_path.parents:
+                    continue
+                if not src_path.is_file() or _is_link_or_junction(src_path):
+                    continue
+                final_dst = dst_path
+                if final_dst.exists():
+                    counter = 1
+                    while True:
+                        candidate = dst_path.with_name(f"{dst_path.stem}_merged_{counter}{dst_path.suffix}")
+                        if not candidate.exists():
+                            cand_resolved = candidate.resolve()
+                            if root_dir not in cand_resolved.parents:
+                                raise ValueError("合并目标路径越界")
+                            final_dst = cand_resolved
+                            break
+                        counter += 1
+                final_dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(src_path), str(final_dst))
+                new_rel = final_dst.resolve().relative_to(root_dir).as_posix()
+                row[key] = new_rel
+                moved_map[old_rel] = new_rel
+
         if dst_entry is not None and src_entry is not None:
             dst_entry["accepted_count"] = int(dst_entry.get("accepted_count", 0)) + int(src_entry.get("accepted_count", 0))
             dst_entry["total_duration"] = round(
                 float(dst_entry.get("total_duration", 0.0)) + float(src_entry.get("total_duration", 0.0)), 3
             )
+            merged_seeds: list[dict] = []
+            seen_seed_audio: set[str] = set()
+            for raw_seed in (*(dst_entry.get("top_seeds") or ()), *(src_entry.get("top_seeds") or ())):
+                if len(merged_seeds) >= 6:
+                    break
+                if not isinstance(raw_seed, dict):
+                    continue
+                seed_copy = copy.deepcopy(raw_seed)
+                af = _normalize_rel_path(seed_copy.get("audio_file"))
+                if af in moved_map:
+                    af = moved_map[af]
+                if not af or af in seen_seed_audio:
+                    continue
+                if Path(af).is_absolute() or _has_unsafe_link_under(root_dir, af):
+                    continue
+                seed_resolved = (root_dir / af).resolve()
+                if root_dir not in seed_resolved.parents or not seed_resolved.is_file():
+                    continue
+                norm_af = seed_resolved.relative_to(root_dir).as_posix()
+                if norm_af in seen_seed_audio:
+                    continue
+                seed_copy["audio_file"] = norm_af
+                seen_seed_audio.add(norm_af)
+                merged_seeds.append(seed_copy)
+            dst_entry["top_seeds"] = merged_seeds
+
+        if can_move_files and src_base is not None and src_base.is_dir() and not _is_link_or_junction(src_base):
+            src_still_referenced = any(
+                _normalize_rel_path(r.get(k)).startswith(src_rel_dir + "/")
+                for r in (updated.get("sentences") or ())
+                if isinstance(r, dict)
+                for k in ("audio_file", "text_file", "video_file")
+            )
+            stale_meta_names = {"manifest.json", "manifest.csv", "transcript.srt", "stage_audit.json"}
+            for dirpath, _dirnames, filenames in os.walk(src_base, topdown=False, followlinks=False):
+                d = Path(dirpath)
+                try:
+                    resolved_d = d.resolve()
+                    if root_dir not in resolved_d.parents:
+                        continue
+                    if not src_still_referenced and moved_map:
+                        for fname in filenames:
+                            if fname in stale_meta_names:
+                                fpath = d / fname
+                                if fpath.is_file() and not _is_link_or_junction(fpath):
+                                    fpath.unlink(missing_ok=True)
+                    if d.is_dir() and not _is_link_or_junction(d) and not any(d.iterdir()):
+                        d.rmdir()
+                except OSError:
+                    continue
+
         updated["speakers"] = remaining_sp
         m_path = batch_dir / "batch_manifest.json"
         if not m_path.is_file():
@@ -984,6 +1127,17 @@ class DesktopReviewTab:
             seconds = sum(seg["duration"] for seg in pending)
             messagebox.showinfo("高分候选", f"已采纳 {len(pending)} 句，共 {seconds:.2f} 秒", parent=self.root)
 
+    @staticmethod
+    def _speaker_card_title(speaker: dict) -> str:
+        label = str(speaker.get("speaker_label") or "").strip()
+        if label:
+            episode = str(speaker.get("episode") or "").strip()
+            title = label if episode in {".", ""} else f"{label} · {episode}"
+            if speaker.get("is_mixed"):
+                title += "（小簇汇总）"
+            return f" {title} "
+        return f" {speaker['episode']} · 簇 #{speaker['cluster_id']} "
+
     def open_speakers(self) -> None:
         if not self.current_batch_path or self.speaker_busy:
             return
@@ -1002,7 +1156,7 @@ class DesktopReviewTab:
         def render(speakers):
             status.set(f"发现 {len(speakers)} 个角色簇；每簇最多导出 4 段纯净参考 WAV")
             for speaker in speakers:
-                card = ttk.LabelFrame(form.body, text=f" {speaker['episode']} · 簇 #{speaker['cluster_id']} ", padding=10)
+                card = ttk.LabelFrame(form.body, text=self._speaker_card_title(speaker), padding=10)
                 card.pack(fill="x", padx=8, pady=5)
                 summary = (
                     f"{speaker['total_speech_seconds']:.1f}s · {speaker['member_count']} 段 · "
@@ -1018,7 +1172,13 @@ class DesktopReviewTab:
 
         def exported(result):
             paths = result["paths"]
-            status.set("\n".join(paths) if paths else "没有可导出的纯净种子；原音频或切片可能已删除")
+            warnings = result.get("warnings") or []
+            if paths:
+                status.set("\n".join(paths))
+            elif warnings:
+                status.set("\n".join(str(w) for w in warnings))
+            else:
+                status.set("没有可导出的纯净种子；原音频或切片可能已删除")
             if paths and self.set_references:
                 self.set_references(paths)
 
