@@ -69,7 +69,7 @@ from launcher.desktop_bootstrap import (
     prepare_portable_context,
     suggested_install_root,
 )
-from launcher.desktop_settings import load_settings
+from launcher.desktop_settings import DEFAULT_SETTINGS, load_settings
 from launcher.desktop_theme import (
     COLORS,
     FONT_MONO,
@@ -214,8 +214,6 @@ class VoiceExtractorDesktop:
             value=str(cached_context.layout.output) if cached_context else str(initial_install_root / "output")
         )
         self.threshold_var = tk.DoubleVar(value=float(prefs.get("speaker_threshold", 0.68)))
-        self.silence_min_var = tk.DoubleVar(value=float(prefs.get("silence_min_seconds", 0.20)))
-        self.silence_max_var = tk.DoubleVar(value=float(prefs.get("silence_max_seconds", 0.85)))
         self.overlap_var = tk.BooleanVar(value=bool(prefs.get("use_overlap_detector", True)))
         self.singing_var = tk.BooleanVar(value=bool(prefs.get("use_singing_detector", True)))
         self.branch_validation_var = tk.BooleanVar(value=bool(prefs.get("branch_validation", False)))
@@ -403,8 +401,6 @@ class VoiceExtractorDesktop:
 
     def _apply_saved_preferences(self, prefs: dict[str, object]) -> None:
         self.threshold_var.set(float(prefs.get("speaker_threshold", 0.68)))
-        self.silence_min_var.set(float(prefs.get("silence_min_seconds", 0.20)))
-        self.silence_max_var.set(float(prefs.get("silence_max_seconds", 0.85)))
         self.export_rate_var.set(str(prefs.get("export_sample_rate", 16000)))
         self.branch_validation_var.set(bool(prefs.get("branch_validation", False)))
         self.cleanup_work_var.set(bool(prefs.get("cleanup_work", False)))
@@ -539,26 +535,22 @@ class VoiceExtractorDesktop:
             row=2, column=2, columnspan=2, sticky="w", pady=(6, 0)
         )
 
-        ttk.Label(options, text="声纹阈值", style="CardText.TLabel").grid(row=3, column=0, sticky="w", pady=(10, 2))
+        ttk.Label(options, text="声纹阈值", style="CardText.TLabel").grid(
+            row=3, column=0, columnspan=2, sticky="w", pady=(10, 2)
+        )
         ttk.Spinbox(options, from_=0.50, to=0.90, increment=0.01, textvariable=self.threshold_var, width=8).grid(
-            row=4, column=0, sticky="ew", padx=(0, 8)
+            row=4, column=0, columnspan=2, sticky="ew", padx=(0, 8)
         )
-        ttk.Label(options, text="静音下限 (秒)", style="CardText.TLabel").grid(row=3, column=1, sticky="w", pady=(10, 2))
-        ttk.Spinbox(options, from_=0.0, to=3.0, increment=0.05, textvariable=self.silence_min_var, width=8).grid(
-            row=4, column=1, sticky="ew", padx=(0, 8)
+        ttk.Label(options, text="导出采样率", style="CardText.TLabel").grid(
+            row=3, column=2, columnspan=2, sticky="w", pady=(10, 2)
         )
-        ttk.Label(options, text="静音上限 (秒)", style="CardText.TLabel").grid(row=3, column=2, sticky="w", pady=(10, 2))
-        ttk.Spinbox(options, from_=0.0, to=3.0, increment=0.05, textvariable=self.silence_max_var, width=8).grid(
-            row=4, column=2, sticky="ew", padx=(0, 8)
-        )
-        ttk.Label(options, text="导出采样率", style="CardText.TLabel").grid(row=3, column=3, sticky="w", pady=(10, 2))
         ttk.Combobox(
             options,
             textvariable=self.export_rate_var,
             state="readonly",
             values=("16000", "24000", "32000", "44100", "48000"),
             width=8,
-        ).grid(row=4, column=3, sticky="ew")
+        ).grid(row=4, column=2, columnspan=2, sticky="ew")
 
         ttk.Checkbutton(
             options,
@@ -1435,16 +1427,11 @@ class VoiceExtractorDesktop:
             return None
         try:
             threshold = float(self.threshold_var.get())
-            silence_min = float(self.silence_min_var.get())
-            silence_max = float(self.silence_max_var.get())
         except (TypeError, ValueError, tk.TclError):
-            messagebox.showerror("设置错误", "声纹阈值和静音范围必须是有效数字。")
+            messagebox.showerror("设置错误", "声纹阈值必须是有效数字。")
             return None
         if not 0.50 <= threshold <= 0.90:
             messagebox.showerror("设置错误", "声纹阈值应在 0.50 到 0.90 之间。")
-            return None
-        if silence_min < 0 or silence_max < silence_min:
-            messagebox.showerror("设置错误", "静音下限不能大于静音上限。")
             return None
         if self.cluster_bootstrap_var.get() and self.all_sentences_var.get():
             messagebox.showerror("选项冲突", "“单集自适应扩充参考”与“输出全部单句”不能同时开启。")
@@ -1478,8 +1465,8 @@ class VoiceExtractorDesktop:
             "output_root": str(output_root),
             "options": {
                 "speaker_threshold": threshold,
-                "silence_min_seconds": silence_min,
-                "silence_max_seconds": silence_max,
+                "silence_min_seconds": float(DEFAULT_SETTINGS["silence_min_seconds"]),
+                "silence_max_seconds": float(DEFAULT_SETTINGS["silence_max_seconds"]),
                 "use_overlap_detector": bool(self.overlap_var.get()),
                 "use_singing_detector": bool(self.singing_var.get()),
                 "branch_validation": bool(self.branch_validation_var.get()),

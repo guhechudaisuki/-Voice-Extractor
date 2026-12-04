@@ -7,7 +7,7 @@ import shutil
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-from launcher.desktop_settings import load_settings, save_settings, settings_path
+from launcher.desktop_settings import DEFAULT_SETTINGS, load_settings, save_settings, settings_path
 from launcher.desktop_theme import COLORS, FONT_UI
 from launcher.desktop_widgets import ScrollableForm
 
@@ -46,8 +46,6 @@ class DesktopSettingsTab:
         self.auto_next_var = tk.BooleanVar(value=bool(self.settings.get("auto_next_on_rate", True)))
         self.check_updates_var = tk.BooleanVar(value=bool(self.settings.get("check_updates_on_startup", True)))
         self.threshold_var = tk.DoubleVar(value=float(self.settings.get("speaker_threshold", 0.68)))
-        self.silence_min_var = tk.DoubleVar(value=float(self.settings.get("silence_min_seconds", 0.20)))
-        self.silence_max_var = tk.DoubleVar(value=float(self.settings.get("silence_max_seconds", 0.85)))
         self.export_rate_var = tk.StringVar(value=str(self.settings.get("export_sample_rate", 16000)))
         self.branch_validation_var = tk.BooleanVar(value=bool(self.settings.get("branch_validation", False)))
         self.cleanup_work_var = tk.BooleanVar(value=bool(self.settings.get("cleanup_work", False)))
@@ -89,24 +87,16 @@ class DesktopSettingsTab:
         grid.pack(fill="x", pady=(0, 10))
         ttk.Label(grid, text="默认声纹阈值:", style="CardText.TLabel").grid(row=0, column=0, sticky="w")
         ttk.Spinbox(grid, from_=0.50, to=0.90, increment=0.01, textvariable=self.threshold_var, width=8).grid(
-            row=0, column=1, padx=(6, 18)
+            row=0, column=1, sticky="w", padx=(6, 24)
         )
-        ttk.Label(grid, text="静音下限 (秒):", style="CardText.TLabel").grid(row=0, column=2, sticky="w")
-        ttk.Spinbox(grid, from_=0.0, to=3.0, increment=0.05, textvariable=self.silence_min_var, width=8).grid(
-            row=0, column=3, padx=(6, 18)
-        )
-        ttk.Label(grid, text="静音上限 (秒):", style="CardText.TLabel").grid(row=0, column=4, sticky="w")
-        ttk.Spinbox(grid, from_=0.0, to=3.0, increment=0.05, textvariable=self.silence_max_var, width=8).grid(
-            row=0, column=5, padx=(6, 18)
-        )
-        ttk.Label(grid, text="默认导出采样率:", style="CardText.TLabel").grid(row=0, column=6, sticky="w")
+        ttk.Label(grid, text="默认导出采样率:", style="CardText.TLabel").grid(row=0, column=2, sticky="w")
         ttk.Combobox(
             grid,
             textvariable=self.export_rate_var,
             state="readonly",
             values=("16000", "24000", "32000", "44100", "48000"),
             width=8,
-        ).grid(row=0, column=7, padx=(6, 0))
+        ).grid(row=0, column=3, sticky="w", padx=(6, 0))
 
         ttk.Checkbutton(
             extract_box,
@@ -202,17 +192,12 @@ class DesktopSettingsTab:
     def save(self, silent: bool = False) -> None:
         try:
             threshold = float(self.threshold_var.get())
-            s_min = float(self.silence_min_var.get())
-            s_max = float(self.silence_max_var.get())
             rate = int(self.export_rate_var.get())
         except (TypeError, ValueError, tk.TclError):
-            messagebox.showerror("参数无效", "声纹阈值与静音上下限必须为有效数字。", parent=self.root)
+            messagebox.showerror("参数无效", "声纹阈值必须为有效数字。", parent=self.root)
             return
         if not 0.50 <= threshold <= 0.90:
             messagebox.showerror("参数无效", "声纹阈值需在 0.50 到 0.90 之间。", parent=self.root)
-            return
-        if s_min < 0 or s_max < s_min:
-            messagebox.showerror("参数无效", "静音下限不能大于静音上限。", parent=self.root)
             return
 
         updated = {
@@ -221,8 +206,8 @@ class DesktopSettingsTab:
             "auto_next_on_rate": bool(self.auto_next_var.get()),
             "check_updates_on_startup": bool(self.check_updates_var.get()),
             "speaker_threshold": round(threshold, 2),
-            "silence_min_seconds": round(s_min, 2),
-            "silence_max_seconds": round(s_max, 2),
+            "silence_min_seconds": float(DEFAULT_SETTINGS["silence_min_seconds"]),
+            "silence_max_seconds": float(DEFAULT_SETTINGS["silence_max_seconds"]),
             "export_sample_rate": rate,
             "branch_validation": bool(self.branch_validation_var.get()),
             "cleanup_work": bool(self.cleanup_work_var.get()),
