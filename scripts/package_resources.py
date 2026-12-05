@@ -15,7 +15,8 @@ URL = 'https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.2
 EXCLUDED_DIRECTORIES = {'__pycache__', 'bin', 'obj', 'tests', 'test', 'evaluation', 'docs', 'examples'}
 EXCLUDED_FILES = {'launcher/update_manifest.json'}
 RUNTIME_SUFFIXES = {'.py', '.json', '.yaml', '.yml', '.txt', '.csv', '.html', '.css', '.js',
-                    '.svg', '.png', '.ico', '.typed', '.dll', '.pyd', '.so'}
+                    '.svg', '.png', '.jpg', '.jpeg', '.webp', '.bmp', '.ico', '.typed',
+                    '.dll', '.pyd', '.so'}
 MODEL_FILES = ('models/anime_t3/classifier_v2.pt',
                'models/anime-speaker-char/anime_speaker_char_ecapa.onnx',
                'models/anime-speaker-va/anime_speaker_va_ecapa.onnx')
@@ -67,7 +68,7 @@ def collect_files(gpt_root: Path) -> dict[str, Path]:
         entries[name] = file
 
     tracked = subprocess.check_output(
-        ['git', 'ls-files', '-z', '--cached', '--', 'extractor', 'launcher', 'vendor'], cwd=ROOT,
+        ['git', 'ls-files', '-z', '--cached', '--', 'extractor', 'launcher', 'vendor', 'themes'], cwd=ROOT,
     ).decode('utf-8').split('\0')
     for name in filter(None, tracked):
         if name in EXCLUDED_FILES:
@@ -116,7 +117,8 @@ def collect_files(gpt_root: Path) -> dict[str, Path]:
         add(file, name, ROOT)
         validate_model(file)
     required = ('extractor/pipeline.py', 'launcher/voice_extractor_desktop.py',
-                'launcher/desktop_theme.py', 'launcher/desktop_settings.py',
+                'launcher/studio_backend.py', 'launcher/studio_server.py',
+                'launcher/studio_window.py', 'launcher/desktop_settings.py',
                 'launcher/release_manifest.py', 'dependencies/uvr5/vr.py',
                 'dependencies/eres2net/ERes2NetV2.py', 'dependencies/LICENSE.GPT-SoVITS')
     for name in required:

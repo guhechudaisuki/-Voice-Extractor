@@ -66,6 +66,9 @@ def _activate_hot_updated_launcher(install_root: Path, builtin_build: int) -> bo
             return False
         for rel, expected in hashes.items():
             rel_s = str(rel)
+            if rel_s.startswith("launcher/web/") and not rel_s.endswith(".py"):
+                # Static assets may be tracked alongside modules but are never import candidates.
+                continue
             if not (rel_s.startswith("launcher/") and rel_s.endswith(".py")):
                 return False
             target = (resource / rel_s).resolve()

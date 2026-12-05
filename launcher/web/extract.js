@@ -1,0 +1,1545 @@
+/**
+ * Voice Extractor Studio — Extraction Workbench View (⚡ 提取工作台)
+ */
+
+export function initExtractView(container, ctx) {
+  const { api, bus, store, toast, modal, escapeHtml, basename, dirname, formatDuration, formatClock, parsePastedPaths, mediaUrl } = ctx;
+
+  let roleSeq = 1;
+  let negSeq = 1;
+
+  const state = {
+    roles: [{ id: `role_${roleSeq++}`, name: "角色 1", references: [] }],
+    activeRoleId: "role_1",
+    exportAllSpeakers: false,
+    targets: [], // [{ path, probing, audio: [], defaultTrack, selectedTrack, subtitle }]
+    selectedTargetPath: "",
+    negativeGroups: [], // [{ id, name, files: [] }]
+    selectedNegGroupId: "",
+    negDrawerOpen: false,
+    options: {
+      speaker_threshold: store.settings.speaker_threshold ?? 0.68,
+      export_sample_rate: store.settings.export_sample_rate ?? 16000,
+      use_overlap_detector: store.settings.use_overlap_detector ?? true,
+      use_singing_detector: store.settings.use_singing_detector ?? true,
+      branch_validation: store.settings.branch_validation ?? false,
+      export_all_sentences: store.settings.export_all_sentences ?? false,
+      export_video_clips: store.settings.export_video_clips ?? false,
+      cleanup_work: store.settings.cleanup_work ?? false,
+    },
+    job: {
+      running: false,
+      progress: 0,
+      message: "就绪 — 添加目标音视频后即可开始提取",
+      rows: [],
+      logs: [],
+      startedAt: null,
+      acceptedCount: 0,
+      rejectedCount: 0,
+      lastBatchId: "",
+      lastOutputDir: "",
+      incomplete: [],
+    },
+    logOpen: false,
+    playingPath: "",
+  };
+
+  // Inline audio player for reference clips & live extracted rows
+  const previewAudio = new Audio();
+  previewAudio.preload = "none";
+  previewAudio.addEventListener("ended", () => {
+    state.playingPath = "";
+    _syncPlayingButtons();
+  });
+  previewAudio.addEventListener("pause", () => {
+    state.playingPath = "";
+    _syncPlayingButtons();
+  });
+
+  function toggleInlinePlay(filePath) {
+    if (!filePath) return;
+    if (state.playingPath === filePath && !previewAudio.paused) {
+      previewAudio.pause();
+      state.playingPath = "";
+      _syncPlayingButtons();
+      return;
+    }
+    state.playingPath = filePath;
+    previewAudio.src = mediaUrl(filePath);
+    previewAudio.play().catch((err) => {
+      state.playingPath = "";
+      _syncPlayingButtons();
+      toast.error(`无法试听：${err.message || "文件不可用"}`);
+    });
+    _syncPlayingButtons();
+  }
+
+  function stopInlinePlay() {
+    previewAudio.pause();
+    state.playingPath = "";
+    _syncPlayingButtons();
+  }
+
+  function _syncPlayingButtons() {
+    container.querySelectorAll("[data-play-path]").forEach((btn) => {
+      const playing = Boolean(state.playingPath && btn.dataset.playPath === state.playingPath);
+      btn.classList.toggle("is-playing", playing);
+      btn.textContent = playing ? "■" : "▶";
+    });
+  }
+
+  // Elapsed timer loop
+  let elapsedTimer = null;
+  function _syncElapsedTimer() {
+    const el = container.querySelector("#ext-elapsed");
+    if (state.job.running && state.job.startedAt) {
+      if (!elapsedTimer) {
+        elapsedTimer = window.setInterval(() => {
+          const tEl = container.querySelector("#ext-elapsed");
+          if (tEl && state.job.running && state.job.startedAt) {
+            tEl.textContent = formatClock(Date.now() / 1000 - state.job.startedAt);
+          }
+        }, 500);
+      }
+      if (el) el.textContent = formatClock(Date.now() / 1000 - state.job.startedAt);
+    } else {
+      if (elapsedTimer) {
+        clearInterval(elapsedTimer);
+        elapsedTimer = null;
+      }
+      if (el && !state.job.startedAt) el.textContent = "00:00";
+    }
+  }
+
+  // Build static shell once
+  container.innerHTML = `
+    <div class="extract-layout">
+      <!-- Left Configuration Console -->
+      <div class="extract-config-pane">
+        <div class="extract-config-scroll">
+          <!-- Section 1: Target Roles & Reference Audio -->
+          <section class="console-section" id="sec-roles" data-drop-zone="references">
+            <div class="section-head">
+              <div class="section-title">
+                <span>目标角色与参考音频</span>
+                <span class="pill pill-amber" id="ext-mode-pill">无参考全人物自动发现</span>
+              </div>
+              <div class="section-actions">
+                <button class="btn btn-xs btn-ghost" id="btn-import-seed" type="button" title="从已有审听批次导入人物纯净种子">从审听批次导入种子</button>
+              </div>
+            </div>
+            <div class="role-tabs" id="ext-role-tabs"></div>
+            <div class="role-toolbar">
+              <div class="section-actions">
+                <button class="btn btn-sm" id="btn-add-ref" type="button">+ 添加参考音频</button>
+                <button class="btn btn-sm btn-ghost" id="btn-paste-ref" type="button" title="支持直接粘贴本地路径">粘贴路径</button>
+                <button class="btn btn-sm btn-ghost" id="btn-clear-ref" type="button">清空</button>
+              </div>
+              <label class="check-label" title="保留目标角色的同时，自动聚类并导出其余未指定说话人">
+                <input type="checkbox" id="chk-export-all-spk" />
+                <span>同时发现并导出其余未指定人物</span>
+              </label>
+            </div>
+            <div class="file-list" id="ext-ref-list"></div>
+          </section>
+
+          <!-- Section 2: Target Media Files -->
+          <section class="console-section" id="sec-targets" data-drop-zone="targets">
+            <div class="section-head">
+              <div class="section-title">
+                <span>待提取音视频</span>
+                <span class="pill mono" id="ext-target-count">0 个文件</span>
+              </div>
+              <div class="section-actions">
+                <button class="btn btn-sm" id="btn-add-media" type="button">+ 添加音视频</button>
+                <button class="btn btn-sm btn-ghost" id="btn-scan-folder" type="button">导入文件夹</button>
+                <button class="btn btn-sm btn-ghost" id="btn-paste-media" type="button">粘贴路径</button>
+                <button class="btn btn-sm btn-ghost" id="btn-clear-media" type="button">清空</button>
+              </div>
+            </div>
+            <div class="file-list" id="ext-target-list"></div>
+          </section>
+
+          <!-- Section 3: Collapsible Exclusion Speakers -->
+          <section class="console-section" id="sec-neg" data-drop-zone="exclusions">
+            <button class="drawer-toggle" id="btn-toggle-neg" type="button" aria-expanded="false">
+              <span class="section-title">
+                <span class="drawer-chevron">▸</span>
+                <span>排除人物参考（可选）</span>
+                <span class="pill mono" id="ext-neg-count">0 组</span>
+              </span>
+              <span class="muted" style="font-size:11.5px;">用于压制干扰角色误入</span>
+            </button>
+            <div id="ext-neg-body" class="is-hidden" style="margin-top:10px;">
+              <div style="display:flex;justify-content:flex-end;margin-bottom:6px;">
+                <button class="btn btn-xs" id="btn-add-neg-group" type="button">+ 添加排除人物</button>
+              </div>
+              <div id="ext-neg-list"></div>
+            </div>
+          </section>
+
+          <!-- Section 4: Compact 2-Column Extraction Parameters -->
+          <section class="console-section" id="sec-params">
+            <div class="section-head">
+              <div class="section-title"><span>提取参数</span></div>
+            </div>
+            <div class="param-grid" style="margin-bottom:12px;">
+              <label class="check-label"><input type="checkbox" id="opt-overlap" /><span>过滤多人重叠</span></label>
+              <label class="check-label"><input type="checkbox" id="opt-singing" /><span>过滤有人唱歌</span></label>
+              <label class="check-label"><input type="checkbox" id="opt-branch" /><span>双路合流追加校验</span></label>
+              <label class="check-label"><input type="checkbox" id="opt-all-sent" /><span>输出全部单句</span></label>
+              <label class="check-label"><input type="checkbox" id="opt-video" /><span>同步导出视频片段</span></label>
+              <label class="check-label"><input type="checkbox" id="opt-cleanup" /><span>完成后清理中间缓存</span></label>
+            </div>
+            <div class="param-grid">
+              <div class="param-control">
+                <div class="param-control-head">
+                  <span>声纹相似度阈值</span>
+                  <span class="mono" id="opt-thresh-val" style="color:var(--accent);font-weight:600;">0.68</span>
+                </div>
+                <input class="slider" id="opt-thresh" type="range" min="0.50" max="0.90" step="0.01" value="0.68" />
+              </div>
+              <div class="param-control">
+                <div class="param-control-head">
+                  <span>导出采样率</span>
+                  <span class="muted" style="font-size:11px;">WAV PCM</span>
+                </div>
+                <select class="select select-sm mono" id="opt-sr">
+                  <option value="16000">16000 Hz</option>
+                  <option value="24000">24000 Hz</option>
+                  <option value="32000">32000 Hz</option>
+                  <option value="44100">44100 Hz</option>
+                  <option value="48000">48000 Hz</option>
+                </select>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <!-- Bottom Pinned Action Bar -->
+        <div class="extract-action-bar">
+          <div class="action-bar-left" id="ext-resume-wrap"></div>
+          <div class="action-bar-right">
+            <button class="btn btn-danger is-hidden" id="btn-cancel-job" type="button">停止任务</button>
+            <button class="btn btn-primary btn-lg" id="btn-start-job" type="button">开始提取</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Right Live Extraction Monitor -->
+      <div class="extract-monitor-pane">
+        <div class="monitor-header">
+          <div class="monitor-status-row">
+            <div class="monitor-stage truncate" id="ext-stage-text">就绪 — 添加目标音视频后即可开始提取</div>
+            <div class="monitor-metrics mono">
+              <span class="metric-chip">用时 <strong id="ext-elapsed">00:00</strong></span>
+              <span class="metric-chip">保留 <strong id="ext-acc-count" style="color:var(--sem-correct);">0</strong></span>
+              <span class="metric-chip">过滤 <strong id="ext-rej-count">0</strong></span>
+              <span class="metric-chip"><strong id="ext-pct" style="color:var(--accent);">0%</strong></span>
+            </div>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" id="ext-progress-fill"></div>
+          </div>
+          <div class="monitor-cta-banner is-hidden" id="ext-complete-cta">
+            <div style="min-width:0;">
+              <div style="font-weight:650;font-size:12.5px;" id="ext-complete-title">批次提取已完成</div>
+              <div class="mono muted truncate" style="font-size:11px;" id="ext-complete-sub"></div>
+            </div>
+            <div class="section-actions">
+              <button class="btn btn-sm btn-ghost" id="btn-open-batch-dir" type="button">打开目录</button>
+              <button class="btn btn-sm btn-primary" id="btn-go-review" type="button">前往审听此批次 →</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="monitor-rows-wrap">
+          <div class="monitor-rows-head">
+            <span>实时提取句预览（点击左侧按钮直接试听）</span>
+            <span class="mono" id="ext-rows-count">0 句</span>
+          </div>
+          <div class="monitor-rows-list" id="ext-rows-list">
+            <div class="file-empty" style="margin-top:16px;">启动提取任务后，每完成一集将在此实时展示保留的干声片段。</div>
+          </div>
+        </div>
+
+        <div class="log-drawer">
+          <div class="log-drawer-bar" id="ext-log-toggle">
+            <span><span id="ext-log-chev">▸</span> 实时提取日志</span>
+            <span class="mono muted" id="ext-log-count">0 行</span>
+          </div>
+          <pre class="log-output is-hidden" id="ext-log-output"></pre>
+        </div>
+      </div>
+    </div>
+  `;
+
+  // ============================================================================
+  // Helpers & Renderers
+  // ============================================================================
+
+  function _activeRole() {
+    let role = state.roles.find((r) => r.id === state.activeRoleId);
+    if (!role && state.roles.length > 0) {
+      role = state.roles[0];
+      state.activeRoleId = role.id;
+    }
+    return role || null;
+  }
+
+  function _updateModePill() {
+    const activeRoles = state.roles.filter((r) => r.references.length > 0);
+    const pill = container.querySelector("#ext-mode-pill");
+    if (!pill) return;
+    if (activeRoles.length === 0) {
+      pill.textContent = "无参考全人物自动发现";
+      pill.className = "pill pill-amber";
+    } else if (activeRoles.length === 1 && !state.exportAllSpeakers) {
+      pill.textContent = "单角色精准提取";
+      pill.className = "pill pill-success";
+    } else if (activeRoles.length === 1 && state.exportAllSpeakers) {
+      pill.textContent = "目标角色 + 其余人物";
+      pill.className = "pill pill-info";
+    } else if (!state.exportAllSpeakers) {
+      pill.textContent = `多角色并行提取 (${activeRoles.length} 角色)`;
+      pill.className = "pill pill-info";
+    } else {
+      pill.textContent = `多角色并行 (${activeRoles.length}) + 其余人物`;
+      pill.className = "pill pill-info";
+    }
+  }
+
+  function renderRoles() {
+    _updateModePill();
+    const tabsEl = container.querySelector("#ext-role-tabs");
+    const listEl = container.querySelector("#ext-ref-list");
+    const chkAll = container.querySelector("#chk-export-all-spk");
+    if (chkAll) chkAll.checked = state.exportAllSpeakers;
+
+    tabsEl.innerHTML =
+      state.roles
+        .map((r) => {
+          const active = r.id === state.activeRoleId;
+          return `
+            <div class="role-pill ${active ? "is-active" : ""}" data-role-id="${escapeHtml(r.id)}" title="单击切换 · 双击重命名">
+              <span class="truncate" style="max-width:120px;">${escapeHtml(r.name)}</span>
+              <span class="mono" style="font-size:10.5px;opacity:0.75;">(${r.references.length})</span>
+              ${state.roles.length > 1 ? `<button class="role-pill-close" data-del-role="${escapeHtml(r.id)}" type="button" title="删除角色">×</button>` : ""}
+            </div>
+          `;
+        })
+        .join("") +
+      `<button class="btn btn-xs btn-ghost" id="btn-add-role" type="button">+ 添加角色</button>` +
+      (state.roles.length > 0 ? `<button class="btn btn-xs btn-ghost" id="btn-rename-role" type="button" title="重命名当前角色">重命名</button>` : "");
+
+    const role = _activeRole();
+    if (!role || role.references.length === 0) {
+      listEl.innerHTML = `<div class="file-empty">未添加参考音频 — 可直接拖入音频至此、点击上方按钮或 Ctrl+V 粘贴路径（留空则进入「无参考全人物自动发现」模式）</div>`;
+    } else {
+      listEl.innerHTML = role.references
+        .map(
+          (p, i) => `
+          <div class="file-row">
+            <button class="mini-play-btn" type="button" data-play-path="${escapeHtml(p)}" title="试听参考音频">▶</button>
+            <div class="file-row-main">
+              <div class="file-name truncate" title="${escapeHtml(p)}">${escapeHtml(basename(p))}</div>
+              <div class="file-path mono truncate">${escapeHtml(dirname(p))}</div>
+            </div>
+            <button class="row-remove" type="button" data-del-ref="${i}" title="移除">×</button>
+          </div>
+        `
+        )
+        .join("");
+      _syncPlayingButtons();
+    }
+  }
+
+  function renderTargets() {
+    const countEl = container.querySelector("#ext-target-count");
+    const listEl = container.querySelector("#ext-target-list");
+    if (countEl) countEl.textContent = `${state.targets.length} 个文件`;
+
+    if (state.targets.length === 0) {
+      state.selectedTargetPath = "";
+      listEl.innerHTML = `<div class="file-empty">拖入动画视频、音频或字幕文件至此，或点击上方按钮批量添加（支持导入文件夹与粘贴多行路径）</div>`;
+      return;
+    }
+
+    if (
+      state.selectedTargetPath &&
+      !state.targets.some((t) => t.path.toLowerCase() === state.selectedTargetPath.toLowerCase())
+    ) {
+      state.selectedTargetPath = "";
+    }
+
+    listEl.innerHTML = state.targets
+      .map((item, idx) => {
+        const isSelected = Boolean(
+          state.selectedTargetPath && item.path.toLowerCase() === state.selectedTargetPath.toLowerCase()
+        );
+        const tracks = Array.isArray(item.audio) ? item.audio : [];
+        const multiTrack = tracks.length > 1;
+        const trackSelectHtml = multiTrack
+          ? `<select class="select track-select mono" data-track-idx="${idx}" title="选择要提取的音轨">
+              ${tracks
+                .map(
+                  (t) =>
+                    `<option value="${t.stream_index}" ${Number(item.selectedTrack) === Number(t.stream_index) ? "selected" : ""}>${escapeHtml(t.label || `音轨 #${t.stream_index}`)}</option>`
+                )
+                .join("")}
+            </select>`
+          : tracks.length === 1
+          ? `<span class="pill mono" style="font-size:10.5px;">${escapeHtml(tracks[0].label || "单音轨")}</span>`
+          : "";
+
+        const subHtml = item.subtitle
+          ? `<span class="sub-pill truncate" title="${escapeHtml(item.subtitle)}">
+              <span>字幕: ${escapeHtml(basename(item.subtitle))}</span>
+              <button type="button" data-clear-sub="${idx}" title="解除字幕绑定">×</button>
+            </span>`
+          : `<button class="btn btn-xs btn-ghost" type="button" data-bind-sub="${idx}">绑定字幕</button>`;
+
+        return `
+          <div class="file-row ${isSelected ? "is-selected" : ""}" data-target-idx="${idx}">
+            <div class="file-row-main">
+              <div class="file-name truncate" title="${escapeHtml(item.path)}">${escapeHtml(basename(item.path))}</div>
+              <div class="file-meta-row">
+                ${item.probing ? `<span class="pill">探测音轨/字幕中…</span>` : `${trackSelectHtml}${subHtml}`}
+              </div>
+            </div>
+            <button class="row-remove" type="button" data-del-target="${idx}" title="移除文件">×</button>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  function renderNegGroups() {
+    const countEl = container.querySelector("#ext-neg-count");
+    const listEl = container.querySelector("#ext-neg-list");
+    if (countEl) countEl.textContent = `${state.negativeGroups.length} 组`;
+
+    if (state.negativeGroups.length === 0) {
+      state.selectedNegGroupId = "";
+      listEl.innerHTML = `<div class="file-empty">暂无排除人物参考组（也可直接将参考音频拖入此区域自动创建）</div>`;
+      return;
+    }
+
+    if (!state.negativeGroups.some((g) => g.id === state.selectedNegGroupId)) {
+      state.selectedNegGroupId = state.negativeGroups[state.negativeGroups.length - 1].id;
+    }
+
+    listEl.innerHTML = state.negativeGroups
+      .map(
+        (grp, gIdx) => `
+        <div class="neg-group ${state.negativeGroups.length > 1 && grp.id === state.selectedNegGroupId ? "is-selected" : ""}" data-neg-group-idx="${gIdx}" data-neg-group-id="${escapeHtml(grp.id)}">
+          <div class="neg-group-head">
+            <span>${escapeHtml(grp.name)} (${grp.files.length} 段)</span>
+            <div class="section-actions">
+              <button class="btn btn-xs" type="button" data-neg-add="${gIdx}">+ 添加音频</button>
+              <button class="btn btn-xs btn-ghost" type="button" data-neg-del="${gIdx}">删除组</button>
+            </div>
+          </div>
+          ${
+            grp.files.length
+              ? grp.files
+                  .map(
+                    (fp, fIdx) => `
+                <div class="file-row" style="padding:4px 7px;">
+                  <button class="mini-play-btn" type="button" data-play-path="${escapeHtml(fp)}" title="试听">▶</button>
+                  <div class="file-name truncate" style="flex:1;font-size:12px;" title="${escapeHtml(fp)}">${escapeHtml(basename(fp))}</div>
+                  <button class="row-remove" type="button" data-neg-file-del="${gIdx}:${fIdx}">×</button>
+                </div>`
+                  )
+                  .join("")
+              : `<div class="muted" style="font-size:11.5px;">请为此排除人物添加至少 1 段干声参考</div>`
+          }
+        </div>
+      `
+      )
+      .join("");
+    _syncPlayingButtons();
+  }
+
+  function renderParams() {
+    container.querySelector("#opt-overlap").checked = Boolean(state.options.use_overlap_detector);
+    container.querySelector("#opt-singing").checked = Boolean(state.options.use_singing_detector);
+    container.querySelector("#opt-branch").checked = Boolean(state.options.branch_validation);
+    container.querySelector("#opt-all-sent").checked = Boolean(state.options.export_all_sentences);
+    container.querySelector("#opt-video").checked = Boolean(state.options.export_video_clips);
+    container.querySelector("#opt-cleanup").checked = Boolean(state.options.cleanup_work);
+    const thr = Number(state.options.speaker_threshold || 0.68);
+    container.querySelector("#opt-thresh").value = thr.toFixed(2);
+    container.querySelector("#opt-thresh-val").textContent = thr.toFixed(2);
+    container.querySelector("#opt-sr").value = String(state.options.export_sample_rate || 16000);
+  }
+
+  function renderJobMonitor() {
+    const running = state.job.running;
+    const pct = Math.max(0, Math.min(100, Math.round((Number(state.job.progress) || 0) * 100)));
+    container.querySelector("#ext-stage-text").textContent = state.job.message || "就绪";
+    container.querySelector("#ext-pct").textContent = `${pct}%`;
+    container.querySelector("#ext-progress-fill").style.width = `${pct}%`;
+    container.querySelector("#ext-acc-count").textContent = String(state.job.acceptedCount || state.job.rows.length || 0);
+    container.querySelector("#ext-rej-count").textContent = String(state.job.rejectedCount || 0);
+
+    const btnStart = container.querySelector("#btn-start-job");
+    const btnCancel = container.querySelector("#btn-cancel-job");
+    btnStart.disabled = running;
+    btnStart.textContent = running ? "提取运行中…" : "开始提取";
+    btnCancel.classList.toggle("is-hidden", !running);
+
+    // Complete / batch review CTA
+    const cta = container.querySelector("#ext-complete-cta");
+    if (!running && state.job.lastBatchId) {
+      cta.classList.remove("is-hidden");
+      container.querySelector("#ext-complete-title").textContent = `批次 ${state.job.lastBatchId} 已完成（保留 ${state.job.acceptedCount || state.job.rows.length} 句）`;
+      container.querySelector("#ext-complete-sub").textContent = state.job.lastOutputDir || state.job.lastBatchId;
+    } else {
+      cta.classList.add("is-hidden");
+    }
+
+    // Resume incomplete batches button
+    const resumeWrap = container.querySelector("#ext-resume-wrap");
+    if (!running && state.job.incomplete.length > 0) {
+      const top = state.job.incomplete[0];
+      resumeWrap.innerHTML = `
+        <button class="btn btn-sm btn-accent-soft" id="btn-resume-batch" type="button" title="从断点继续未完成批次">
+          继续未完成批次 (${state.job.incomplete.length})
+        </button>
+        <span class="mono muted truncate" style="font-size:11px;max-width:170px;">${escapeHtml(top.name)} · ${top.completed}/${top.total}</span>
+      `;
+    } else {
+      resumeWrap.innerHTML = `<span class="muted" style="font-size:11.5px;">支持断点续跑与多角色并行</span>`;
+    }
+
+    _syncElapsedTimer();
+  }
+
+  function renderJobRows() {
+    const rows = state.job.rows || [];
+    container.querySelector("#ext-rows-count").textContent = `${rows.length} 句`;
+    const listEl = container.querySelector("#ext-rows-list");
+    if (rows.length === 0) {
+      listEl.innerHTML = `<div class="file-empty" style="margin-top:16px;">${
+        state.job.running ? "正在处理音视频流，完成首集后将实时显示保留干声…" : "启动提取任务后，每完成一集将在此实时展示保留的干声片段。"
+      }</div>`;
+      return;
+    }
+    // Render latest 250 rows in reverse or chronological (cap DOM for smoothness if huge)
+    const display = rows.length > 300 ? rows.slice(-300) : rows;
+    const prefixNote =
+      rows.length > 300
+        ? `<div class="muted" style="font-size:11px;padding:4px 8px;">已提取 ${rows.length} 句，此处展示最近 300 句；完整列表请在「试听与导出」查看。</div>`
+        : "";
+
+    listEl.innerHTML =
+      prefixNote +
+      display
+        .map((row) => {
+          const spk = row.speaker_label || row.target || "target";
+          const dur = row.duration != null ? `${Number(row.duration).toFixed(2)}s` : "—";
+          const score = row.speaker_score != null ? Number(row.speaker_score).toFixed(2) : "—";
+          const audioFile = row.audio_file || "";
+          return `
+            <div class="extract-row-item">
+              <button class="mini-play-btn" type="button" ${audioFile ? `data-play-path="${escapeHtml(audioFile)}"` : "disabled"} title="试听此句">▶</button>
+              <span class="extract-row-spk truncate" title="${escapeHtml(spk)}">${escapeHtml(spk)}</span>
+              <span class="extract-row-text truncate" title="${escapeHtml(row.text || "")}">${escapeHtml(row.text || "(无识别文本)")}</span>
+              <span class="mono muted" style="text-align:right;">${dur}</span>
+              <span class="mono muted" style="text-align:right;" title="声纹相似度">${score}</span>
+            </div>
+          `;
+        })
+        .join("");
+    _syncPlayingButtons();
+    listEl.scrollTop = listEl.scrollHeight;
+  }
+
+  function renderLogs() {
+    const countEl = container.querySelector("#ext-log-count");
+    const pre = container.querySelector("#ext-log-output");
+    countEl.textContent = `${state.job.logs.length} 行`;
+    pre.classList.toggle("is-hidden", !state.logOpen);
+    container.querySelector("#ext-log-chev").textContent = state.logOpen ? "▾" : "▸";
+    if (state.logOpen) {
+      pre.textContent = state.job.logs.slice(-600).join("\n");
+      pre.scrollTop = pre.scrollHeight;
+    }
+  }
+
+  // ============================================================================
+  // Media Probing & Reference Adding
+  // ============================================================================
+
+  function addReferences(paths, { notifyEmpty = false } = {}) {
+    const clean = (paths || []).map((p) => String(p || "").trim()).filter(Boolean);
+    if (!clean.length) return 0;
+    let role = _activeRole();
+    if (!role) {
+      role = { id: `role_${roleSeq++}`, name: "角色 1", references: [] };
+      state.roles.push(role);
+      state.activeRoleId = role.id;
+    }
+    const existing = new Set(role.references.map((p) => p.toLowerCase()));
+    let added = 0;
+    for (const p of clean) {
+      if (!existing.has(p.toLowerCase())) {
+        role.references.push(p);
+        existing.add(p.toLowerCase());
+        added++;
+      }
+    }
+    renderRoles();
+    if (added > 0) {
+      toast.success(`已向「${role.name}」添加 ${added} 段参考音频`);
+    } else if (notifyEmpty) {
+      toast.info(`拖入的参考音频已在「${role.name}」列表中`);
+    }
+    return added;
+  }
+
+  function _selectedNegGroup() {
+    if (!state.negativeGroups.length) return null;
+    return (
+      state.negativeGroups.find((g) => g.id === state.selectedNegGroupId) ||
+      state.negativeGroups[state.negativeGroups.length - 1]
+    );
+  }
+
+  function addExclusionFiles(paths, groupIdx = null) {
+    const clean = (paths || []).map((p) => String(p || "").trim()).filter(Boolean);
+    if (!clean.length) return 0;
+
+    if (!state.negDrawerOpen) {
+      state.negDrawerOpen = true;
+      const toggleBtn = container.querySelector("#btn-toggle-neg");
+      const negBody = container.querySelector("#ext-neg-body");
+      if (toggleBtn) toggleBtn.setAttribute("aria-expanded", "true");
+      if (negBody) negBody.classList.remove("is-hidden");
+    }
+
+    let grp = Number.isInteger(groupIdx) ? state.negativeGroups[groupIdx] : null;
+    if (!grp) grp = _selectedNegGroup();
+    if (!grp) {
+      grp = { id: `neg_${negSeq++}`, name: `排除人物 ${state.negativeGroups.length + 1}`, files: [] };
+      state.negativeGroups.push(grp);
+    }
+    state.selectedNegGroupId = grp.id;
+
+    const seen = new Set(grp.files.map((p) => p.toLowerCase()));
+    let added = 0;
+    for (const p of clean) {
+      if (!seen.has(p.toLowerCase())) {
+        grp.files.push(p);
+        seen.add(p.toLowerCase());
+        added++;
+      }
+    }
+    renderNegGroups();
+    if (added > 0) {
+      toast.success(`已向「${grp.name}」添加 ${added} 段排除参考音频`);
+    } else {
+      toast.info(`拖入的音频已在「${grp.name}」列表中`);
+    }
+    return added;
+  }
+
+  async function addTargets(paths, { notify = false } = {}) {
+    const clean = (paths || []).map((p) => String(p || "").trim()).filter(Boolean);
+    if (!clean.length) return 0;
+    const existing = new Set(state.targets.map((t) => t.path.toLowerCase()));
+    const fresh = [];
+    for (const p of clean) {
+      if (!existing.has(p.toLowerCase())) {
+        const entry = { path: p, probing: true, audio: [], defaultTrack: null, selectedTrack: null, subtitle: null };
+        state.targets.push(entry);
+        fresh.push(entry);
+        existing.add(p.toLowerCase());
+      }
+    }
+    if (!fresh.length) {
+      if (notify) toast.info("拖入的音视频文件已在待提取列表中");
+      return 0;
+    }
+    renderTargets();
+    if (notify) {
+      toast.success(`已添加 ${fresh.length} 个待提取音视频，正在探测音轨…`);
+    }
+
+    // Non-blocking async probe in chunks of 8
+    for (let i = 0; i < fresh.length; i += 8) {
+      const chunk = fresh.slice(i, i + 8);
+      try {
+        const probed = await api.post("/api/media/probe", { paths: chunk.map((c) => c.path) });
+        const byPath = new Map((probed || []).map((item) => [item.path.toLowerCase(), item]));
+        for (const entry of chunk) {
+          const info = byPath.get(entry.path.toLowerCase()) || (probed || []).find((x) => basename(x.path) === basename(entry.path));
+          entry.probing = false;
+          if (info) {
+            entry.path = info.path || entry.path;
+            entry.audio = Array.isArray(info.audio) ? info.audio : [];
+            entry.defaultTrack = info.default_audio_track;
+            entry.selectedTrack = info.default_audio_track;
+            entry.subtitle = entry.subtitle || info.subtitle || null;
+          }
+        }
+      } catch (err) {
+        for (const entry of chunk) entry.probing = false;
+        toast.warn(`部分媒体探测失败：${err.message}`);
+      }
+      renderTargets();
+    }
+    return fresh.length;
+  }
+
+  // ============================================================================
+  // Native OS File Drag-and-Drop Handling
+  // ============================================================================
+
+  const DROP_AUDIO_RE = /\.(wav|mp3|flac|m4a|aac|ogg|wma)$/i;
+  const DROP_VIDEO_RE = /\.(mp4|mkv|avi|mov|webm|m4v)$/i;
+  const DROP_SUBTITLE_RE = /\.(ass|ssa|srt|vtt)$/i;
+
+  function _fileStem(pathStr) {
+    const name = basename(pathStr);
+    const dot = name.lastIndexOf(".");
+    return (dot > 0 ? name.slice(0, dot) : name).toLowerCase();
+  }
+
+  function _findTargetForSubtitle(subPath, allowFallback, dropContext) {
+    const subStem = _fileStem(subPath);
+    // 1. Exact stem match (e.g. EP01.ass -> EP01.mkv)
+    const exact = state.targets.find((t) => _fileStem(t.path) === subStem);
+    if (exact) return exact;
+
+    // 2. Language/tag suffix match (e.g. EP01.chs.ass -> EP01.mkv)
+    let bestPrefixTarget = null;
+    let bestPrefixLen = -1;
+    for (const t of state.targets) {
+      const tStem = _fileStem(t.path);
+      if (tStem && subStem.startsWith(`${tStem}.`) && tStem.length > bestPrefixLen) {
+        bestPrefixTarget = t;
+        bestPrefixLen = tStem.length;
+      }
+    }
+    if (bestPrefixTarget) return bestPrefixTarget;
+
+    if (!allowFallback) return null;
+
+    // 3. Dropped directly onto a target row, or selected target, or single target
+    if (Number.isInteger(dropContext?.targetIdx) && state.targets[dropContext.targetIdx]) {
+      return state.targets[dropContext.targetIdx];
+    }
+    if (state.selectedTargetPath) {
+      const sel = state.targets.find((t) => t.path.toLowerCase() === state.selectedTargetPath.toLowerCase());
+      if (sel) return sel;
+    }
+    if (state.targets.length === 1) {
+      return state.targets[0];
+    }
+    return null;
+  }
+
+  function _bindDroppedSubtitles(subtitleFiles, dropContext) {
+    if (!subtitleFiles.length) return;
+    const bound = [];
+    const unbound = [];
+    const allowFallback = subtitleFiles.length === 1 || Number.isInteger(dropContext?.targetIdx);
+
+    for (const subPath of subtitleFiles) {
+      const target = _findTargetForSubtitle(subPath, allowFallback, dropContext);
+      if (target) {
+        target.subtitle = subPath;
+        bound.push({ target, subPath });
+      } else {
+        unbound.push(subPath);
+      }
+    }
+
+    if (bound.length > 0) {
+      renderTargets();
+      if (bound.length === 1) {
+        toast.success(`已将字幕「${basename(bound[0].subPath)}」绑定到「${basename(bound[0].target.path)}」`);
+      } else {
+        toast.success(`已自动绑定 ${bound.length} 个外挂字幕文件`);
+      }
+    }
+
+    if (unbound.length > 0) {
+      if (state.targets.length === 0) {
+        toast.warn("请先添加待提取音视频，再拖入字幕文件进行绑定");
+      } else {
+        toast.warn(`${unbound.length} 个字幕未匹配到同名音视频（可点选目标行或直接拖到对应文件行上绑定）`);
+      }
+    }
+  }
+
+  function getDropHint(dropContext = {}) {
+    if (dropContext.zone === "references") {
+      const role = _activeRole();
+      return `松开鼠标添加到「${role ? role.name : "当前角色"}」参考音频`;
+    }
+    if (dropContext.zone === "exclusions") {
+      const grp =
+        (Number.isInteger(dropContext.negGroupIdx) ? state.negativeGroups[dropContext.negGroupIdx] : null) ||
+        _selectedNegGroup();
+      return grp ? `松开鼠标添加到「${grp.name}」排除参考` : "松开鼠标新建排除人物并添加参考音频";
+    }
+    if (Number.isInteger(dropContext.targetIdx) && state.targets[dropContext.targetIdx]) {
+      return `松开鼠标添加音视频，或将字幕绑定到「${basename(state.targets[dropContext.targetIdx].path)}」`;
+    }
+    return "松开鼠标添加到「待提取音视频」（字幕自动按同名绑定）";
+  }
+
+  function handleNativeDrop(paths, dropContext = {}) {
+    const seenInBatch = new Set();
+    const clean = [];
+    for (const raw of paths || []) {
+      const p = String(raw || "").trim();
+      if (!p) continue;
+      const key = p.toLowerCase();
+      if (!seenInBatch.has(key)) {
+        seenInBatch.add(key);
+        clean.push(p);
+      }
+    }
+    if (!clean.length) return;
+
+    const subtitleFiles = [];
+    const audioFiles = [];
+    const videoFiles = [];
+    const unsupportedFiles = [];
+
+    for (const p of clean) {
+      if (DROP_SUBTITLE_RE.test(p)) {
+        subtitleFiles.push(p);
+      } else if (DROP_AUDIO_RE.test(p)) {
+        audioFiles.push(p);
+      } else if (DROP_VIDEO_RE.test(p)) {
+        videoFiles.push(p);
+      } else {
+        unsupportedFiles.push(p);
+      }
+    }
+
+    const zone = dropContext?.zone || null;
+    if (zone === "references" && audioFiles.length > 0) {
+      addReferences(audioFiles, { notifyEmpty: true });
+      if (videoFiles.length > 0) addTargets(videoFiles, { notify: true });
+    } else if (zone === "exclusions" && audioFiles.length > 0) {
+      addExclusionFiles(audioFiles, dropContext?.negGroupIdx ?? null);
+      if (videoFiles.length > 0) addTargets(videoFiles, { notify: true });
+    } else {
+      const mediaFiles = [...audioFiles, ...videoFiles];
+      if (mediaFiles.length > 0) {
+        addTargets(mediaFiles, { notify: true });
+      }
+    }
+
+    if (subtitleFiles.length > 0) {
+      _bindDroppedSubtitles(subtitleFiles, dropContext);
+    }
+
+    if (unsupportedFiles.length > 0) {
+      if (audioFiles.length === 0 && videoFiles.length === 0 && subtitleFiles.length === 0) {
+        toast.warn("不支持拖入的文件格式（支持音视频及 .ass/.ssa/.srt/.vtt 字幕）");
+      } else {
+        toast.warn(`已忽略 ${unsupportedFiles.length} 个不支持格式的文件`);
+      }
+    }
+  }
+
+  // ============================================================================
+  // Seed Import Modal (from reviewed/discovered batches)
+  // ============================================================================
+
+  async function openSeedImportModal() {
+    let batches = [];
+    try {
+      batches = await api.get("/api/batches");
+    } catch (err) {
+      toast.error(`读取批次列表失败：${err.message}`);
+      return;
+    }
+    if (!batches.length) {
+      toast.info("当前还没有已提取的批次");
+      return;
+    }
+
+    modal.open({
+      title: "从审听批次导入人物参考种子",
+      size: "lg",
+      bodyHtml: `
+        <div style="display:flex;align-items:center;gap:8px;">
+          <label style="font-size:12px;color:var(--text-secondary);white-space:nowrap;">选择批次</label>
+          <select class="select" id="seed-batch-sel" style="flex:1;">
+            ${batches
+              .map(
+                (b) =>
+                  `<option value="${escapeHtml(b.name)}">${escapeHtml(b.name)} · ${b.accepted_count || 0}句 · ${b.speaker_count || 0}人</option>`
+              )
+              .join("")}
+          </select>
+          <button class="btn btn-sm" id="seed-discover-btn" type="button">扫描人物</button>
+        </div>
+        <div id="seed-cards-container" style="display:flex;flex-direction:column;gap:8px;min-height:120px;">
+          <div class="muted" style="padding:18px;text-align:center;">正在扫描批次中的说话人簇…</div>
+        </div>
+      `,
+      footerButtons: [{ label: "关闭", className: "btn-ghost" }],
+      onMount: ({ body, close }) => {
+        const sel = body.querySelector("#seed-batch-sel");
+        const cardsBox = body.querySelector("#seed-cards-container");
+        const btnScan = body.querySelector("#seed-discover-btn");
+
+        const loadSpeakers = async () => {
+          const batchName = sel.value;
+          cardsBox.innerHTML = `<div class="muted" style="padding:18px;text-align:center;">正在扫描「${escapeHtml(batchName)}」的人物种子…</div>`;
+          try {
+            const speakers = await api.get(`/api/batches/${encodeURIComponent(batchName)}/speakers/discover`);
+            if (!speakers || !speakers.length) {
+              cardsBox.innerHTML = `<div class="file-empty">此批次中未发现可用说话人卡片。</div>`;
+              return;
+            }
+            cardsBox.innerHTML = speakers
+              .map((sp) => {
+                const label = sp.speaker_label || `cluster_${sp.cluster_id}`;
+                const samples = (sp.sample_texts || []).slice(0, 2);
+                const disabled = Boolean(sp.is_mixed);
+                return `
+                  <div class="seed-card">
+                    <div class="seed-card-head">
+                      <div style="display:flex;align-items:center;gap:8px;">
+                        <strong style="font-size:13px;">${escapeHtml(label)}</strong>
+                        <span class="pill mono">${sp.member_count || 0} 句 · ${formatDuration(sp.total_speech_seconds || 0)}</span>
+                        ${sp.is_mixed ? `<span class="pill">小簇汇总</span>` : ""}
+                      </div>
+                      <button class="btn btn-xs btn-primary" type="button" data-pick-seed="${escapeHtml(label)}" ${disabled ? "disabled" : ""}>
+                        导出并载入参考
+                      </button>
+                    </div>
+                    ${
+                      samples.length
+                        ? `<div class="seed-samples">${samples.map((s) => `<div class="truncate">“${escapeHtml(s)}”</div>`).join("")}</div>`
+                        : ""
+                    }
+                  </div>
+                `;
+              })
+              .join("");
+
+            cardsBox.querySelectorAll("[data-pick-seed]").forEach((btn) => {
+              btn.addEventListener("click", async () => {
+                const spLabel = btn.dataset.pickSeed;
+                btn.disabled = true;
+                btn.textContent = "导出中…";
+                try {
+                  const res = await api.post(`/api/batches/${encodeURIComponent(batchName)}/speakers/export-seeds`, {
+                    speaker_label: spLabel,
+                  });
+                  const paths = res?.paths || [];
+                  if (!paths.length) {
+                    toast.warn("该人物没有可导出的纯净切片种子");
+                    btn.disabled = false;
+                    btn.textContent = "导出并载入参考";
+                    return;
+                  }
+                  importReferencePaths(paths, spLabel);
+                  close();
+                } catch (err) {
+                  toast.error(`导出种子失败：${err.message}`);
+                  btn.disabled = false;
+                  btn.textContent = "导出并载入参考";
+                }
+              });
+            });
+          } catch (err) {
+            cardsBox.innerHTML = `<div class="file-empty" style="color:var(--sem-wrong);">扫描失败：${escapeHtml(err.message)}</div>`;
+          }
+        };
+
+        sel.addEventListener("change", loadSpeakers);
+        btnScan.addEventListener("click", loadSpeakers);
+        loadSpeakers();
+      },
+    });
+  }
+
+  function importReferencePaths(paths, suggestedName = "") {
+    if (!paths || !paths.length) return;
+    let role = _activeRole();
+    if (!role) {
+      role = { id: `role_${roleSeq++}`, name: suggestedName || "角色 1", references: [] };
+      state.roles.push(role);
+      state.activeRoleId = role.id;
+    } else if (suggestedName && role.references.length === 0 && /^角色\s*\d+$/.test(role.name)) {
+      role.name = suggestedName;
+    }
+    addReferences(paths);
+  }
+
+  // ============================================================================
+  // Start / Resume / Cancel Job
+  // ============================================================================
+
+  async function startJob(resumeBatchName = null) {
+    if (state.job.running) return;
+    let payload = {};
+    if (resumeBatchName) {
+      payload = { resume_batch_dir: resumeBatchName };
+    } else {
+      if (!state.targets.length) {
+        toast.warn("请至少添加一个待提取的音频或视频文件");
+        return;
+      }
+      const targetRoles = state.roles
+        .filter((r) => r.references.length > 0)
+        .map((r) => ({ name: r.name, references: r.references }));
+      const subtitles = {};
+      const audioTracks = {};
+      for (const item of state.targets) {
+        if (item.subtitle) subtitles[item.path] = item.subtitle;
+        if (item.selectedTrack !== null && item.selectedTrack !== undefined) {
+          audioTracks[item.path] = Number(item.selectedTrack);
+        }
+      }
+      const negGroups = state.negativeGroups.map((g) => g.files).filter((arr) => arr.length > 0);
+      payload = {
+        targets: state.targets.map((t) => t.path),
+        target_roles: targetRoles,
+        subtitles,
+        audio_tracks: audioTracks,
+        negative_groups: negGroups,
+        export_all_speakers: Boolean(state.exportAllSpeakers || targetRoles.length === 0),
+        options: {
+          ...state.options,
+          speaker_threshold: Number(state.options.speaker_threshold),
+          export_sample_rate: Number(state.options.export_sample_rate),
+        },
+      };
+    }
+
+    try {
+      await api.post("/api/jobs/start", payload);
+      state.job.running = true;
+      state.job.progress = 0;
+      state.job.message = resumeBatchName ? `正在续跑批次 ${resumeBatchName}…` : "提取任务已启动…";
+      state.job.rows = [];
+      state.job.logs = [state.job.message];
+      state.job.startedAt = Date.now() / 1000;
+      state.job.acceptedCount = 0;
+      state.job.rejectedCount = 0;
+      state.job.lastBatchId = "";
+      state.job.lastOutputDir = "";
+      renderJobMonitor();
+      renderJobRows();
+      renderLogs();
+      toast.info(resumeBatchName ? `已续跑批次 ${resumeBatchName}` : "提取任务已开始");
+    } catch (err) {
+      toast.error(`启动提取失败：${err.message}`);
+    }
+  }
+
+  async function openResumeModal() {
+    if (!state.job.incomplete.length) return;
+    modal.open({
+      title: "继续未完成的提取批次",
+      bodyHtml: `
+        <div class="muted" style="font-size:12px;">选择中断的批次，将跳过已完成的剧集并从断点继续提取：</div>
+        <div class="file-list">
+          ${state.job.incomplete
+            .map(
+              (item) => `
+              <div class="file-row">
+                <div class="file-row-main">
+                  <div class="file-name mono">${escapeHtml(item.name)}</div>
+                  <div class="file-path mono">已完成 ${item.completed} / ${item.total} 集</div>
+                </div>
+                <button class="btn btn-sm btn-primary" type="button" data-resume-name="${escapeHtml(item.name)}">继续提取</button>
+              </div>
+            `
+            )
+            .join("")}
+        </div>
+      `,
+      footerButtons: [{ label: "取消", className: "btn-ghost" }],
+      onMount: ({ body, close }) => {
+        body.querySelectorAll("[data-resume-name]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const name = btn.dataset.resumeName;
+            close();
+            startJob(name);
+          });
+        });
+      },
+    });
+  }
+
+  async function syncJobState() {
+    try {
+      const data = await api.get("/api/jobs/state");
+      state.job.running = Boolean(data.running);
+      state.job.progress = Number(data.progress || 0);
+      state.job.message = data.message || (data.running ? "提取运行中…" : "就绪 — 添加目标音视频后即可开始提取");
+      state.job.rows = Array.isArray(data.rows) ? data.rows : [];
+      state.job.logs = Array.isArray(data.logs) ? data.logs : [];
+      state.job.startedAt = data.started_at || null;
+      state.job.incomplete = Array.isArray(data.incomplete) ? data.incomplete : [];
+      if (data.result && data.result.type === "complete") {
+        state.job.lastBatchId = data.result.batch_id || "";
+        state.job.lastOutputDir = data.result.output_dir || "";
+        state.job.acceptedCount = data.result.accepted_count ?? state.job.rows.length;
+        state.job.rejectedCount = data.result.rejected_count ?? 0;
+      }
+      renderJobMonitor();
+      renderJobRows();
+      renderLogs();
+    } catch {
+      // ignore transient startup read
+    }
+  }
+
+  // ============================================================================
+  // DOM Event Delegation
+  // ============================================================================
+
+  container.addEventListener("click", async (ev) => {
+    const playBtn = ev.target.closest("[data-play-path]");
+    if (playBtn) {
+      toggleInlinePlay(playBtn.dataset.playPath);
+      return;
+    }
+
+    // Role delete
+    const delRoleBtn = ev.target.closest("[data-del-role]");
+    if (delRoleBtn) {
+      ev.stopPropagation();
+      const id = delRoleBtn.dataset.delRole;
+      state.roles = state.roles.filter((r) => r.id !== id);
+      if (state.activeRoleId === id) state.activeRoleId = state.roles[0]?.id || "";
+      renderRoles();
+      return;
+    }
+
+    // Role switch
+    const rolePill = ev.target.closest("[data-role-id]");
+    if (rolePill) {
+      state.activeRoleId = rolePill.dataset.roleId;
+      renderRoles();
+      return;
+    }
+
+    // Add / Rename Role
+    if (ev.target.closest("#btn-add-role")) {
+      const id = `role_${roleSeq++}`;
+      state.roles.push({ id, name: `角色 ${state.roles.length + 1}`, references: [] });
+      state.activeRoleId = id;
+      renderRoles();
+      return;
+    }
+    if (ev.target.closest("#btn-rename-role")) {
+      const role = _activeRole();
+      if (!role) return;
+      const next = await modal.prompt({ title: "重命名目标角色", label: "角色名称", value: role.name });
+      if (next && next.trim()) {
+        role.name = next.trim();
+        renderRoles();
+      }
+      return;
+    }
+
+    // Delete single reference
+    const delRef = ev.target.closest("[data-del-ref]");
+    if (delRef) {
+      const role = _activeRole();
+      if (role) {
+        role.references.splice(Number(delRef.dataset.delRef), 1);
+        renderRoles();
+      }
+      return;
+    }
+
+    // Target row actions
+    const delTarget = ev.target.closest("[data-del-target]");
+    if (delTarget) {
+      state.targets.splice(Number(delTarget.dataset.delTarget), 1);
+      renderTargets();
+      return;
+    }
+    const clearSub = ev.target.closest("[data-clear-sub]");
+    if (clearSub) {
+      const item = state.targets[Number(clearSub.dataset.clearSub)];
+      if (item) {
+        item.subtitle = null;
+        renderTargets();
+      }
+      return;
+    }
+    const bindSub = ev.target.closest("[data-bind-sub]");
+    if (bindSub) {
+      const idx = Number(bindSub.dataset.bindSub);
+      try {
+        const picked = await api.post("/api/dialog/pick-files", { kind: "subtitle", title: "选择外挂字幕文件", multiple: false });
+        if (picked && picked[0] && state.targets[idx]) {
+          state.targets[idx].subtitle = picked[0];
+          renderTargets();
+        }
+      } catch (err) {
+        toast.error(err.message);
+      }
+      return;
+    }
+
+    // Exclusion group actions
+    const negAdd = ev.target.closest("[data-neg-add]");
+    if (negAdd) {
+      const grp = state.negativeGroups[Number(negAdd.dataset.negAdd)];
+      if (!grp) return;
+      try {
+        const picked = await api.post("/api/dialog/pick-files", { kind: "audio", title: `为 ${grp.name} 选择参考音频`, multiple: true });
+        if (picked && picked.length) {
+          const seen = new Set(grp.files.map((p) => p.toLowerCase()));
+          for (const p of picked) {
+            if (!seen.has(p.toLowerCase())) grp.files.push(p);
+          }
+          renderNegGroups();
+        }
+      } catch (err) {
+        toast.error(err.message);
+      }
+      return;
+    }
+    const negDel = ev.target.closest("[data-neg-del]");
+    if (negDel) {
+      state.negativeGroups.splice(Number(negDel.dataset.negDel), 1);
+      renderNegGroups();
+      return;
+    }
+    const negFileDel = ev.target.closest("[data-neg-file-del]");
+    if (negFileDel) {
+      const [gIdx, fIdx] = negFileDel.dataset.negFileDel.split(":").map(Number);
+      if (state.negativeGroups[gIdx]) {
+        state.negativeGroups[gIdx].files.splice(fIdx, 1);
+        renderNegGroups();
+      }
+      return;
+    }
+
+    if (ev.target.closest("#btn-resume-batch")) {
+      openResumeModal();
+      return;
+    }
+
+    // Select target row (for fallback subtitle drop binding)
+    const targetRow = ev.target.closest("[data-target-idx]");
+    if (targetRow && !ev.target.closest("button, select, input")) {
+      const item = state.targets[Number(targetRow.dataset.targetIdx)];
+      if (item) {
+        state.selectedTargetPath = state.selectedTargetPath === item.path ? "" : item.path;
+        renderTargets();
+      }
+      return;
+    }
+
+    // Select exclusion group (for drop targeting)
+    const negGroup = ev.target.closest("[data-neg-group-id]");
+    if (negGroup && !ev.target.closest("button")) {
+      const gid = negGroup.dataset.negGroupId;
+      if (gid && state.selectedNegGroupId !== gid) {
+        state.selectedNegGroupId = gid;
+        renderNegGroups();
+      }
+      return;
+    }
+  });
+
+  // Double-click role pill to rename
+  container.addEventListener("dblclick", async (ev) => {
+    const pill = ev.target.closest("[data-role-id]");
+    if (!pill) return;
+    const role = state.roles.find((r) => r.id === pill.dataset.roleId);
+    if (!role) return;
+    const next = await modal.prompt({ title: "重命名目标角色", label: "角色名称", value: role.name });
+    if (next && next.trim()) {
+      role.name = next.trim();
+      renderRoles();
+    }
+  });
+
+  // Track selection changes
+  container.addEventListener("change", (ev) => {
+    const sel = ev.target.closest("[data-track-idx]");
+    if (sel) {
+      const item = state.targets[Number(sel.dataset.trackIdx)];
+      if (item) item.selectedTrack = Number(sel.value);
+    }
+  });
+
+  // Static buttons
+  container.querySelector("#btn-import-seed").addEventListener("click", openSeedImportModal);
+  container.querySelector("#chk-export-all-spk").addEventListener("change", (ev) => {
+    state.exportAllSpeakers = ev.target.checked;
+    _updateModePill();
+  });
+
+  container.querySelector("#btn-add-ref").addEventListener("click", async () => {
+    try {
+      const picked = await api.post("/api/dialog/pick-files", { kind: "audio", title: "选择目标角色参考音频", multiple: true });
+      addReferences(picked);
+    } catch (err) {
+      toast.error(err.message);
+    }
+  });
+
+  container.querySelector("#btn-paste-ref").addEventListener("click", async () => {
+    const raw = await modal.prompt({
+      title: "粘贴参考音频路径",
+      label: "每行输入一个本地音频绝对路径（自动去除引号）",
+      placeholder: 'D:\\samples\\hero_01.wav\nD:\\samples\\hero_02.wav',
+      multiline: true,
+      confirmText: "添加",
+    });
+    if (raw) addReferences(parsePastedPaths(raw));
+  });
+
+  container.querySelector("#btn-clear-ref").addEventListener("click", () => {
+    const role = _activeRole();
+    if (role && role.references.length) {
+      role.references = [];
+      renderRoles();
+    }
+  });
+
+  container.querySelector("#btn-add-media").addEventListener("click", async () => {
+    try {
+      const picked = await api.post("/api/dialog/pick-files", { kind: "media", title: "选择待提取音视频文件", multiple: true });
+      addTargets(picked);
+    } catch (err) {
+      toast.error(err.message);
+    }
+  });
+
+  container.querySelector("#btn-scan-folder").addEventListener("click", async () => {
+    try {
+      const folder = await api.post("/api/dialog/pick-folder", { title: "选择包含音视频的文件夹" });
+      if (!folder) return;
+      const files = await api.post("/api/media/scan-folder", { folder });
+      if (!files || !files.length) {
+        toast.info("所选文件夹中没有支持的音视频文件");
+        return;
+      }
+      toast.info(`扫描到 ${files.length} 个媒体文件，正在探测音轨…`);
+      addTargets(files);
+    } catch (err) {
+      toast.error(`导入文件夹失败：${err.message}`);
+    }
+  });
+
+  container.querySelector("#btn-paste-media").addEventListener("click", async () => {
+    const raw = await modal.prompt({
+      title: "粘贴待提取音视频路径",
+      label: "每行输入一个本地音视频绝对路径（自动去除引号）",
+      placeholder: 'E:\\Anime\\EP01.mkv\nE:\\Anime\\EP02.mkv',
+      multiline: true,
+      confirmText: "添加并探测",
+    });
+    if (raw) addTargets(parsePastedPaths(raw));
+  });
+
+  container.querySelector("#btn-clear-media").addEventListener("click", () => {
+    state.targets = [];
+    renderTargets();
+  });
+
+  // Exclusion drawer
+  container.querySelector("#btn-toggle-neg").addEventListener("click", (ev) => {
+    state.negDrawerOpen = !state.negDrawerOpen;
+    ev.currentTarget.setAttribute("aria-expanded", state.negDrawerOpen ? "true" : "false");
+    container.querySelector("#ext-neg-body").classList.toggle("is-hidden", !state.negDrawerOpen);
+  });
+
+  container.querySelector("#btn-add-neg-group").addEventListener("click", () => {
+    const grp = { id: `neg_${negSeq++}`, name: `排除人物 ${state.negativeGroups.length + 1}`, files: [] };
+    state.negativeGroups.push(grp);
+    state.selectedNegGroupId = grp.id;
+    renderNegGroups();
+  });
+
+  // Parameter bindings
+  const bindOptCheck = (sel, key) => {
+    container.querySelector(sel).addEventListener("change", (ev) => {
+      state.options[key] = ev.target.checked;
+    });
+  };
+  bindOptCheck("#opt-overlap", "use_overlap_detector");
+  bindOptCheck("#opt-singing", "use_singing_detector");
+  bindOptCheck("#opt-branch", "branch_validation");
+  bindOptCheck("#opt-all-sent", "export_all_sentences");
+  bindOptCheck("#opt-video", "export_video_clips");
+  bindOptCheck("#opt-cleanup", "cleanup_work");
+
+  const threshEl = container.querySelector("#opt-thresh");
+  threshEl.addEventListener("input", () => {
+    const v = Number(threshEl.value);
+    state.options.speaker_threshold = v;
+    container.querySelector("#opt-thresh-val").textContent = v.toFixed(2);
+  });
+  container.querySelector("#opt-sr").addEventListener("change", (ev) => {
+    state.options.export_sample_rate = Number(ev.target.value);
+  });
+
+  // Start / Cancel / CTA / Log Drawer
+  container.querySelector("#btn-start-job").addEventListener("click", () => startJob(null));
+  container.querySelector("#btn-cancel-job").addEventListener("click", async () => {
+    try {
+      await api.post("/api/jobs/cancel", {});
+      toast.warn("已请求停止当前提取任务");
+    } catch (err) {
+      toast.error(err.message);
+    }
+  });
+
+  container.querySelector("#btn-go-review").addEventListener("click", () => {
+    if (state.job.lastBatchId) {
+      ctx.switchView("review", { batchName: state.job.lastBatchId });
+    }
+  });
+
+  container.querySelector("#btn-open-batch-dir").addEventListener("click", async () => {
+    if (!state.job.lastOutputDir) return;
+    try {
+      await api.post("/api/open-path", { path: state.job.lastOutputDir });
+    } catch (err) {
+      toast.error(err.message);
+    }
+  });
+
+  container.querySelector("#ext-log-toggle").addEventListener("click", () => {
+    state.logOpen = !state.logOpen;
+    renderLogs();
+  });
+
+  // Ctrl+V clipboard path paste shortcut while in Extract view
+  window.addEventListener("paste", (ev) => {
+    if (store.activeView !== "extract" || modal.isOpen()) return;
+    const tag = document.activeElement?.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    const text = ev.clipboardData?.getData("text/plain") || "";
+    const paths = parsePastedPaths(text).filter((p) => /^[a-zA-Z]:[\\/]|^\\\\/.test(p));
+    if (!paths.length) return;
+    ev.preventDefault();
+    const audioOnly = paths.every((p) => /\.(wav|mp3|flac|m4a|aac|ogg|wma)$/i.test(p));
+    if (audioOnly && document.activeElement?.closest("#sec-roles")) {
+      addReferences(paths);
+    } else {
+      addTargets(paths);
+    }
+  });
+
+  // ============================================================================
+  // SSE Event Subscriptions
+  // ============================================================================
+
+  bus.on("job_progress", (ev) => {
+    state.job.running = true;
+    if (!state.job.startedAt) state.job.startedAt = Date.now() / 1000;
+    state.job.progress = Number(ev.value ?? state.job.progress);
+    if (ev.message) {
+      state.job.message = ev.message;
+      state.job.logs.push(ev.message);
+      if (state.job.logs.length > 1500) state.job.logs.shift();
+    }
+    renderJobMonitor();
+    renderLogs();
+  });
+
+  bus.on("job_log", (ev) => {
+    if (ev.message) {
+      state.job.logs.push(ev.message);
+      if (state.job.logs.length > 1500) state.job.logs.shift();
+      renderLogs();
+    }
+  });
+
+  bus.on("job_episode", (ev) => {
+    if (Array.isArray(ev.rows) && ev.rows.length) {
+      state.job.rows.push(...ev.rows);
+    }
+    if (typeof ev.accepted_count === "number") {
+      state.job.acceptedCount += ev.accepted_count;
+    }
+    if (typeof ev.rejected_count === "number") {
+      state.job.rejectedCount += ev.rejected_count;
+    }
+    if (ev.batch_id) state.job.lastBatchId = ev.batch_id;
+    if (ev.output_dir) state.job.lastOutputDir = ev.output_dir;
+    renderJobMonitor();
+    renderJobRows();
+  });
+
+  bus.on("job_complete", (ev) => {
+    state.job.running = false;
+    state.job.progress = 1;
+    state.job.message = ev.message || "提取任务已完成";
+    if (Array.isArray(ev.rows) && ev.rows.length) {
+      state.job.rows = ev.rows;
+    }
+    state.job.acceptedCount = ev.accepted_count ?? state.job.rows.length;
+    state.job.rejectedCount = ev.rejected_count ?? state.job.rejectedCount;
+    state.job.lastBatchId = ev.batch_id || state.job.lastBatchId;
+    state.job.lastOutputDir = ev.output_dir || state.job.lastOutputDir;
+    state.job.logs.push(`✔ ${state.job.message} (${state.job.lastBatchId})`);
+    renderJobMonitor();
+    renderJobRows();
+    renderLogs();
+    toast.success(`提取完成：共保留 ${state.job.acceptedCount} 句`);
+    syncJobState(); // refresh incomplete list
+  });
+
+  bus.on("job_error", (ev) => {
+    state.job.running = false;
+    state.job.message = ev.message || "提取任务异常中断";
+    state.job.logs.push(`✖ ${state.job.message}`);
+    renderJobMonitor();
+    renderLogs();
+    if (ev.cancelled) {
+      toast.warn("提取任务已取消");
+    } else {
+      toast.error(`提取失败：${state.job.message}`, 6500);
+    }
+    syncJobState();
+  });
+
+  bus.on("settings:change", (prefs) => {
+    if (!state.job.running) {
+      state.options.speaker_threshold = prefs.speaker_threshold ?? state.options.speaker_threshold;
+      state.options.export_sample_rate = prefs.export_sample_rate ?? state.options.export_sample_rate;
+      state.options.use_overlap_detector = prefs.use_overlap_detector ?? state.options.use_overlap_detector;
+      state.options.use_singing_detector = prefs.use_singing_detector ?? state.options.use_singing_detector;
+      state.options.branch_validation = prefs.branch_validation ?? state.options.branch_validation;
+      state.options.export_all_sentences = prefs.export_all_sentences ?? state.options.export_all_sentences;
+      state.options.export_video_clips = prefs.export_video_clips ?? state.options.export_video_clips;
+      state.options.cleanup_work = prefs.cleanup_work ?? state.options.cleanup_work;
+      renderParams();
+    }
+  });
+
+  // Initial render
+  renderRoles();
+  renderTargets();
+  renderNegGroups();
+  renderParams();
+  renderJobMonitor();
+  renderJobRows();
+  renderLogs();
+  syncJobState();
+
+  return {
+    importReferencePaths,
+    handleNativeDrop,
+    getDropHint,
+    onActivate: () => syncJobState(),
+    onDeactivate: () => stopInlinePlay(),
+  };
+}

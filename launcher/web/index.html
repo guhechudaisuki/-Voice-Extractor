@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Voice Extractor Studio</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="stylesheet" href="/studio.css" />
+</head>
+<body>
+  <div id="app" class="studio-shell">
+    <!-- Fixed GPU-Composited Custom Background Layer -->
+    <div id="app-bg-layer" class="app-bg-layer" aria-hidden="true">
+      <img id="app-bg-img" alt="" decoding="async" />
+      <div class="app-bg-scrim"></div>
+    </div>
+
+    <!-- Top 48px Mastering Console Header -->
+    <header class="topbar" role="banner">
+      <div class="topbar-left">
+        <div class="brand" id="brand-home" title="Voice Extractor Studio">
+          <svg class="brand-emblem" viewBox="0 0 28 28" width="22" height="22" fill="none" aria-hidden="true">
+            <rect width="28" height="28" rx="6" fill="var(--bg-inset)" stroke="var(--border-strong)" stroke-width="1"/>
+            <rect x="4.5" y="11.5" width="2.2" height="5" rx="1.1" fill="var(--text-muted)"/>
+            <rect x="8.5" y="8" width="2.2" height="12" rx="1.1" fill="var(--accent)"/>
+            <rect x="12.5" y="5" width="2.4" height="18" rx="1.2" fill="var(--accent-hover)"/>
+            <rect x="16.8" y="9" width="2.2" height="10" rx="1.1" fill="var(--accent)"/>
+            <rect x="20.8" y="11" width="2.2" height="6" rx="1.1" fill="var(--text-muted)"/>
+          </svg>
+          <span class="brand-name">Voice Extractor</span>
+          <span class="version-pill mono" id="header-version">v—</span>
+        </div>
+        <span class="conn-indicator" id="conn-indicator" title="本地服务连接状态">
+          <span class="conn-dot"></span>
+          <span class="conn-text">连接中</span>
+        </span>
+      </div>
+
+      <nav class="topbar-nav" id="main-nav" role="tablist" aria-label="工作区切换">
+        <button class="nav-tab is-active" data-view="extract" role="tab" aria-selected="true" type="button">
+          <svg class="ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M9.2 1.8L3.5 9h4.1L6.8 14.2 12.5 7H8.4L9.2 1.8z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>
+          <span>提取工作台</span>
+          <span class="nav-badge is-hidden" id="nav-extract-badge">运行中</span>
+        </button>
+        <button class="nav-tab" data-view="review" role="tab" aria-selected="false" type="button">
+          <svg class="ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 9.5V8a5.5 5.5 0 0111 0v1.5M2.5 9.5h2a1 1 0 011 1v2.2a1 1 0 01-1 1h-1a1 1 0 01-1-1V9.5zm11 0h-2a1 1 0 00-1 1v2.2a1 1 0 001 1h1a1 1 0 001-1V9.5z" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>试听与导出</span>
+        </button>
+        <button class="nav-tab" data-view="settings" role="tab" aria-selected="false" type="button">
+          <svg class="ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="2.2" stroke="currentColor" stroke-width="1.35"/><path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>
+          <span>偏好设置</span>
+        </button>
+      </nav>
+
+      <div class="topbar-right">
+        <button class="icon-btn" id="btn-open-output" type="button" title="在资源管理器中打开输出目录">
+          <svg class="ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2 4.2A1.2 1.2 0 013.2 3h3l1.3 1.5h5.3A1.2 1.2 0 0114 5.7v6.1A1.2 1.2 0 0112.8 13H3.2A1.2 1.2 0 012 11.8V4.2z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>
+          <span class="btn-label">输出目录</span>
+        </button>
+        <button class="icon-btn" id="btn-check-update" type="button" title="检查软件在线更新">
+          <svg class="ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M13 8a5 5 0 10-1.46 3.54M13 4.2V8H9.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span class="btn-label">检查更新</span>
+          <span class="update-dot is-hidden" id="header-update-dot" title="发现可用更新"></span>
+        </button>
+        <button class="icon-btn icon-only" id="btn-theme-toggle" type="button" title="切换深色 / 浅色外观" aria-label="切换主题">
+          <svg class="ico ico-moon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M13.2 9.8A5.5 5.5 0 016.2 2.8a5.5 5.5 0 107 7z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>
+          <svg class="ico ico-sun" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="2.8" stroke="currentColor" stroke-width="1.35"/><path d="M8 1.6v1.5M8 12.9v1.5M1.6 8h1.5M12.9 8h1.5M3.5 3.5l1.1 1.1M11.4 11.4l1.1 1.1M12.5 3.5l-1.1 1.1M4.6 11.4l-1.1 1.1" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Locked Viewport Workspace -->
+    <main class="workspace" id="workspace">
+      <section class="view-pane is-hidden" id="view-setup" aria-label="运行环境初始化"></section>
+      <section class="view-pane is-active" id="view-extract" aria-label="提取工作台"></section>
+      <section class="view-pane is-hidden" id="view-review" aria-label="试听与导出"></section>
+      <section class="view-pane is-hidden" id="view-settings" aria-label="偏好设置"></section>
+    </main>
+  </div>
+
+  <!-- Modal Portal & Toast Stack -->
+  <div id="modal-root" class="modal-root is-hidden" aria-hidden="true"></div>
+  <div id="toast-root" class="toast-root" aria-live="polite" aria-atomic="false"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

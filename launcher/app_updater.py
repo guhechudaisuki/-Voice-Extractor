@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from copy import copy
 from dataclasses import dataclass, field
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -15,6 +17,7 @@ import tempfile
 import time
 from typing import Callable
 import urllib.error
+from urllib.parse import urlsplit
 import urllib.request
 import zipfile
 
@@ -37,10 +40,104 @@ def _build_ssl_context() -> ssl.SSLContext | None:
 _SSL_CONTEXT = _build_ssl_context()
 
 
+def _normalized_proxies(proxies: dict) -> dict:
+    normalized = proxies.copy()
+    for protocol, proxy in proxies.items():
+        if not proxy.lower().startswith("https://"):
+            continue
+        endpoint = urlsplit(proxy)
+        host = endpoint.hostname or ""
+        try:
+            loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            loopback = host.lower() == "localhost"
+        if loopback:
+            normalized[protocol] = endpoint._replace(scheme="http").geturl()
+    return normalized
+
+
 def _urlopen(req: urllib.request.Request, timeout: float):
-    if req.full_url.lower().startswith("https://") and _SSL_CONTEXT is not None:
-        return urllib.request.urlopen(req, timeout=timeout, context=_SSL_CONTEXT)
-    return urllib.request.urlopen(req, timeout=timeout)
+    if not req.has_header("Connection"):
+        req.add_header("Connection", "close")
+    proxies = urllib.request.getproxies()
+    normalized = _normalized_proxies(proxies)
+    open_request = urllib.request.urlopen
+    options = {}
+    if normalized != proxies:
+        open_request = urllib.request.build_opener(
+            urllib.request.ProxyHandler(normalized), urllib.request.HTTPSHandler(context=_SSL_CONTEXT),
+        ).open
+    elif req.type == "https" and _SSL_CONTEXT is not None:
+        options["context"] = _SSL_CONTEXT
+    deadline = time.monotonic() + timeout
+    for attempts_left in (2, 1):
+        try:
+            # ProxyHandler mutates the request's CONNECT target. Retry a fresh copy.
+            remaining = max(0.001, deadline - time.monotonic())
+            return open_request(copy(req), timeout=remaining / attempts_left, **options)
+        except urllib.error.HTTPError:
+            raise
+        except OSError:
+            if attempts_left == 1:
+                raise
+
+
+def _use_curl(url: str, error: OSError) -> bool:
+    if os.name != "nt" or urlsplit(url).scheme != "https" or isinstance(error, urllib.error.HTTPError):
+        return False
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    return isinstance(reason, (ssl.SSLError, ConnectionError, TimeoutError)) or (
+        isinstance(reason, OSError) and (reason.errno is not None or str(reason).startswith("Tunnel connection failed"))
+    )
+
+
+def _curl_command(url: str, timeout: float, headers: dict) -> list[str]:
+    curl = shutil.which("curl.exe") or str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "curl.exe")
+    args = [curl, "--disable", "-fsSL", "--connect-timeout", str(timeout), "--max-time", str(timeout),
+            "--proto", "=https", "--proto-redir", "=https"]
+    target = urlsplit(url)
+    proxies = _normalized_proxies(urllib.request.getproxies())
+    proxy = proxies.get(target.scheme) or proxies.get("all")
+    if urllib.request.proxy_bypass(target.netloc):
+        args.extend(["--noproxy", "*"])
+    elif proxy:
+        args.extend(["--proxy", proxy])
+    for name, value in headers.items():
+        args.extend(["-H", f"{name}: {value}"])
+    return [*args, "--", url]
+
+
+def _curl_fetch_bytes(url: str, timeout: float, headers: dict) -> bytes:
+    result = subprocess.run(_curl_command(url, timeout, headers), capture_output=True,
+                            creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode:
+        raise OSError(f"curl 下载失败（退出码 {result.returncode}）")
+    return result.stdout
+
+
+def _write_download(stream, dest: Path, reporter) -> str:
+    digest = hashlib.sha256()
+    with dest.open("wb") as out:
+        for block in iter(lambda: stream.read(256 * 1024), b""):
+            out.write(block)
+            digest.update(block)
+            if reporter is not None:
+                reporter(len(block))
+    return digest.hexdigest()
+
+
+def _curl_download_file(url: str, dest: Path, timeout: float, reporter) -> str:
+    headers = {"User-Agent": f"VoiceExtractor/{APP_VERSION}", "Connection": "close"}
+    with subprocess.Popen(_curl_command(url, timeout, headers), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          creationflags=subprocess.CREATE_NO_WINDOW) as process:
+        try:
+            digest = _write_download(process.stdout, dest, reporter)
+            if process.wait() != 0:
+                raise OSError(f"curl 下载失败（退出码 {process.returncode}）")
+            return digest
+        finally:
+            if process.poll() is None:
+                process.kill()
 
 # Directories inside resource/ owned by user environment/models/caches — never touched by file-removal sync.
 PROTECTED_RESOURCE_PREFIXES: tuple[str, ...] = (
@@ -244,7 +341,7 @@ def validate_manifest(data: object) -> dict:
     return data
 
 
-def fetch_remote_manifest(urls: tuple[str, ...] = DEFAULT_MANIFEST_URLS, timeout: float = 12.0) -> dict:
+def fetch_remote_manifest(urls: tuple[str, ...] = DEFAULT_MANIFEST_URLS, timeout: float = 8.0) -> dict:
     """Fetch and validate remote update_manifest.json, using primary Release channel first with fallback."""
     errors: list[str] = []
     cache_buster = f"t={int(time.time())}"
@@ -259,11 +356,20 @@ def fetch_remote_manifest(urls: tuple[str, ...] = DEFAULT_MANIFEST_URLS, timeout
                 "Cache-Control": "no-cache",
             },
         )
+        deadline = time.monotonic() + timeout
+        # Share the per-URL budget between two urllib attempts and native curl.
+        open_timeout = timeout * 2 / 3 if os.name == "nt" and req.type == "https" else timeout
         try:
-            with _urlopen(req, timeout=timeout) as resp:
-                payload = validate_manifest(json.loads(resp.read().decode("utf-8")))
-                payload["_source_url"] = raw_url
-                return payload
+            try:
+                with _urlopen(req, timeout=open_timeout) as resp:
+                    raw = resp.read()
+            except OSError as exc:
+                if not _use_curl(url, exc):
+                    raise
+                raw = _curl_fetch_bytes(url, max(0.1, deadline - time.monotonic()), dict(req.header_items()))
+            payload = validate_manifest(json.loads(raw.decode("utf-8")))
+            payload["_source_url"] = raw_url
+            return payload
         except Exception as exc:
             errors.append(f"{raw_url}: {exc}")
     detail = errors[0] if errors else "未知网络错误"
@@ -461,19 +567,17 @@ def _download_verified(
     part = destination.with_suffix(destination.suffix + ".part")
     last_err: Exception | None = None
     for attempt in range(max(1, retries)):
-        digest = hashlib.sha256()
         try:
             req = urllib.request.Request(url, headers={"User-Agent": f"VoiceExtractor/{APP_VERSION}"})
-            with _urlopen(req, timeout=timeout) as resp, part.open("wb") as out:
-                while True:
-                    block = resp.read(256 * 1024)
-                    if not block:
-                        break
-                    out.write(block)
-                    digest.update(block)
-                    if on_chunk is not None:
-                        on_chunk(len(block))
-            actual = digest.hexdigest().lower()
+            try:
+                response = _urlopen(req, timeout=timeout)
+            except OSError as exc:
+                if not _use_curl(url, exc):
+                    raise
+                actual = _curl_download_file(url, part, timeout, on_chunk)
+            else:
+                with response as resp:
+                    actual = _write_download(resp, part, on_chunk)
             if expected_sha256 and actual != expected_sha256.lower():
                 raise _ChecksumMismatchError(
                     f"文件 SHA-256 校验失败：{destination.name}（期望 {expected_sha256[:12]}…，实际 {actual[:12]}…）"

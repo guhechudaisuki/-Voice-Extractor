@@ -1,0 +1,13 @@
+{
+  "name": "吹响 · 久美子琥珀夜",
+  "theme": "dark",
+  "accent_color": "#F2A649",
+  "wave_color": "#9BB0C4",
+  "backdrop_color": "#171311",
+  "bg_opacity": 0.86,
+  "panel_opacity": 0.74,
+  "bg_blur": 2,
+  "bg_brightness": 0.82,
+  "bg_enabled": true,
+  "bg_image": "assets/eupho_kumiko.jpg"
+}

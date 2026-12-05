@@ -1,0 +1,1766 @@
+"""Business adapter for the authenticated local Web Studio."""
+from __future__ import annotations
+
+import array
+import base64
+import copy
+import ctypes
+from ctypes import wintypes
+from collections import OrderedDict, deque
+from dataclasses import asdict
+from functools import lru_cache
+import io
+import json
+import math
+import os
+from pathlib import Path, PureWindowsPath
+import queue
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+import wave
+
+try:
+    from audioop import max as _signed_pcm_max
+except ImportError:  # Python 3.13+ no longer ships audioop.
+    _signed_pcm_max = None
+
+from extractor.subtitles import SUBTITLE_SUFFIXES, discover_subtitle_for_target
+from launcher.app_updater import (
+    APP_BUILD, apply_update_plan, compute_update_plan, fetch_remote_manifest,
+    format_bytes, local_version_info, relaunch_application,
+)
+from launcher.corpus_worker import execute, invoke, load_batch_manifest, manifest_path
+from launcher.desktop_bootstrap import (
+    APP_VERSION, BootstrapContext, CUDA_OFFICIAL_URL, PYTORCH_OFFICIAL_URL,
+    finalize_inspected_context, inspect_installation, install_python_runtime,
+    load_cached_context, prepare_context, prepare_portable_context, suggested_install_root,
+)
+from launcher.desktop_settings import DEFAULT_SETTINGS, load_settings, sanitize_settings, save_settings, settings_path
+from launcher.media_probe import probe_media_streams, resolve_ffprobe, select_default_audio_stream
+from launcher.review_store import existing_review_path, read_review, review_path, write_review
+from launcher.training_material import (
+    _resolve_stem_for_row, discover_batch_speakers, export_batch_seeds, high_confidence_borderline, information_rank,
+    partial_intervals, partial_keep_segments, review_rank, reviewable, validated_rows,
+)
+
+AUDIO_EXTENSIONS = frozenset(".wav .mp3 .flac .m4a .aac .ogg .wma".split())
+MEDIA_EXTENSIONS = AUDIO_EXTENSIONS | frozenset(".mp4 .mkv .avi .mov .webm .m4v".split())
+IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp"})
+_MAX_IMAGE_BYTES = 25 * 1024 * 1024
+_MAX_PRESET_BYTES = 36 * 1024 * 1024
+_IMAGE_MIMES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                ".webp": "image/webp", ".bmp": "image/bmp"}
+_STUDIO_SETTINGS = "voice_extractor_studio_settings.json"
+HEX_COLOR = re.compile(r"#[0-9A-Fa-f]{6}")
+_APPEARANCE_RANGES = (("panel_opacity", 0.45, 0.96, 0.78), ("bg_blur", 0, 24, 2),
+                      ("bg_opacity", 0.05, 1.00, 0.85), ("bg_brightness", 0.20, 1.00, 0.72))
+_FILE_FIELDS = ("audio_file", "text_file", "video_file")
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _path(value):
+    if not isinstance(value, (str, Path)) or not str(value).strip():
+        raise ValueError("缺少路径")
+    return Path(value).expanduser()
+
+
+def media_path(value) -> Path:
+    path = _path(value).resolve(strict=True)
+    if path.suffix.lower() not in MEDIA_EXTENSIONS or not path.is_file():
+        raise ValueError("请选择支持的音频或视频文件")
+    if os.name == "nt" and any(":" in part for part in path.parts[1:]):
+        raise ValueError("不支持数据流路径")
+    return path
+
+
+def _linked(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def _relative(root: Path, value) -> Path:
+    """Reject links (including NT junctions), drives, ADS and parent references before I/O."""
+    raw = str(value or "").replace("\\", "/").strip()
+    rel = PureWindowsPath(raw)
+    if not rel.parts or rel.anchor or ".." in rel.parts or any(
+        p.endswith((" ", ".")) or ":" in p or PureWindowsPath(p).is_reserved() for p in rel.parts
+    ):
+        raise ValueError(f"批次相对路径无效：{raw}")
+    current = root
+    for part in rel.parts:
+        current = current / part
+        if _linked(current):
+            raise ValueError(f"批次路径包含符号链接或目录连接：{raw}")
+    if root not in current.resolve().parents:
+        raise ValueError("批次路径越界")
+    return current
+
+
+def _atomic_json(path: Path, data: dict):
+    descriptor, name = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def themes_dir() -> Path:
+    return settings_path().parent / "themes"
+
+
+def _plain_path(path: Path) -> Path:
+    parts = path.parts[1:] if path.anchor else path.parts
+    if (path.anchor.startswith(("\\\\?\\", "\\\\.\\")) or any(":" in part for part in parts)
+            or _linked(path) or any(_linked(parent) for parent in path.parents)):
+        raise ValueError("预设及图片不支持链接或数据流路径")
+    return path.absolute()
+
+
+def _check_image_header(ext: str, header: bytes):
+    if ext == ".webp":
+        valid = header.startswith(b"RIFF") and header[8:12] == b"WEBP"
+    else:
+        signature = {".png": b"\x89PNG\r\n\x1a\n", ".jpg": b"\xff\xd8\xff",
+                     ".jpeg": b"\xff\xd8\xff", ".bmp": b"BM"}.get(ext)
+        valid = signature is not None and header.startswith(signature)
+    if not valid:
+        raise ValueError("背景图片内容与图片格式不符")
+
+
+def _decode_image_data_uri(data_uri: str) -> tuple[str, bytes]:
+    if not isinstance(data_uri, str):
+        raise ValueError("背景图片须为 data URI")
+    match = re.match(r"data:image/(png|jpeg|jpg|webp|bmp);base64,", data_uri)
+    if not match:
+        raise ValueError("背景图片 data URI 格式无效")
+    if len(data_uri) - match.end() > 4 * ((_MAX_IMAGE_BYTES + 2) // 3):
+        raise ValueError("背景图片不能超过 25 MiB")
+    content = base64.b64decode(data_uri[match.end():], validate=True)
+    if not 0 < len(content) <= _MAX_IMAGE_BYTES:
+        raise ValueError("背景图片为空或超过 25 MiB")
+    ext = ".jpg" if match[1] == "jpeg" else "." + match[1]
+    _check_image_header(ext, content[:12])
+    return ext, content
+
+
+def _image_file(path: Path, *, header_only=False) -> bytes:
+    path = _plain_path(path)
+    if path.suffix.lower() not in IMAGE_EXTENSIONS or not path.is_file():
+        raise ValueError("请选择支持的图片文件")
+    with path.open("rb") as stream:
+        if not 0 < os.fstat(stream.fileno()).st_size <= _MAX_IMAGE_BYTES:
+            raise ValueError("背景图片为空或超过 25 MiB")
+        content = stream.read(12 if header_only else _MAX_IMAGE_BYTES + 1)
+    if len(content) > _MAX_IMAGE_BYTES:
+        raise ValueError("背景图片不能超过 25 MiB")
+    _check_image_header(path.suffix.lower(), content[:12])
+    return content
+
+
+def _encode_image_data_uri(path: Path) -> str:
+    encoded = base64.b64encode(_image_file(path)).decode("ascii")
+    return f"data:{_IMAGE_MIMES[path.suffix.lower()]};base64,{encoded}"
+
+
+def _atomic_image(path: Path, content: bytes):
+    descriptor, name = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(content)
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def _preset_path(filename: str) -> Path:
+    if (not isinstance(filename, str) or filename != filename.strip() or PureWindowsPath(filename).name != filename
+            or Path(filename).suffix.lower() != ".json"):
+        raise ValueError("请选择预设目录中的 JSON 文件")
+    return _relative(_plain_path(themes_dir()).resolve(), filename)
+
+
+def _read_preset(path: Path) -> dict:
+    with path.open("rb") as stream:
+        if os.fstat(stream.fileno()).st_size > _MAX_PRESET_BYTES:
+            raise ValueError("预设文件不能超过 36 MiB")
+        content = stream.read(_MAX_PRESET_BYTES + 1)
+    if len(content) > _MAX_PRESET_BYTES:
+        raise ValueError("预设文件不能超过 36 MiB")
+    raw = json.loads(content.decode("utf-8-sig"))
+    if not isinstance(raw, dict):
+        raise ValueError("外观预设必须是 JSON 对象")
+    return raw
+
+
+def _preset_image_path(root: Path, value) -> Path | None:
+    if not value:
+        return None
+    if not isinstance(value, str) or value != value.strip() or PureWindowsPath(value).suffix.lower() not in IMAGE_EXTENSIONS:
+        raise ValueError("预设背景图片路径无效")
+    return _relative(_plain_path(root).resolve(), value)
+
+
+def _preset_metadata(path: Path, raw: dict, *, valid_inline=False) -> dict:
+    cleaned = _clean_theme_preset(raw)
+    relative = ""
+    try:
+        image = _preset_image_path(path.parent, raw.get("bg_image"))
+        if image:
+            _image_file(image, header_only=True)
+            relative = image.relative_to(path.parent).as_posix()
+    except (OSError, ValueError):
+        pass
+    has_image = bool(relative) or valid_inline
+    if not has_image and raw.get("bg_image_data"):
+        try:
+            _decode_image_data_uri(raw["bg_image_data"])
+            has_image = True
+        except ValueError:
+            pass
+    return {**cleaned, "file": path.name, "bg_image": relative, "has_bg_image": has_image,
+            "bg_enabled": bool(raw.get("bg_enabled", has_image))}
+
+
+def _remove_unused_assets(root: Path, candidates: set[Path]):
+    assets = root / "assets"
+    candidates = {p for p in candidates if assets in p.parents and not _linked(p) and p.is_file()}
+    if not candidates:
+        return
+    for preset in root.glob("*.json"):
+        if _linked(preset) or not preset.is_file():
+            continue
+        try:
+            referenced = _preset_image_path(root, _read_preset(preset).get("bg_image"))
+        except (ValueError, RecursionError):
+            continue
+        except OSError:
+            return
+        candidates.discard(referenced)
+        if not candidates:
+            return
+    for path in candidates:
+        path.unlink(missing_ok=True)
+
+
+def _clean_theme_preset(raw: dict) -> dict:
+    if not isinstance(raw, dict):
+        raise ValueError("外观预设必须是 JSON 对象")
+    name = raw.get("name")
+    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 64:
+        raise ValueError("外观预设名称须为 1 至 64 个字符")
+    if raw.get("theme") not in ("dark", "light"):
+        raise ValueError("theme 须为 dark 或 light")
+    cleaned = {"name": name.strip(), "theme": raw["theme"]}
+    for key in ("accent_color", "wave_color", "backdrop_color"):
+        value = raw.get(key)
+        if not isinstance(value, str) or not HEX_COLOR.fullmatch(value):
+            raise ValueError(f"{key} 须为 #RRGGBB 颜色")
+        cleaned[key] = value
+    for key, low, high, _ in _APPEARANCE_RANGES:
+        value = raw.get(key)
+        if type(value) not in (int, float) or not low <= value <= high:
+            raise ValueError(f"{key} 须在 {low} 至 {high} 之间")
+        cleaned[key] = value
+    return cleaned
+
+
+def _stored_background(root, name):
+    if not isinstance(name, str) or not name:
+        return None
+    if name != name.strip() or PureWindowsPath(name).name != name or Path(name).suffix.lower() not in IMAGE_EXTENSIONS:
+        raise ValueError("背景图片必须是设置目录内的图片文件名")
+    path = _relative(root.resolve(), name)
+    return path if path.is_file() else None
+
+
+def _appearance(values, root, *, strict=False):
+    def checked(key, default, valid):
+        value = values.get(key, default)
+        if valid(value):
+            return value
+        if strict:
+            raise ValueError(f"{key} 的值无效")
+        return default
+
+    result = {
+        "theme": checked("theme", "dark", lambda v: v in ("light", "dark")),
+        "accent_preset": checked("accent_preset", "", lambda v: isinstance(v, str) and (len(v) <= 64 or
+                                 (len(v) <= 255 and PureWindowsPath(v).name == v and v.lower().endswith(".json")))),
+    }
+    for key, default in (("accent_color", "#E5A54B"), ("wave_color", "#8BA3C7"), ("surface_tint", "")):
+        result[key] = checked(key, default, lambda v: isinstance(v, str) and
+                              (HEX_COLOR.fullmatch(v) or (key == "surface_tint" and v == "")))
+    result["backdrop_color"] = checked("backdrop_color", result["surface_tint"] or "#111317",
+                                       lambda v: isinstance(v, str) and HEX_COLOR.fullmatch(v))
+    for key, low, high, default in _APPEARANCE_RANGES:
+        value = checked(key, default, lambda v: type(v) in (int, float) and
+                        (isinstance(v, int) or math.isfinite(v)))
+        result[key] = float(max(low, min(high, value)))
+    name = checked("bg_image", "", lambda v: isinstance(v, str))
+    try:
+        image = _stored_background(root, name)
+    except (ValueError, OSError):
+        if strict:
+            raise
+        image = None
+    result["bg_image"] = name if image else ""
+    result["bg_enabled"] = checked("bg_enabled", bool(image), lambda v: isinstance(v, bool)) and bool(image)
+    return result, image
+
+
+def _remove_background_files(root, keep=None):
+    for path in root.glob("custom_background.*"):
+        if path != keep and (path.is_symlink() or path.is_file()):
+            path.unlink(missing_ok=True)
+
+
+def _speaker(row):
+    return str(row.get("speaker_label") or (row.get("diagnostics") or {}).get("speaker_label") or "").strip()
+
+
+def _speaker_labels(manifest):
+    return {_speaker(row) for key in ("speakers", "sentences") for row in manifest.get(key) or () if isinstance(row, dict)}
+
+
+def _set_speaker(row, label):
+    row["speaker_label"] = label
+    if not isinstance(row.get("diagnostics"), dict):
+        row["diagnostics"] = {}
+    row["diagnostics"]["speaker_label"] = label
+
+
+def _manifest_root(batch_dir):
+    if _linked(Path(batch_dir)):
+        raise ValueError("批次路径包含链接")
+    root = Path(batch_dir).resolve(strict=True)
+    return root, _relative(root, manifest_path(root).name)
+
+
+def apply_speaker_rename_manifest(batch_dir: Path, manifest: dict, old_label: str, new_label: str) -> dict:
+    root, output = _manifest_root(batch_dir)
+    label = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", str(new_label or "").strip()).strip(" .")
+    labels = _speaker_labels(manifest)
+    if not old_label or old_label not in labels:
+        raise ValueError("原人物不存在")
+    if not label or label in {"其他人物", "_minor_speakers", "_excluded"} or PureWindowsPath(label).is_reserved():
+        raise ValueError("新人物名称无效或为系统保留名称")
+    if label == old_label:
+        return manifest
+    if label in labels:
+        raise ValueError("新人物已存在，请使用合并功能")
+    updated = copy.deepcopy(manifest)
+    moves = []
+    prefixes = {}
+    try:
+        for speaker in updated.get("speakers") or ():
+            if _speaker(speaker) != old_label:
+                continue
+            speaker["speaker_label"] = label
+            if not speaker.get("rel_dir"):
+                continue
+            src = _relative(root, speaker["rel_dir"])
+            dst = _relative(root, (src.parent / label).relative_to(root))
+            if src.is_dir() and not dst.exists():
+                src.rename(dst)
+                moves.append((src, dst))
+                before = src.relative_to(root).as_posix() + "/"
+                after = dst.relative_to(root).as_posix() + "/"
+                prefixes[before] = after
+                speaker["rel_dir"] = after.rstrip("/")
+                for seed in speaker.get("top_seeds") or ():
+                    if isinstance(seed, dict):
+                        value = str(seed.get("audio_file") or "").replace("\\", "/")
+                        if value.startswith(before):
+                            seed["audio_file"] = after + value[len(before):]
+        for row in updated.get("sentences") or ():
+            if not isinstance(row, dict) or _speaker(row) != old_label:
+                continue
+            _set_speaker(row, label)
+            for key in _FILE_FIELDS:
+                value = str(row.get(key) or "").replace("\\", "/")
+                for before, after in prefixes.items():
+                    if value.startswith(before):
+                        row[key] = after + value[len(before):]
+                        break
+        _atomic_json(output, updated)
+    except Exception:
+        for src, dst in reversed(moves):
+            dst.rename(src)
+        raise
+    return updated
+
+
+def _clean_episode_metadata(root, source, remove_metadata):
+    stale = {"manifest.json", "manifest.csv", "transcript.srt", "stage_audit.json"}
+    # Prune junctions before descending (followlinks=False alone misses older Windows junctions).
+    dirs = []
+    for parent, children, files in os.walk(source):
+        directory = Path(parent)
+        children[:] = [name for name in children if not _linked(directory / name)]
+        dirs.append(directory)
+        if remove_metadata:
+            for name in stale.intersection(files):
+                file = directory / name
+                if not _linked(file) and file.is_file():
+                    file.unlink(missing_ok=True)
+    for directory in reversed(dirs):
+        if root in directory.parents and not any(directory.iterdir()):
+            directory.rmdir()
+
+
+def apply_speaker_merge_manifest(batch_dir: Path, manifest: dict, source_label: str, target_label: str) -> dict:
+    root, output = _manifest_root(batch_dir)
+    labels = _speaker_labels(manifest)
+    if not source_label or not target_label or source_label == target_label or not {source_label, target_label} <= labels:
+        raise ValueError("请选择两个不同的已有人物")
+    updated = copy.deepcopy(manifest)
+    speakers = [s for s in updated.get("speakers") or () if isinstance(s, dict)]
+    entries = {_speaker(s): s for s in speakers}
+    source, target = entries.get(source_label, {}), entries.get(target_label, {})
+    src = _relative(root, source["rel_dir"]) if source.get("rel_dir") else None
+    dst = _relative(root, target["rel_dir"]) if target.get("rel_dir") else None
+    move = src and dst and src != dst and src not in dst.parents and dst not in src.parents
+    moved = {}
+    try:
+        for row in updated.get("sentences") or ():
+            if not isinstance(row, dict) or _speaker(row) != source_label:
+                continue
+            _set_speaker(row, target_label)
+            if not move:
+                continue
+            for key in _FILE_FIELDS:
+                if not row.get(key):
+                    continue
+                old = _relative(root, row[key])
+                if src not in old.parents:
+                    continue
+                if old not in moved and old.is_file():
+                    candidate = dst / old.relative_to(src)
+                    new = _relative(root, candidate.relative_to(root))
+                    number = 0
+                    while new.exists():
+                        number += 1
+                        new = _relative(root, candidate.with_name(
+                            f"{candidate.stem}_merged_{number}{candidate.suffix}"
+                        ).relative_to(root))
+                    new.parent.mkdir(parents=True, exist_ok=True)
+                    old.rename(new)
+                    moved[old] = new
+                if old in moved:
+                    row[key] = moved[old].relative_to(root).as_posix()
+        if source and target:
+            target["accepted_count"] = int(target.get("accepted_count", 0)) + int(source.get("accepted_count", 0))
+            target["total_duration"] = round(float(target.get("total_duration", 0)) + float(source.get("total_duration", 0)), 3)
+            seeds, seen = [], set()
+            for seed in list(target.get("top_seeds") or ()) + list(source.get("top_seeds") or ()):
+                if not isinstance(seed, dict) or not seed.get("audio_file"):
+                    continue
+                try:
+                    path = _relative(root, seed["audio_file"])
+                except ValueError:
+                    continue
+                path = moved.get(path, path)
+                if path not in seen and path.is_file():
+                    seeds.append({**seed, "audio_file": path.relative_to(root).as_posix()})
+                    seen.add(path)
+                    if len(seeds) == 6:
+                        break
+            target["top_seeds"] = seeds
+        updated["speakers"] = [s for s in speakers if _speaker(s) != source_label]
+        _atomic_json(output, updated)
+    except Exception:
+        for old, new in reversed(list(moved.items())):
+            new.rename(old)
+        raise
+    if move and src.is_dir():
+        prefix = src.relative_to(root).as_posix() + "/"
+        referenced = any(str(row.get(k) or "").replace("\\", "/").removeprefix("./").startswith(prefix)
+                         for row in updated.get("sentences") or () if isinstance(row, dict) for k in _FILE_FIELDS)
+        try:
+            _clean_episode_metadata(root, src, bool(moved) and not referenced)
+        except OSError:
+            pass  # File operations and the manifest have already committed.
+    return updated
+
+
+class EventHub:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._queues = set()
+
+    def subscribe(self):
+        events = queue.Queue(maxsize=256)
+        with self._lock:
+            self._queues.add(events)
+        return events
+
+    def unsubscribe(self, events):
+        with self._lock:
+            self._queues.discard(events)
+
+    def publish(self, name, data):
+        with self._lock:
+            for events in self._queues:
+                if events.full():
+                    try:
+                        events.get_nowait()
+                    except queue.Empty:
+                        pass
+                events.put_nowait((name, data))
+
+
+_dialog_lock = threading.Lock()
+# The HTTP routes use the module-level pickers. A desktop process owns one window.
+_native_dialog_provider = None
+
+
+def _dialog(kind, title, **options):
+    with _dialog_lock:
+        provider = _native_dialog_provider
+        if provider is not None:
+            return provider(kind, title, **options)
+
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+        except ImportError as exc:
+            raise RuntimeError("当前未运行原生桌面窗口，无法打开系统文件对话框") from exc
+
+        root = tk.Tk()
+        try:
+            root.withdraw()
+            root.attributes("-topmost", True)
+            root.update_idletasks()
+            return getattr(filedialog, kind)(parent=root, title=title, **options)
+        finally:
+            root.destroy()
+
+
+def pick_files(title, filetypes, multiple=True) -> list[str]:
+    value = _dialog("askopenfilenames" if multiple else "askopenfilename", title, filetypes=filetypes)
+    return list(value) if multiple else ([str(value)] if value else [])
+
+
+def pick_folder(title, initial_dir=None) -> str | None:
+    return _dialog("askdirectory", title, initialdir=initial_dir or "") or None
+
+
+def pick_save_file(title, default_ext, initial_file, filetypes) -> str | None:
+    return _dialog("asksaveasfilename", title, defaultextension=default_ext, initialfile=initial_file, filetypes=filetypes) or None
+
+
+
+class _JobLimits(ctypes.Structure):
+    _fields_ = [
+        ("process_time", ctypes.c_int64), ("job_time", ctypes.c_int64),
+        ("flags", wintypes.DWORD), ("min_working_set", ctypes.c_size_t),
+        ("max_working_set", ctypes.c_size_t), ("active_processes", wintypes.DWORD),
+        ("affinity", ctypes.c_size_t), ("priority", wintypes.DWORD), ("scheduling", wintypes.DWORD),
+    ]
+
+
+class _ExtendedLimits(ctypes.Structure):
+    _fields_ = [("basic", _JobLimits), ("io", ctypes.c_uint64 * 6), ("memory", ctypes.c_size_t * 4)]
+
+
+class _WorkerJob:
+    """A private kill-on-close job for one worker and its ffmpeg/model descendants."""
+    def __init__(self, process):
+        self.handle = None
+        if os.name != "nt":
+            return
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+        kernel.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+        kernel.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        self.kernel = kernel
+        self.handle = kernel.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        info = _ExtendedLimits()
+        info.basic.flags = 0x2000
+        if not (kernel.SetInformationJobObject(self.handle, 9, ctypes.byref(info), ctypes.sizeof(info))
+                and kernel.AssignProcessToJobObject(self.handle, int(process._handle))):
+            error = ctypes.WinError(ctypes.get_last_error())
+            self.close()
+            raise error
+
+    def close(self):
+        if self.handle is not None:
+            self.kernel.CloseHandle(self.handle)
+            self.handle = None
+
+
+def _pcm_peak(block, width):
+    if not block:
+        return 0.0
+    if width == 1:
+        return max(128 - min(block), max(block) - 128) / 128
+    if _signed_pcm_max is not None and sys.byteorder == "little":
+        return _signed_pcm_max(block, width) / (1 << (8 * width - 1))
+    if width == 3:
+        # Left-align each 24-bit sample in a signed int32 (including the sign bit).
+        padded = bytearray((len(block) // 3) * 4)
+        for pos in range(3):
+            padded[pos + 1::4] = block[pos::3]
+        block, width = padded, 4
+    samples = array.array({2: "h", 4: "i"}[width])
+    samples.frombytes(block)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    return max(-min(samples), max(samples)) / (1 << (8 * width - 1))
+
+
+def _wave_envelope(path, bins):
+    with wave.open(str(path), "rb") as wav:
+        rate, channels, width, frames = wav.getframerate(), wav.getnchannels(), wav.getsampwidth(), wav.getnframes()
+        if width not in (1, 2, 3, 4) or wav.getcomptype() != "NONE":
+            raise wave.Error("Unsupported PCM encoding")
+        peaks = []
+        count = min(frames, bins)
+        consumed = 0
+        for index in range(count):
+            stop = (index + 1) * frames // count
+            peak = 0.0
+            while consumed < stop:
+                chunk = wav.readframes(min(stop - consumed, 65536))
+                actual = len(chunk) // (width * channels)
+                if not actual:
+                    raise wave.Error("Truncated WAV")
+                peak = max(peak, _pcm_peak(chunk, width))
+                consumed += actual
+            peaks.append(peak)
+        return {"peaks": peaks, "duration": frames / rate, "sample_rate": rate, "channels": channels}
+
+
+@lru_cache(maxsize=256)
+def _stem_duration(path, mtime_ns):
+    with wave.open(str(path), "rb") as wav:
+        return wav.getnframes() / wav.getframerate()
+
+
+def _slice_bounds(start, end):
+    if start is None or end is None:
+        raise ValueError("请同时指定切片的 start 和 end")
+    start, end = float(start), float(end)
+    if not (0 <= start < end and end - start <= 120.0):
+        raise ValueError("切片起点必须非负，时长须大于 0 且不超过 120 秒")
+    return start, end
+
+
+def _audio_track(path, ffprobe):
+    streams = probe_media_streams(path, ffprobe_path=ffprobe)
+    track = select_default_audio_stream(streams["audio"])
+    if not track:
+        raise ValueError("媒体中没有可解码的音轨")
+    rate, channels = int(track["sample_rate"]), int(track["channels"])
+    if rate <= 0 or channels <= 0:
+        raise ValueError("音轨参数无效")
+    return track["stream_index"], rate, channels
+
+
+def _decoded_envelope(path, bins, ffmpeg, ffprobe):
+    stream_index, rate, channels = _audio_track(path, ffprobe)
+    # Stream native-rate PCM. Folding adjacent bins bounds memory even on feature-length video.
+    command = [str(ffmpeg), "-nostdin", "-v", "error", "-i", str(path), "-map", f"0:{stream_index}",
+               "-acodec", "pcm_s16le", "-f", "s16le", "pipe:1"]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW) as process:
+        frame_size = channels * 2
+        peaks = []
+        frames = 0
+        span = 1
+        tail = b""
+        try:
+            while True:
+                chunk = process.stdout.read(65536)
+                if not chunk:
+                    break
+                data = tail + chunk
+                pos = 0
+                while pos + span * frame_size <= len(data):
+                    end = pos + span * frame_size
+                    peaks.append(_pcm_peak(data[pos:end], 2))
+                    pos = end
+                    frames += span
+                    if len(peaks) == 2 * bins:
+                        peaks = [max(peaks[i], peaks[i + 1]) for i in range(0, len(peaks), 2)]
+                        span *= 2
+                tail = data[pos:]
+            if tail:
+                extra = len(tail) // frame_size
+                if extra:
+                    peaks.append(_pcm_peak(tail[:extra * frame_size], 2))
+                    frames += extra
+            if process.wait() != 0:
+                raise ValueError("FFmpeg 音轨解码失败")
+        finally:
+            if process.poll() is None:
+                process.kill()
+    if len(peaks) > bins:
+        # Map the variable-width final block onto the same timeline as the other bins.
+        merged = []
+        for index in range(bins):
+            first = index * frames // (bins * span)
+            end = ((index + 1) * frames + bins * span - 1) // (bins * span)
+            merged.append(max(peaks[first:end]))
+        peaks = merged
+    return {"peaks": peaks, "duration": frames / rate, "sample_rate": rate, "channels": channels}
+
+
+def _read_dict(path):
+    with path.open(encoding="utf-8") as stream:
+        result = json.load(stream)
+    if not isinstance(result, dict):
+        raise ValueError(f"文件格式无效：{path.name}")
+    return result
+
+
+def _object(value, name):
+    if not isinstance(value, dict):
+        raise ValueError(f"{name} 必须为对象")
+    return value
+
+
+def _list(value, name):
+    if not isinstance(value, list):
+        raise ValueError(f"{name} 必须为列表")
+    return value
+
+
+class BusyError(RuntimeError):
+    """An incompatible operation already owns the installation or output."""
+
+
+class _BatchChanges:
+    """Skip the metadata scan when Windows reports no output or annotation changes."""
+    def __init__(self, directory):
+        self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.kernel.FindFirstChangeNotificationW.argtypes = (wintypes.LPCWSTR, wintypes.BOOL, wintypes.DWORD)
+        self.kernel.FindFirstChangeNotificationW.restype = wintypes.HANDLE
+        self.kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        self.kernel.FindNextChangeNotification.argtypes = (wintypes.HANDLE,)
+        self.kernel.FindCloseChangeNotification.argtypes = (wintypes.HANDLE,)
+        # File/directory names, attributes (including reparse points), size and last write.
+        self.handle = self.kernel.FindFirstChangeNotificationW(str(directory), True, 0x1F)
+        if self.handle == ctypes.c_void_p(-1).value:
+            self.handle = None
+
+    def unchanged(self):
+        if self.handle is None:
+            return False
+        result = self.kernel.WaitForSingleObject(self.handle, 0)
+        if result == 258:  # WAIT_TIMEOUT
+            return True
+        if result != 0 or not self.kernel.FindNextChangeNotification(self.handle):
+            self.close()
+        return False
+
+    def close(self):
+        if self.handle is not None:
+            self.kernel.FindCloseChangeNotification(self.handle)
+            self.handle = None
+
+
+def _file_signature(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    return (path.name, info.st_mtime_ns, info.st_size, info.st_ino, info.st_mode,
+            getattr(info, "st_file_attributes", 0))
+
+
+class StudioBackend:
+    def __init__(self, install_root: Path | None = None):
+        self.lock = threading.RLock()
+        self._bg_seq = 0
+        self.batch_lock = threading.RLock()
+        self._batch_cache: dict[str, tuple[tuple, dict]] = {}
+        self._batch_cache_root = None
+        self._batch_changes = None
+        self.events = EventHub()
+        self.shutdown_requested = threading.Event()
+        self.install_root = (install_root or suggested_install_root()).resolve()
+        self.context: BootstrapContext | None = load_cached_context(self.install_root)
+        self.output_root = self.context.layout.output if self.context else self.install_root / "output"
+        self.inspection = {}
+        self._activity = None
+        self._background = None
+        self._task_state = {}
+        self._plans = {}
+        self._peaks = OrderedDict()
+        self._media_slices = OrderedDict()
+        self._logs = deque(maxlen=1500)
+        self._job = {"running": False, "status": "idle", "progress": 0, "message": "", "rows": []}
+        self._process = self._process_job = self._reader = None
+        self._cancelled = False
+        self._last_heartbeat = None
+        self._on_theme_changed = None
+
+    def set_native_window_hooks(self, dialog_provider, on_theme_changed):
+        global _native_dialog_provider
+        with self.lock:
+            _native_dialog_provider = dialog_provider
+            self._on_theme_changed = on_theme_changed
+
+    def heartbeat(self):
+        with self.lock:
+            self._last_heartbeat = time.monotonic()
+        self.events.publish("heartbeat", {"time": time.time()})
+        return {"alive": True}
+
+    @property
+    def last_heartbeat(self):
+        with self.lock:
+            return self._last_heartbeat
+
+    def _claim(self, name):
+        if self.shutdown_requested.is_set() or self._activity:
+            raise BusyError(f"当前操作尚未结束：{self._activity or '关闭中'}")
+        self._activity = name
+
+    def _background_task(self, name, event, work):
+        def publish(status, value, message, **extra):
+            data = dict(operation=name, status=status, progress=value, message=str(message), **extra)
+            with self.lock:
+                self._task_state[event] = data
+                self.events.publish(event, data)
+
+        def run():
+            try:
+                result = work(lambda value, message: publish("running", value, message))
+            except Exception as exc:
+                status, message, extra = "error", str(exc), {"error": str(exc)}
+            else:
+                status, message, extra = "complete", "完成", {"result": result}
+            with self.lock:
+                self._activity = None
+                publish(status, 1, message, **extra)
+
+        with self.lock:
+            self._claim(name)
+            publish("running", 0, "已开始")
+            self._background = threading.Thread(target=run, name=f"studio-{name}")
+            try:
+                self._background.start()
+            except Exception:
+                self._activity = None
+                raise
+        return {"started": True, "operation": name}
+
+    def _read_appearance(self):
+        path = settings_path().with_name(_STUDIO_SETTINGS)
+        try:
+            stored = _read_dict(path)
+        except (OSError, ValueError):
+            stored = {}
+        return _appearance(stored, path.parent)
+
+    def get_settings(self):
+        with self.lock:
+            appearance, image = self._read_appearance()
+            st = image.stat() if image else None
+            return {**load_settings(), **appearance, "has_bg_image": image is not None,
+                    "bg_version": f"{st.st_mtime_ns}-{st.st_size}-{self._bg_seq}" if st else self._bg_seq}
+
+    def set_settings(self, changes):
+        with self.lock:
+            path = settings_path().with_name(_STUDIO_SETTINGS)
+            current, _ = self._read_appearance()
+            values = {**current, **changes}
+            if "bg_image" in changes and changes["bg_image"] != current["bg_image"] and "bg_enabled" not in changes:
+                del values["bg_enabled"]
+            appearance, _ = _appearance(values, path.parent, strict=True)
+            if DEFAULT_SETTINGS.keys() & changes.keys():
+                save_settings(sanitize_settings({**load_settings(), **changes}))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_json(path, appearance)
+            if self._on_theme_changed and any(current[k] != appearance[k] for k in ("theme", "surface_tint", "backdrop_color")):
+                self._on_theme_changed(appearance["theme"], appearance["backdrop_color"] or appearance["surface_tint"])
+            return self.get_settings()
+
+    def list_theme_presets(self) -> list[dict]:
+        presets = []
+        with self.lock:
+            try:
+                root = _plain_path(themes_dir()).resolve()
+            except (ValueError, OSError):
+                return presets
+            for path in root.glob("*.json"):
+                try:
+                    if not _linked(path) and path.is_file():
+                        presets.append(_preset_metadata(path, _read_preset(path)))
+                except (ValueError, OSError, RecursionError):
+                    continue
+        return sorted(presets, key=lambda preset: (preset["name"].casefold(), preset["file"]))
+
+    def save_theme_preset(self, data: dict) -> dict:
+        cleaned = _clean_theme_preset(data)
+        stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", cleaned["name"]).strip(" .") or "_"
+        if PureWindowsPath(stem + ".json").is_reserved():
+            stem = "_" + stem
+        with self.lock:
+            dest = _preset_path(stem + ".json")
+            root = dest.parent
+            root.mkdir(parents=True, exist_ok=True)
+            assets = _relative(root, "assets")
+            content = None
+            enabled = False
+            if data.get("bg_image_data"):
+                ext, content = _decode_image_data_uri(data["bg_image_data"])
+                enabled = bool(data.get("bg_enabled", True))
+            elif bool(data.get("include_background", True)):
+                current, image = self._read_appearance()
+                if image and (current["bg_enabled"] or data.get("bg_enabled") is True):
+                    ext, content = image.suffix.lower(), _image_file(image)
+                    enabled = True
+
+            obsolete = {p for p in assets.glob("*") if p.suffix.lower() in IMAGE_EXTENSIONS
+                        and p.with_suffix("") == assets / stem}
+            relative = ""
+            if content is not None:
+                relative = f"assets/{stem}{ext}"
+                image = _relative(root, relative)
+                assets.mkdir(exist_ok=True)
+                _atomic_image(image, content)
+                obsolete.discard(image)
+            cleaned.update(bg_image=relative, bg_enabled=enabled)
+            _atomic_json(dest, cleaned)
+            _remove_unused_assets(root, obsolete)
+            return {**cleaned, "file": dest.name, "has_bg_image": bool(relative)}
+
+    def apply_theme_preset(self, filename: str) -> dict:
+        with self.lock:
+            path = _preset_path(filename)
+            raw = _read_preset(path)
+            inline = raw.get("bg_image_data")
+            content = None
+            if inline:
+                ext, content = _decode_image_data_uri(inline)
+            preset = _preset_metadata(path, raw, valid_inline=content is not None)
+            if content is None and preset["bg_image"]:
+                image = _preset_image_path(path.parent, preset["bg_image"])
+                ext, content = image.suffix.lower(), _image_file(image)
+
+            changes = {key: preset[key] for key in ("theme", "accent_color", "wave_color", "backdrop_color",
+                                                     "bg_opacity", "panel_opacity", "bg_blur", "bg_brightness")}
+            changes.update(surface_tint=preset["backdrop_color"], accent_preset=filename, bg_enabled=False)
+            if content is not None:
+                root = _plain_path(settings_path().parent).resolve()
+                dest = _relative(root, f"custom_background{ext}")
+                _atomic_image(dest, content)
+                self._bg_seq += 1
+                changes.update(bg_image=dest.name, bg_enabled=preset["bg_enabled"])
+            settings = self.set_settings(changes)
+            if content is not None:
+                _remove_background_files(root, keep=dest)
+            return {"preset": preset, "settings": settings}
+
+    def delete_theme_preset(self, filename: str) -> dict:
+        with self.lock:
+            path = _preset_path(filename)
+            try:
+                image = _preset_image_path(path.parent, _read_preset(path).get("bg_image"))
+            except (FileNotFoundError, ValueError, RecursionError):
+                image = None
+            path.unlink(missing_ok=True)
+            if image:
+                _remove_unused_assets(path.parent, {image})
+            return {"deleted": filename}
+
+    def import_theme_preset(self, source_path: str) -> dict:
+        source = _plain_path(_path(source_path))
+        if source.suffix.lower() != ".json" or not source.is_file():
+            raise ValueError("请选择 JSON 预设文件")
+        with self.lock:
+            raw = _read_preset(source)
+            if not raw.get("bg_image_data"):
+                image = _preset_image_path(source.parent, raw.get("bg_image"))
+                if image:
+                    raw["bg_image_data"] = _encode_image_data_uri(image)
+            saved = self.save_theme_preset({**raw, "include_background": False})
+            return self.apply_theme_preset(saved["file"])
+
+    def export_theme_preset(self, dest_path: str, data: dict) -> dict:
+        dest = _plain_path(_path(dest_path))
+        with self.lock:
+            include = bool(data.get("include_background", True))
+            name = data.get("name")
+            if name is not None and not isinstance(name, str):
+                raise ValueError("外观预设名称须为字符串")
+            name = (name or "").strip()
+            payload = ""
+            if data.get("file"):
+                path = _preset_path(data["file"])
+                raw = _read_preset(path)
+                cleaned = _clean_theme_preset({**raw, "name": name or raw.get("name")})
+                if include and raw.get("bg_image_data"):
+                    _decode_image_data_uri(raw["bg_image_data"])
+                    payload = raw["bg_image_data"]
+                elif include:
+                    image = _preset_image_path(path.parent, raw.get("bg_image"))
+                    if image and image.is_file():
+                        payload = _encode_image_data_uri(image)
+            else:
+                current, image = self._read_appearance()
+                active = current["accent_preset"]
+                if active and not name:
+                    for preset in self.list_theme_presets():
+                        if active in (preset["file"], preset["name"]):
+                            name = preset["name"]
+                            break
+                cleaned = _clean_theme_preset({**current, **data, "name": name or dest.stem})
+                if include and image and current["bg_enabled"]:
+                    payload = _encode_image_data_uri(image)
+            cleaned["bg_enabled"] = bool(payload)
+            if payload:
+                cleaned["bg_image_data"] = payload
+            _atomic_json(dest, cleaned)
+            return {"path": str(dest), "has_bg_image": bool(payload)}
+
+    def get_background_image_path(self) -> Path | None:
+        with self.lock:
+            _, image = self._read_appearance()
+            return image
+
+    def set_background_image(self, source_path: str | Path) -> dict:
+        source = _path(source_path)
+        parts = source.parts[1:] if source.anchor else source.parts
+        if any(":" in part for part in parts) or _linked(source) or any(_linked(p) for p in source.parents):
+            raise ValueError("背景图片不支持链接或数据流路径")
+        ext = source.suffix.lower()
+        if ext not in IMAGE_EXTENSIONS or not source.is_file():
+            raise ValueError("请选择 PNG、JPEG、WebP 或 BMP 图片文件")
+        if source.stat().st_size > _MAX_IMAGE_BYTES:
+            raise ValueError("背景图片不能超过 25 MB")
+        with self.lock:
+            root = settings_path().parent.resolve()
+            root.mkdir(parents=True, exist_ok=True)
+            dest = root / f"custom_background{ext}"
+            fd, temp = tempfile.mkstemp(dir=root, suffix=".tmp")
+            try:
+                with os.fdopen(fd, "wb") as output, source.open("rb") as stream:
+                    while block := stream.read(256 * 1024):
+                        if output.tell() + len(block) > _MAX_IMAGE_BYTES:
+                            raise ValueError("背景图片不能超过 25 MB")
+                        output.write(block)
+                os.replace(temp, dest)
+                self._bg_seq += 1
+            finally:
+                Path(temp).unlink(missing_ok=True)
+            settings = self.set_settings({"bg_image": dest.name, "bg_enabled": True})
+            _remove_background_files(root, keep=dest)
+            return settings
+
+    def clear_background_image(self) -> dict:
+        with self.lock:
+            self._bg_seq += 1
+            settings = self.set_settings({"bg_image": "", "bg_enabled": False})
+            _remove_background_files(settings_path().parent)
+            return settings
+
+    def bootstrap_state(self):
+        with self.lock:
+            root, ctx, scan = self.install_root, self.context, self.inspection
+            runtime = scan.get("runtime") or {}
+            gpu = scan.get("nvidia") or {}
+            version = local_version_info(root)
+            return {
+                "version": version.get("version", APP_VERSION), "build": version.get("build", APP_BUILD),
+                "status": "ready" if ctx else "needs_setup", "install_root": str(root),
+                "python": str(ctx.python if ctx else scan.get("python") or scan.get("any_python") or ""),
+                "runtime": runtime, "gpu": gpu, "cuda": runtime.get("cuda_build") or gpu.get("cuda_toolkit"),
+                "cuda_url": CUDA_OFFICIAL_URL, "pytorch_url": PYTORCH_OFFICIAL_URL,
+                "directories": {"output": str(self.output_root), "work": str(root / "work"), "logs": str(root / "logs")},
+                "inspection": scan, "settings": self.get_settings(), "tasks": dict(self._task_state),
+            }
+
+    def bootstrap(self, action, data):
+        root = _path(data.get("install_root") or self.install_root).resolve()
+        mode = data.get("mode", "portable")
+        def run(report):
+            if action == "scan":
+                inspection = inspect_installation(root, reporter=report)
+                context = finalize_inspected_context(root, inspection, report) if inspection["ready"] else None
+            else:
+                if mode == "portable":
+                    context = prepare_portable_context(root, report)
+                elif mode in ("python", "resources"):
+                    python = install_python_runtime(root, report) if mode == "python" else None
+                    context = prepare_context(root, python, report)
+                else:
+                    raise ValueError("未知安装方式")
+                inspection = inspect_installation(root, preferred_python=context.python, reporter=report)
+            # Expose simple JSON, including the human-readable missing component rows.
+            scan = {k: v for k, v in inspection.items() if k != "missing"}
+            scan["missing"] = [item.key for item in inspection.get("missing", [])]
+            with self.lock:
+                if self.install_root != root:
+                    self.output_root = root / "output"
+                self.context, self.install_root, self.inspection = context, root, scan
+            return {"status": "ready" if context else "needs_setup"}
+        return self._background_task(action, "bootstrap_progress", run)
+
+    def probe(self, paths):
+        with self.lock:
+            probe = self.context.ffprobe if self.context else None
+        items = []
+        for value in _list(paths, "paths"):
+            path = media_path(value)
+            streams = probe_media_streams(path, ffprobe_path=probe)
+            selected = select_default_audio_stream(streams["audio"])
+            subtitle = discover_subtitle_for_target(path)
+            items.append({"path": str(path), **streams, "default_audio_track": selected["stream_index"] if selected else None,
+                          "subtitle": str(subtitle) if subtitle else None})
+        return items
+
+    def scan_folder(self, folder):
+        return [str(media_path(p)) for p in sorted(_path(folder).iterdir(), key=lambda p: p.name.casefold())
+                if p.suffix.lower() in MEDIA_EXTENSIONS and p.is_file()]
+
+    def _audio_tools(self):
+        with self.lock:
+            context = self.context
+        probe = context.ffprobe if context else resolve_ffprobe()
+        ffmpeg = context.ffmpeg if context else os.environ.get("VOICE_EXTRACT_FFMPEG")
+        if not ffmpeg:
+            sibling = Path(probe).with_name("ffmpeg" + Path(probe).suffix)
+            ffmpeg = sibling if sibling.is_file() else shutil.which("ffmpeg")
+        if not ffmpeg:
+            raise FileNotFoundError("未找到 FFmpeg")
+        return ffmpeg, probe
+
+    def _read_pcm_slice(self, path, start, end):
+        if path.suffix.lower() == ".wav":
+            try:
+                with wave.open(str(path), "rb") as wav:
+                    rate, channels, width = wav.getframerate(), wav.getnchannels(), wav.getsampwidth()
+                    if width not in (1, 2, 3, 4) or wav.getcomptype() != "NONE":
+                        raise wave.Error("Unsupported PCM encoding")
+                    first = round(start * rate)
+                    stop = min(round(end * rate), wav.getnframes())
+                    if first >= stop:
+                        raise ValueError("指定范围内没有音频帧")
+                    wav.setpos(first)
+                    pcm = wav.readframes(stop - first)
+                    if len(pcm) != (stop - first) * width * channels:
+                        raise wave.Error("Truncated WAV")
+                    return pcm, rate, channels, width, first / rate
+            except (wave.Error, EOFError):
+                pass
+        ffmpeg, probe = self._audio_tools()
+        stream_index, rate, channels = _audio_track(path, probe)
+        command = [str(ffmpeg), "-nostdin", "-v", "error", "-ss", str(start), "-i", str(path),
+                   "-map", f"0:{stream_index}", "-t", str(end - start), "-acodec", "pcm_s16le",
+                   "-f", "s16le", "pipe:1"]
+        decoded = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_NO_WINDOW)
+        if decoded.returncode or not decoded.stdout:
+            raise ValueError("指定范围内没有可解码的音频")
+        return decoded.stdout, rate, channels, 2, round(start * rate) / rate
+
+    def get_media_slice_wav(self, audio_path, start: float, end: float) -> bytes:
+        path = media_path(audio_path)
+        start, end = _slice_bounds(start, end)
+        key = (path, path.stat().st_mtime_ns, round(start, 3), round(end, 3))
+        with self.lock:
+            if key in self._media_slices:
+                self._media_slices.move_to_end(key)
+                return self._media_slices[key]
+        pcm, rate, channels, width, _ = self._read_pcm_slice(path, start, end)
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as wav:
+            wav.setparams((channels, width, rate, 0, "NONE", "not compressed"))
+            wav.writeframes(pcm)
+        payload = buffer.getvalue()
+        limit = 12 * 1024 * 1024
+        if len(payload) <= limit:
+            with self.lock:
+                self._media_slices[key] = payload
+                self._media_slices.move_to_end(key)
+                while len(self._media_slices) > 24 or sum(map(len, self._media_slices.values())) > limit:
+                    self._media_slices.popitem(last=False)
+        return payload
+
+    def get_waveform_peaks(self, audio_path: Path, bins: int = 480, start=None, end=None) -> dict:
+        path = media_path(audio_path)
+        if not 1 <= bins <= 8192:
+            raise ValueError("bins 必须在 1 到 8192 之间")
+        sliced = start is not None or end is not None
+        if sliced:
+            start, end = _slice_bounds(start, end)
+        key = (path, path.stat().st_mtime_ns, bins, round(start, 3) if sliced else None, round(end, 3) if sliced else None)
+        with self.lock:
+            if key in self._peaks:
+                self._peaks.move_to_end(key)
+                return self._peaks[key]
+        result = None
+        if sliced:
+            pcm, rate, channels, width, actual_start = self._read_pcm_slice(path, start, end)
+            samples = memoryview(pcm)
+            stride = channels * width
+            frames = len(samples) // stride
+            count = min(frames, bins)
+            peaks = []
+            first = 0
+            for index in range(count):
+                stop = ((index + 1) * frames // count) * stride
+                peaks.append(_pcm_peak(samples[first:stop], width))
+                first = stop
+            duration = frames / rate
+            result = {"peaks": peaks, "duration": duration, "sample_rate": rate, "channels": channels,
+                      "start": actual_start, "end": actual_start + duration}
+        elif path.suffix.lower() == ".wav":
+            try:
+                result = _wave_envelope(path, bins)
+            except (wave.Error, EOFError):
+                pass
+        if result is None:
+            result = _decoded_envelope(path, bins, *self._audio_tools())
+        if not sliced:
+            result.update(start=0.0, end=result["duration"])
+        with self.lock:
+            self._peaks[key] = result
+            self._peaks.move_to_end(key)
+            if len(self._peaks) > 128:
+                self._peaks.popitem(last=False)
+        return result
+ 
+
+    def _batch_dir(self, identifier, root=None):
+        root = (root or self.output_root).resolve()
+        path = _path(identifier)
+        if path.is_absolute() and path.parent == root:
+            path = Path(path.name)
+        if len(PureWindowsPath(str(path)).parts) != 1 or path.name in (".", ".."):
+            raise ValueError("无效的批次名称")
+        batch = _relative(root, str(path))
+        if not batch.is_dir():
+            raise FileNotFoundError("批次不存在")
+        return batch
+
+    def _resume_info(self, batch):
+        state_path = _relative(batch, "batch_state.json")
+        if not state_path.is_file():
+            return None
+        state = _read_dict(state_path)
+        if state.get("status") == "completed" or not state.get("targets"):
+            return None
+        return {"name": batch.name, "path": str(batch), "mtime": state_path.stat().st_mtime,
+                "completed": len(state.get("completed_indexes") or ()), "total": len(state["targets"])}
+
+    def jobs_state(self):
+        with self.lock:
+            state = {**self._job, "rows": list(self._job["rows"]), "logs": list(self._logs)}
+            root = self.output_root
+        incomplete = []
+        for path in root.glob("*/batch_state.json"):
+            try:
+                batch = self._batch_dir(path.parent.name, root)
+                info = self._resume_info(batch)
+                if info:
+                    incomplete.append(info)
+            except (OSError, ValueError):
+                continue
+        state["incomplete"] = sorted(incomplete, key=lambda r: r["mtime"], reverse=True)
+        return state
+
+    def _job_request(self, data, output):
+        resume = data.get("resume_batch_dir")
+        if resume:
+            batch = self._batch_dir(resume, output)
+            data = _read_dict(_relative(batch, "batch_state.json"))
+            if data.get("status") == "completed":
+                raise ValueError("批次已经完成")
+        targets = [str(media_path(p)) for p in _list(data.get("targets"), "targets")]
+        if not targets:
+            raise ValueError("请至少添加一个待提取文件")
+        roles = []
+        raw_roles = data.get("target_roles") or [{"references": data.get("references") or []}]
+        for i, role in enumerate(_list(raw_roles, "target_roles"), 1):
+            refs = [str(media_path(p)) for p in _list(_object(role, "role").get("references", []), "references")]
+            if refs:
+                roles.append({"name": str(role.get("name") or f"角色 {i}"), "references": refs})
+        groups = [[str(media_path(p)) for p in _list(g, "排除参考")] for g in _list(data.get("negative_groups", []), "negative_groups") if g]
+        subtitles = {}
+        for target, name in _object(data.get("subtitles", {}), "subtitles").items():
+            path = _path(name).resolve(strict=True)
+            if path.suffix.lower() not in SUBTITLE_SUFFIXES or not path.is_file():
+                raise ValueError(f"无效字幕：{name}")
+            subtitles[str(media_path(target))] = str(path)
+        tracks = {str(media_path(k)): int(v) for k, v in _object(data.get("audio_tracks", {}), "audio_tracks").items()}
+        if (set(subtitles) | set(tracks)) - set(targets) or any(v < 0 for v in tracks.values()):
+            raise ValueError("字幕或音轨绑定无效")
+        prefs = self.get_settings()
+        options = {k: prefs[k] for k in DEFAULT_SETTINGS if k not in ("blind_mode", "auto_next_on_rate", "check_updates_on_startup")}
+        options["cluster_identity_mode"] = "enforce"
+        options.update(_object(data.get("options", {}), "options"))
+        if not 0.50 <= float(options["speaker_threshold"]) <= 0.90:
+            raise ValueError("声纹阈值应在 0.50 到 0.90 之间")
+        if options.get("cluster_bootstrap") and options.get("export_all_sentences"):
+            raise ValueError("单集自适应扩充参考与输出全部单句不能同时开启")
+        request = {"targets": targets, "target_roles": roles, "references": roles[0]["references"] if roles else [],
+                   "subtitles": subtitles, "audio_tracks": tracks, "negative_groups": groups,
+                   "export_all_speakers": bool(data.get("export_all_speakers") or not roles),
+                   "options": options, "output_root": str(output)}
+        if resume:
+            request["resume_batch_dir"] = str(batch)
+        return request
+
+    def start_job(self, data):
+        with self.lock:
+            self._claim("extraction")
+            ctx = self.context
+            process = job = request_path = log = None
+            try:
+                if not ctx:
+                    raise ValueError("请先完成安装或环境扫描")
+                output = _path(data.get("output_root") or self.output_root).resolve()
+                request = self._job_request(data, output)
+                output.mkdir(parents=True, exist_ok=True)
+                ctx.layout.requests.mkdir(parents=True, exist_ok=True)
+                ctx.layout.logs.mkdir(parents=True, exist_ok=True)
+                job_id = uuid.uuid4().hex
+                request_path = ctx.layout.requests / f"request_{job_id}.json"
+                _atomic_json(request_path, request)
+                log = (ctx.layout.logs / f"job_{job_id}.log").open("w", encoding="utf-8", buffering=1)
+                process = subprocess.Popen(
+                    [str(ctx.python), "-u", str(ctx.source_root / "desktop_worker.py"), str(request_path)],
+                    cwd=ctx.source_root, env=ctx.backend_environment(output), stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
+                    creationflags=_NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+                )
+                job = _WorkerJob(process)
+                self._process, self._process_job, self._cancelled = process, job, False
+                self.output_root = output
+                self._logs.clear()
+                self._job = {"running": True, "status": "running", "progress": 0, "message": "提取任务已启动",
+                             "rows": [], "id": job_id, "log_path": log.name, "started_at": time.time()}
+                self._reader = threading.Thread(target=self._read_worker, args=(process, job, request_path, log),
+                                                name="studio-extraction")
+                self._reader.start()
+                return {"started": True, "id": job_id}
+            except Exception:
+                if job:
+                    job.close()
+                if process:
+                    process.kill()
+                    process.wait()
+                    process.stdout.close()
+                if log:
+                    log.close()
+                if request_path:
+                    request_path.unlink(missing_ok=True)
+                self._process = self._process_job = self._activity = None
+                self._job.update(running=False, status="idle")
+                raise
+
+    def _read_worker(self, process, job, request_path, log):
+        terminal = None
+        try:
+            with log, process.stdout as stream:
+                for raw in stream:
+                    log.write(raw)
+                    line = raw.rstrip()
+                    if not line:
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        event = None
+                    kind = event.get("type") if isinstance(event, dict) else None
+                    with self.lock:
+                        if kind == "progress":
+                            self._job.update(progress=event.get("value", 0), message=event.get("message", ""))
+                            self._logs.append(self._job["message"])
+                            self.events.publish("job_progress", event)
+                        elif kind == "episode_complete":
+                            self._job["rows"].extend(event.get("rows") or [])
+                            self.events.publish("job_episode", event)
+                        elif kind in ("complete", "error"):
+                            terminal = event
+                        else:
+                            self._logs.append(line)
+                            self.events.publish("job_log", {"message": line})
+        except Exception as exc:
+            terminal = {"type": "error", "message": str(exc)}
+            if process.poll() is None:
+                process.kill()
+        finally:
+            code = process.wait()
+            try:
+                request_path.unlink(missing_ok=True)
+            finally:
+                with self.lock:
+                    job.close()
+                    if self._cancelled:
+                        terminal = {"type": "error", "message": "任务已取消", "cancelled": True}
+                    elif terminal is None or (code and terminal.get("type") == "complete"):
+                        terminal = {"type": "error", "message": f"提取进程未正常完成（退出码 {code}）"}
+                    success = terminal["type"] == "complete"
+                    if success:
+                        self._job.update(progress=1, rows=terminal.get("rows") or [])
+                    self._job.update(running=False, status="idle", message=terminal.get("message", "提取完成"),
+                                     result=terminal)
+                    self._logs.append(self._job["message"])
+                    self._process = self._process_job = self._activity = None
+                    self.events.publish("job_complete" if success else "job_error", terminal)
+
+    def cancel_job(self):
+        with self.lock:
+            process = self._process
+            if process is None or process.poll() is not None:
+                return {"cancelled": False}
+            self._cancelled = True
+            self._job.update(message="正在停止任务")
+            try:
+                process.terminate()
+            finally:
+                self._process_job.close()
+            return {"cancelled": True}
+
+    def _summarize_batch(self, batch):
+        if _linked(batch) or not batch.is_dir():
+            return None
+        info = batch.stat()
+        mpath = manifest_path(batch)
+        review = existing_review_path(batch)
+        signature = (info.st_mtime_ns, _file_signature(mpath), _file_signature(review),
+                     _file_signature(batch / "batch_state.json"))
+        cached = self._batch_cache.get(batch.name)
+        if cached is not None and cached[0] == signature:
+            return cached
+
+        mpath = _relative(batch, mpath.name)
+        incomplete = self._resume_info(batch)
+        if mpath.is_file():
+            manifest = _read_dict(mpath)
+        elif next(batch.glob("*.wav"), None):
+            manifest = load_batch_manifest(batch)
+        elif incomplete:
+            manifest = {}
+        else:
+            return None
+        rows = manifest.get("sentences") or []
+        accepted = manifest.get("accepted_count")
+        speakers = manifest.get("speakers")
+        if isinstance(speakers, list) and speakers:
+            count = sum(_speaker(s) not in ("", "_excluded") for s in speakers if isinstance(s, dict))
+        else:
+            count = len(_speaker_labels(manifest) - {"", "_excluded"})
+        return signature, {
+            "name": batch.name, "path": str(batch), "mtime": info.st_mtime,
+            "mode": manifest.get("mode", "single"),
+            "accepted_count": accepted if accepted is not None else sum(bool(r.get("accepted")) for r in rows),
+            "speaker_count": count, "has_review": review.is_file(), "incomplete": bool(incomplete),
+        }
+
+    def batches(self):
+        with self.batch_lock:
+            root = self.output_root
+            if self._batch_cache_root != root:
+                if self._batch_changes is not None:
+                    self._batch_changes.close()
+                self._batch_changes = None
+                self._batch_cache.clear()
+                self._batch_cache_root = root
+            unchanged = self._batch_changes is not None and self._batch_changes.unchanged()
+            if not unchanged:
+                if not root.is_dir():
+                    self._batch_cache.clear()
+                    return []
+                if os.name == "nt":
+                    if _linked(root) or _linked(root.parent / "annotations"):
+                        if self._batch_changes is not None:
+                            self._batch_changes.close()
+                            self._batch_changes = None
+                    elif self._batch_changes is None:
+                        self._batch_changes = _BatchChanges(root.parent)
+                entries = {}
+                for batch in root.iterdir():
+                    if self.shutdown_requested.is_set():
+                        return []
+                    try:
+                        entry = self._summarize_batch(batch)
+                    except (OSError, ValueError):
+                        continue
+                    if entry is not None:
+                        entries[batch.name] = entry
+                self._batch_cache = entries
+            return sorted((row.copy() for _, row in self._batch_cache.values()),
+                          key=lambda row: row["mtime"], reverse=True)
+
+    def prewarm_batches(self):
+        self.batches()
+
+    def _cluster_summary(self, batch):
+        result = []
+        for path in sorted(batch.rglob("cluster_report.json")):
+            _relative(batch, path.relative_to(batch))
+            if path.stat().st_size > 8 * 1024 * 1024:
+                with path.open(encoding="utf-8") as stream:
+                    head = stream.read(65536)
+                count = re.search(r'"cluster_count"\s*:\s*(\d+)', head)
+                target = re.search(r'"target_cluster_id"\s*:\s*(\d+)', head)
+                total, target_id = int(count[1]) if count else None, int(target[1]) if target else None
+            else:
+                try:
+                    report = _read_dict(path)
+                except (OSError, ValueError):
+                    continue
+                total = report.get("cluster_count")
+                target_id = next((c.get("cluster_id") for c in report.get("clusters", []) if c.get("is_target")),
+                                 report.get("target_cluster_id"))
+            result.append({"episode": path.parent.relative_to(batch).as_posix(), "cluster_count": total, "target_cluster_id": target_id})
+        return result
+
+    def _manifest(self, batch):
+        _relative(batch, manifest_path(batch).name)
+        return load_batch_manifest(batch)
+
+    def _resolve_segment_context(self, batch: Path, row: dict, audio_path: Path) -> dict:
+        diag = row.get("diagnostics") or {}
+        if not isinstance(diag, dict):
+            diag = {}
+        span = diag.get("source_span") or [row.get("start", 0.0), row.get("end", 0.0)]
+        try:
+            core_start, core_end = map(float, span)
+            if not (math.isfinite(core_start) and math.isfinite(core_end) and core_end > core_start):
+                return {"available": False}
+            stem = _resolve_stem_for_row(batch, row, audio_path)
+            if stem is None:
+                return {"available": False}
+            duration = _stem_duration(stem, stem.stat().st_mtime_ns)
+        except (TypeError, ValueError, OSError, wave.Error, EOFError):
+            return {"available": False}
+        return {"available": True, "stem_path": str(stem), "core_start": round(core_start, 4),
+                "core_end": round(core_end, 4), "stem_duration": round(duration, 4),
+                "default_pad": 0.8, "max_pad": 30.0}
+
+    def batch_detail(self, identifier):
+        with self.batch_lock:
+            batch = self._batch_dir(identifier)
+            manifest = self._manifest(batch)
+            reviews = read_review(batch).get("reviews", {})
+            segments, languages = [], set()
+            speakers = {_speaker(s): dict(s) for s in manifest.get("speakers") or () if isinstance(s, dict)}
+            for ordinal, row, path, relative in reviewable(batch, manifest):
+                diagnostics = row.get("diagnostics") or {}
+                if not isinstance(diagnostics, dict):
+                    diagnostics = {}
+                item = reviews.get(str(ordinal), {})
+                rank = review_rank(row)
+                text = row.get("text") or row.get("whisper_text") or ""
+                language = row.get("language") or row.get("language_code") or ""
+                if language:
+                    languages.add(language)
+                view = "A" if row.get("accepted") else "removed"
+                if view != "A":
+                    if diagnostics.get("remaining_sentence_export"):
+                        view = "remaining"
+                    elif diagnostics.get("cluster_tier") == "B":
+                        view = "B"
+                duration = max(0.0, float(row.get("end") or 0) - float(row.get("start") or 0))
+                label = _speaker(row)
+                if label:
+                    speaker = speakers.setdefault(label, {"speaker_label": label})
+                    speaker["reviewable_count"] = speaker.get("reviewable_count", 0) + 1
+                    speaker["reviewable_duration"] = speaker.get("reviewable_duration", 0) + duration
+                segment = {"ordinal": ordinal, "path": str(path), "file": str(path), "filename": path.name,
+                           "context": self._resolve_segment_context(batch, row, path),
+                           "audio_file": str(path), "relative": relative, "duration": duration, "text": text,
+                           "raw_text": text, "view": view, "language": language, "row": row, "speaker_label": label,
+                           "speaker_kind": row.get("speaker_kind") or diagnostics.get("speaker_kind", ""),
+                           "tier": diagnostics.get("speaker_tier", ""), "score": row.get("speaker_score"),
+                           "review_rank": rank if math.isfinite(rank) else None, "information_rank": information_rank(row),
+                           "high_confidence_borderline": high_confidence_borderline(row), "review": item}
+                if item.get("label") == "partial":
+                    segment["partial_intervals"] = partial_intervals(row, item)
+                    segment["partial_keep_segments"] = partial_keep_segments(row, item)
+                segments.append(segment)
+            for speaker in speakers.values():
+                if speaker.get("accepted_count") is None:
+                    speaker["accepted_count"] = speaker.get("reviewable_count") or 0
+                if speaker.get("total_duration") is None:
+                    speaker["total_duration"] = round(speaker.get("reviewable_duration") or 0.0, 3)
+            return {"name": batch.name, "path": str(batch), "manifest": manifest, "reviews": reviews,
+                    "review_path": str(review_path(batch)), "segments": segments, "speakers": list(speakers.values()),
+                    "cluster_summary": self._cluster_summary(batch), "languages": sorted(languages)}
+
+    def save_review(self, identifier, data):
+        with self.batch_lock:
+            batch = self._batch_dir(identifier)
+            reviews = _object(data.get("reviews"), "reviews")
+            if reviews:
+                rows = validated_rows(batch, self._manifest(batch), reviews)
+                if len(rows) != len(reviews):
+                    raise ValueError("标注中含有无法对应到片段的序号")
+            payload = {**read_review(batch), "version": "2.0", "batch_id": batch.name, "reviewer": "desktop_user",
+                       "updated_at": time.time(), "reviews": reviews}
+            return {"path": str(write_review(batch, payload)), "count": len(reviews)}
+
+    def change_speaker(self, identifier, action, data):
+        with self.batch_lock:
+            batch = self._batch_dir(identifier)
+            manifest = self._manifest(batch)
+            if action == "rename":
+                apply_speaker_rename_manifest(batch, manifest, data.get("old_label"), data.get("new_label"))
+            else:
+                annotation = read_review(batch)
+                updated = apply_speaker_merge_manifest(batch, manifest, data.get("source_label"), data.get("target_label"))
+                changed = False
+                for index, (old, new) in enumerate(zip(manifest["sentences"], updated["sentences"]), 1):
+                    review = annotation.get("reviews", {}).get(str(index))
+                    if review and old.get("audio_file") != new.get("audio_file"):
+                        name = Path(new["audio_file"]).name
+                        if review.get("filename") == Path(old["audio_file"]).name and review["filename"] != name:
+                            review["filename"] = name
+                            changed = True
+                if changed:
+                    write_review(batch, annotation)
+            return self.batch_detail(identifier)
+
+    def discover_speakers(self, identifier):
+        with self.batch_lock:
+            cards = discover_batch_speakers(self._batch_dir(identifier))
+            return [{**card, "top_seeds": card.get("recommended_seeds", [])} for card in cards]
+
+    def export_seeds(self, identifier, data):
+        with self.batch_lock:
+            batch = self._batch_dir(identifier)
+            label = data.get("speaker_label")
+            result = export_batch_seeds(batch, [label] if label else None)
+            if data.get("destination"):
+                directory = _path(data["destination"]).resolve()
+                directory.mkdir(parents=True, exist_ok=True)
+                source_root = Path(result["output_dir"]).resolve()
+                paths = []
+                for value in result["paths"]:
+                    source = _relative(source_root, Path(value).relative_to(source_root))
+                    dest = _relative(directory, source.relative_to(source_root))
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    if dest != source:
+                        shutil.copy2(source, dest)
+                    paths.append(str(dest))
+                result.update(output_dir=str(directory), paths=paths)
+            return result
+ 
+
+    def export(self, identifier, data):
+        batch = self._batch_dir(identifier)
+        dest = _path(data.get("destination")).resolve()
+        def run(report):
+            with self.batch_lock:
+                manifest = self._manifest(batch)
+                reviews = read_review(batch).get("reviews", {})
+                label = data.get("speaker_label_filter")
+                if label:
+                    reviews = {str(i): reviews[str(i)] for i, row, _, _ in reviewable(batch, manifest)
+                               if _speaker(row) == label and str(i) in reviews}
+                quality = data.get("quality")
+                options = {"speaker": data.get("speaker") or "target", "language": data.get("language") or "JA",
+                           "min_quality_grade": None if quality in (None, "", "全部质量", "all") else quality,
+                           "export_format": data.get("export_format") or "standard", "output_mode": data.get("output_mode") or "zip",
+                           "condition_duration": bool(data.get("condition_duration")), "gpt_sovits_list": bool(data.get("gpt_list", True))}
+                report(0.05, "正在导出复核数据集")
+                runner = invoke if getattr(sys, "frozen", False) else execute
+                return runner("export_review", {"batch": str(batch), "manifest": manifest, "reviews": reviews,
+                                                "options": options, "destination": str(dest)})
+        return self._background_task("export", "export_progress", run)
+
+    def merge_corpus(self, data):
+        batches = [str(self._batch_dir(p)) for p in _list(data.get("batches"), "batches")]
+        if not batches:
+            raise ValueError("请选择批次")
+        dest = _path(data.get("destination")).resolve()
+        options = _object(data.get("options", {}), "options")
+        def run(report):
+            with self.batch_lock:
+                report(0.05, "正在合并复核语料")
+                runner = invoke if getattr(sys, "frozen", False) else execute
+                return runner("merge", {"batches": batches, "destination": str(dest), "options": options})
+        return self._background_task("merge", "export_progress", run)
+
+    def clear_work(self):
+        with self.lock:
+            self._claim("clear-work")
+        try:
+            root = self.install_root.resolve()
+            work = _relative(root, "work")
+            if self.output_root.resolve().is_relative_to(work) or work.is_relative_to(self.output_root.resolve()):
+                raise ValueError("工作目录与输出目录重叠")
+            removed = 0
+            if work.is_dir():
+                for path in work.iterdir():
+                    if _linked(path):
+                        if path.is_dir() and not path.is_symlink():
+                            path.rmdir()  # Remove the junction itself.
+                        else:
+                            path.unlink()
+                    elif path.is_dir():
+                        shutil.rmtree(path)
+                    else:
+                        path.unlink()
+                    removed += 1
+            (work / "desktop_requests").mkdir(parents=True, exist_ok=True)
+            return {"removed": removed, "path": str(work)}
+        finally:
+            with self.lock:
+                self._activity = None
+
+    def check_updates(self):
+        with self.lock:
+            root = self.install_root
+        plan = compute_update_plan(root, fetch_remote_manifest())
+        with self.lock:
+            self._plans[root] = plan
+        return {"has_update": plan.has_update, "is_newer_version": plan.is_newer_version,
+                "current_version": plan.current_version, "current_build": plan.current_build,
+                "remote_version": plan.remote_version, "remote_build": plan.remote_build,
+                "changelog": plan.changelog, "published_at": plan.published_at,
+                "download_bytes": plan.download_bytes, "download_size": format_bytes(plan.download_bytes),
+                "changed_files": [asdict(f) for f in plan.changed_files], "removed_files": plan.removed_files,
+                "exe_update": asdict(plan.exe_update) if plan.exe_update else None}
+
+    def apply_updates(self, data):
+        def run(report):
+            with self.lock:
+                root = self.install_root
+                plan = self._plans.pop(root, None)
+            if plan is None:
+                plan = compute_update_plan(root, fetch_remote_manifest())
+            if not plan.has_update:
+                return {"updated_files": 0, "version": plan.current_version}
+            result = apply_update_plan(root, plan, reporter=report)
+            if data.get("relaunch"):
+                relaunch_application(root)
+                self.shutdown_requested.set()
+            return result
+        return self._background_task("update", "update_progress", run)
+
+    def close(self):
+        self.shutdown_requested.set()
+        self.cancel_job()
+        with self.batch_lock:
+            if self._batch_changes is not None:
+                self._batch_changes.close()
+        with self.lock:
+            threads = [self._reader, self._background]
+        for thread in threads:
+            if thread and thread.is_alive() and thread != threading.current_thread():
+                thread.join()

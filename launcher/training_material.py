@@ -573,6 +573,50 @@ def _resolve_portable_stem(
     return None
 
 
+def _resolve_stem_for_row(batch: Path, row: dict, source_audio: Path) -> Path | None:
+    diag = row.get("diagnostics") or {}
+    if not isinstance(diag, dict):
+        diag = {}
+    root = batch.resolve()
+    stored = str(diag.get("aligned_vocal_audio") or "").replace("\\", "/")
+    folder = source_audio.parent.parent if source_audio.parent.name in {"audio", "remaining_audio"} else source_audio.parent
+    candidates = []
+    parts = Path(stored).parts
+    if ".." in parts:
+        stored, parts = "", ()
+    if stored:
+        original = Path(stored)
+        candidates.append((folder / original, not original.is_absolute() or original.is_relative_to(root)))
+        for index, part in enumerate(parts):
+            if part.lower() == "_masters_ep":
+                candidates.append((root.joinpath(*parts[index:]), True))
+                break
+    episode = root / "_masters_ep" / folder.name
+    for directory in (episode / "_masters", episode, folder / "_masters", root / "_masters"):
+        candidates.append((directory / "target_vocals.wav", True))
+
+    def checked(path, batch_local):
+        try:
+            if path.is_file():
+                resolved = path.resolve(strict=True)
+                if not batch_local or root in resolved.parents:
+                    return resolved
+        except (OSError, RuntimeError, ValueError):
+            pass
+        return None
+
+    for candidate, batch_local in candidates:
+        stem = checked(candidate, batch_local)
+        if stem is not None:
+            return stem
+    # Older manifests may identify the stem in a relocated work directory.
+    if "/work/" in stored:
+        legacy = _resolve_portable_stem(root, folder, {}, stored, source_audio.parent, False)
+        if legacy is not None:
+            return checked(legacy, legacy.is_relative_to(root))
+    return None
+
+
 def export_batch_seeds(batch: Path, cluster_ids=None) -> dict:
     """Export selected episode-scoped roles; recover available seeds from clips."""
     if getattr(sys, 'frozen', False):
@@ -822,8 +866,8 @@ def _clean_boundary_adjust(value) -> dict | None:
     if not (math.isfinite(left) and math.isfinite(right)):
         return None
     return {
-        "left_delta": round(max(-0.8, min(0.8, float(left))), 4),
-        "right_delta": round(max(-0.8, min(0.8, float(right))), 4),
+        "left_delta": round(max(-30.0, min(30.0, float(left))), 4),
+        "right_delta": round(max(-30.0, min(30.0, float(right))), 4),
     }
 
 

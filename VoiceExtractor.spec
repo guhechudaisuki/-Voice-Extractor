@@ -2,34 +2,54 @@
 
 from pathlib import Path
 
+from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs
+
 ROOT = Path(SPECPATH).resolve()
 
 a = Analysis(
     [str(ROOT / "launcher" / "app_entry.py")],
     pathex=[str(ROOT / "launcher"), str(ROOT)],
-    binaries=[],
-    datas=[],
+    binaries=(
+        collect_dynamic_libs("webview")
+        + collect_dynamic_libs("pythonnet")
+        + collect_dynamic_libs("clr_loader")
+    ),
+    datas=(
+        [(str(ROOT / "launcher" / "web"), "launcher/web")]
+        + collect_data_files("webview", subdir="js")
+        + collect_data_files("pythonnet", includes=["runtime/*.deps.json"])
+    ),
     hiddenimports=[
-        "tkinter.filedialog",
-        "tkinter.messagebox",
-        "tkinter.ttk",
-        "tkinter.simpledialog",
+        "webview",
+        "webview.platforms.winforms",
+        "webview.platforms.edgechromium",
+        "clr",
+        "pythonnet",
+        "clr_loader",
+        "cffi",
+        "_cffi_backend",
+        "proxy_tools",
+        "bottle",
         "concurrent.futures",
+        "http.server",
+        "http.cookies",
+        "secrets",
+        "mimetypes",
+        "urllib.parse",
+        "wave",
+        "array",
         "urllib.request",
         "urllib.error",
         "zipfile",
         "launcher",
         "launcher.app_entry",
         "launcher.app_updater",
-        "launcher.desktop_updater_dialog",
         "launcher.voice_extractor_desktop",
+        "launcher.studio_backend",
+        "launcher.studio_server",
+        "launcher.studio_window",
         "launcher.desktop_bootstrap",
-        "launcher.desktop_theme",
         "launcher.desktop_settings",
-        "launcher.desktop_widgets",
-        "launcher.desktop_review_tab",
-        "launcher.desktop_settings_tab",
-        "launcher.desktop_corpus",
         "launcher.portable_resources",
         "launcher.release_manifest",
         "launcher.corpus_worker",
@@ -48,6 +68,33 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
+        "webview.platforms.qt",
+        "webview.platforms.gtk",
+        "webview.platforms.cocoa",
+        "webview.platforms.android",
+        "webview.platforms.cef",
+        "webview.platforms.mshtml",
+        # The desktop UI is WinForms + WebView2 only; keep Tcl/Tk out of the EXE.
+        "tkinter",
+        "_tkinter",
+        "turtle",
+        "launcher.desktop_theme",
+        "launcher.desktop_widgets",
+        "launcher.desktop_review_tab",
+        "launcher.desktop_settings_tab",
+        "launcher.desktop_corpus",
+        "launcher.desktop_updater_dialog",
+        # Studio serves loopback HTTP itself; pywebview's HTTPS certificate
+        # generator and Bottle's optional production servers are unused.
+        "cryptography",
+        "cheroot",
+        "cherrypy",
+        "eventlet",
+        "gevent",
+        "gunicorn",
+        "tornado",
+        "twisted",
+        "waitress",
         "extractor.audio",
         "extractor.pipeline",
         "extractor.speaker",
@@ -102,6 +149,17 @@ a = Analysis(
     noarchive=False,
     optimize=1,
 )
+
+# Installed hooks also collect webview/lib wholesale. The x64 launcher needs
+# all three WebView2Loader directories: edgechromium resolves each at import.
+unused_assets = {
+    "webview/lib/pywebview-android.jar",
+    "webview/lib/webbrowserinterop.x86.dll",
+    "clr_loader/ffi/dlls/x86/clrloader.dll",
+}
+for entries in (a.datas, a.binaries):
+    entries[:] = [entry for entry in entries if Path(entry[0]).as_posix().lower() not in unused_assets]
+
 pyz = PYZ(a.pure)
 
 exe = EXE(

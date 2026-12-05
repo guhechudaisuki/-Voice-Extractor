@@ -13,7 +13,7 @@ import zipfile
 from launcher.training_material import (export_package, partial_keep_segments,
                                         reviewable, validated_rows, training_text,
                                         prepare_training_audio, write_training_manifests, export_language,
-                                        _resolve_portable_stem)
+                                        _resolve_stem_for_row)
 from extractor.recall import MIN_TARGET_SECONDS
 
 VALID_EXPORT_FORMATS = (
@@ -116,15 +116,6 @@ def _write_framework_manifests(sink, records: list[dict], speaker: str, export_f
             srt_blocks.append(f"{idx}\n{_srt_timestamp(st)} --> {_srt_timestamp(en)}\n{txt}\n")
             cursor = max(cursor, en + 0.2)
         sink.writestr("cleaned_verified.srt", "\n".join(srt_blocks))
-
-
-def _resolve_stem_for_row(batch: Path, row: dict, source_audio: Path) -> Path | None:
-    diag = row.get("diagnostics") or {}
-    if not isinstance(diag, dict):
-        diag = {}
-    stored = diag.get("aligned_vocal_audio")
-    folder = source_audio.parent.parent if source_audio.parent.name in {"audio", "remaining_audio"} else source_audio.parent
-    return _resolve_portable_stem(batch.resolve(), folder, {}, stored, source_audio.parent, False)
 
 
 def _split_long_audio_valleys(audio: Path, text: str, scratch: Path, prefix: str,

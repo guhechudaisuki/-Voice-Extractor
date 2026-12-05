@@ -1,0 +1,13 @@
+{
+  "name": "轻音 · 唯酱蜂蜜金",
+  "theme": "dark",
+  "accent_color": "#F0BE4F",
+  "wave_color": "#7BB8D8",
+  "backdrop_color": "#141923",
+  "bg_opacity": 0.82,
+  "panel_opacity": 0.76,
+  "bg_blur": 2,
+  "bg_brightness": 0.78,
+  "bg_enabled": true,
+  "bg_image": "assets/kon_yui.png"
+}

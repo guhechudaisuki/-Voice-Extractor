@@ -232,7 +232,8 @@ def ensure_program_files(root: Path, reporter) -> Path:
             staged = Path(directory)
             extract_checked(archive, staged)
             required = ('desktop_worker.py', 'extractor/pipeline.py', 'launcher/voice_extractor_desktop.py',
-                        'launcher/desktop_theme.py', 'launcher/desktop_settings.py',
+                        'launcher/studio_backend.py', 'launcher/studio_server.py',
+                        'launcher/studio_window.py', 'launcher/desktop_settings.py',
                         'tools/ffmpeg.exe', 'tools/ffprobe.exe', 'dependencies/uvr5/vr.py',
                         'dependencies/eres2net/ERes2NetV2.py', *REQUIRED_MODEL_FILES)
             if not all((staged / name).is_file() for name in required):

@@ -1,0 +1,1307 @@
+/**
+ * Voice Extractor Studio — Core Application Runtime
+ * Auth token handling, JSON API client, SSE EventBus, Heartbeat, Theme, Modals, Toasts & Router
+ */
+
+import { initExtractView } from "./extract.js";
+import { initReviewView } from "./review.js";
+import { initSettingsView, renderSetupGate, openUpdaterModal } from "./settings.js";
+
+// ============================================================================
+// Auth Token Capture & URL Sanitization
+// ============================================================================
+
+const _initialParams = new URLSearchParams(window.location.search);
+let _authToken = _initialParams.get("token") || "";
+
+if (_authToken) {
+  try {
+    _initialParams.delete("token");
+    const cleanSearch = _initialParams.toString();
+    const cleanUrl = window.location.pathname + (cleanSearch ? `?${cleanSearch}` : "") + window.location.hash;
+    window.history.replaceState(null, "", cleanUrl);
+  } catch {
+    // Ignore history API restrictions
+  }
+}
+
+export function getAuthToken() {
+  return _authToken;
+}
+
+export function mediaUrl(filePath) {
+  const params = new URLSearchParams({ path: String(filePath || "") });
+  if (_authToken) params.set("token", _authToken);
+  return `/api/media?${params.toString()}`;
+}
+
+export function mediaSliceUrl(filePath, start, end) {
+  const params = new URLSearchParams({
+    path: String(filePath || ""),
+    start: Number(start || 0).toFixed(4),
+    end: Number(end || 0).toFixed(4),
+  });
+  if (_authToken) params.set("token", _authToken);
+  return `/api/media-slice?${params.toString()}`;
+}
+
+export function waveformUrl(filePath, bins = 520, start = null, end = null) {
+  const params = new URLSearchParams({ path: String(filePath || ""), bins: String(bins) });
+  if (start !== null && start !== undefined && Number.isFinite(Number(start))) {
+    params.set("start", Number(start).toFixed(4));
+  }
+  if (end !== null && end !== undefined && Number.isFinite(Number(end))) {
+    params.set("end", Number(end).toFixed(4));
+  }
+  if (_authToken) params.set("token", _authToken);
+  return `/api/waveform?${params.toString()}`;
+}
+
+export function backgroundUrl(version = 0) {
+  const params = new URLSearchParams({ v: String(version ?? 0) });
+  if (_authToken) params.set("token", _authToken);
+  return `/api/background?${params.toString()}`;
+}
+
+// ============================================================================
+// Pure Formatting & DOM Helpers
+// ============================================================================
+
+const _HTML_ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+
+export function escapeHtml(str) {
+  return String(str ?? "").replace(/[&<>"']/g, (ch) => _HTML_ESC[ch]);
+}
+
+export function basename(pathStr) {
+  const s = String(pathStr || "").replace(/\\/g, "/");
+  const idx = s.lastIndexOf("/");
+  return idx >= 0 ? s.slice(idx + 1) : s;
+}
+
+export function dirname(pathStr) {
+  const raw = String(pathStr || "");
+  const norm = raw.replace(/\\/g, "/");
+  const idx = norm.lastIndexOf("/");
+  if (idx <= 0) return raw;
+  return raw.slice(0, idx);
+}
+
+export function formatDuration(seconds) {
+  const val = Number(seconds);
+  if (!Number.isFinite(val) || val < 0) return "0.00s";
+  if (val < 60) return `${val.toFixed(2)}s`;
+  const mins = Math.floor(val / 60);
+  const secs = Math.floor(val % 60);
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+export function formatClock(seconds) {
+  const val = Math.max(0, Math.floor(Number(seconds) || 0));
+  const h = Math.floor(val / 3600);
+  const m = Math.floor((val % 3600) / 60);
+  const s = val % 60;
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  }
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+export function parsePastedPaths(rawText) {
+  return String(rawText || "")
+    .split(/\r?\n/)
+    .map((line) => line.trim().replace(/^["']+|["']+$/g, "").trim())
+    .filter(Boolean);
+}
+
+// ============================================================================
+// Authenticated JSON API Client
+// ============================================================================
+
+async function _request(method, path, body) {
+  const headers = {};
+  if (_authToken) headers["X-VE-Token"] = _authToken;
+  const init = {
+    method,
+    headers,
+    credentials: "same-origin",
+    cache: "no-store",
+  };
+  if (method === "POST") {
+    headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(body && typeof body === "object" && !Array.isArray(body) ? body : {});
+  }
+  const res = await fetch(path, init);
+  let payload = null;
+  try {
+    payload = await res.json();
+  } catch {
+    payload = null;
+  }
+  if (!res.ok || !payload || payload.ok === false) {
+    const msg = (payload && payload.error) || `请求失败 (${res.status})`;
+    const err = new Error(msg);
+    err.status = res.status;
+    throw err;
+  }
+  return payload.data;
+}
+
+export const api = {
+  get: (path) => _request("GET", path),
+  post: (path, body = {}) => _request("POST", path, body),
+};
+
+// ============================================================================
+// Toast Notifications
+// ============================================================================
+
+const _toastRoot = document.getElementById("toast-root");
+
+function _showToast(type, message, duration = 3400) {
+  if (!_toastRoot) return;
+  const el = document.createElement("div");
+  el.className = `toast toast-${type}`;
+  el.textContent = String(message || "");
+  el.title = "点击关闭";
+  let timer = null;
+  const dismiss = () => {
+    if (timer) clearTimeout(timer);
+    el.remove();
+  };
+  el.addEventListener("click", dismiss);
+  _toastRoot.appendChild(el);
+  if (duration > 0) {
+    timer = setTimeout(dismiss, duration);
+  }
+}
+
+export const toast = {
+  info: (msg, ms = 3000) => _showToast("info", msg, ms),
+  success: (msg, ms = 3200) => _showToast("success", msg, ms),
+  warn: (msg, ms = 4200) => _showToast("warn", msg, ms),
+  error: (msg, ms = 5200) => _showToast("error", msg, ms),
+};
+
+// ============================================================================
+// Accessible Modal Portal
+// ============================================================================
+
+const _modalRoot = document.getElementById("modal-root");
+let _activeModal = null;
+
+function _closeModal() {
+  if (!_activeModal) return;
+  const current = _activeModal;
+  _activeModal = null;
+  if (_modalRoot) {
+    _modalRoot.innerHTML = "";
+    _modalRoot.classList.add("is-hidden");
+    _modalRoot.setAttribute("aria-hidden", "true");
+  }
+  if (typeof current.onClose === "function") {
+    try {
+      current.onClose();
+    } catch {
+      // ignore cleanup error
+    }
+  }
+}
+
+export const modal = {
+  isOpen: () => Boolean(_activeModal),
+  close: _closeModal,
+  open({
+    title = "",
+    bodyHtml = "",
+    bodyNode = null,
+    footerButtons = [],
+    size = "md",
+    closeOnBackdrop = true,
+    onMount = null,
+    onClose = null,
+  } = {}) {
+    _closeModal();
+    if (!_modalRoot) return null;
+
+    const dialog = document.createElement("div");
+    dialog.className = `modal-dialog ${size === "lg" ? "modal-lg" : ""}`;
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-modal", "true");
+
+    const header = document.createElement("div");
+    header.className = "modal-header";
+    header.innerHTML = `<h2 class="modal-title">${escapeHtml(title)}</h2><button class="modal-close" type="button" aria-label="关闭">×</button>`;
+    header.querySelector(".modal-close").addEventListener("click", _closeModal);
+
+    const body = document.createElement("div");
+    body.className = "modal-body";
+    if (bodyNode instanceof Node) {
+      body.appendChild(bodyNode);
+    } else {
+      body.innerHTML = bodyHtml;
+    }
+
+    dialog.appendChild(header);
+    dialog.appendChild(body);
+
+    let footer = null;
+    if (footerButtons.length > 0) {
+      footer = document.createElement("div");
+      footer.className = "modal-footer";
+      for (const spec of footerButtons) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `btn ${spec.className || ""}`.trim();
+        btn.textContent = spec.label || "确定";
+        if (spec.id) btn.id = spec.id;
+        if (spec.disabled) btn.disabled = true;
+        btn.addEventListener("click", () => {
+          if (typeof spec.onClick === "function") {
+            spec.onClick({ dialog, body, footer, close: _closeModal, button: btn });
+          } else {
+            _closeModal();
+          }
+        });
+        footer.appendChild(btn);
+      }
+      dialog.appendChild(footer);
+    }
+
+    _modalRoot.innerHTML = "";
+    _modalRoot.appendChild(dialog);
+    _modalRoot.classList.remove("is-hidden");
+    _modalRoot.setAttribute("aria-hidden", "false");
+
+    const backdropHandler = (ev) => {
+      if (closeOnBackdrop && ev.target === _modalRoot) {
+        _closeModal();
+      }
+    };
+    _modalRoot.onclick = backdropHandler;
+
+    _activeModal = { dialog, body, footer, onClose };
+    if (typeof onMount === "function") {
+      onMount({ dialog, body, footer, close: _closeModal });
+    }
+    return { dialog, body, footer, close: _closeModal };
+  },
+
+  confirm({ title = "确认操作", message = "", confirmText = "继续", cancelText = "取消", danger = false } = {}) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (val) => {
+        if (settled) return;
+        settled = true;
+        _closeModal();
+        resolve(val);
+      };
+      modal.open({
+        title,
+        bodyHtml: `<p style="margin:0;color:var(--text-secondary);white-space:pre-line;">${escapeHtml(message)}</p>`,
+        footerButtons: [
+          { label: cancelText, className: "btn-ghost", onClick: () => finish(false) },
+          { label: confirmText, className: danger ? "btn-danger" : "btn-primary", onClick: () => finish(true) },
+        ],
+        onClose: () => {
+          if (!settled) {
+            settled = true;
+            resolve(false);
+          }
+        },
+      });
+    });
+  },
+
+  prompt({
+    title = "输入内容",
+    label = "",
+    hint = "",
+    placeholder = "",
+    value = "",
+    multiline = false,
+    confirmText = "确定",
+    cancelText = "取消",
+  } = {}) {
+    return new Promise((resolve) => {
+      let settled = false;
+      let fieldEl = null;
+      const finish = (val) => {
+        if (settled) return;
+        settled = true;
+        _closeModal();
+        resolve(val);
+      };
+      modal.open({
+        title,
+        bodyHtml: `
+          ${label ? `<label style="font-size:12.5px;color:var(--text-primary);font-weight:550;">${escapeHtml(label)}</label>` : ""}
+          ${hint ? `<div style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(hint)}</div>` : ""}
+          ${
+            multiline
+              ? `<textarea class="textarea mono" id="modal-prompt-input" rows="5" placeholder="${escapeHtml(placeholder)}">${escapeHtml(value)}</textarea>`
+              : `<input class="input" id="modal-prompt-input" type="text" placeholder="${escapeHtml(placeholder)}" value="${escapeHtml(value)}" />`
+          }
+        `,
+        footerButtons: [
+          { label: cancelText, className: "btn-ghost", onClick: () => finish(null) },
+          { label: confirmText, className: "btn-primary", onClick: () => finish(fieldEl ? fieldEl.value : "") },
+        ],
+        onMount: ({ body }) => {
+          fieldEl = body.querySelector("#modal-prompt-input");
+          if (fieldEl) {
+            fieldEl.focus();
+            if (!multiline) {
+              fieldEl.select();
+              fieldEl.addEventListener("keydown", (ev) => {
+                if (ev.key === "Enter") {
+                  ev.preventDefault();
+                  finish(fieldEl.value);
+                }
+              });
+            }
+          }
+        },
+        onClose: () => {
+          if (!settled) {
+            settled = true;
+            resolve(null);
+          }
+        },
+      });
+    });
+  },
+};
+
+function _isEditableTarget(target) {
+  const node = target instanceof Element ? target : target?.parentElement;
+  if (!node) return false;
+  const el = node.closest("input, textarea, [contenteditable]");
+  if (!el) return false;
+  if (el.tagName === "INPUT") {
+    const type = (el.getAttribute("type") || "text").toLowerCase();
+    return !["checkbox", "radio", "range", "button", "submit", "reset", "color", "file"].includes(type);
+  }
+  if (el.hasAttribute("contenteditable")) {
+    return (el.getAttribute("contenteditable") || "").toLowerCase() !== "false";
+  }
+  return true;
+}
+
+// Native desktop feel: suppress browser context menu outside editable text fields
+window.addEventListener("contextmenu", (ev) => {
+  if (!_isEditableTarget(ev.target)) {
+    ev.preventDefault();
+  }
+});
+
+window.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape" && _activeModal) {
+    ev.preventDefault();
+    _closeModal();
+    return;
+  }
+
+  const key = (ev.key || "").toLowerCase();
+  const mod = ev.ctrlKey || ev.metaKey;
+
+  // Suppress accidental browser reload / print / save-page shortcuts
+  if (ev.key === "F5") {
+    ev.preventDefault();
+    return;
+  }
+  if (mod && !ev.altKey && (key === "r" || key === "p")) {
+    ev.preventDefault();
+    return;
+  }
+  if (mod && !ev.altKey && key === "s") {
+    ev.preventDefault();
+    if (!ev.shiftKey && !ev.repeat && store.activeView === "review" && !modal.isOpen()) {
+      store.controllers.review?.saveReview?.();
+    }
+    return;
+  }
+});
+
+// ============================================================================
+// SSE EventBus with Exponential Backoff Reconnect
+// ============================================================================
+
+const SSE_EVENTS = [
+  "heartbeat",
+  "bootstrap_progress",
+  "job_progress",
+  "job_episode",
+  "job_log",
+  "job_complete",
+  "job_error",
+  "export_progress",
+  "update_progress",
+];
+
+class EventBus {
+  constructor() {
+    this._listeners = new Map();
+    this._es = null;
+    this._retryDelay = 1000;
+    this._retryTimer = null;
+    this._closing = false;
+  }
+
+  on(eventName, fn) {
+    if (!this._listeners.has(eventName)) this._listeners.set(eventName, new Set());
+    this._listeners.get(eventName).add(fn);
+    return () => this.off(eventName, fn);
+  }
+
+  off(eventName, fn) {
+    const set = this._listeners.get(eventName);
+    if (set) set.delete(fn);
+  }
+
+  emit(eventName, payload) {
+    const set = this._listeners.get(eventName);
+    if (!set) return;
+    for (const fn of [...set]) {
+      try {
+        fn(payload);
+      } catch (err) {
+        console.error(`[EventBus:${eventName}]`, err);
+      }
+    }
+  }
+
+  connect() {
+    if (this._closing) return;
+    if (this._es) {
+      try {
+        this._es.close();
+      } catch {
+        // ignore
+      }
+      this._es = null;
+    }
+    const url = _authToken ? `/api/events?token=${encodeURIComponent(_authToken)}` : "/api/events";
+    const es = new EventSource(url);
+    this._es = es;
+
+    es.onopen = () => {
+      this._retryDelay = 1000;
+      _setConnectionStatus("online", "本地服务就绪");
+      this.emit("sse:open", {});
+    };
+
+    for (const evt of SSE_EVENTS) {
+      es.addEventListener(evt, (ev) => {
+        let data = {};
+        try {
+          data = JSON.parse(ev.data || "{}");
+        } catch {
+          data = { raw: ev.data };
+        }
+        if (evt === "heartbeat" && data && data.closing) {
+          this._closing = true;
+          _setConnectionStatus("offline", "服务关闭中");
+          es.close();
+        }
+        this.emit(evt, data);
+      });
+    }
+
+    es.onerror = () => {
+      if (this._closing) return;
+      _setConnectionStatus("offline", "重连中…");
+      try {
+        es.close();
+      } catch {
+        // ignore
+      }
+      this._es = null;
+      if (this._retryTimer) clearTimeout(this._retryTimer);
+      const delay = this._retryDelay;
+      this._retryDelay = Math.min(10000, this._retryDelay * 2);
+      this._retryTimer = setTimeout(() => this.connect(), delay);
+    };
+  }
+}
+
+export const bus = new EventBus();
+
+function _setConnectionStatus(state, label) {
+  const el = document.getElementById("conn-indicator");
+  if (!el) return;
+  el.classList.toggle("is-online", state === "online");
+  el.classList.toggle("is-offline", state === "offline");
+  const txt = el.querySelector(".conn-text");
+  if (txt) txt.textContent = label;
+}
+
+// ============================================================================
+// Shared Studio Store & Cross-View Orchestration
+// ============================================================================
+
+export const APPEARANCE_DEFAULTS = {
+  dark: {
+    accent_color: "#E5A54B",
+    wave_color: "#8BA3C7",
+    backdrop_color: "#111317",
+    bg_opacity: 0.85,
+    panel_opacity: 0.76,
+    bg_blur: 2,
+    bg_brightness: 0.78,
+  },
+  light: {
+    accent_color: "#C47F17",
+    wave_color: "#3B6EA5",
+    backdrop_color: "#F4F5F7",
+    bg_opacity: 0.85,
+    panel_opacity: 0.76,
+    bg_blur: 2,
+    bg_brightness: 0.78,
+  },
+};
+
+function _clamp(val, min, max) {
+  return Math.max(min, Math.min(max, val));
+}
+
+function _normalizeHex(raw, fallback = "") {
+  const s = String(raw || "").trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(s)) return s.toUpperCase();
+  if (/^#[0-9a-fA-F]{3}$/.test(s)) {
+    return `#${s[1]}${s[1]}${s[2]}${s[2]}${s[3]}${s[3]}`.toUpperCase();
+  }
+  return fallback;
+}
+
+function _hexToRgb(hex) {
+  const norm = _normalizeHex(hex, "");
+  if (!norm) return null;
+  return [
+    parseInt(norm.slice(1, 3), 16),
+    parseInt(norm.slice(3, 5), 16),
+    parseInt(norm.slice(5, 7), 16),
+  ];
+}
+
+function _rgbToHex(r, g, b) {
+  const toHex = (n) => _clamp(Math.round(n), 0, 255).toString(16).padStart(2, "0").toUpperCase();
+  return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+}
+
+function _mixRgb(a, b, t) {
+  const k = _clamp(t, 0, 1);
+  return [
+    Math.round(a[0] + (b[0] - a[0]) * k),
+    Math.round(a[1] + (b[1] - a[1]) * k),
+    Math.round(a[2] + (b[2] - a[2]) * k),
+  ];
+}
+
+function _relativeLuminance(r, g, b) {
+  const toLin = (c) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * toLin(r) + 0.7152 * toLin(g) + 0.0722 * toLin(b);
+}
+
+let _bgImgWired = false;
+
+function _ensureBgImgListeners(imgEl) {
+  if (_bgImgWired || !imgEl) return;
+  _bgImgWired = true;
+  imgEl.addEventListener("load", () => {
+    imgEl.classList.add("is-loaded");
+  });
+  imgEl.addEventListener("error", () => {
+    imgEl.classList.remove("is-loaded");
+  });
+}
+
+export const store = {
+  bootstrap: null,
+  settings: {
+    theme: "dark",
+    accent_preset: "",
+    accent_color: APPEARANCE_DEFAULTS.dark.accent_color,
+    wave_color: APPEARANCE_DEFAULTS.dark.wave_color,
+    surface_tint: "",
+    backdrop_color: APPEARANCE_DEFAULTS.dark.backdrop_color,
+    bg_image: "",
+    has_bg_image: false,
+    bg_version: 0,
+    bg_enabled: false,
+    bg_opacity: APPEARANCE_DEFAULTS.dark.bg_opacity,
+    panel_opacity: APPEARANCE_DEFAULTS.dark.panel_opacity,
+    bg_blur: APPEARANCE_DEFAULTS.dark.bg_blur,
+    bg_brightness: APPEARANCE_DEFAULTS.dark.bg_brightness,
+    blind_mode: true,
+    auto_next_on_rate: true,
+    check_updates_on_startup: true,
+    speaker_threshold: 0.68,
+    silence_min_seconds: 0.2,
+    silence_max_seconds: 0.85,
+    use_overlap_detector: true,
+    use_singing_detector: true,
+    branch_validation: false,
+    export_all_sentences: false,
+    export_video_clips: false,
+    export_sample_rate: 16000,
+    cleanup_work: false,
+  },
+  activeView: "extract",
+  updateInfo: null,
+  viewsReady: false,
+  controllers: {
+    extract: null,
+    review: null,
+    settings: null,
+  },
+};
+
+export function applyAppearance(settings = store.settings) {
+  const s = settings && typeof settings === "object" ? settings : store.settings;
+  const root = document.documentElement;
+  const style = root.style;
+
+  const resolvedTheme = s.theme === "light" ? "light" : "dark";
+  const isLight = resolvedTheme === "light";
+  root.setAttribute("data-theme", resolvedTheme);
+
+  const defaults = APPEARANCE_DEFAULTS[resolvedTheme];
+  const accentHex = _normalizeHex(s.accent_color, defaults.accent_color);
+  const waveHex = _normalizeHex(s.wave_color, defaults.wave_color);
+  const accentRgb = _hexToRgb(accentHex) || [229, 165, 75];
+  const waveRgb = _hexToRgb(waveHex) || [139, 163, 199];
+
+  const accentLum = _relativeLuminance(accentRgb[0], accentRgb[1], accentRgb[2]);
+  const accentHoverRgb = isLight
+    ? accentLum < 0.16
+      ? _mixRgb(accentRgb, [255, 255, 255], 0.14)
+      : _mixRgb(accentRgb, [0, 0, 0], 0.12)
+    : _mixRgb(accentRgb, [255, 255, 255], 0.16);
+  const accentHoverHex = _rgbToHex(accentHoverRgb[0], accentHoverRgb[1], accentHoverRgb[2]);
+  const accentInk = accentLum > 0.36 ? "#14110B" : "#FFFFFF";
+  const accentRgbStr = `${accentRgb[0]}, ${accentRgb[1]}, ${accentRgb[2]}`;
+  const waveRgbStr = `${waveRgb[0]}, ${waveRgb[1]}, ${waveRgb[2]}`;
+
+  // Dynamic accent tokens
+  style.setProperty("--accent", accentHex);
+  style.setProperty("--accent-rgb", accentRgbStr);
+  style.setProperty("--accent-hover", accentHoverHex);
+  style.setProperty("--accent-soft", `rgba(${accentRgbStr}, ${isLight ? 0.13 : 0.14})`);
+  style.setProperty("--accent-strong", `rgba(${accentRgbStr}, ${isLight ? 0.22 : 0.24})`);
+  style.setProperty("--accent-ring", `rgba(${accentRgbStr}, 0.35)`);
+  style.setProperty("--border-focus", `rgba(${accentRgbStr}, 0.65)`);
+  style.setProperty("--accent-ink", accentInk);
+
+  // Dynamic waveform tokens
+  const waveDimRgba = `rgba(${waveRgbStr}, ${isLight ? 0.38 : 0.42})`;
+  const origLabelRgb = isLight
+    ? _mixRgb(waveRgb, [15, 23, 42], 0.44)
+    : _mixRgb(waveRgb, [255, 255, 255], 0.36);
+  style.setProperty("--wave-color", waveHex);
+  style.setProperty("--wave-color-rgb", waveRgbStr);
+  style.setProperty("--wave-color-dim", waveDimRgba);
+  style.setProperty("--wave-bar-idle", waveHex);
+  style.setProperty("--wave-bar-dim", waveDimRgba);
+  style.setProperty("--wave-bar-played", accentHex);
+  style.setProperty("--wave-orig-line", `rgba(${waveRgbStr}, ${isLight ? 0.62 : 0.68})`);
+  style.setProperty("--wave-orig-label-text", _rgbToHex(origLabelRgb[0], origLabelRgb[1], origLabelRgb[2]));
+
+  // Backdrop color & derived surface RGB triples (links canvas, glass panels & #app-bg-layer)
+  const rawBackdrop = _normalizeHex(s.backdrop_color, "");
+  let effectiveBackdropHex;
+  if (isLight) {
+    effectiveBackdropHex =
+      !rawBackdrop || rawBackdrop === APPEARANCE_DEFAULTS.dark.backdrop_color
+        ? APPEARANCE_DEFAULTS.light.backdrop_color
+        : rawBackdrop;
+  } else {
+    effectiveBackdropHex =
+      !rawBackdrop || rawBackdrop === APPEARANCE_DEFAULTS.light.backdrop_color
+        ? APPEARANCE_DEFAULTS.dark.backdrop_color
+        : rawBackdrop;
+  }
+
+  const backdropRgb = _hexToRgb(effectiveBackdropHex) || (isLight ? [244, 245, 247] : [17, 19, 23]);
+  const backdropLum = _relativeLuminance(backdropRgb[0], backdropRgb[1], backdropRgb[2]);
+  style.setProperty("--backdrop-color", effectiveBackdropHex);
+
+  if (!isLight) {
+    const panelBaseRgb =
+      backdropLum > 0.42
+        ? _mixRgb(backdropRgb, [17, 19, 23], 0.55)
+        : _mixRgb(backdropRgb, [255, 255, 255], 0.035);
+    const elevRgb = _mixRgb(panelBaseRgb, [255, 255, 255], 0.06);
+    const elevHoverRgb = _mixRgb(panelBaseRgb, [255, 255, 255], 0.105);
+    const insetRgb = _mixRgb(panelBaseRgb, [0, 0, 0], 0.3);
+
+    style.setProperty("--bg-canvas-rgb", `${backdropRgb[0]}, ${backdropRgb[1]}, ${backdropRgb[2]}`);
+    style.setProperty("--bg-panel-rgb", `${panelBaseRgb[0]}, ${panelBaseRgb[1]}, ${panelBaseRgb[2]}`);
+    style.setProperty("--bg-elevated-rgb", `${elevRgb[0]}, ${elevRgb[1]}, ${elevRgb[2]}`);
+    style.setProperty("--bg-elevated-hover-rgb", `${elevHoverRgb[0]}, ${elevHoverRgb[1]}, ${elevHoverRgb[2]}`);
+    style.setProperty("--bg-inset-rgb", `${insetRgb[0]}, ${insetRgb[1]}, ${insetRgb[2]}`);
+  } else {
+    const panelRgb =
+      backdropLum >= 0.45
+        ? _mixRgb(backdropRgb, [255, 255, 255], 0.58)
+        : _mixRgb([255, 255, 255], backdropRgb, 0.12);
+    const elevRgb = _mixRgb(panelRgb, [15, 23, 42], 0.055);
+    const elevHoverRgb = _mixRgb(panelRgb, [15, 23, 42], 0.095);
+    const insetRgb = _mixRgb(panelRgb, [15, 23, 42], 0.065);
+
+    style.setProperty("--bg-canvas-rgb", `${backdropRgb[0]}, ${backdropRgb[1]}, ${backdropRgb[2]}`);
+    style.setProperty("--bg-panel-rgb", `${panelRgb[0]}, ${panelRgb[1]}, ${panelRgb[2]}`);
+    style.setProperty("--bg-elevated-rgb", `${elevRgb[0]}, ${elevRgb[1]}, ${elevRgb[2]}`);
+    style.setProperty("--bg-elevated-hover-rgb", `${elevHoverRgb[0]}, ${elevHoverRgb[1]}, ${elevHoverRgb[2]}`);
+    style.setProperty("--bg-inset-rgb", `${insetRgb[0]}, ${insetRgb[1]}, ${insetRgb[2]}`);
+  }
+
+  // Custom background glassmorphism & filter parameters
+  const bgOpacity = _clamp(Number(s.bg_opacity ?? 0.85), 0.05, 1.0);
+  const panelOpacity = _clamp(Number(s.panel_opacity ?? 0.76), 0.45, 0.96);
+  const bgBlur = _clamp(Number(s.bg_blur ?? 2), 0, 24);
+  const bgBrightness = _clamp(Number(s.bg_brightness ?? 0.78), 0.2, 1.0);
+
+  const canvasOpacity = _clamp(panelOpacity - 0.3, 0.16, 0.76);
+  const elevatedOpacity = Math.min(0.95, panelOpacity + 0.06);
+  const elevatedHoverOpacity = Math.min(0.98, panelOpacity + 0.12);
+  const insetOpacity = Math.min(0.92, panelOpacity + 0.1);
+  const modalOpacity = Math.min(0.96, panelOpacity + 0.14);
+
+  style.setProperty("--bg-opacity", bgOpacity.toFixed(3));
+  style.setProperty("--panel-opacity", panelOpacity.toFixed(3));
+  style.setProperty("--canvas-opacity", canvasOpacity.toFixed(3));
+  style.setProperty("--elevated-opacity", elevatedOpacity.toFixed(3));
+  style.setProperty("--elevated-hover-opacity", elevatedHoverOpacity.toFixed(3));
+  style.setProperty("--inset-opacity", insetOpacity.toFixed(3));
+  style.setProperty("--modal-opacity", modalOpacity.toFixed(3));
+  style.setProperty("--bg-blur", `${bgBlur.toFixed(1)}px`);
+  style.setProperty("--bg-brightness", bgBrightness.toFixed(3));
+
+  const hasCustomBg = Boolean(s.bg_enabled && s.has_bg_image);
+  root.classList.toggle("has-custom-bg", hasCustomBg);
+
+  const bgImg = document.getElementById("app-bg-img");
+  if (bgImg) {
+    _ensureBgImgListeners(bgImg);
+    if (hasCustomBg) {
+      const nextSrc = backgroundUrl(s.bg_version ?? 0);
+      if (bgImg.dataset.bgSrc !== nextSrc) {
+        bgImg.classList.remove("is-loaded");
+        bgImg.dataset.bgSrc = nextSrc;
+        bgImg.src = nextSrc;
+      } else if (bgImg.complete && bgImg.naturalWidth > 0) {
+        bgImg.classList.add("is-loaded");
+      }
+    } else if (!s.has_bg_image) {
+      bgImg.classList.remove("is-loaded");
+      delete bgImg.dataset.bgSrc;
+      bgImg.removeAttribute("src");
+    }
+  }
+
+  window.dispatchEvent(
+    new CustomEvent("ve:appearance-changed", {
+      detail: {
+        theme: resolvedTheme,
+        accent_color: accentHex,
+        wave_color: waveHex,
+        backdrop_color: effectiveBackdropHex,
+        bg_opacity: bgOpacity,
+        panel_opacity: panelOpacity,
+        has_custom_bg: hasCustomBg,
+      },
+    })
+  );
+}
+
+export function buildThemeSwitchPatch(nextTheme, currentSettings = store.settings) {
+  const target = nextTheme === "light" ? "light" : "dark";
+  const prev = target === "light" ? "dark" : "light";
+  const prevDef = APPEARANCE_DEFAULTS[prev];
+  const nextDef = APPEARANCE_DEFAULTS[target];
+  const s = currentSettings || store.settings;
+  const patch = { theme: target };
+  const curAccent = _normalizeHex(s.accent_color, prevDef.accent_color);
+  const curWave = _normalizeHex(s.wave_color, prevDef.wave_color);
+  const curBackdrop = _normalizeHex(s.backdrop_color, prevDef.backdrop_color);
+  if (curAccent === prevDef.accent_color) patch.accent_color = nextDef.accent_color;
+  if (curWave === prevDef.wave_color) patch.wave_color = nextDef.wave_color;
+  if (curBackdrop === prevDef.backdrop_color) {
+    patch.backdrop_color = nextDef.backdrop_color;
+    patch.surface_tint = "";
+  }
+  return patch;
+}
+
+export function applyTheme(theme) {
+  const resolved = theme === "light" ? "light" : "dark";
+  store.settings.theme = resolved;
+  applyAppearance(store.settings);
+  bus.emit("theme:change", resolved);
+}
+
+export function syncSettings(saved) {
+  if (!saved || typeof saved !== "object") return store.settings;
+  const prevTheme = store.settings.theme;
+  store.settings = { ...store.settings, ...saved };
+  applyAppearance(store.settings);
+  if (store.settings.theme !== prevTheme) {
+    bus.emit("theme:change", store.settings.theme);
+  }
+  bus.emit("settings:change", store.settings);
+  return store.settings;
+}
+
+export async function updateSettings(patch, { silent = false } = {}) {
+  const prev = { ...store.settings };
+  const optimistic = { ...store.settings, ...patch };
+  applyAppearance(optimistic);
+  try {
+    const saved = await api.post("/api/settings", patch);
+    return syncSettings(saved);
+  } catch (err) {
+    store.settings = prev;
+    applyAppearance(prev);
+    if (!silent) toast.error(`保存设置失败：${err.message}`);
+    throw err;
+  }
+}
+
+export function switchView(viewName, options = {}) {
+  const setupMode = store.bootstrap && store.bootstrap.status !== "ready";
+  if (setupMode && viewName !== "setup") {
+    viewName = "setup";
+  }
+  store.activeView = viewName;
+
+  const panes = {
+    setup: document.getElementById("view-setup"),
+    extract: document.getElementById("view-extract"),
+    review: document.getElementById("view-review"),
+    settings: document.getElementById("view-settings"),
+  };
+
+  for (const [key, pane] of Object.entries(panes)) {
+    if (!pane) continue;
+    const active = key === viewName;
+    pane.classList.toggle("is-active", active);
+    pane.classList.toggle("is-hidden", !active);
+  }
+
+  const nav = document.getElementById("main-nav");
+  if (nav) {
+    nav.classList.toggle("is-hidden", Boolean(setupMode));
+    nav.querySelectorAll(".nav-tab").forEach((btn) => {
+      const isAct = btn.dataset.view === viewName;
+      btn.classList.toggle("is-active", isAct);
+      btn.setAttribute("aria-selected", isAct ? "true" : "false");
+    });
+  }
+
+  // Pause audio when leaving review or extract
+  if (viewName !== "review" && store.controllers.review) {
+    store.controllers.review.onDeactivate?.();
+  }
+  if (viewName !== "extract" && store.controllers.extract) {
+    store.controllers.extract.onDeactivate?.();
+  }
+
+  if (viewName === "review" && store.controllers.review) {
+    store.controllers.review.onActivate?.(options);
+  } else if (viewName === "extract" && store.controllers.extract) {
+    store.controllers.extract.onActivate?.(options);
+  } else if (viewName === "settings" && store.controllers.settings) {
+    store.controllers.settings.onActivate?.();
+  }
+}
+
+export function loadSeedsIntoExtract(paths, speakerLabel) {
+  if (store.controllers.extract) {
+    store.controllers.extract.importReferencePaths(paths, speakerLabel);
+  }
+  switchView("extract");
+}
+
+export async function refreshBootstrap() {
+  const data = await api.get("/api/bootstrap/state");
+  store.bootstrap = data;
+  if (data.settings) {
+    store.settings = { ...store.settings, ...data.settings };
+    applyAppearance(store.settings);
+  }
+
+  const verEl = document.getElementById("header-version");
+  if (verEl) {
+    verEl.textContent = `v${data.version || "1.0"}`;
+    verEl.title = `Build ${data.build || "—"} · ${data.install_root || ""}`;
+  }
+
+  bus.emit("bootstrap:updated", data);
+
+  if (data.status !== "ready") {
+    const setupPane = document.getElementById("view-setup");
+    renderSetupGate(setupPane, _ctx);
+    switchView("setup");
+    return data;
+  }
+
+  if (!store.viewsReady) {
+    store.viewsReady = true;
+    store.controllers.extract = initExtractView(document.getElementById("view-extract"), _ctx);
+    store.controllers.review = initReviewView(document.getElementById("view-review"), _ctx);
+    store.controllers.settings = initSettingsView(document.getElementById("view-settings"), _ctx);
+    switchView("extract");
+  } else if (store.activeView === "setup") {
+    switchView("extract");
+  }
+  return data;
+}
+
+export function setUpdateIndicator(hasUpdate, info = null) {
+  if (info) store.updateInfo = info;
+  const dot = document.getElementById("header-update-dot");
+  if (dot) dot.classList.toggle("is-hidden", !hasUpdate);
+}
+
+const _ctx = {
+  api,
+  bus,
+  store,
+  toast,
+  modal,
+  escapeHtml,
+  basename,
+  dirname,
+  formatDuration,
+  formatClock,
+  parsePastedPaths,
+  mediaUrl,
+  mediaSliceUrl,
+  waveformUrl,
+  backgroundUrl,
+  APPEARANCE_DEFAULTS,
+  buildThemeSwitchPatch,
+  applyAppearance,
+  applyTheme,
+  syncSettings,
+  updateSettings,
+  switchView,
+  refreshBootstrap,
+  loadSeedsIntoExtract,
+  setUpdateIndicator,
+  openUpdater: () => openUpdaterModal(_ctx),
+};
+
+// ============================================================================
+// Header Wiring, Heartbeat & Boot Sequence
+// ============================================================================
+
+function _wireHeader() {
+  const nav = document.getElementById("main-nav");
+  if (nav) {
+    nav.addEventListener("click", (ev) => {
+      const btn = ev.target.closest(".nav-tab");
+      if (!btn || !btn.dataset.view) return;
+      switchView(btn.dataset.view);
+    });
+  }
+
+  const btnOutput = document.getElementById("btn-open-output");
+  if (btnOutput) {
+    btnOutput.addEventListener("click", async () => {
+      const outputDir = store.bootstrap?.directories?.output;
+      if (!outputDir) {
+        toast.warn("尚未获取到输出目录路径");
+        return;
+      }
+      try {
+        await api.post("/api/open-path", { path: outputDir });
+      } catch (err) {
+        toast.error(`无法打开输出目录：${err.message}`);
+      }
+    });
+  }
+
+  const btnUpdate = document.getElementById("btn-check-update");
+  if (btnUpdate) {
+    btnUpdate.addEventListener("click", () => openUpdaterModal(_ctx));
+  }
+
+  const btnTheme = document.getElementById("btn-theme-toggle");
+  if (btnTheme) {
+    btnTheme.addEventListener("click", () => {
+      const next = store.settings.theme === "dark" ? "light" : "dark";
+      updateSettings(buildThemeSwitchPatch(next, store.settings), { silent: true }).catch(() => {});
+    });
+  }
+
+  bus.on("job_progress", () => {
+    document.getElementById("nav-extract-badge")?.classList.remove("is-hidden");
+  });
+  bus.on("job_complete", () => {
+    document.getElementById("nav-extract-badge")?.classList.add("is-hidden");
+  });
+  bus.on("job_error", () => {
+    document.getElementById("nav-extract-badge")?.classList.add("is-hidden");
+  });
+}
+
+function _startHeartbeat() {
+  const beat = () => {
+    if (bus._closing) return;
+    api.post("/api/heartbeat", {}).catch(() => {});
+  };
+  beat();
+  window.setInterval(beat, 10000);
+}
+
+async function _silentUpdateCheck() {
+  if (!store.settings.check_updates_on_startup) return;
+  try {
+    const info = await api.get("/api/updates/check");
+    setUpdateIndicator(Boolean(info.has_update), info);
+    if (info.has_update) {
+      toast.info(`发现新版本 v${info.remote_version}，可点击右上角「检查更新」查看`, 5000);
+    }
+  } catch {
+    // Offline or GitHub unreachable — stay quiet on startup check
+  }
+}
+
+// ============================================================================
+// Native OS File Drag-and-Drop Overlay & `ve:native-drop` Dispatcher
+// ============================================================================
+
+function _wireNativeFileDrop() {
+  const overlay = document.createElement("div");
+  overlay.id = "native-drop-overlay";
+  overlay.className = "native-drop-overlay is-hidden";
+  overlay.setAttribute("aria-hidden", "true");
+  overlay.innerHTML = `
+    <div class="native-drop-card">
+      <div class="native-drop-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="26" height="26" fill="none">
+          <path d="M12 4v11m0 0l-4-4m4 4l4-4M4 18.5h16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </div>
+      <div class="native-drop-title" id="native-drop-title">松开以切换到「提取工作台」并导入</div>
+      <div class="native-drop-sub" id="native-drop-sub">支持音视频文件与 .ass / .ssa / .srt / .vtt 字幕</div>
+    </div>
+    <div class="native-drop-pill" id="native-drop-pill"></div>
+  `;
+  document.body.appendChild(overlay);
+
+  const pillEl = overlay.querySelector("#native-drop-pill");
+  const titleEl = overlay.querySelector("#native-drop-title");
+  const subEl = overlay.querySelector("#native-drop-sub");
+
+  let dragDepth = 0;
+  let draggingFiles = false;
+  let activeHighlightEls = [];
+  let lastDropContext = { zone: null, negGroupIdx: null, targetIdx: null, timestamp: 0 };
+
+  const isFileDrag = (ev) => {
+    const types = ev.dataTransfer?.types;
+    if (!types) return false;
+    return Array.from(types).includes("Files");
+  };
+
+  const isSetupBlocked = () => Boolean(!store.viewsReady || (store.bootstrap && store.bootstrap.status !== "ready"));
+
+  const resolveDropContext = (ev) => {
+    if (store.activeView !== "extract") {
+      return { zone: null, negGroupIdx: null, targetIdx: null };
+    }
+    const rawTarget = ev.target instanceof Element ? ev.target : document.elementFromPoint(ev.clientX, ev.clientY);
+    const zoneEl = rawTarget?.closest?.("[data-drop-zone]") || null;
+    const zone = zoneEl?.dataset.dropZone || null;
+    const negGroupEl = rawTarget?.closest?.("[data-neg-group-idx]") || null;
+    const negGroupIdx = negGroupEl ? Number(negGroupEl.dataset.negGroupIdx) : null;
+    const targetRowEl = rawTarget?.closest?.("[data-target-idx]") || null;
+    const targetIdx = targetRowEl ? Number(targetRowEl.dataset.targetIdx) : null;
+    return {
+      zone,
+      negGroupIdx: Number.isInteger(negGroupIdx) ? negGroupIdx : null,
+      targetIdx: Number.isInteger(targetIdx) ? targetIdx : null,
+    };
+  };
+
+  const clearHighlights = () => {
+    for (const el of activeHighlightEls) {
+      el.classList.remove("is-drop-active");
+    }
+    activeHighlightEls = [];
+  };
+
+  const clearDragVisuals = () => {
+    dragDepth = 0;
+    draggingFiles = false;
+    document.body.classList.remove("is-file-dragging");
+    clearHighlights();
+    overlay.classList.add("is-hidden");
+    overlay.classList.remove("is-extract-mode", "is-full-mode");
+  };
+
+  const updateDragVisuals = (dropCtx) => {
+    clearHighlights();
+    if (isSetupBlocked() || modal.isOpen()) {
+      document.body.classList.remove("is-file-dragging");
+      overlay.classList.add("is-hidden");
+      overlay.classList.remove("is-extract-mode", "is-full-mode");
+      return;
+    }
+
+    document.body.classList.add("is-file-dragging");
+    overlay.classList.remove("is-hidden");
+
+    if (store.activeView === "extract") {
+      overlay.classList.add("is-extract-mode");
+      overlay.classList.remove("is-full-mode");
+
+      const extractPane = document.getElementById("view-extract");
+      if (extractPane) {
+        const highlightZone = dropCtx.zone || "targets";
+        const zoneSection = extractPane.querySelector(`[data-drop-zone="${highlightZone}"]`);
+        if (zoneSection) {
+          zoneSection.classList.add("is-drop-active");
+          activeHighlightEls.push(zoneSection);
+        }
+        if (highlightZone === "exclusions" && dropCtx.negGroupIdx != null) {
+          const grpEl = extractPane.querySelector(`[data-neg-group-idx="${dropCtx.negGroupIdx}"]`);
+          if (grpEl) {
+            grpEl.classList.add("is-drop-active");
+            activeHighlightEls.push(grpEl);
+          }
+        } else if (highlightZone === "targets" && dropCtx.targetIdx != null) {
+          const rowEl = extractPane.querySelector(`[data-target-idx="${dropCtx.targetIdx}"]`);
+          if (rowEl) {
+            rowEl.classList.add("is-drop-active");
+            activeHighlightEls.push(rowEl);
+          }
+        }
+      }
+
+      const hint = store.controllers.extract?.getDropHint?.(dropCtx) || "松开鼠标以添加到待提取音视频";
+      if (pillEl) pillEl.textContent = hint;
+    } else {
+      overlay.classList.add("is-full-mode");
+      overlay.classList.remove("is-extract-mode");
+      if (titleEl) titleEl.textContent = "松开以切换到「提取工作台」并导入";
+      if (subEl) subEl.textContent = "支持音视频文件与 .ass / .ssa / .srt / .vtt 字幕";
+    }
+  };
+
+  // Use capture phase so WebView2/pywebview's document-level stopPropagation handlers never hide dragover/drop.
+  window.addEventListener(
+    "dragenter",
+    (ev) => {
+      if (!isFileDrag(ev)) return;
+      ev.preventDefault();
+      dragDepth += 1;
+      draggingFiles = true;
+      if (!isSetupBlocked() && !modal.isOpen()) {
+        const dropCtx = resolveDropContext(ev);
+        lastDropContext = { ...dropCtx, timestamp: Date.now() };
+        updateDragVisuals(dropCtx);
+      }
+    },
+    true
+  );
+
+  window.addEventListener(
+    "dragover",
+    (ev) => {
+      if (!isFileDrag(ev)) return;
+      ev.preventDefault();
+      if (ev.dataTransfer) {
+        ev.dataTransfer.dropEffect = isSetupBlocked() || modal.isOpen() ? "none" : "copy";
+      }
+      draggingFiles = true;
+      if (!isSetupBlocked() && !modal.isOpen()) {
+        const dropCtx = resolveDropContext(ev);
+        lastDropContext = { ...dropCtx, timestamp: Date.now() };
+        updateDragVisuals(dropCtx);
+      }
+    },
+    true
+  );
+
+  window.addEventListener(
+    "dragleave",
+    (ev) => {
+      if (!draggingFiles) return;
+      dragDepth = Math.max(0, dragDepth - 1);
+      const leftWindow =
+        ev.relatedTarget === null &&
+        (ev.clientX <= 0 || ev.clientY <= 0 || ev.clientX >= window.innerWidth || ev.clientY >= window.innerHeight);
+      if (dragDepth === 0 || leftWindow) {
+        clearDragVisuals();
+      }
+    },
+    true
+  );
+
+  window.addEventListener(
+    "drop",
+    (ev) => {
+      if (isFileDrag(ev)) {
+        ev.preventDefault();
+        if (!isSetupBlocked() && !modal.isOpen()) {
+          const dropCtx = resolveDropContext(ev);
+          lastDropContext = { ...dropCtx, timestamp: Date.now() };
+        }
+      }
+      clearDragVisuals();
+    },
+    true
+  );
+
+  window.addEventListener("dragend", clearDragVisuals, true);
+  window.addEventListener("blur", clearDragVisuals);
+
+  window.addEventListener("ve:native-drop", (ev) => {
+    clearDragVisuals();
+    const rawPaths = Array.isArray(ev?.detail?.paths) ? ev.detail.paths : [];
+    const paths = rawPaths.map((p) => String(p || "").trim()).filter(Boolean);
+    if (!paths.length || isSetupBlocked()) return;
+
+    const freshCtx =
+      Date.now() - lastDropContext.timestamp < 4000
+        ? {
+            zone: lastDropContext.zone,
+            negGroupIdx: lastDropContext.negGroupIdx,
+            targetIdx: lastDropContext.targetIdx,
+          }
+        : { zone: null, negGroupIdx: null, targetIdx: null };
+    lastDropContext = { zone: null, negGroupIdx: null, targetIdx: null, timestamp: 0 };
+
+    const wasOnExtract = store.activeView === "extract";
+    if (!wasOnExtract) {
+      switchView("extract");
+    }
+    const effectiveCtx = wasOnExtract ? freshCtx : { zone: null, negGroupIdx: null, targetIdx: null };
+    store.controllers.extract?.handleNativeDrop?.(paths, effectiveCtx);
+  });
+}
+
+async function boot() {
+  applyAppearance(store.settings);
+  _wireHeader();
+  _wireNativeFileDrop();
+  bus.connect();
+  _startHeartbeat();
+
+  try {
+    await refreshBootstrap();
+    // Silent background update check after UI settles
+    window.setTimeout(_silentUpdateCheck, 2200);
+  } catch (err) {
+    toast.error(`初始化本地服务失败：${err.message}`, 8000);
+  }
+}
+
+boot();
