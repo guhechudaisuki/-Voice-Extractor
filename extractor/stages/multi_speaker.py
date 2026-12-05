@@ -3,14 +3,15 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Sequence
 
 import numpy as np
 
 from .. import pipeline_common as common
-from ..nextgen.identity_cluster import trimmed_centroid
+from . import discovery_clustering as discovery
+from .discovery_clustering import _DiscoveryGroup
 from .dual_track import _trim_cue_dead_silence_edges
 
 
@@ -63,46 +64,6 @@ def _unique_role_specs(
 
 
 @dataclass
-class _DiscoveryGroup:
-    cluster_id: int
-    member_ids: list[int]
-    p_vecs: np.ndarray
-    s_vecs: np.ndarray
-    ac_vecs: np.ndarray | None
-    p_cent: np.ndarray
-    s_cent: np.ndarray
-    ac_cent: np.ndarray | None
-
-    @classmethod
-    def from_members(cls, cluster_id, member_ids, vectors):
-        member_ids = sorted(member_ids)
-        p = np.stack([vectors[m][0] for m in member_ids])
-        s = np.stack([vectors[m][1] for m in member_ids])
-        ac = [vectors[m][2] for m in member_ids if vectors[m][2] is not None]
-        return cls(cluster_id, member_ids, p, s, np.stack(ac) if ac else None,
-                   trimmed_centroid(p), trimmed_centroid(s), _mean_unit(ac))
-
-    def merge_score(self, other) -> float | None:
-        cent_p = float(self.p_cent @ other.p_cent)
-        cent_s = float(self.s_cent @ other.s_cent)
-        if cent_p < 0.78 or cent_s < 0.75:
-            return None
-        avg_p = float((self.p_vecs @ other.p_vecs.T).mean())
-        avg_s = float((self.s_vecs @ other.s_vecs.T).mean())
-        if avg_p < 0.50 or avg_s < 0.32:
-            return None
-        if self.ac_cent is None or other.ac_cent is None:
-            score = 0.55 * cent_p + 0.45 * cent_s
-            return score if score >= 0.78 else None
-        cent_ac = float(self.ac_cent @ other.ac_cent)
-        avg_ac = float((self.ac_vecs @ other.ac_vecs.T).mean())
-        if avg_ac < 0.38 or (cent_ac < 0.62 and not (cent_p >= 0.84 and cent_s >= 0.80 and cent_ac >= 0.58)):
-            return None
-        score = 0.40 * cent_p + 0.35 * cent_s + 0.25 * cent_ac
-        return score if score >= 0.75 else None
-
-
-@dataclass
 class _DiscoveredSpeakerCluster:
     cluster_id: int
     spans: list[common.TimeSpan]
@@ -114,7 +75,28 @@ class _DiscoveredSpeakerCluster:
     seed_indexes: tuple[int, ...]
     speaker_label: str = ""
     is_minor: bool = False
+    va_centroid: np.ndarray | None = None
+    member_vectors: list = field(default_factory=list, repr=False)
 
+    @property
+    def centers(self):
+        return self.primary_centroid, self.secondary_centroid, self.anime_char_centroid, self.va_centroid
+
+
+def _export_cluster(cluster_id, spans, vectors, *, minor=False):
+    group = _DiscoveryGroup.from_members(cluster_id, range(len(spans)), vectors)
+    p, s, ac, va = group.centers
+    scores = [float(v[0] @ p) for v in vectors]
+    quality = [discovery.affinity(discovery.similarities(v, group.centers)) for v in vectors]
+    if minor:
+        # A pooled minor centroid is metadata only and never enters the gallery.
+        p, s = (_mean_unit([v[ch] for v in vectors]) for ch in (0, 1))
+    return _DiscoveredSpeakerCluster(
+        cluster_id, spans, p if p is not None else np.zeros(1, np.float32),
+        s if s is not None else np.zeros(1, np.float32), ac, round(sum(sp.duration for sp in spans), 4),
+        scores, () if minor else discovery.seed_indexes(spans, quality),
+        "_minor_speakers" if minor else "", minor, va, vectors,
+    )
 
 def _save_gallery(npz_path: Path, json_path: Path, gallery: list[dict], next_id: int) -> None:
     arrays: dict[str, np.ndarray] = {}
@@ -124,6 +106,8 @@ def _save_gallery(npz_path: Path, json_path: Path, gallery: list[dict], next_id:
         arrays[f"s_{idx}"] = np.asarray(entry["s_centroid"], dtype=np.float32)
         if entry.get("ac_centroid") is not None:
             arrays[f"ac_{idx}"] = np.asarray(entry["ac_centroid"], dtype=np.float32)
+        if entry.get("va_centroid") is not None:
+            arrays[f"va_{idx}"] = np.asarray(entry["va_centroid"], dtype=np.float32)
         meta_rows.append(
             {
                 "speaker_label": entry["speaker_label"],
@@ -165,6 +149,7 @@ def _load_gallery(npz_path: Path, json_path: Path) -> tuple[list[dict], int]:
                     "p_centroid": np.asarray(arrays[p_key], dtype=np.float32),
                     "s_centroid": np.asarray(arrays[s_key], dtype=np.float32),
                     "ac_centroid": np.asarray(arrays[ac_key], dtype=np.float32) if ac_key in arrays else None,
+                    "va_centroid": np.asarray(arrays[f"va_{idx}"], dtype=np.float32) if f"va_{idx}" in arrays else None,
                 }
             )
         if hasattr(arrays, "close"):
@@ -406,323 +391,221 @@ class MultiSpeakerMethods:
         return pieces
 
     @staticmethod
-    def _consolidate_discovered_clusters(groups, vectors) -> list[_DiscoveryGroup]:
-        groups = list(groups)
-        while len(groups) > 1:
-            best_score, best_pair = -1.0, None
-            for i, left in enumerate(groups):
-                for j in range(i + 1, len(groups)):
-                    score = left.merge_score(groups[j])
-                    if score is not None and score > best_score:
-                        best_score, best_pair = score, (i, j)
-            if best_pair is None:
-                break
-            i, j = best_pair
-            left, right = groups[i], groups.pop(j)
-            groups[i] = _DiscoveryGroup.from_members(left.cluster_id, left.member_ids + right.member_ids, vectors)
-        return groups
+    def _consolidate_discovered_clusters(groups, vectors):
+        return discovery.consolidate_fragments(discovery.agglomerate(groups))
 
     @staticmethod
     def _reassign_cluster_outliers(groups, vectors, spans, *, minor_min_turns, minor_min_seconds):
-        for _ in range(2):
-            major = [g for g in groups if len(g.member_ids) >= minor_min_turns
-                     or sum(spans[m].duration for m in g.member_ids) >= minor_min_seconds]
-            if len(major) < 2:
-                break
-            moves = {}
-            for source in major:
-                for m in source.member_ids:
-                    p, s, ac = vectors[m]
-                    alternatives = []
-                    for dest in major:
-                        if dest is source:
-                            continue
-                        p_alt, s_alt = float(p @ dest.p_cent), float(s @ dest.s_cent)
-                        if p_alt >= 0.62 and s_alt >= 0.48:
-                            alternatives.append((dest, p_alt, s_alt))
-                    if not alternatives:
+        major = [g for g in groups if len(g.member_ids) >= minor_min_turns
+                 or sum(spans[m].duration for m in g.member_ids) >= minor_min_seconds]
+        return discovery.reassign_outliers(groups, vectors, major, loose=None)
+
+    def _discovery_vectors(self, spans, waveform, verifier, shared_caches):
+        cache = shared_caches.setdefault("turn_vectors", {}) if isinstance(shared_caches, dict) else {}
+        keys = [(round(float(sp.start), 4), round(float(sp.end), 4)) for sp in spans]
+        missing = [i for i, key in enumerate(keys) if key not in cache]
+        waves = {i: self._waveform_span(waveform, spans[i]) for i in missing}
+        if missing:
+            if verifier.secondary is None:
+                verifier.secondary = verifier._boundary_secondary_factory()
+            batch = list(waves.values())
+            primary = verifier.primary._embeddings_from_waveforms(batch)
+            secondary = verifier.secondary._embeddings_from_waveforms(batch)
+            for i, p, s in zip(missing, primary, secondary):
+                cache[keys[i]] = (_l2_normalize(p.detach().cpu().numpy()), _l2_normalize(s.detach().cpu().numpy()))
+
+        legacy = [i for i, key in enumerate(keys) if len(cache[key]) < 4]
+        encoders = None
+        if legacy and waveform.numel():
+            try:
+                encoders = verifier.anime_pair()
+            except Exception:
+                pass
+        for i in legacy:
+            row = list(cache[keys[i]])
+            first_missing = len(row)
+            row += [None] * (4 - first_missing)
+            if encoders is not None:
+                wave = waves[i] if i in waves else self._waveform_span(waveform, spans[i])
+                for ch in (2, 3):
+                    if row[ch] is not None:
                         continue
-                    own = source
-                    if len(source.member_ids) > 1:
-                        own = _DiscoveryGroup.from_members(source.cluster_id, [i for i in source.member_ids if i != m], vectors)
-                    p_own, s_own = float(p @ own.p_cent), float(s @ own.s_cent)
-                    best_margin = 0.0
-                    for dest, p_alt, s_alt in alternatives:
-                        dp, ds = p_alt - p_own, s_alt - s_own
-                        if dp < 0.06 or ds < 0.06:
-                            continue
-                        if ac is not None and own.ac_cent is not None and dest.ac_cent is not None:
-                            if float(ac @ dest.ac_cent) < float(ac @ own.ac_cent) + 0.02:
-                                continue
-                        if dp + ds > best_margin:
-                            best_margin = dp + ds
-                            moves[m] = dest.cluster_id
-            if not moves:
-                break
-            # Apply the pass simultaneously so later decisions see the same evidence.
-            members = {g.cluster_id: [] for g in groups}
-            for g in groups:
-                for m in g.member_ids:
-                    members[moves.get(m, g.cluster_id)].append(m)
-            groups = [_DiscoveryGroup.from_members(cid, ids, vectors) for cid, ids in members.items() if ids]
-        return groups
+                    try:
+                        vec = _l2_normalize(encoders[ch - 2].encode(wave, sample_rate=16000))
+                        row[ch] = vec if vec.any() else None
+                    except Exception:
+                        continue
+            cache[keys[i]] = tuple(row)
+        return [cache[key] for key in keys]
 
     def _discover_remaining_speakers(
-        self,
-        remaining_spans: Sequence[common.TimeSpan],
-        target_waveform: common.torch.Tensor,
-        verifier: common.DualSpeakerVerifier,
-        shared_caches: dict | None,
-        exclusion_bank: Sequence[dict],
-        rejected: list[common.CandidateSentence],
-        *,
-        min_output_seconds: float,
-        minor_min_seconds: float = 2.5,
-        minor_min_turns: int = 2,
+        self, remaining_spans: Sequence[common.TimeSpan], target_waveform: common.torch.Tensor,
+        verifier: common.DualSpeakerVerifier, shared_caches: dict | None, exclusion_bank: Sequence[dict],
+        rejected: list[common.CandidateSentence], *, min_output_seconds: float,
+        minor_min_seconds: float | None = None, minor_min_turns: int | None = None,
     ) -> list[_DiscoveredSpeakerCluster]:
-        from ..nextgen.identity_cluster import TurnEvidence, cluster_turns
-
-        eligible_spans = [s for s in remaining_spans if s.duration >= max(0.35, min_output_seconds)]
-        if not eligible_spans:
+        eligible = [sp for sp in remaining_spans if sp.duration >= max(0.35, min_output_seconds)]
+        if not eligible:
             return []
-        if verifier.secondary is None:
-            verifier.secondary = verifier._boundary_secondary_factory()
-
-        turn_cache = shared_caches.setdefault("turn_vectors", {}) if isinstance(shared_caches, dict) else {}
-        anime_pair = None
-        try:
-            anime_pair = verifier.anime_pair()
-        except Exception:
-            anime_pair = None
-        anime_char = anime_pair[0] if anime_pair is not None else None
-
-        missing_indices: list[int] = []
-        missing_waves: list[common.torch.Tensor] = []
-        cached_vecs: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray | None]] = {}
-        for idx, span in enumerate(eligible_spans):
-            key = (round(float(span.start), 4), round(float(span.end), 4))
-            if key in turn_cache:
-                cached_vecs[idx] = turn_cache[key]
+        rows = self._discovery_vectors(eligible, target_waveform, verifier, shared_caches)
+        spans, raw = [], []
+        for sp, row in zip(eligible, rows):
+            role = self._matches_global_exclusion(*row[:3], exclusion_bank, cluster_level=False)
+            if role is not None:
+                rejected.append(common.CandidateSentence(sp.start, sp.end, "", reject_reason="命中全局排除人物",
+                                                         diagnostics={"global_exclusion_role": role}))
             else:
-                missing_indices.append(idx)
-                missing_waves.append(self._waveform_span(target_waveform, span))
-
-        if missing_waves:
-            p_batch = verifier.primary._embeddings_from_waveforms(missing_waves)
-            s_batch = verifier.secondary._embeddings_from_waveforms(missing_waves)
-            for pos, idx in enumerate(missing_indices):
-                p_vec = _l2_normalize(p_batch[pos].detach().cpu().numpy())
-                s_vec = _l2_normalize(s_batch[pos].detach().cpu().numpy())
-                ac_vec = None
-                if anime_char is not None:
-                    try:
-                        ac_vec = _l2_normalize(anime_char.encode(missing_waves[pos], sample_rate=16000))
-                    except Exception:
-                        ac_vec = None
-                key = (round(float(eligible_spans[idx].start), 4), round(float(eligible_spans[idx].end), 4))
-                turn_cache[key] = (p_vec, s_vec, ac_vec)
-                cached_vecs[idx] = turn_cache[key]
-
-        surviving_spans: list[common.TimeSpan] = []
-        surviving_vecs: list[tuple[np.ndarray, np.ndarray, np.ndarray | None]] = []
-        turns: list[TurnEvidence] = []
-        for idx, span in enumerate(eligible_spans):
-            p_vec, s_vec, ac_vec = cached_vecs[idx]
-            matched_excl = self._matches_global_exclusion(
-                p_vec, s_vec, ac_vec, exclusion_bank, cluster_level=False
-            )
-            if matched_excl is not None:
-                rejected.append(
-                    common.CandidateSentence(
-                        span.start,
-                        span.end,
-                        "",
-                        reject_reason="命中全局排除人物",
-                        diagnostics={"global_exclusion_role": matched_excl},
-                    )
-                )
-                continue
-            turn_idx = len(turns)
-            surviving_spans.append(span)
-            surviving_vecs.append((p_vec, s_vec, ac_vec))
-            turns.append(
-                TurnEvidence(
-                    index=turn_idx,
-                    start=span.start,
-                    end=span.end,
-                    speech_seconds=span.duration,
-                    primary=p_vec,
-                    secondary=s_vec,
-                    usable=True,
-                )
-            )
-
-        if not turns:
+                spans.append(sp)
+                raw.append(row)
+        if not spans:
             return []
 
-        raw_clusters = cluster_turns(
-            turns,
-            min_members=1,
-            min_speech_seconds=min_output_seconds,
-        )
+        anchors = [i for i, sp in enumerate(spans) if sp.duration >= 1.5]
+        if len(spans) < 15 or len(anchors) < 6:
+            anchors = list(range(len(spans)))
+        anchor_set = set(anchors)
+        loose = [i for i in range(len(spans)) if i not in anchor_set]
+        vectors = discovery.informative_views(raw, anchors)
+        groups = discovery.agglomerate([_DiscoveryGroup.from_members(i, [i], vectors) for i in anchors], anchor=True)
+        if exclusion_bank:
+            kept = []
+            for g in groups:
+                role = self._matches_global_exclusion(g.p_cent, g.s_cent, _mean_unit([raw[i][2] for i in g.member_ids]),
+                                                      exclusion_bank, cluster_level=True)
+                if role is None:
+                    kept.append(g)
+                else:
+                    rejected.extend(common.CandidateSentence(spans[i].start, spans[i].end, "",
+                                    reject_reason="命中全局排除人物（簇级硬排除）", diagnostics={"global_exclusion_role": role})
+                                    for i in g.member_ids)
+            groups = kept
 
-        major_clusters: list[_DiscoveredSpeakerCluster] = []
-        minor_spans: list[common.TimeSpan] = []
-        minor_p: list[np.ndarray] = []
-        minor_s: list[np.ndarray] = []
-        minor_ac: list[np.ndarray] = []
-        minor_scores: list[float] = []
+        adaptive = 0.0
+        if minor_min_turns is None and minor_min_seconds is None and len(spans) >= 15:
+            adaptive = min(1.0, max(0.0, (sum(sp.duration for sp in spans) - 60) / 60))
 
-        groups = []
-        for cluster in raw_clusters:
-            member_ids = [m for m in cluster.members if 0 <= m < len(surviving_spans)]
-            if not member_ids:
-                continue
-            p_cent = _l2_normalize(cluster.primary_centroid)
-            s_cent = _l2_normalize(cluster.secondary_centroid)
-            ac_cent = _mean_unit([surviving_vecs[m][2] for m in member_ids if surviving_vecs[m][2] is not None])
-            matched_excl = self._matches_global_exclusion(
-                p_cent, s_cent, ac_cent, exclusion_bank, cluster_level=True
-            )
-            if matched_excl is not None:
-                for m in member_ids:
-                    sp = surviving_spans[m]
-                    rejected.append(
-                        common.CandidateSentence(
-                            sp.start,
-                            sp.end,
-                            "",
-                            reject_reason="命中全局排除人物（簇级硬排除）",
-                            diagnostics={"global_exclusion_role": matched_excl},
-                        )
-                    )
-                continue
-            groups.append(_DiscoveryGroup.from_members(cluster.cluster_id, member_ids, surviving_vecs))
+        def supported(g):
+            return discovery.major_support(len(g.member_ids), sum(spans[i].duration for i in g.member_ids),
+                                           adaptive, 2 if minor_min_turns is None else minor_min_turns,
+                                           2.5 if minor_min_seconds is None else minor_min_seconds)
 
-        groups = self._consolidate_discovered_clusters(groups, surviving_vecs)
-        groups = self._reassign_cluster_outliers(
-            groups, surviving_vecs, surviving_spans, minor_min_turns=minor_min_turns, minor_min_seconds=minor_min_seconds,
-        )
-        for cluster in groups:
-            member_ids = cluster.member_ids
-            p_cent, s_cent, ac_cent = cluster.p_cent, cluster.s_cent, cluster.ac_cent
-            c_spans = [surviving_spans[m] for m in member_ids]
-            c_scores = (cluster.p_vecs @ p_cent).tolist()
-            speech_sum = sum(sp.duration for sp in c_spans)
-            is_major = (len(c_spans) >= minor_min_turns) or (speech_sum >= minor_min_seconds)
-            if is_major:
-                # Top-3 purest seed indices within this cluster.
-                seed_rank = sorted(
-                    range(len(c_spans)),
-                    key=lambda i: (
-                        1 if 1.5 <= c_spans[i].duration <= 6.0 else 0,
-                        c_scores[i],
-                        min(c_spans[i].duration, 6.0),
-                    ),
-                    reverse=True,
-                )[:3]
-                major_clusters.append(
-                    _DiscoveredSpeakerCluster(
-                        cluster_id=int(cluster.cluster_id),
-                        spans=c_spans,
-                        primary_centroid=p_cent,
-                        secondary_centroid=s_cent,
-                        anime_char_centroid=ac_cent,
-                        total_speech_seconds=round(speech_sum, 4),
-                        member_scores=c_scores,
-                        seed_indexes=tuple(seed_rank),
-                    )
-                )
+        groups = self._consolidate_discovered_clusters(groups, vectors)
+        groups = discovery.reassign_outliers(groups, vectors, [g for g in groups if supported(g)], loose)
+        majors = [g for g in groups if supported(g)]
+        for g in groups:
+            if not supported(g):
+                loose.extend(g.member_ids)
+
+        # All loose turns see the same supported centroids, irrespective of input order.
+        members = {g.cluster_id: list(g.member_ids) for g in majors}
+        minor = []
+        for i in loose:
+            dest = discovery.attach_loose(vectors[i], majors)
+            if dest is not None:
+                members[dest].append(i)
             else:
-                for m, sc in zip(member_ids, c_scores):
-                    minor_spans.append(surviving_spans[m])
-                    minor_p.append(surviving_vecs[m][0])
-                    minor_s.append(surviving_vecs[m][1])
-                    if surviving_vecs[m][2] is not None:
-                        minor_ac.append(surviving_vecs[m][2])
-                    minor_scores.append(sc)
+                minor.append(i)
 
-        major_clusters.sort(key=lambda item: item.total_speech_seconds, reverse=True)
-        if minor_spans:
-            minor_p_cent = _mean_unit(minor_p)
-            minor_s_cent = _mean_unit(minor_s)
-            major_clusters.append(
-                _DiscoveredSpeakerCluster(
-                    cluster_id=999999,
-                    spans=minor_spans,
-                    primary_centroid=minor_p_cent if minor_p_cent is not None else np.zeros(1, dtype=np.float32),
-                    secondary_centroid=minor_s_cent if minor_s_cent is not None else np.zeros(1, dtype=np.float32),
-                    anime_char_centroid=_mean_unit(minor_ac),
-                    total_speech_seconds=round(sum(sp.duration for sp in minor_spans), 4),
-                    member_scores=minor_scores,
-                    seed_indexes=(0,),
-                    speaker_label="_minor_speakers",
-                    is_minor=True,
-                )
-            )
-        return major_clusters
+        def export(cid, ids, is_minor=False):
+            ids = sorted(ids, key=lambda i: (spans[i].start, spans[i].end))
+            return _export_cluster(cid, [spans[i] for i in ids], [vectors[i] for i in ids], minor=is_minor)
+
+        result = sorted((export(cid, ids) for cid, ids in members.items()), key=lambda c: -c.total_speech_seconds)
+        if minor:
+            result.append(export(999999, minor, True))
+        return result
 
     @staticmethod
     def _link_discovered_speakers_across_episodes(
-        episode_clusters: Sequence[_DiscoveredSpeakerCluster],
-        gallery: list[dict],
-        next_id: int,
+        episode_clusters: list[_DiscoveredSpeakerCluster], gallery: list[dict], next_id: int,
     ) -> int:
+        keys = ("p_centroid", "s_centroid", "ac_centroid", "va_centroid")
+
+        def match(left, right, strict):
+            scores = discovery.similarities(left, right)
+            p, s, ac, va = scores
+            if ac is not None and va is not None:
+                floors = (0.55, 0.50, 0.69, 0.51) if strict else (0.48, 0.40, 0.55, 0.36)
+                threshold = 0.68 if strict else 0.59
+            else:
+                floors = (0.82, 0.77, 0.64, 0.51) if strict else (0.56, 0.48, 0.48, 0.35)
+                threshold = 0.79 if strict else 0.62
+            if any(v is not None and v < f for v, f in zip(scores, floors)):
+                return None
+            sim = discovery.affinity(scores)
+            return sim if sim >= threshold else None
+
         majors = [c for c in episode_clusters if not c.is_minor]
         if not majors:
             return next_id
+        # First assign the strongest historical matches against a frozen gallery.
+        centers = [tuple(entry.get(k) for k in keys) for entry in gallery]
+        choices = {}
+        for c in majors:
+            candidates = [(score, idx) for idx, old in enumerate(centers)
+                          if (score := match(c.centers, old, False)) is not None]
+            candidates.sort(reverse=True)
+            if candidates and (len(candidates) == 1 or candidates[0][0] - candidates[1][0] >= 0.035):
+                choices[c.cluster_id] = candidates[0]
 
-        pairs: list[tuple[float, int, int]] = []
-        for c_idx, clust in enumerate(majors):
-            for g_idx, entry in enumerate(gallery):
-                cos_p = float(clust.primary_centroid @ entry["p_centroid"])
-                cos_s = float(clust.secondary_centroid @ entry["s_centroid"])
-                if cos_p < 0.56 or cos_s < 0.48:
-                    continue
-                if clust.anime_char_centroid is not None and entry.get("ac_centroid") is not None:
-                    cos_ac = float(clust.anime_char_centroid @ entry["ac_centroid"])
-                    sim = 0.55 * cos_p + 0.30 * cos_s + 0.15 * cos_ac
-                else:
-                    sim = 0.65 * cos_p + 0.35 * cos_s
-                if sim >= 0.62:
-                    pairs.append((sim, c_idx, g_idx))
+        assigned = {}
+        by_id = {}
+        for c in sorted(majors, key=lambda item: -choices.get(item.cluster_id, (-1,))[0]):
+            idx = choices.get(c.cluster_id, (None, None))[1]
+            if idx in assigned or idx is None:
+                # A second fragment needs independent support from the gallery AND
+                # every local fragment sharing that label; no single-link chains.
+                candidates = []
+                for taken, local in assigned.items():
+                    score = match(c.centers, centers[taken], True)
+                    if score is not None and all(match(c.centers, peer.centers, True) is not None for peer in local):
+                        candidates.append((score, taken))
+                candidates.sort(reverse=True)
+                idx = candidates[0][1] if candidates and (
+                    len(candidates) == 1 or candidates[0][0] - candidates[1][0] >= 0.035) else None
+            if idx is None:
+                idx = len(gallery)
+                gallery.append(dict(speaker_label=f"speaker_{next_id:02d}", total_seconds=0.0))
+                centers.append(c.centers)
+                next_id += 1
+            c.speaker_label = gallery[idx]["speaker_label"]
+            assigned.setdefault(idx, []).append(c)
+            by_id[c.cluster_id] = idx
 
-        pairs.sort(key=lambda item: item[0], reverse=True)
-        matched_c: set[int] = set()
-        matched_g: set[int] = set()
-        for _sim, c_idx, g_idx in pairs:
-            if c_idx in matched_c or g_idx in matched_g:
-                continue
-            matched_c.add(c_idx)
-            matched_g.add(g_idx)
-            clust = majors[c_idx]
-            entry = gallery[g_idx]
-            clust.speaker_label = entry["speaker_label"]
-            old_w = max(0.5, float(entry.get("total_seconds", 1.0)))
-            new_w = max(0.5, float(clust.total_speech_seconds))
-            entry["p_centroid"] = _l2_normalize(entry["p_centroid"] * old_w + clust.primary_centroid * new_w)
-            entry["s_centroid"] = _l2_normalize(entry["s_centroid"] * old_w + clust.secondary_centroid * new_w)
-            if entry.get("ac_centroid") is not None and clust.anime_char_centroid is not None:
-                entry["ac_centroid"] = _l2_normalize(entry["ac_centroid"] * old_w + clust.anime_char_centroid * new_w)
-            elif clust.anime_char_centroid is not None:
-                entry["ac_centroid"] = clust.anime_char_centroid
-            entry["total_seconds"] = old_w + new_w
+        combined = {}
+        for idx, parts in assigned.items():
+            c = parts[0]
+            if len(parts) > 1:
+                samples = {}
+                for part in parts:
+                    # Older callers can supply centroids without individual embeddings.
+                    rows = part.member_vectors or [part.centers] * len(part.spans)
+                    for sp, row in zip(part.spans, rows):
+                        samples.setdefault((sp.start, sp.end), (sp, row))
+                ordered = [samples[key] for key in sorted(samples)]
+                c = _export_cluster(c.cluster_id, [sp for sp, _ in ordered], [v for _, v in ordered])
+                c.speaker_label = gallery[idx]["speaker_label"]
+            combined[idx] = c
+            entry = gallery[idx]
+            old_seconds = entry["total_seconds"]
+            for key, current in zip(keys, c.centers):
+                if current is not None:
+                    old = entry.get(key)
+                    entry[key] = current if old is None else _l2_normalize(old_seconds * old + c.total_speech_seconds * current)
+            entry["total_seconds"] = old_seconds + c.total_speech_seconds
 
-        for c_idx, clust in enumerate(majors):
-            if c_idx in matched_c:
-                continue
-            label = f"speaker_{next_id:02d}"
-            next_id += 1
-            clust.speaker_label = label
-            gallery.append(
-                {
-                    "speaker_label": label,
-                    "p_centroid": clust.primary_centroid,
-                    "s_centroid": clust.secondary_centroid,
-                    "ac_centroid": clust.anime_char_centroid,
-                    "total_seconds": float(clust.total_speech_seconds),
-                }
-            )
+        # Preserve episode ordering and produce one export bundle per speaker label.
+        emitted = set()
+        output = []
+        for c in episode_clusters:
+            if c.is_minor:
+                output.append(c)
+            else:
+                idx = by_id[c.cluster_id]
+                if idx not in emitted:
+                    output.append(combined[idx])
+                    emitted.add(idx)
+        episode_clusters[:] = output
         return next_id
 
     def _prepare_shared_reference_clips(
@@ -1542,7 +1425,7 @@ class MultiSpeakerMethods:
                                 "accepted": acc,
                                 "rejected": rej,
                                 "role_refs": role.references,
-                                "seed_indices": (),
+                                "seed_affinities": {},
                             }
                         )
 
@@ -1576,7 +1459,10 @@ class MultiSpeakerMethods:
                                 "accepted": c_acc,
                                 "rejected": [],
                                 "role_refs": (),
-                                "seed_indices": clust.seed_indexes,
+                                "seed_affinities": {
+                                    id(c_acc[i]): discovery.affinity(discovery.similarities(clust.member_vectors[i], clust.centers))
+                                    if clust.member_vectors else clust.member_scores[i] for i in clust.seed_indexes
+                                },
                             }
                         )
 
@@ -1653,7 +1539,7 @@ class MultiSpeakerMethods:
                                 "top_seeds": [],
                             },
                         )
-                        for idx_c, sent in enumerate(acc):
+                        for sent in acc:
                             sent.diagnostics["target_name"] = target.name
                             if sent.audio_file:
                                 sent.audio_file = f"{rel_prefix}/{sent.audio_file}".replace("\\", "/")
@@ -1668,7 +1554,7 @@ class MultiSpeakerMethods:
                             all_manifest_records.append(rec)
                             stat["accepted_count"] += 1
                             stat["total_duration"] = round(float(stat["total_duration"]) + sent.duration, 3)
-                            if idx_c in bundle["seed_indices"] and len(stat["top_seeds"]) < 6:
+                            if id(sent) in bundle["seed_affinities"]:
                                 stat["top_seeds"].append(
                                     {
                                         "episode": target.name,
@@ -1677,6 +1563,7 @@ class MultiSpeakerMethods:
                                         "start": round(sent.start, 3),
                                         "end": round(sent.end, 3),
                                         "duration": round(sent.duration, 3),
+                                        "affinity": round(bundle["seed_affinities"][id(sent)], 6),
                                     }
                                 )
                             ep_rows_for_ui.append(
@@ -1694,6 +1581,11 @@ class MultiSpeakerMethods:
                                     "video_file": str((batch_dir / sent.video_file).resolve()) if sent.video_file else "",
                                 }
                             )
+                        if bundle["seed_affinities"]:
+                            stat["top_seeds"].sort(key=lambda seed: (
+                                1.5 <= seed.get("duration", 0.0) <= 6, seed.get("affinity", 0.0)
+                            ), reverse=True)
+                            del stat["top_seeds"][6:]
                         for sent in rej:
                             rec = common._manifest_record(sent)
                             rec["target"] = target.name
