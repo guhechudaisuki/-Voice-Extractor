@@ -697,9 +697,19 @@ export function initReviewView(container, ctx) {
       const other = segs[i];
       if (!other || other.ordinal === seg.ordinal) continue;
       if (!other.context?.available || other.context.stem_path !== stemPath) continue;
-      const oStart = Number(other.context.core_start);
-      const oEnd = Number(other.context.core_end);
-      if (!Number.isFinite(oStart) || !Number.isFinite(oEnd) || oEnd <= oStart) continue;
+      const rawStart = Number(other.context.core_start);
+      const rawEnd = Number(other.context.core_end);
+      if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd) || rawEnd <= rawStart) continue;
+      const otherStemDur = Math.max(rawEnd, Number(other.context.stem_duration) || stemDur);
+      const otherRev = _rev(other);
+      const otherAdj =
+        otherRev?.boundary_adjust && typeof otherRev.boundary_adjust === "object"
+          ? otherRev.boundary_adjust
+          : null;
+      const oLeftDelta = Number(otherAdj?.left_delta || 0);
+      const oRightDelta = Number(otherAdj?.right_delta || 0);
+      const oStart = Math.max(0, Math.min(otherStemDur - 0.05, rawStart + oLeftDelta));
+      const oEnd = Math.max(oStart + 0.05, Math.min(otherStemDur, rawEnd + oRightDelta));
       if (oEnd <= winStart + 1e-4 || oStart >= winEnd - 1e-4) continue;
       const sameSpk = seg.speaker_label
         ? other.speaker_label === seg.speaker_label
@@ -709,6 +719,7 @@ export function initReviewView(container, ctx) {
         segIdx: i,
         start: Number((oStart - coreStart).toFixed(4)),
         end: Number((oEnd - coreStart).toFixed(4)),
+        isAdjusted: Math.abs(oLeftDelta) > 1e-4 || Math.abs(oRightDelta) > 1e-4,
         speaker_label: other.speaker_label || "",
         isSameSpeaker: sameSpk,
       });
@@ -787,6 +798,9 @@ export function initReviewView(container, ctx) {
       selectSegment(item.segIndex, false);
     } else {
       _renderDeck();
+    }
+    if (!(state.detail?.speakers || []).some((s) => s.speaker_label)) {
+      _renderSpeakerStrip();
     }
     await saveReviewsNow(true);
     toast.info("已撤销上一次标注操作");
@@ -1058,7 +1072,7 @@ export function initReviewView(container, ctx) {
     const statEl = container.querySelector("#seed-exp-stat");
     if (!statEl) return;
     const picked = _scopedSegments().filter((s) => Boolean(s.is_seed));
-    const totalSec = picked.reduce((sum, s) => sum + (Number(s.duration) || 0), 0);
+    const totalSec = picked.reduce((sum, s) => sum + _getEffectiveSegmentDuration(s), 0);
     statEl.textContent = `已选 ${picked.length} 句 · ${totalSec.toFixed(1)}s`;
   }
 
@@ -1149,7 +1163,7 @@ export function initReviewView(container, ctx) {
 
     if (!speakers.length) {
       const singleName = (state.detail?.default_speaker_name || "").trim() || "target";
-      const totalDur = segs.reduce((sum, s) => sum + (Number(s.duration) || 0), 0);
+      const totalDur = segs.reduce((sum, s) => sum + _getEffectiveSegmentDuration(s), 0);
       caps.innerHTML = `
         <button class="speaker-capsule is-active" data-spk="" type="button" title="${escapeHtml(singleName)} · ${totalClips} 句 · ${formatDuration(totalDur)}">
           <span>${escapeHtml(singleName)}</span>
@@ -1369,6 +1383,11 @@ export function initReviewView(container, ctx) {
         ? `<span class="dec-badge dec-${dec.label}">${dec.short}</span>`
         : "";
 
+      const coreDur = _getSegmentCoreDuration(seg);
+      const effDur = _getEffectiveSegmentDuration(seg);
+      const hasBounds = Math.abs(effDur - coreDur) > 0.005;
+      const durHtml = `<span class="seg-dur mono${hasBounds ? " is-adjusted" : ""}"${hasBounds ? ` title="已调边界: ${effDur.toFixed(2)}s（原始 ${coreDur.toFixed(2)}s）"` : ""}>${effDur.toFixed(2)}s</span>`;
+
       html += `
         <div class="${rowClasses}" data-seg-idx="${segIdx}" style="top:${pos * ROW_HEIGHT}px;">
           <div class="vlist-row-top">
@@ -1376,7 +1395,7 @@ export function initReviewView(container, ctx) {
             ${spkHtml}
             ${gradeHtml}
             ${scoreHtml}
-            <span class="seg-dur mono">${Number(seg.duration || 0).toFixed(2)}s</span>
+            ${durHtml}
             ${multiCheckHtml}
           </div>
           <div class="vlist-row-bottom">
@@ -1433,6 +1452,17 @@ export function initReviewView(container, ctx) {
       if (d > 0) return d;
     }
     return Number(seg.duration || 0);
+  }
+
+  function _getEffectiveSegmentDuration(seg) {
+    const coreDur = _getSegmentCoreDuration(seg);
+    if (coreDur <= 0) return 0;
+    const adj = _rev(seg)?.boundary_adjust;
+    if (!adj || typeof adj !== "object") return coreDur;
+    const lDel = Number(adj.left_delta || 0);
+    const rDel = Number(adj.right_delta || 0);
+    if (Math.abs(lDel) <= 1e-4 && Math.abs(rDel) <= 1e-4) return coreDur;
+    return Math.max(0.05, coreDur - lDel + rDel);
   }
 
   function _resolvePadForSegment(seg, leftDelta, rightDelta) {
@@ -1747,6 +1777,10 @@ export function initReviewView(container, ctx) {
         btn.classList.toggle("is-active", Boolean(rev.label) && btn.dataset.label === rev.label);
       });
     }
+    const segPath = seg.path || seg.file || seg.audio_file || "";
+    if (segPath && deck.path === segPath) {
+      deck.setNeighbors(_computeDeckNeighbors(seg));
+    }
     _syncSegmentOpButtons();
   }
 
@@ -1804,6 +1838,9 @@ export function initReviewView(container, ctx) {
     }
     _rebuildFiltered(true);
     _renderDeck();
+    if (!(state.detail?.speakers || []).some((s) => s.speaker_label)) {
+      _renderSpeakerStrip();
+    }
     if (!seg.video_is_clip && state.videoPreviewEnabled) {
       _syncVideoSource(seg);
     }
@@ -1835,6 +1872,9 @@ export function initReviewView(container, ctx) {
     deck.setBoundaryDeltas(0, 0);
     _rebuildFiltered(true);
     _renderDeck();
+    if (!(state.detail?.speakers || []).some((s) => s.speaker_label)) {
+      _renderSpeakerStrip();
+    }
     if (!seg.video_is_clip && state.videoPreviewEnabled) {
       _syncVideoSource(seg);
     }

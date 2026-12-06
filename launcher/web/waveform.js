@@ -578,6 +578,7 @@ export class WaveformDeck {
         segIdx: item.segIdx,
         start: s,
         end: e,
+        isAdjusted: Boolean(item.isAdjusted),
         speaker_label: item.speaker_label || "",
         isSameSpeaker: Boolean(item.isSameSpeaker),
       });
@@ -1151,10 +1152,20 @@ export class WaveformDeck {
     }
 
     // 4.5 Neighbor top indicator strips, hover border emphasis & compact #ordinal badge (never floating text)
+    const hasBoundaryAdjust = Math.abs(this.leftDelta) > 1e-4 || Math.abs(this.rightDelta) > 1e-4;
+    const showOrigRefs = this.duration > 0 && (this.effPadLeft > 1e-4 || this.effPadRight > 1e-4 || hasBoundaryAdjust);
     if (visibleNeighbors.length > 0) {
-      const origRxRef = this._secToX(this.duration);
-      const origLxRef = this._secToX(0);
-      const origTight = origRxRef - origLxRef < 68;
+      const origLxRef = Math.round(this._secToX(0)) + 0.5;
+      const origRxRef = Math.round(this._secToX(this.duration)) + 0.5;
+      const origTagW = 28;
+      const tightGap = origRxRef - origLxRef < origTagW * 2 + 12;
+      const origStartTagX = Math.max(3, Math.min(W - origTagW - 3, tightGap ? origLxRef - origTagW - 3 : origLxRef + 3));
+      const origEndTagX = Math.max(3, Math.min(W - origTagW - 3, tightGap ? origRxRef + 3 : origRxRef - origTagW - 3));
+      const startBox = [origStartTagX - 2, origStartTagX + origTagW + 2];
+      const endBox = [origEndTagX - 2, origEndTagX + origTagW + 2];
+      const overlapsOrig = (a, b) =>
+        showOrigRefs && ((a < startBox[1] && b > startBox[0]) || (a < endBox[1] && b > endBox[0]));
+
       ctx.save();
       for (const { n, x1, x2, bw, isHovered } of visibleNeighbors) {
         const stroke = n.isSameSpeaker
@@ -1197,12 +1208,16 @@ export class WaveformDeck {
           const pillH = 14;
           if (bw >= pillW + 4) {
             const pillY = 4;
-            let pillX = x1 + 3;
-            // Avoid colliding with 原止 tag when right-side neighbor touches a narrow core
-            if (origTight && n.start >= this.duration - 0.05 && pillX < origRxRef + 34 && x2 - pillW - 3 > origRxRef + 34) {
-              pillX = x2 - pillW - 3;
+            const minPillX = Math.max(2, x1 + 2);
+            const maxPillX = Math.min(W - pillW - 2, x2 - pillW - 2);
+            let pillX = Math.max(minPillX, Math.min(maxPillX, Math.max(2, x1) + 3));
+            if (overlapsOrig(pillX, pillX + pillW)) {
+              const altX = Math.min(W - 2, x2) - pillW - 3;
+              if (altX >= Math.max(2, x1) + 2 && !overlapsOrig(altX, altX + pillW)) {
+                pillX = altX;
+              }
             }
-            pillX = Math.max(2, Math.min(W - pillW - 2, pillX));
+            pillX = Math.max(minPillX, Math.min(maxPillX, pillX));
             ctx.lineWidth = isHovered ? 1.2 : 1;
             this._fillStrokeRoundRect(ctx, pillX, pillY, pillW, pillH, 3, badgeBg, stroke);
             ctx.fillStyle = badgeText;
@@ -1273,8 +1288,6 @@ export class WaveformDeck {
     }
 
     // 7. Crisp dashed original boundary reference lines (relSec = 0 & relSec = coreDuration) with 原起 / 原止 micro-labels
-    const hasBoundaryAdjust = Math.abs(this.leftDelta) > 1e-4 || Math.abs(this.rightDelta) > 1e-4;
-    const showOrigRefs = this.duration > 0 && (this.effPadLeft > 1e-4 || this.effPadRight > 1e-4 || hasBoundaryAdjust);
     if (showOrigRefs) {
       const origLx = Math.round(this._secToX(0)) + 0.5;
       const origRx = Math.round(this._secToX(this.duration)) + 0.5;

@@ -1993,6 +1993,11 @@ html.has-custom-bg .setup-container {
   flex: none;
 }
 
+.seg-dur.is-adjusted {
+  color: var(--accent);
+  font-weight: 600;
+}
+
 .seg-score {
   font-size: 10.5px;
   color: var(--text-muted);
