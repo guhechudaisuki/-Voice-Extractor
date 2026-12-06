@@ -4,6 +4,7 @@ from __future__ import annotations
 import gc
 
 from .. import pipeline_common as common
+from ..filters import protect_pre_uvr_dialogue
 
 
 class RunnerMethods:
@@ -155,6 +156,8 @@ class RunnerMethods:
                         target_normalized, [common.TimeSpan(0., target_duration)],
                         self.options.singing_threshold,
                         progress=lambda value, message: progress(.12 + .04 * value, message))
+                    if pre_singing_spans and guide_for_tracks is not None:
+                        pre_singing_spans = protect_pre_uvr_dialogue(pre_singing_spans, guide_for_tracks)
                     if pre_singing_spans:
                         target_for_separator = common.mute_spans(
                             target_normalized, paths['singing_removed_target'], pre_singing_spans)

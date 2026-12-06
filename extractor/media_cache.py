@@ -14,7 +14,7 @@ import soundfile as sf
 
 from .config import CACHE_ROOT
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 SPAN_FIELDS = ("pre_singing_spans", "initial_vad", "raw_initial_vad",
                "residual_singing", "singing_blocks", "overlap_evidence", "overlap_blocks")
 

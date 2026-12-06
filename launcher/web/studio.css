@@ -85,6 +85,10 @@
   --wave-neighbor-other-hover-stroke: rgba(196, 182, 255, 0.95);
   --wave-neighbor-other-badge-bg: rgba(22, 18, 34, 0.88);
   --wave-neighbor-other-badge-text: #C4B9F5;
+  --wave-span-fill: rgba(46, 196, 154, 0.18);
+  --wave-span-stroke: rgba(62, 218, 174, 0.92);
+  --wave-span-badge-bg: rgba(12, 28, 24, 0.90);
+  --wave-span-badge-text: #7CEFD0;
 }
 
 [data-theme="light"] {
@@ -167,6 +171,10 @@
   --wave-neighbor-other-hover-stroke: rgba(88, 64, 194, 0.95);
   --wave-neighbor-other-badge-bg: rgba(255, 255, 255, 0.92);
   --wave-neighbor-other-badge-text: #5840C2;
+  --wave-span-fill: rgba(24, 158, 120, 0.16);
+  --wave-span-stroke: rgba(20, 150, 114, 0.90);
+  --wave-span-badge-bg: rgba(255, 255, 255, 0.94);
+  --wave-span-badge-text: #117A5C;
 }
 
 :root {
@@ -2442,7 +2450,8 @@ html.has-custom-bg .setup-container {
   cursor: pointer;
 }
 
-.waveform-canvas.mode-mark {
+.waveform-canvas.mode-mark,
+.waveform-canvas.mode-span {
   cursor: crosshair;
 }
 
@@ -2510,6 +2519,153 @@ html.has-custom-bg .setup-container {
   color: inherit;
   font-size: 12px;
   line-height: 1;
+}
+
+/* Waveform span selection action bar */
+.wave-span-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  margin-top: -5px;
+  padding: 6px 11px;
+  border-radius: var(--radius-md);
+  background: linear-gradient(90deg, rgba(46, 196, 154, 0.12), var(--bg-panel));
+  border: 1px solid rgba(62, 218, 174, 0.42);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
+[data-theme="light"] .wave-span-bar {
+  background: linear-gradient(90deg, rgba(24, 158, 120, 0.10), var(--bg-panel));
+  border-color: rgba(20, 150, 114, 0.40);
+}
+
+.wave-span-info {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #6CE5C4;
+  white-space: nowrap;
+}
+
+[data-theme="light"] .wave-span-info {
+  color: #117A5C;
+}
+
+.wave-span-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.wave-span-bar .btn:disabled {
+  background: rgba(10, 12, 16, 0.58);
+  border-color: var(--border);
+  color: var(--text-muted);
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
+[data-theme="light"] .wave-span-bar .btn:disabled {
+  background: rgba(15, 23, 42, 0.08);
+  border-color: var(--border);
+  color: var(--text-muted);
+  opacity: 0.55;
+}
+
+/* Waveform neighbor right-click context menu */
+.wave-ctx-menu {
+  position: fixed;
+  z-index: 150;
+  min-width: 224px;
+  max-width: 310px;
+  padding: 5px;
+  border-radius: var(--radius-md);
+  background: rgba(var(--bg-panel-rgb), 0.94);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-lg);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  user-select: none;
+}
+
+.wave-ctx-header {
+  padding: 6px 8px 7px;
+  margin-bottom: 3px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.wave-ctx-meta {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wave-ctx-preview {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wave-ctx-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 6px 9px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background 0.1s ease, border-color 0.1s ease, color 0.1s ease;
+}
+
+.wave-ctx-item:hover:not(:disabled):not(.is-disabled) {
+  background: var(--bg-elevated-hover);
+  border-color: var(--border);
+  color: var(--text-primary);
+}
+
+.wave-ctx-item.is-primary-action:hover:not(:disabled):not(.is-disabled) {
+  background: var(--accent-soft);
+  border-color: rgba(var(--accent-rgb), 0.42);
+  color: var(--accent);
+}
+
+.wave-ctx-item:disabled,
+.wave-ctx-item.is-disabled {
+  background: rgba(8, 10, 14, 0.56);
+  border-color: transparent;
+  color: rgba(238, 241, 246, 0.30);
+  cursor: not-allowed;
+}
+
+[data-theme="light"] .wave-ctx-item:disabled,
+[data-theme="light"] .wave-ctx-item.is-disabled {
+  background: rgba(15, 23, 42, 0.06);
+  color: rgba(24, 26, 31, 0.34);
 }
 
 /* Transport Controls Row */

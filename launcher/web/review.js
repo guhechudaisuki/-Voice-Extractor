@@ -74,6 +74,7 @@ export function initReviewView(container, ctx) {
     exportBusy: false,
     speed: 1.0,
     markMode: false,
+    spanMode: false,
     contextPad: 0.8,
     contextPadCustomized: false,
     activeContextPad: 0.8,
@@ -87,6 +88,7 @@ export function initReviewView(container, ctx) {
     videoTimeOffset: 0,
     transcriptDirtyOrd: null,
     recentSttByFile: new Map(),
+    mediaVersions: new Map(),
   };
 
   // ============================================================================
@@ -245,6 +247,17 @@ export function initReviewView(container, ctx) {
               </div>
             </div>
 
+            <!-- Span Selection Action Bar -->
+            <div class="wave-span-bar is-hidden" id="wave-span-bar" role="region" aria-label="圈选区间操作">
+              <div class="wave-span-info mono" id="wave-span-info">选区 0.00s ~ 0.00s（0.00s）</div>
+              <div class="wave-span-actions">
+                <button class="btn btn-xs btn-ghost" id="btn-span-play" type="button">试听选区</button>
+                <button class="btn btn-xs btn-primary" id="btn-span-create" type="button">+ 收录到当前角色</button>
+                <button class="btn btn-xs btn-danger" id="btn-span-excise" type="button">剪除选区</button>
+                <button class="btn btn-xs btn-ghost" id="btn-span-cancel" type="button">取消</button>
+              </div>
+            </div>
+
             <!-- Precision Transport Controls -->
             <div class="transport-bar">
               <div class="transport-group">
@@ -262,8 +275,10 @@ export function initReviewView(container, ctx) {
                 </div>
                 <button class="btn btn-sm btn-ghost" id="tp-keep-play" type="button" disabled title="自动跳过红色污染区间试听保留段">仅听保留段</button>
                 <button class="btn btn-sm btn-ghost tool-toggle" id="tp-mark-mode" type="button" title="开启后在波形上任意位置直接拖拽画红区">标记混入</button>
+                <button class="btn btn-sm btn-ghost" id="tp-span-mode" type="button" title="左键拖选区间以补录新句或剪除片段（也可直接按住鼠标右键拖选）">圈选区间</button>
                 <button class="btn btn-sm btn-ghost split-seg-btn" id="tp-split-seg" type="button" title="按当前播放头位置切分为 2 段（距左右边界至少 0.15 秒）">切分为 2 段</button>
                 <button class="btn btn-sm btn-ghost reset-bounds-btn" id="tp-reset-bounds" type="button" disabled title="一键重置左右边界回到原始切割位置 (快捷键 0)">重置边界 <span class="kbd">0</span></button>
+                <button class="btn btn-sm btn-ghost" id="tp-excise-partial" type="button" disabled title="将标记的混入/空白区间直接从音频中剪除并无缝拼接为单句">剪除混入段</button>
                 <button class="btn btn-sm btn-ghost" id="tp-clear-partial" type="button" disabled>清除混入</button>
               </div>
             </div>
@@ -403,7 +418,11 @@ export function initReviewView(container, ctx) {
     container.querySelector("#wave-canvas"),
     container.querySelector("#wave-loading"),
     {
-      getMediaUrl: (p) => mediaUrl(p),
+      getMediaUrl: (p) => {
+        const base = mediaUrl(p);
+        const ver = state.mediaVersions.get(p);
+        return ver ? `${base}&v=${ver}` : base;
+      },
       getMediaSliceUrl: (p, start, end) =>
         typeof mediaSliceUrl === "function" ? mediaSliceUrl(p, start, end) : mediaUrl(p),
       fetchPeaks: (p, bins, start, end) => api.get(waveformUrl(p, bins, start, end)),
@@ -440,7 +459,12 @@ export function initReviewView(container, ctx) {
       },
       onSeek: (targetSec) => _syncVideoSeek(targetSec),
       onNeighborHover: (neighbor) => _handleNeighborHover(neighbor),
-      onBoundaryPreview: (leftDelta, rightDelta) => _updateBoundaryReadout(leftDelta, rightDelta),
+      onNeighborContextMenu: (neighbor, pos) => _openWaveCtxMenu(neighbor, pos),
+      onSpanSelectChange: () => _renderSpanBar(),
+      onBoundaryPreview: (leftDelta, rightDelta) => {
+        _updateBoundaryReadout(leftDelta, rightDelta);
+        if (Array.isArray(deck.spanSelect)) _renderSpanBar();
+      },
       onBoundaryChange: (leftDelta, rightDelta) => _handleBoundaryChange(leftDelta, rightDelta),
       onIntervalsChange: (intervals) => _handleIntervalsChange(intervals),
       onError: (msg) => toast.warn(msg),
@@ -483,10 +507,18 @@ export function initReviewView(container, ctx) {
   }
 
   function _syncSegmentOpButtons() {
+    const curSeg = _seg();
     const splitBtn = container.querySelector("#tp-split-seg");
-    if (splitBtn) splitBtn.disabled = state.segmentOpBusy || !_seg();
+    if (splitBtn) splitBtn.disabled = state.segmentOpBusy || !curSeg;
     const mergeBtn = container.querySelector("#rev-merge-segs-btn");
     if (mergeBtn) mergeBtn.disabled = state.segmentOpBusy || state.selectedSegIndices.size < 2;
+    const exciseBtn = container.querySelector("#tp-excise-partial");
+    if (exciseBtn) {
+      const curRev = _rev(curSeg) || {};
+      const curHasPartial = curRev.label === "partial" && _getIntervals(curRev).length > 0;
+      exciseBtn.disabled = state.segmentOpBusy || !curHasPartial;
+    }
+    _renderSpanBar();
   }
 
   function _clearMultiSelection({ render = true } = {}) {
@@ -722,6 +754,8 @@ export function initReviewView(container, ctx) {
         isAdjusted: Math.abs(oLeftDelta) > 1e-4 || Math.abs(oRightDelta) > 1e-4,
         speaker_label: other.speaker_label || "",
         isSameSpeaker: sameSpk,
+        text: _displayText(other),
+        duration: _getEffectiveSegmentDuration(other),
       });
     }
     return neighbors;
@@ -903,7 +937,11 @@ export function initReviewView(container, ctx) {
     }
   }
 
-  function _applyBatchDetail(detail, { keepSpeaker = false, keepOrdinal = null } = {}) {
+  function _applyBatchDetail(
+    detail,
+    { keepSpeaker = false, keepOrdinal = null, preserveContextPad = null, autoPlay = false } = {}
+  ) {
+    _closeWaveCtxMenu();
     const batchChanged = state.currentBatch !== detail.name;
     state.currentBatch = detail.name;
     state.detail = detail;
@@ -973,8 +1011,8 @@ export function initReviewView(container, ctx) {
     _rebuildFiltered(false);
 
     let nextIdx = -1;
-    if (keepOrdinal !== null) {
-      nextIdx = detail.segments.findIndex((s) => s.ordinal === keepOrdinal);
+    if (keepOrdinal !== null && keepOrdinal !== undefined) {
+      nextIdx = detail.segments.findIndex((s) => Number(s.ordinal) === Number(keepOrdinal));
     }
     if (nextIdx < 0 && state.filteredIndices.length > 0) {
       nextIdx = state.filteredIndices[0];
@@ -982,7 +1020,7 @@ export function initReviewView(container, ctx) {
     state.currentSegIndex = nextIdx;
     _renderAll();
     if (nextIdx >= 0) {
-      selectSegment(nextIdx, false);
+      selectSegment(nextIdx, autoPlay, { overridePad: preserveContextPad });
     } else {
       deck.setNeighbors([]);
       deck.load({ path: "" });
@@ -1644,9 +1682,10 @@ export function initReviewView(container, ctx) {
     }
   }
 
-  function selectSegment(segIdx, autoPlay = true) {
+  function selectSegment(segIdx, autoPlay = true, { overridePad = null } = {}) {
     const segs = state.detail?.segments || [];
     if (segIdx < 0 || segIdx >= segs.length) return;
+    _closeWaveCtxMenu();
     // Flush any pending transcript save before switching
     if (state.saveTimer) saveReviewsNow(true);
 
@@ -1662,7 +1701,17 @@ export function initReviewView(container, ctx) {
     const lDel = Number(adj.left_delta || 0);
     const rDel = Number(adj.right_delta || 0);
 
-    state.activeContextPad = _resolvePadForSegment(seg, lDel, rDel);
+    if (overridePad !== null && Number.isFinite(Number(overridePad))) {
+      const ctxInfo = seg?.context;
+      if (ctxInfo && ctxInfo.available && ctxInfo.stem_path) {
+        const maxPad = Number.isFinite(Number(ctxInfo.max_pad)) ? Math.max(0, Number(ctxInfo.max_pad)) : 30.0;
+        state.activeContextPad = Number(Math.max(0, Math.min(maxPad, Number(overridePad))).toFixed(2));
+      } else {
+        state.activeContextPad = 0;
+      }
+    } else {
+      state.activeContextPad = _resolvePadForSegment(seg, lDel, rDel);
+    }
 
     _scrollSegIntoView(segIdx);
     _renderVirtualRows();
@@ -1736,6 +1785,7 @@ export function initReviewView(container, ctx) {
     const intervals = _getIntervals(rev);
     const hasPartial = rev.label === "partial" && intervals.length > 0;
     container.querySelector("#tp-keep-play").disabled = !hasPartial;
+    container.querySelector("#tp-excise-partial").disabled = state.segmentOpBusy || !hasPartial;
     container.querySelector("#tp-clear-partial").disabled = !hasPartial;
 
     const tagsEl = container.querySelector("#wave-interval-tags");
@@ -2003,9 +2053,7 @@ export function initReviewView(container, ctx) {
           className: "btn-ghost",
           onClick: ({ close }) => {
             close();
-            state.markMode = true;
-            deck.setMarkMode(true);
-            container.querySelector("#tp-mark-mode").classList.add("is-active");
+            _setToolMode("mark");
             toast.info("已开启「标记混入」模式，直接在波形上按住拖拽即可画出红区");
           },
         },
@@ -2704,6 +2752,402 @@ export function initReviewView(container, ctx) {
     }
   }
 
+  let _waveCtxMenuEl = null;
+
+  function _ensureWaveCtxMenu() {
+    if (_waveCtxMenuEl && document.body.contains(_waveCtxMenuEl)) return _waveCtxMenuEl;
+    const el = document.createElement("div");
+    el.className = "wave-ctx-menu is-hidden";
+    el.id = "wave-ctx-menu";
+    el.setAttribute("role", "menu");
+    el.addEventListener("contextmenu", (ev) => ev.preventDefault());
+    document.body.appendChild(el);
+    _waveCtxMenuEl = el;
+    return el;
+  }
+
+  function _isWaveCtxMenuOpen() {
+    return Boolean(_waveCtxMenuEl && !_waveCtxMenuEl.classList.contains("is-hidden"));
+  }
+
+  function _closeWaveCtxMenu() {
+    if (!_waveCtxMenuEl) return;
+    _waveCtxMenuEl.classList.add("is-hidden");
+    _waveCtxMenuEl.innerHTML = "";
+  }
+
+  function _hasMultiSpeakers() {
+    return (state.detail?.speakers || []).filter((s) => s && s.speaker_label).length > 0;
+  }
+
+  function _openWaveCtxMenu(nb, pos) {
+    if (!nb || !state.detail) return;
+    const menu = _ensureWaveCtxMenu();
+    const hasMultiSpeakers = _hasMultiSpeakers();
+    const hasConcreteActiveRole =
+      hasMultiSpeakers && Boolean(state.activeSpeaker && state.activeSpeaker !== "_minor_speakers");
+    const alreadyInActiveRole = hasConcreteActiveRole && nb.speaker_label === state.activeSpeaker;
+    const canReassign = !state.segmentOpBusy && hasConcreteActiveRole && !alreadyInActiveRole;
+
+    const reassignLabel = hasConcreteActiveRole
+      ? alreadyInActiveRole
+        ? `已在当前角色（${state.activeSpeaker}）`
+        : `归入当前角色（${state.activeSpeaker}）`
+      : "归入当前角色";
+
+    let reassignTitle = "";
+    if (state.segmentOpBusy) {
+      reassignTitle = "正在处理其他片段操作，请稍候";
+    } else if (!hasMultiSpeakers) {
+      reassignTitle = "当前为单角色批次，无需切换归属";
+    } else if (!hasConcreteActiveRole) {
+      reassignTitle = "请先在上方切换到一个具体角色";
+    } else if (alreadyInActiveRole) {
+      reassignTitle = "该片段已在当前角色中";
+    } else {
+      reassignTitle = `将 #${_padOrd(nb.ordinal)} 归入「${state.activeSpeaker}」`;
+    }
+
+    const metaLine = `#${_padOrd(nb.ordinal)} · ${nb.speaker_label || "当前批次"} · ${Number(nb.duration || 0).toFixed(2)}s`;
+    const previewText = String(nb.text || "").trim();
+
+    menu.innerHTML = `
+      <div class="wave-ctx-header">
+        <div class="wave-ctx-meta mono">${escapeHtml(metaLine)}</div>
+        ${previewText ? `<div class="wave-ctx-preview" title="${escapeHtml(previewText)}">${escapeHtml(previewText)}</div>` : ""}
+      </div>
+      <button class="wave-ctx-item is-primary-action ${!canReassign ? "is-disabled" : ""}" type="button" role="menuitem" data-ctx-action="reassign" ${!canReassign ? "disabled" : ""} title="${escapeHtml(reassignTitle)}">${escapeHtml(reassignLabel)}</button>
+      <button class="wave-ctx-item" type="button" role="menuitem" data-ctx-action="play">试听此句</button>
+      <button class="wave-ctx-item" type="button" role="menuitem" data-ctx-action="jump">跳转到此句</button>
+    `;
+
+    menu.querySelector('[data-ctx-action="reassign"]')?.addEventListener("click", () => {
+      if (!canReassign) return;
+      _closeWaveCtxMenu();
+      reassignNeighborToActiveSpeaker(nb);
+    });
+    menu.querySelector('[data-ctx-action="play"]')?.addEventListener("click", () => {
+      _closeWaveCtxMenu();
+      deck.playRange(nb.start, nb.end);
+    });
+    menu.querySelector('[data-ctx-action="jump"]')?.addEventListener("click", () => {
+      _closeWaveCtxMenu();
+      _jumpToNeighbor(nb);
+    });
+
+    menu.style.visibility = "hidden";
+    menu.style.left = "0px";
+    menu.style.top = "0px";
+    menu.classList.remove("is-hidden");
+
+    const rect = menu.getBoundingClientRect();
+    const margin = 8;
+    let left = Number(pos?.clientX) || 0;
+    let top = Number(pos?.clientY) || 0;
+    if (left + rect.width > window.innerWidth - margin) {
+      left = Math.max(margin, window.innerWidth - rect.width - margin);
+    }
+    if (top + rect.height > window.innerHeight - margin) {
+      top = Math.max(margin, window.innerHeight - rect.height - margin);
+    }
+    menu.style.left = `${Math.round(left)}px`;
+    menu.style.top = `${Math.round(top)}px`;
+    menu.style.visibility = "";
+  }
+
+  function _jumpToNeighbor(nb) {
+    if (!nb || !state.detail) return;
+    if (state.activeSpeaker && nb.speaker_label !== state.activeSpeaker) {
+      state.activeSpeaker = nb.speaker_label || "";
+      _clearMultiSelection({ render: false });
+      _syncExportSpeakerState();
+      if (state.seedMode) _syncSeedExportName();
+      _renderSpeakerStrip();
+      _rebuildFiltered(false);
+    }
+    const segs = state.detail.segments || [];
+    let targetIdx = Number.isInteger(nb.segIdx) ? nb.segIdx : -1;
+    if (targetIdx < 0 || !segs[targetIdx] || Number(segs[targetIdx].ordinal) !== Number(nb.ordinal)) {
+      targetIdx = segs.findIndex((s) => Number(s.ordinal) === Number(nb.ordinal));
+    }
+    if (targetIdx >= 0) {
+      _clearMultiSelection({ render: false });
+      state.lastAnchorSegIdx = targetIdx;
+      selectSegment(targetIdx, true);
+    }
+  }
+
+  async function reassignNeighborToActiveSpeaker(nb) {
+    if (!nb || !state.currentBatch || state.segmentOpBusy) return;
+    const targetSpeaker = state.activeSpeaker;
+    if (!_hasMultiSpeakers() || !targetSpeaker || targetSpeaker === "_minor_speakers") return;
+    if (nb.speaker_label === targetSpeaker) return;
+
+    const curOrd = _seg()?.ordinal ?? null;
+    const savedPad = state.activeContextPad;
+    const savedCust = state.contextPadCustomized;
+
+    if (state.saveTimer) {
+      await saveReviewsNow(true);
+    }
+
+    state.segmentOpBusy = true;
+    _syncSegmentOpButtons();
+    try {
+      const res = await api.post(`/api/batches/${encodeURIComponent(state.currentBatch)}/segments/reassign`, {
+        ordinals: [nb.ordinal],
+        target_speaker: targetSpeaker,
+      });
+      if (res?.detail) {
+        _applyBatchDetail(res.detail, {
+          keepSpeaker: true,
+          keepOrdinal: curOrd,
+          preserveContextPad: savedPad,
+          autoPlay: false,
+        });
+        state.contextPadCustomized = savedCust;
+      }
+      toast.success(`已将 #${_padOrd(nb.ordinal)} 归入「${targetSpeaker}」`);
+    } catch (err) {
+      toast.error(`归入角色失败：${err.message}`);
+    } finally {
+      state.segmentOpBusy = false;
+      _syncSegmentOpButtons();
+    }
+  }
+
+  function _syncToolModeButtons() {
+    const markBtn = container.querySelector("#tp-mark-mode");
+    const spanBtn = container.querySelector("#tp-span-mode");
+    if (markBtn) {
+      markBtn.classList.toggle("is-active", state.markMode);
+      markBtn.classList.toggle("btn-accent-soft", state.markMode);
+      markBtn.classList.toggle("btn-ghost", !state.markMode);
+    }
+    if (spanBtn) {
+      spanBtn.classList.toggle("is-active", state.spanMode);
+      spanBtn.classList.toggle("btn-accent-soft", state.spanMode);
+      spanBtn.classList.toggle("btn-ghost", !state.spanMode);
+    }
+  }
+
+  function _setToolMode(mode) {
+    state.markMode = mode === "mark";
+    state.spanMode = mode === "span";
+    if (state.markMode) {
+      deck.setMarkMode(true);
+    } else if (state.spanMode) {
+      deck.setSpanMode(true);
+    } else {
+      deck.setMarkMode(false);
+      deck.setSpanMode(false);
+    }
+    _syncToolModeButtons();
+  }
+
+  function _renderSpanBar() {
+    const bar = container.querySelector("#wave-span-bar");
+    if (!bar) return;
+    const span = Array.isArray(deck.spanSelect) && deck.spanSelect.length >= 2 ? deck.spanSelect : null;
+    const seg = _seg();
+    if (!span || !seg) {
+      bar.classList.add("is-hidden");
+      return;
+    }
+
+    const sA = Number(span[0]);
+    const sB = Number(span[1]);
+    const spanDur = Math.max(0, sB - sA);
+    bar.classList.remove("is-hidden");
+
+    const infoEl = container.querySelector("#wave-span-info");
+    if (infoEl) {
+      infoEl.textContent = `选区 ${sA >= 0 ? "+" : ""}${sA.toFixed(2)}s ~ ${sB >= 0 ? "+" : ""}${sB.toFixed(2)}s（${spanDur.toFixed(2)}s）`;
+    }
+
+    const playBtn = container.querySelector("#btn-span-play");
+    if (playBtn) playBtn.disabled = state.segmentOpBusy;
+
+    const createBtn = container.querySelector("#btn-span-create");
+    if (createBtn) {
+      const hasMultiSpeakers = _hasMultiSpeakers();
+      const hasConcreteRole =
+        hasMultiSpeakers && Boolean(state.activeSpeaker && state.activeSpeaker !== "_minor_speakers");
+      const hasCtx = Boolean(seg?.context?.available);
+      const longEnough = spanDur >= 0.20 - 1e-6;
+
+      if (hasMultiSpeakers) {
+        if (hasConcreteRole) {
+          createBtn.textContent = `+ 收录到 ${state.activeSpeaker}`;
+          const enabled = !state.segmentOpBusy && hasCtx && longEnough;
+          createBtn.disabled = !enabled;
+          if (state.segmentOpBusy) {
+            createBtn.title = "正在处理片段操作，请稍候";
+          } else if (!hasCtx) {
+            createBtn.title = "当前片段无母带上下文，无法收录为新句";
+          } else if (!longEnough) {
+            createBtn.title = "选区时长需至少 0.20 秒才能收录为新句";
+          } else {
+            createBtn.title = `将圈选区间收录到「${state.activeSpeaker}」并后台识别台词`;
+          }
+        } else {
+          createBtn.textContent = "+ 收录到当前角色";
+          createBtn.disabled = true;
+          createBtn.title = "请先在上方切换到一个具体角色";
+        }
+      } else {
+        createBtn.textContent = "+ 收录为新句";
+        const enabled = !state.segmentOpBusy && hasCtx && longEnough;
+        createBtn.disabled = !enabled;
+        if (state.segmentOpBusy) {
+          createBtn.title = "正在处理片段操作，请稍候";
+        } else if (!hasCtx) {
+          createBtn.title = "当前片段无母带上下文，无法收录为新句";
+        } else if (!longEnough) {
+          createBtn.title = "选区时长需至少 0.20 秒才能收录为新句";
+        } else {
+          createBtn.title = "将圈选区间收录为新句并后台识别台词";
+        }
+      }
+    }
+
+    const exciseBtn = container.querySelector("#btn-span-excise");
+    if (exciseBtn) {
+      const effStart = deck.effectiveStart();
+      const effEnd = deck.effectiveEnd();
+      const ov = Math.max(0, Math.min(sB, effEnd) - Math.max(sA, effStart));
+      const rem = deck.activeDuration() - ov;
+      const canExcise = !state.segmentOpBusy && ov >= 0.03 - 1e-6 && rem >= 0.20 - 1e-6;
+      exciseBtn.disabled = !canExcise;
+      if (state.segmentOpBusy) {
+        exciseBtn.title = "正在处理片段操作，请稍候";
+      } else if (ov < 0.03 - 1e-6) {
+        exciseBtn.title = "选区未覆盖当前片段有效区间（至少需重叠 0.03 秒）";
+      } else if (rem < 0.20 - 1e-6) {
+        exciseBtn.title = "剪除后剩余音频不足 0.20 秒，无法剪除";
+      } else {
+        exciseBtn.title = "直接从当前片段中剪除该选区并无缝拼接为单句";
+      }
+    }
+  }
+
+  async function createSegmentFromSpan() {
+    const seg = _seg();
+    const span = Array.isArray(deck.spanSelect) && deck.spanSelect.length >= 2 ? deck.spanSelect : null;
+    if (!seg || !span || !state.currentBatch || state.segmentOpBusy) return;
+
+    const sA = Number(span[0]);
+    const sB = Number(span[1]);
+    if (!Number.isFinite(sA) || !Number.isFinite(sB) || sB - sA < 0.20 - 1e-6) return;
+    if (!seg.context?.available) return;
+
+    const hasMultiSpeakers = _hasMultiSpeakers();
+    if (hasMultiSpeakers && (!state.activeSpeaker || state.activeSpeaker === "_minor_speakers")) return;
+
+    deck.pause();
+    if (state.saveTimer) {
+      await saveReviewsNow(true);
+    }
+
+    const savedPad = state.activeContextPad;
+    const savedCust = state.contextPadCustomized;
+    const targetSpeaker = state.activeSpeaker || "";
+
+    state.segmentOpBusy = true;
+    _syncSegmentOpButtons();
+    try {
+      const res = await api.post(`/api/batches/${encodeURIComponent(state.currentBatch)}/segments/create`, {
+        anchor_ordinal: seg.ordinal,
+        rel_start: Number(sA.toFixed(4)),
+        rel_end: Number(sB.toFixed(4)),
+        target_speaker: targetSpeaker,
+      });
+      deck.clearSpanSelect(false);
+      _renderSpanBar();
+      const keepOrd = res?.anchor_ordinal != null ? res.anchor_ordinal : seg.ordinal;
+      if (res?.detail) {
+        _applyBatchDetail(res.detail, {
+          keepSpeaker: true,
+          keepOrdinal: keepOrd,
+          preserveContextPad: savedPad,
+          autoPlay: false,
+        });
+        state.contextPadCustomized = savedCust;
+      }
+      if (res?.created_ordinal != null) {
+        const roleHint = hasMultiSpeakers && targetSpeaker ? `到「${targetSpeaker}」` : "";
+        const sttHint = res?.stt_queued ? "，后台正在静默识别台词…" : "";
+        toast.success(`已收录新句 #${_padOrd(res.created_ordinal)}${roleHint}${sttHint}`, 4200);
+      } else {
+        toast.success("已收录为新句", 3600);
+      }
+    } catch (err) {
+      toast.error(`收录新句失败：${err.message}`);
+    } finally {
+      state.segmentOpBusy = false;
+      _syncSegmentOpButtons();
+    }
+  }
+
+  async function exciseIntervals(intervals) {
+    const seg = _seg();
+    if (!seg || !state.currentBatch || state.segmentOpBusy) return;
+    const clean = (Array.isArray(intervals) ? intervals : [])
+      .filter((pair) => Array.isArray(pair) && pair.length >= 2)
+      .map(([a, b]) => [Number(a), Number(b)])
+      .filter(([a, b]) => Number.isFinite(a) && Number.isFinite(b) && Math.abs(b - a) >= 0.03 - 1e-6)
+      .map(([a, b]) => (a <= b ? [Number(a.toFixed(4)), Number(b.toFixed(4))] : [Number(b.toFixed(4)), Number(a.toFixed(4))]));
+    if (!clean.length) return;
+
+    deck.pause();
+    if (state.saveTimer) {
+      await saveReviewsNow(true);
+    }
+
+    const startAdjust = Number((deck.leftDelta || 0).toFixed(4));
+    const endAdjust = Number((deck.rightDelta || 0).toFixed(4));
+    const oldPath = seg.path || seg.file || seg.audio_file || "";
+
+    state.segmentOpBusy = true;
+    _syncSegmentOpButtons();
+    try {
+      const res = await api.post(`/api/batches/${encodeURIComponent(state.currentBatch)}/segments/excise`, {
+        ordinal: seg.ordinal,
+        intervals: clean,
+        start_adjust: startAdjust,
+        end_adjust: endAdjust,
+      });
+      deck.clearSpanSelect(false);
+      _renderSpanBar();
+      const ver = Date.now();
+      if (oldPath) {
+        state.mediaVersions.set(oldPath, ver);
+        deck.invalidateCache(oldPath);
+      }
+      const keepOrd = res?.ordinal != null ? res.ordinal : seg.ordinal;
+      if (res?.detail) {
+        const nextSeg = (res.detail.segments || []).find((s) => Number(s.ordinal) === Number(keepOrd));
+        const nextPath = nextSeg ? nextSeg.path || nextSeg.file || nextSeg.audio_file || "" : "";
+        if (nextPath && nextPath !== oldPath) {
+          state.mediaVersions.set(nextPath, ver);
+          deck.invalidateCache(nextPath);
+        }
+        _applyBatchDetail(res.detail, {
+          keepSpeaker: true,
+          keepOrdinal: keepOrd,
+          autoPlay: true,
+        });
+      }
+      const newDur = Number(res?.duration ?? _seg()?.duration ?? 0);
+      toast.success(`已剪除所选区间并拼接（现长 ${newDur.toFixed(2)}s）`);
+    } catch (err) {
+      toast.error(`剪除区间失败：${err.message}`);
+    } finally {
+      state.segmentOpBusy = false;
+      _syncSegmentOpButtons();
+    }
+  }
+
   function _findSegmentIndexForSttEvent(ev) {
     const segs = state.detail?.segments;
     if (!Array.isArray(segs) || !ev) return -1;
@@ -2759,6 +3203,13 @@ export function initReviewView(container, ctx) {
         }
       }
       _renderVirtualRows();
+      const curSeg = _seg();
+      if (curSeg && !isCurrent) {
+        const curPath = curSeg.path || curSeg.file || curSeg.audio_file || "";
+        if (curPath && deck.path === curPath) {
+          deck.setNeighbors(_computeDeckNeighbors(curSeg));
+        }
+      }
 
       if (isCurrent) {
         const rev = _rev(seg);
@@ -2821,6 +3272,7 @@ export function initReviewView(container, ctx) {
     const nextSpk = cap.dataset.spk || "";
     if (nextSpk === state.activeSpeaker) return;
     state.activeSpeaker = nextSpk;
+    _closeWaveCtxMenu();
     _clearMultiSelection({ render: false });
     _syncExportSpeakerState();
     if (state.seedMode) _syncSeedExportName();
@@ -2830,6 +3282,8 @@ export function initReviewView(container, ctx) {
       selectSegment(state.filteredIndices[0], false);
     } else if (state.seedMode) {
       _renderDeck();
+    } else {
+      _renderSpanBar();
     }
   });
   spkCapsEl.addEventListener(
@@ -2878,6 +3332,7 @@ export function initReviewView(container, ctx) {
   vViewport.addEventListener(
     "scroll",
     () => {
+      if (_isWaveCtxMenuOpen()) _closeWaveCtxMenu();
       if (state.vScrollRaf) return;
       state.vScrollRaf = window.requestAnimationFrame(() => {
         state.vScrollRaf = 0;
@@ -2886,6 +3341,23 @@ export function initReviewView(container, ctx) {
     },
     { passive: true }
   );
+
+  container.querySelector("#rev-deck-main")?.addEventListener(
+    "scroll",
+    () => {
+      if (_isWaveCtxMenuOpen()) _closeWaveCtxMenu();
+    },
+    { passive: true }
+  );
+
+  document.addEventListener("pointerdown", (ev) => {
+    if (!_isWaveCtxMenuOpen()) return;
+    if (_waveCtxMenuEl && _waveCtxMenuEl.contains(ev.target)) return;
+    _closeWaveCtxMenu();
+  });
+
+  window.addEventListener("resize", _closeWaveCtxMenu);
+  window.addEventListener("blur", _closeWaveCtxMenu);
 
   vViewport.addEventListener("click", (ev) => {
     const row = ev.target.closest("[data-seg-idx]");
@@ -3033,6 +3505,20 @@ export function initReviewView(container, ctx) {
     pill.blur();
   });
 
+  // Span selection bar controls
+  container.querySelector("#btn-span-play").addEventListener("click", () => {
+    if (Array.isArray(deck.spanSelect) && deck.spanSelect.length >= 2) {
+      deck.playRange(deck.spanSelect[0], deck.spanSelect[1]);
+    }
+  });
+  container.querySelector("#btn-span-create").addEventListener("click", createSegmentFromSpan);
+  container.querySelector("#btn-span-excise").addEventListener("click", () => {
+    if (Array.isArray(deck.spanSelect) && deck.spanSelect.length >= 2) {
+      exciseIntervals([[deck.spanSelect[0], deck.spanSelect[1]]]);
+    }
+  });
+  container.querySelector("#btn-span-cancel").addEventListener("click", () => deck.clearSpanSelect(true));
+
   // Transport controls
   container.querySelector("#tp-prev").addEventListener("click", () => stepSegment(-1));
   container.querySelector("#tp-next").addEventListener("click", () => stepSegment(1));
@@ -3041,12 +3527,22 @@ export function initReviewView(container, ctx) {
   container.querySelector("#tp-keep-play").addEventListener("click", () => deck.playKeepOnly());
   container.querySelector("#tp-split-seg").addEventListener("click", splitCurrentSegment);
   container.querySelector("#tp-reset-bounds").addEventListener("click", () => _resetBoundaryAdjust());
+  container.querySelector("#tp-excise-partial").addEventListener("click", () => {
+    const seg = _seg();
+    if (!seg) return;
+    const intervals = _getIntervals(_rev(seg));
+    if (intervals.length > 0) {
+      exciseIntervals(intervals);
+    }
+  });
   container.querySelector("#tp-clear-partial").addEventListener("click", _clearPartialIntervals);
 
-  container.querySelector("#tp-mark-mode").addEventListener("click", (ev) => {
-    state.markMode = !state.markMode;
-    deck.setMarkMode(state.markMode);
-    ev.currentTarget.classList.toggle("is-active", state.markMode);
+  container.querySelector("#tp-mark-mode").addEventListener("click", () => {
+    _setToolMode(state.markMode ? null : "mark");
+  });
+
+  container.querySelector("#tp-span-mode").addEventListener("click", () => {
+    _setToolMode(state.spanMode ? null : "span");
   });
 
   container.querySelector("#tp-speed-pills").addEventListener("click", (ev) => {
@@ -3131,6 +3627,11 @@ export function initReviewView(container, ctx) {
   // Strict Keyboard Workflow Handler
   window.addEventListener("keydown", (ev) => {
     if (store.activeView !== "review" || modal.isOpen()) return;
+    if (ev.key === "Escape" && _isWaveCtxMenuOpen()) {
+      ev.preventDefault();
+      _closeWaveCtxMenu();
+      return;
+    }
     const activeEl = document.activeElement;
     const tag = activeEl?.tagName;
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || activeEl?.isContentEditable) {
@@ -3139,11 +3640,22 @@ export function initReviewView(container, ctx) {
 
     const key = ev.key.toLowerCase();
 
-    // Esc clears multi-selection in left list
-    if (ev.key === "Escape" && state.selectedSegIndices.size > 0) {
-      ev.preventDefault();
-      _clearMultiSelection();
-      return;
+    if (ev.key === "Escape") {
+      if (Array.isArray(deck.spanSelect)) {
+        ev.preventDefault();
+        deck.clearSpanSelect(true);
+        return;
+      }
+      if (state.spanMode || state.markMode) {
+        ev.preventDefault();
+        _setToolMode(null);
+        return;
+      }
+      if (state.selectedSegIndices.size > 0) {
+        ev.preventDefault();
+        _clearMultiSelection();
+        return;
+      }
     }
 
     // Ctrl+Z / Cmd+Z Undo
@@ -3237,6 +3749,7 @@ export function initReviewView(container, ctx) {
       window.setTimeout(() => deck.render(), 30);
     },
     onDeactivate: () => {
+      _closeWaveCtxMenu();
       deck.pause();
       const v = _getVideoEl();
       if (v) v.pause();

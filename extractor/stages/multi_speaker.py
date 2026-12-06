@@ -10,6 +10,7 @@ from typing import Iterable, Sequence
 import numpy as np
 
 from .. import pipeline_common as common
+from ..filters import protect_pre_uvr_dialogue
 from . import discovery_clustering as discovery
 from .discovery_clustering import _DiscoveryGroup
 from .dual_track import _trim_cue_dead_silence_edges
@@ -1035,6 +1036,8 @@ class MultiSpeakerMethods:
                                 self.options.singing_threshold,
                                 progress=lambda v, m: report_ep(0.10 + 0.04 * v, m),
                             )
+                            if pre_singing_spans and guide_for_tracks is not None:
+                                pre_singing_spans = protect_pre_uvr_dialogue(pre_singing_spans, guide_for_tracks)
                             if pre_singing_spans:
                                 target_for_separator = common.mute_spans(
                                     target_normalized, paths["singing_removed_target"], pre_singing_spans

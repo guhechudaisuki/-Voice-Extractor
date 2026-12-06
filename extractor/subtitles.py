@@ -15,6 +15,12 @@ from .types import TimeSpan
 
 
 SUBTITLE_SUFFIXES = {".ass", ".ssa", ".srt", ".vtt"}
+_LYRICS_STYLE_RE = re.compile(
+    r"(?:oped|karaoke|lyrics|song|insert|歌词|歌詞|歌曲|片头|片尾|插曲"
+    r"|(?:^|[-_\s])(?:op|ed)\d*(?:$|[-_\s]|(?:jp|jpn|cn|ch|chs|cht|sc|tc|zh|en|romaji)\b)"
+    r"|(?:^|[-_\s])in\d*[-_](?:jp|jpn|cn|ch|chs|cht|sc|tc|zh|en|romaji)\b)",
+    re.I,
+)
 
 
 def validate_subtitle_bindings(targets, bindings) -> dict[Path, Path]:
@@ -73,7 +79,7 @@ def read_subtitles(path: Path) -> list[SubtitleCue]:
         if not plain:
             continue
         kind = "speech"
-        if re.search(r"(?:oped|karaoke|lyrics|song|歌词|歌詞|歌曲|片头|片尾)", event.style, re.I) or re.search(r"\\[kK](?:f|o)?\d", event.text):
+        if _LYRICS_STYLE_RE.search(event.style) or re.search(r"\\[kK](?:f|o)?\d", event.text):
             kind = "lyrics"
         elif re.search(r"\\(?:pos|move)\(", event.text) or re.search(r"(?:sign|title|staff|注释|招牌)", event.style, re.I):
             kind = "screen_text"

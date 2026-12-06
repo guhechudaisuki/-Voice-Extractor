@@ -18,10 +18,10 @@ if str(ROOT) not in sys.path:
 from launcher.app_updater import APP_BUILD, APP_VERSION, GITHUB_REPO, SKIP_MANIFEST_SYNC_FILES
 
 DEFAULT_CHANGELOG = [
-    "重写桌面工作台界面（提取、试听与导出、设置），支持双栏实时提取进度、波形精修、前后 30 秒原片上下文试听与多主题切换",
-    "有参考提取升级四视角声纹融合与全集批量边界复核，EP01 实测召回率提升至 93.26%（已知角色误收 0），冷启动提速约 2–3 倍",
-    "新增试听页原位选种模式与角色/排除文件夹拖拽导入；新增待提取媒体多外挂字幕、容器内封文本字幕轨与显式禁用下拉选择",
-    "新增可疑混音优先排序、数据集导出淡入淡出与首尾留白设置，并修复在线更新器在同构建号或超前构建下的反向覆盖问题",
+    "审听工作台新增波形相邻框右键菜单，支持一键将异角色片段归入当前角色（全部人物视图自动置灰防误触）及原位试听、跳转",
+    "审听工作台新增波形右键拖选与圈选区间模式，支持从母轨空白区一键补录新句归入当前角色并后台自动识别台词",
+    "审听工作台新增「剪除混入段 / 剪除选区」功能，支持直接裁掉句内空白或杂音并微交叉淡化无缝拼接为单句（保留原台词）",
+    "修复分离前歌声预过滤将节奏 BGM 下快速对白误判为 Rapping 及细窗零命中时强行抹零母轨的缺陷，并同步升级预处理缓存版本",
 ]
 
 
@@ -156,7 +156,7 @@ def generate(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", default="v1.2.2", help="GitHub Release tag for asset URLs")
+    parser.add_argument("--tag", default="v1.2.3", help="GitHub Release tag for asset URLs")
     parser.add_argument("--dist", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
     dist_dir = args.dist.resolve()

@@ -327,7 +327,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             return backend.apply_updates(data)
         if path == "/api/corpus/merge":
             return backend.merge_corpus(data)
-        match = re.fullmatch(r"/api/batches/([^/]+)/(review|seeds|export|segments/(?:split|merge)|speakers/(rename|merge|export-seeds))", path)
+        match = re.fullmatch(r"/api/batches/([^/]+)/(review|seeds|export|segments/(?:split|merge|reassign|create|excise)|speakers/(rename|merge|export-seeds))", path)
         if match:
             name, action, speaker_action = match.groups()
             if action == "review":
@@ -340,6 +340,12 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 return backend.split_segment(name, data)
             if action == "segments/merge":
                 return backend.merge_segments(name, data)
+            if action == "segments/reassign":
+                return backend.reassign_segments(name, data)
+            if action == "segments/create":
+                return backend.create_segment_from_context(name, data)
+            if action == "segments/excise":
+                return backend.excise_segment_intervals(name, data)
             if speaker_action == "export-seeds":
                 return backend.export_seeds(name, data)
             return backend.change_speaker(name, speaker_action, data)

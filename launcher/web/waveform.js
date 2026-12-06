@@ -88,6 +88,8 @@ export class WaveformDeck {
     this.neighbors = [];
     this._hoveredNeighborOrd = null;
     this.markMode = false;
+    this.spanMode = false;
+    this.spanSelect = null;
     this.speed = 1.0;
 
     // Surrounding master-stem context state
@@ -103,6 +105,7 @@ export class WaveformDeck {
     this._playing = false;
     this._keepOnly = false;
     this._previewContext = false;
+    this._rangeStopSec = null;
     this._playheadSec = 0; // Relative seconds on [-effPadLeft, duration + effPadRight]
     this._rafId = 0;
     this._loadSeq = 0;
@@ -110,8 +113,9 @@ export class WaveformDeck {
     this._pendingMetaPlay = null;
 
     // Pointer interaction state
-    this._dragKind = null; // 'left' | 'right' | 'select' | 'pending'
+    this._dragKind = null; // 'left' | 'right' | 'select' | 'pending' | 'rpending' | 'lpending_span' | 'span_select'
     this._dragStartX = 0;
+    this._dragStartY = 0;
     this._dragStartSec = 0;
     this._dragCurrentSec = 0;
     this._hoverX = -1;
@@ -173,6 +177,10 @@ export class WaveformDeck {
       nbOtherHoverStroke: read("--wave-neighbor-other-hover-stroke", "rgba(196, 182, 255, 0.95)"),
       nbOtherBadgeBg: read("--wave-neighbor-other-badge-bg", "rgba(22, 18, 34, 0.88)"),
       nbOtherBadgeText: read("--wave-neighbor-other-badge-text", "#C4B9F5"),
+      spanFill: read("--wave-span-fill", "rgba(46, 196, 154, 0.18)"),
+      spanStroke: read("--wave-span-stroke", "rgba(62, 218, 174, 0.92)"),
+      spanBadgeBg: read("--wave-span-badge-bg", "rgba(12, 28, 24, 0.90)"),
+      spanBadgeText: read("--wave-span-badge-text", "#7CEFD0"),
     };
     return this._colors;
   }
@@ -203,11 +211,16 @@ export class WaveformDeck {
     });
 
     this.audio.addEventListener("ended", () => {
+      const wasRangeStop = Number.isFinite(this._rangeStopSec);
+      const endPos = wasRangeStop
+        ? Math.max(this.viewStart(), Math.min(this.viewEnd(), this._rangeStopSec))
+        : this.effectiveStart();
       this._playing = false;
       this._keepOnly = false;
       this._previewContext = false;
+      this._rangeStopSec = null;
       this._stopRaf();
-      this._playheadSec = this.effectiveStart();
+      this._playheadSec = endPos;
       this.callbacks.onPlayStateChange?.(false, false);
       this._emitTimeUpdate();
       this.render();
@@ -217,6 +230,7 @@ export class WaveformDeck {
       if (!this.path && !this.contextActive) return;
       this._playing = false;
       this._previewContext = false;
+      this._rangeStopSec = null;
       this._cancelPendingPlay();
       this._stopRaf();
       this.callbacks.onPlayStateChange?.(false, false);
@@ -378,6 +392,8 @@ export class WaveformDeck {
   }
 
   _bindPointer() {
+    this.canvas.addEventListener("contextmenu", (ev) => ev.preventDefault());
+
     this.canvas.addEventListener("pointermove", (ev) => {
       if (this.duration <= 0) return;
       const { x, y } = this._clientToLocal(ev);
@@ -385,7 +401,7 @@ export class WaveformDeck {
 
       if (!this._dragKind) {
         const hitBox = this._hitCloseBox(x, y) >= 0;
-        const hitH = !hitBox && !this.markMode ? this._hitHandle(x) : null;
+        const hitH = !hitBox && !this.markMode && !this.spanMode ? this._hitHandle(x) : null;
         const hitNb = !hitBox && !hitH ? this._hitNeighbor(x, y) : null;
         let needRender = false;
         if (hitH !== this._hoverHandle) {
@@ -398,6 +414,11 @@ export class WaveformDeck {
           needRender = true;
           this.onNeighborHover?.(hitNb || null);
         }
+        if (hitNb) {
+          this.canvas.title = `#${String(hitNb.ordinal).padStart(3, "0")}${hitNb.speaker_label ? " · " + hitNb.speaker_label : ""}${hitNb.duration ? " · " + Number(hitNb.duration).toFixed(2) + "s" : ""}${hitNb.text ? " · " + hitNb.text : ""}（右键操作）`;
+        } else if (this.canvas.title) {
+          this.canvas.title = "";
+        }
         if (needRender) {
           this.render();
         }
@@ -406,7 +427,7 @@ export class WaveformDeck {
         } else if (hitH) {
           this.canvas.style.cursor = "ew-resize";
         } else {
-          this.canvas.style.cursor = this.markMode ? "crosshair" : "pointer";
+          this.canvas.style.cursor = this.markMode || this.spanMode ? "crosshair" : "pointer";
         }
         return;
       }
@@ -437,18 +458,51 @@ export class WaveformDeck {
         if (Math.abs(x - this._dragStartX) >= 7) {
           this._dragKind = "select";
           this._clearNeighborHover(true);
+          if (this.canvas.title) this.canvas.title = "";
           this._dragCurrentSec = sec;
           this.render();
         }
       } else if (this._dragKind === "select") {
         this._dragCurrentSec = sec;
         this.render();
+      } else if (this._dragKind === "rpending") {
+        if (Math.abs(x - this._dragStartX) >= 6) {
+          this._dragKind = "span_select";
+          this._clearNeighborHover(true);
+          if (this.canvas.title) this.canvas.title = "";
+          this._dragCurrentSec = sec;
+          this.render();
+        }
+      } else if (this._dragKind === "lpending_span") {
+        if (Math.abs(x - this._dragStartX) >= 7) {
+          this._dragKind = "span_select";
+          this._clearNeighborHover(true);
+          if (this.canvas.title) this.canvas.title = "";
+          this._dragCurrentSec = sec;
+          this.render();
+        }
+      } else if (this._dragKind === "span_select") {
+        this._dragCurrentSec = sec;
+        this.render();
       }
     });
 
     this.canvas.addEventListener("pointerdown", (ev) => {
-      if (ev.button !== 0 || this.duration <= 0) return;
+      if (this.duration <= 0) return;
       const { x, y } = this._clientToLocal(ev);
+
+      if (ev.button === 2) {
+        if (this.canvas.title) this.canvas.title = "";
+        this._dragStartX = x;
+        this._dragStartY = y;
+        this._dragStartSec = this._xToSec(x);
+        this._dragCurrentSec = this._dragStartSec;
+        this._dragKind = "rpending";
+        this.canvas.setPointerCapture(ev.pointerId);
+        return;
+      }
+
+      if (ev.button !== 0) return;
 
       // 1. Click on crimson band's × close badge
       const closeIdx = this._hitCloseBox(x, y);
@@ -462,8 +516,14 @@ export class WaveformDeck {
 
       this.canvas.setPointerCapture(ev.pointerId);
       this._dragStartX = x;
+      this._dragStartY = y;
       this._dragStartSec = this._xToSec(x);
       this._dragCurrentSec = this._dragStartSec;
+
+      if (this.spanMode) {
+        this._dragKind = "lpending_span";
+        return;
+      }
 
       // 2. Hit left / right boundary handles (unless explicitly forcing markMode)
       const handle = !this.markMode ? this._hitHandle(x) : null;
@@ -471,6 +531,7 @@ export class WaveformDeck {
         this._dragKind = handle;
         this._hoverHandle = handle;
         this._clearNeighborHover(true);
+        if (this.canvas.title) this.canvas.title = "";
         this._dragOrigLeft = this.leftDelta;
         this._dragOrigRight = this.rightDelta;
         this.render();
@@ -480,6 +541,12 @@ export class WaveformDeck {
       // 3. Pending: short click = seek & play; drag >= 7px = mark contamination band
       this._dragKind = "pending";
     });
+
+    const suppressNextContextMenu = () => {
+      const handler = (ce) => ce.preventDefault();
+      window.addEventListener("contextmenu", handler, { capture: true, once: true });
+      window.setTimeout(() => window.removeEventListener("contextmenu", handler, { capture: true }), 80);
+    };
 
     const finishDrag = (ev) => {
       if (!this._dragKind) return;
@@ -491,6 +558,45 @@ export class WaveformDeck {
         }
       } catch {
         // ignore
+      }
+
+      if (kind === "rpending") {
+        suppressNextContextMenu();
+        if (ev.type === "pointercancel") {
+          this.render();
+          return;
+        }
+        const { x, y } = this._clientToLocal(ev);
+        const hitNb = this._hitNeighbor(x, y);
+        if (hitNb) {
+          this.callbacks.onNeighborContextMenu?.(hitNb, { clientX: ev.clientX, clientY: ev.clientY });
+        } else if (this.spanSelect) {
+          this.clearSpanSelect(true);
+        }
+        return;
+      }
+
+      if (kind === "span_select") {
+        if (ev.button === 2) {
+          suppressNextContextMenu();
+        }
+        if (ev.type === "pointercancel") {
+          this.render();
+          return;
+        }
+        const vStart = this.viewStart();
+        const vEnd = this.viewEnd();
+        const rawA = Math.min(this._dragStartSec, this._dragCurrentSec);
+        const rawB = Math.max(this._dragStartSec, this._dragCurrentSec);
+        const sA = Math.max(vStart, Math.min(vEnd, rawA));
+        const sB = Math.max(vStart, Math.min(vEnd, rawB));
+        if (sB - sA >= 0.05) {
+          this.spanSelect = [Number(sA.toFixed(4)), Number(sB.toFixed(4))];
+          this.callbacks.onSpanSelectChange?.(this.spanSelect);
+          this.playRange(sA, sB);
+        }
+        this.render();
+        return;
       }
 
       if (kind === "left" || kind === "right") {
@@ -505,7 +611,7 @@ export class WaveformDeck {
         return;
       }
 
-      if (kind === "pending") {
+      if (kind === "pending" || kind === "lpending_span") {
         const clickedRel = this._dragStartSec;
         const effStart = this.effectiveStart();
         const effEnd = this.effectiveEnd();
@@ -552,6 +658,7 @@ export class WaveformDeck {
     this.canvas.addEventListener("pointercancel", finishDrag);
     this.canvas.addEventListener("pointerleave", () => {
       this._hoverX = -1;
+      if (this.canvas.title) this.canvas.title = "";
       let needRender = false;
       if (this._hoverHandle) {
         this._hoverHandle = null;
@@ -581,6 +688,8 @@ export class WaveformDeck {
         isAdjusted: Boolean(item.isAdjusted),
         speaker_label: item.speaker_label || "",
         isSameSpeaker: Boolean(item.isSameSpeaker),
+        text: String(item.text || ""),
+        duration: Number(item.duration || 0),
       });
     }
     this.neighbors = clean;
@@ -595,12 +704,50 @@ export class WaveformDeck {
 
   setMarkMode(enabled) {
     this.markMode = Boolean(enabled);
+    if (this.markMode && this.spanMode) {
+      this.spanMode = false;
+      this.canvas.classList.remove("mode-span");
+    }
     this.canvas.classList.toggle("mode-mark", this.markMode);
     if (this.markMode && this._hoverHandle) {
       this._hoverHandle = null;
       this.render();
     }
-    this.canvas.style.cursor = this.markMode ? "crosshair" : "pointer";
+    this.canvas.style.cursor = this.markMode || this.spanMode ? "crosshair" : "pointer";
+  }
+
+  setSpanMode(enabled) {
+    this.spanMode = Boolean(enabled);
+    if (this.spanMode && this.markMode) {
+      this.markMode = false;
+      this.canvas.classList.remove("mode-mark");
+    }
+    this.canvas.classList.toggle("mode-span", this.spanMode);
+    if (this.spanMode && this._hoverHandle) {
+      this._hoverHandle = null;
+      this.render();
+    }
+    this.canvas.style.cursor = this.markMode || this.spanMode ? "crosshair" : "pointer";
+  }
+
+  clearSpanSelect(notify = true) {
+    this.spanSelect = null;
+    this.render();
+    if (notify) {
+      this.callbacks.onSpanSelectChange?.(null);
+    }
+  }
+
+  invalidateCache(filePath = "") {
+    if (!filePath) {
+      _PEAKS_CACHE.clear();
+      return;
+    }
+    for (const key of [..._PEAKS_CACHE.keys()]) {
+      if (key.includes(filePath)) {
+        _PEAKS_CACHE.delete(key);
+      }
+    }
   }
 
   setSpeed(rate) {
@@ -640,6 +787,9 @@ export class WaveformDeck {
     const seq = ++this._loadSeq;
     this.stop();
     this._hoveredNeighborOrd = null;
+    if (this.canvas.title) this.canvas.title = "";
+    this.spanSelect = null;
+    this.callbacks.onSpanSelectChange?.(null);
 
     this.path = path || "";
     this.context = context && typeof context === "object" ? context : null;
@@ -804,10 +954,11 @@ export class WaveformDeck {
     return cur >= endLimit - 0.02 ? -1 : cur;
   }
 
-  play(startSec = null, keepOnly = false, { previewToEdge = false } = {}) {
+  play(startSec = null, keepOnly = false, { previewToEdge = false, rangeStopSec = null } = {}) {
     if (!this.path && !this.contextActive) return;
     this._cancelPendingPlay();
     this._previewContext = Boolean(previewToEdge);
+    this._rangeStopSec = rangeStopSec !== null && Number.isFinite(Number(rangeStopSec)) ? Number(rangeStopSec) : null;
     this._keepOnly = Boolean(!this._previewContext && keepOnly && this.intervals.length > 0);
 
     let target = startSec !== null ? Number(startSec) : this.effectiveStart();
@@ -858,8 +1009,23 @@ export class WaveformDeck {
     this.play(this.effectiveStart(), true, { previewToEdge: false });
   }
 
+  playRange(relStart, relEnd) {
+    if (this.duration <= 0 || (!this.path && !this.contextActive)) return;
+    const vStart = this.viewStart();
+    const vEnd = this.viewEnd();
+    if (vEnd <= vStart) return;
+    let rawS = Number(relStart);
+    let rawE = Number(relEnd);
+    if (!Number.isFinite(rawS) || !Number.isFinite(rawE)) return;
+    if (rawS > rawE) [rawS, rawE] = [rawE, rawS];
+    const s = Math.max(vStart, Math.min(vEnd - 0.03, rawS));
+    const e = Math.max(s + 0.03, Math.min(vEnd, rawE));
+    this.play(s, false, { previewToEdge: true, rangeStopSec: e });
+  }
+
   pause() {
     this._cancelPendingPlay();
+    this._rangeStopSec = null;
     if (this._playing && !this.audio.seeking && this.audio.readyState >= 1) {
       const curRel = this._audioToRel(this.audio.currentTime || 0);
       this._playheadSec = Math.max(this.viewStart(), Math.min(this.viewEnd(), curRel));
@@ -872,6 +1038,7 @@ export class WaveformDeck {
     this._cancelPendingPlay();
     this._keepOnly = false;
     this._previewContext = false;
+    this._rangeStopSec = null;
     this.audio.pause();
     this._stopRaf();
     this._playing = false;
@@ -915,12 +1082,20 @@ export class WaveformDeck {
         return;
       }
       const curRel = this._audioToRel(this.audio.currentTime || 0);
-      const stopLimit = this._previewContext ? this.viewEnd() : this.effectiveEnd();
+      const hasRangeStop = Number.isFinite(this._rangeStopSec);
+      const stopLimit = hasRangeStop
+        ? this._rangeStopSec
+        : this._previewContext
+        ? this.viewEnd()
+        : this.effectiveEnd();
 
       if (this.duration > 0 && curRel >= stopLimit - 0.015) {
         this.audio.pause();
         this._previewContext = false;
-        this._playheadSec = this.effectiveStart();
+        this._rangeStopSec = null;
+        this._playheadSec = hasRangeStop
+          ? Math.max(this.viewStart(), Math.min(this.viewEnd(), stopLimit))
+          : this.effectiveStart();
         this._emitTimeUpdate();
         this.render();
         return;
@@ -1325,6 +1500,53 @@ export class WaveformDeck {
       const endTagX = tightGap ? origRx + 3 : origRx - tagW - 3;
       drawOrigTag("原起", startTagX);
       drawOrigTag("原止", endTagX);
+      ctx.restore();
+    }
+
+    // 7.5 Teal span-selection overlay (live drag preview or committed spanSelect)
+    const isSpanDragging = this._dragKind === "span_select";
+    const spanRange = isSpanDragging
+      ? [
+          Math.max(vStart, Math.min(vEnd, Math.min(this._dragStartSec, this._dragCurrentSec))),
+          Math.max(vStart, Math.min(vEnd, Math.max(this._dragStartSec, this._dragCurrentSec))),
+        ]
+      : Array.isArray(this.spanSelect) && this.spanSelect.length >= 2
+      ? [
+          Math.max(vStart, Math.min(vEnd, Number(this.spanSelect[0]))),
+          Math.max(vStart, Math.min(vEnd, Number(this.spanSelect[1]))),
+        ]
+      : null;
+
+    if (this.duration > 0 && spanRange && spanRange[1] > spanRange[0] + 1e-4) {
+      const [sa, sb] = spanRange;
+      const sx1 = this._secToX(sa);
+      const sx2 = this._secToX(sb);
+      const sw = Math.max(2, sx2 - sx1);
+      ctx.save();
+      ctx.fillStyle = pal.spanFill;
+      ctx.fillRect(sx1, 0, sw, waveH);
+
+      ctx.strokeStyle = pal.spanStroke;
+      ctx.lineWidth = 1.5;
+      if (isSpanDragging) {
+        ctx.setLineDash([5, 3]);
+      }
+      ctx.strokeRect(sx1 + 0.75, 0.75, Math.max(1, sw - 1.5), waveH - 1.5);
+      ctx.setLineDash([]);
+
+      const durLabel = `${(sb - sa).toFixed(2)}s`;
+      ctx.font = '600 10px "Cascadia Code", "JetBrains Mono", Consolas, monospace';
+      const tagW = Math.ceil(ctx.measureText(durLabel).width) + 10;
+      const tagH = 16;
+      const tagY = 4;
+      const tagX = Math.max(3, Math.min(W - tagW - 3, sx1 + sw * 0.5 - tagW * 0.5));
+      ctx.lineWidth = 1;
+      this._fillStrokeRoundRect(ctx, tagX, tagY, tagW, tagH, 3, pal.spanBadgeBg, pal.spanStroke);
+      ctx.fillStyle = pal.spanBadgeText;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(durLabel, tagX + tagW * 0.5, tagY + tagH * 0.5 + 0.5);
+      ctx.textAlign = "start";
       ctx.restore();
     }
 

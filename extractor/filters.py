@@ -15,6 +15,7 @@ import torch.nn.functional as F
 
 from .audio import load_mono
 from .config import OVERLAP_MODEL, PANNS_LABELS, PANNS_MODEL, VENDOR_ROOT
+from .subtitles import SubtitleGuide
 from .types import TimeSpan
 from .model_pool import is_memory_error
 
@@ -52,6 +53,18 @@ def _subtract_spans(
             if end - start >= minimum_seconds:
                 output.append(TimeSpan(start, end))
     return output
+
+
+def protect_pre_uvr_dialogue(spans: list[TimeSpan], guide: SubtitleGuide) -> list[TimeSpan]:
+    lyrics_spans = [TimeSpan(c.start, c.end) for c in guide.cues if c.kind == "lyrics"]
+    speech_guard = [
+        TimeSpan(max(0.0, c.start - 0.15), c.end + 0.15)
+        for c in guide.cues
+        if c.kind == "speech" and not any(c.start < s.end and s.start < c.end for s in lyrics_spans)
+    ]
+    short = _subtract_spans([s for s in spans if s.duration < 20.0], speech_guard, minimum_seconds=0.40)
+    long = [s for s in spans if s.duration >= 20.0]
+    return sorted(short + long, key=lambda s: s.start)
 
 
 @dataclass
@@ -317,7 +330,6 @@ class SingingDetector:
         "Female singing",
         "Child singing",
         "Synthetic singing",
-        "Rapping",
         "Vocal music",
         "A capella",
     }
@@ -422,43 +434,53 @@ class SingingDetector:
                 cursor += hop_seconds
             plans.append((max(span.start, span.end - window_seconds), span.end))
 
-        dirty = self._singing_windows(
-            waveform, plans, window_seconds, threshold,
+        coarse_scores = self._window_scores(
+            waveform, plans, window_seconds,
             lambda value, message: progress(0.65 * value, message),
         )
+        dirty = [TimeSpan(start, end) for start, end, singing, speech in coarse_scores
+                 if singing >= threshold and singing >= speech * 0.80]
         regions = _merge_spans(dirty, gap=0.0)
         local_plans: list[tuple[float, float]] = []
+        region_ends: list[int] = []
         for region in regions:
             cursor = region.start
             while cursor + 0.8 < region.end:
                 local_plans.append((cursor, cursor + 0.8))
                 cursor += 0.2
             local_plans.append((max(region.start, region.end - 0.8), region.end))
-        local_dirty = self._singing_windows(
-            waveform, local_plans, 0.8, threshold,
+            region_ends.append(len(local_plans))
+        local_scores = self._window_scores(
+            waveform, local_plans, 0.8,
             lambda value, message: progress(0.65 + 0.35 * value, message),
         )
         dirty = []
-        for region in regions:
-            confirmed = [part for part in local_dirty
-                         if region.start <= part.start and part.end <= region.end]
-            # Short context can miss sustained singing. Preserve the coarse
-            # finding when local windows cannot resolve it at all.
-            dirty.extend(confirmed or [region])
+        first = 0
+        for region, stop in zip(regions, region_ends):
+            region_scores = local_scores[first:stop]
+            first = stop
+            confirmed = [TimeSpan(start, end) for start, end, singing, speech in region_scores
+                         if singing >= threshold and singing >= speech * 0.80]
+            if confirmed:
+                dirty.extend(confirmed)
+                continue
+            max_local_singing = max(singing for _, _, singing, _ in region_scores)
+            max_local_speech = max(speech for _, _, _, speech in region_scores)
+            if max_local_speech < 0.28 and max_local_singing >= max_local_speech * 0.75:
+                dirty.append(region)
         dirty = _merge_spans(dirty, gap=0.03)
         progress(1.0, f"歌声扫描完成：{len(dirty)} 段局部污染")
         return _subtract_spans(spans, dirty), dirty
 
-    def _singing_windows(
+    def _window_scores(
         self,
         waveform: torch.Tensor,
         plans: list[tuple[float, float]],
         window_seconds: float,
-        threshold: float,
         progress: Callable[[float, str], None],
-    ) -> list[TimeSpan]:
+    ) -> list[tuple[float, float, float, float]]:
         target_samples = max(32000, int(round(window_seconds * 32000)))
-        dirty: list[TimeSpan] = []
+        window_scores: list[tuple[float, float, float, float]] = []
         batch_size = 16
         for offset in range(0, len(plans), batch_size):
             batch_plans = plans[offset : offset + batch_size]
@@ -471,8 +493,7 @@ class SingingDetector:
             for (start, end), values in zip(batch_plans, scores):
                 singing = float(values[self.singing_indices].max())
                 speech = float(values[self.speech_indices].max())
-                if singing >= threshold and singing >= speech * 0.80:
-                    dirty.append(TimeSpan(start, end))
+                window_scores.append((start, end, singing, speech))
             completed = min(len(plans), offset + len(batch_plans))
             progress(completed / len(plans), f"歌声扫描 {completed}/{len(plans)}")
-        return dirty
+        return window_scores

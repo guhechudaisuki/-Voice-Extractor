@@ -358,6 +358,19 @@ def _speaker_labels(manifest):
     return {_speaker(row) for key in ("speakers", "sentences") for row in manifest.get(key) or () if isinstance(row, dict)}
 
 
+def _edit_target_speaker(manifest, value):
+    label = str(value or "").strip()
+    if (not manifest.get("speakers") or label in {"", "其他人物", "_minor_speakers", "_excluded"}
+            or label not in _speaker_labels(manifest)):
+        raise ValueError("请先切换到一个具体角色后再收录片段")
+    return label
+
+
+def _update_speaker_totals(speaker, members):
+    speaker["accepted_count"] = len(members)
+    speaker["total_duration"] = round(sum(float(r["end"]) - float(r["start"]) for r in members), 3)
+
+
 def _finite_number(value):
     if isinstance(value, bool):
         return None
@@ -864,6 +877,21 @@ def _edited_row(source, relative, start, end, *, concat=False):
     return row
 
 
+def _edit_source_media(row, manifest):
+    diagnostics = row.get("diagnostics")
+    return (row.get("source_media") or (diagnostics.get("source_media") if isinstance(diagnostics, dict) else None)
+            or (manifest.get("source_media_map") or {}).get(row.get("target")) or manifest.get("source_media"))
+
+
+def _keep_edit_source_info(row, manifest):
+    media = _edit_source_media(row, manifest)
+    if media:
+        row["source_media"] = media
+    track = row.get("audio_stream_index", row["diagnostics"].get("audio_stream_index", manifest.get("audio_stream_index")))
+    if track is not None:
+        row["audio_stream_index"] = track
+
+
 def _edit_destination(source, suffix):
     while True:
         path = source.with_name(f"{source.stem}_{suffix}_{uuid.uuid4().hex[:6]}.wav")
@@ -879,6 +907,30 @@ def _pcm_format(path):
     except (wave.Error, EOFError):
         pass
     return None
+
+
+def _fade_edit_edges(pcm, rate, channels, fade_in, fade_out):
+    """Apply a seven-millisecond half-cosine ramp only at internal PCM16 joins."""
+    frames = min(round(rate * 0.007), len(pcm) // (4 * channels))
+    if frames < 2:
+        return pcm
+    size = frames * channels * 2
+    result = bytearray(pcm)
+    for offset, rising in ((0, True), (len(pcm) - size, False)):
+        if not (fade_in if rising else fade_out):
+            continue
+        samples = array.array("h", pcm[offset:offset + size])
+        if sys.byteorder != "little":
+            samples.byteswap()
+        for frame in range(frames):
+            gain = (1.0 - math.cos(math.pi * frame / (frames - 1))) / 2.0
+            first = (frame if rising else frames - 1 - frame) * channels
+            for channel in range(first, first + channels):
+                samples[channel] = round(samples[channel] * gain)
+        if sys.byteorder != "little":
+            samples.byteswap()
+        result[offset:offset + size] = samples.tobytes()
+    return result
 
 
 def _trash_edit_sources(batch, sources, sentences):
@@ -1470,7 +1522,7 @@ class StudioBackend:
             raise ValueError("指定范围内没有可解码的音频")
         return decoded.stdout, rate, channels, 2, round(start * rate) / rate
 
-    def _write_edit_audio(self, output, intervals, *, minimum=0., gap_seconds=0.12):
+    def _write_edit_audio(self, output, intervals, *, minimum=0., gap_seconds=0.12, smooth_joins=False):
         if any(start < 0 or end <= start for _, start, end in intervals):
             raise ValueError("调整后的音频区间为空")
         formats = {_pcm_format(path) for path, _, _ in intervals} if len(intervals) > 1 else set()
@@ -1498,15 +1550,19 @@ class StudioBackend:
         try:
             with os.fdopen(descriptor, "wb") as stream, wave.open(stream, "wb") as wav:
                 wav.setparams((channels, width, rate, 0, "NONE", "not compressed"))
+                if smooth_joins and width == 2 and len(intervals) > 1:
+                    pcm = _fade_edit_edges(pcm, rate, channels, False, True)
                 wav.writeframesraw(pcm)
-                for pcm, part_rate, part_channels, part_width in chunks:
+                for index, (pcm, part_rate, part_channels, part_width) in enumerate(chunks, 1):
                     if (rate, channels, width) != (part_rate, part_channels, part_width):
                         raise ValueError("片段音频格式发生变化")
+                    if smooth_joins and width == 2:
+                        pcm = _fade_edit_edges(pcm, rate, channels, True, index < len(intervals) - 1)
                     wav.writeframesraw(silence)
                     wav.writeframesraw(pcm)
                     frames += gap + len(pcm) // frame_size
             if frames < math.floor(minimum * rate):
-                raise ValueError("切分后的每段音频至少需要 0.15 秒")
+                raise ValueError(f"每段音频至少需要 {minimum:.2f} 秒")
             os.replace(name, output)
             return frames / rate
         finally:
@@ -2234,8 +2290,8 @@ class StudioBackend:
             sources.append(_EditSource(ordinal, row, clip, context, start, end))
         return batch, manifest, read_review(batch), sources
 
-    def _commit_edit(self, batch, manifest, annotation, sources, new_rows):
-        first = sources[0].ordinal
+    def _commit_edit(self, batch, manifest, annotation, sources, new_rows, *, insert_ordinal=None, edited_review=None):
+        first = sources[0].ordinal if insert_ordinal is None else insert_ordinal
         selected = {src.ordinal for src in sources}
         sentences, mapping = [], {}
         for i, row in enumerate(manifest["sentences"], 1):
@@ -2244,6 +2300,8 @@ class StudioBackend:
             if i not in selected:
                 sentences.append(row)
                 mapping[i] = len(sentences)
+        if first == len(manifest["sentences"]) + 1:
+            sentences.extend(new_rows)
 
         reviews = annotation.get("reviews", {})
         remapped = {}
@@ -2255,7 +2313,9 @@ class StudioBackend:
                 raise ValueError(f"标注中含有无法对应到片段的序号：{key}")
             current = mapping[ordinal]
             remapped[str(current)] = {**item, "ordinal": current}
-        if len(sources) > 1:
+        if edited_review is not None:
+            remapped[str(first)] = {**edited_review, "ordinal": first, "filename": Path(new_rows[0]["audio_file"]).name}
+        elif len(sources) > 1:
             source_reviews = [reviews.get(str(src.ordinal), {}) for src in sources]
             label = source_reviews[0].get("label")
             if label in LABELS - {"partial"} and all(item.get("label") == label for item in source_reviews[1:]):
@@ -2267,34 +2327,38 @@ class StudioBackend:
 
         updated = {**manifest, "sentences": sentences}
         accepted = [row for row in sentences if isinstance(row, dict) and row.get("accepted")]
-        if "accepted_count" in updated:
+        if "accepted_count" in updated or insert_ordinal is not None:
             updated["accepted_count"] = len(accepted)
-        if "rejected_count" in updated:
+        if "rejected_count" in updated or insert_ordinal is not None:
             updated["rejected_count"] = len(sentences) - len(accepted)
         if manifest.get("speakers"):
-            affected = {_speaker(src.row) for src in sources}
+            affected = {_speaker(src.row) for src in sources} | {_speaker(row) for row in new_rows}
             speakers = copy.deepcopy(manifest["speakers"])
             for speaker in speakers:
                 if not isinstance(speaker, dict) or _speaker(speaker) not in affected:
                     continue
                 members = [r for r in accepted if _speaker(r) == _speaker(speaker)]
-                speaker["accepted_count"] = len(members)
-                speaker["total_duration"] = round(sum(float(r["end"]) - float(r["start"]) for r in members), 3)
+                _update_speaker_totals(speaker, members)
             updated["speakers"] = speakers
 
         output = _relative(batch, "batch_manifest.json")
-        annotation_existed = review_path(batch).exists()
         updated_annotation = dict(annotation)
         if "seed_overrides" in annotation:
             overrides = annotation.get("seed_overrides") or {}
             updated_annotation["seed_overrides"] = {str(new): overrides[str(old)] for old, new in mapping.items()
                                                    if str(old) in overrides}
-            if len(sources) > 1:
+            if len(sources) > 1 or (sources and edited_review is not None):
                 value = overrides.get(str(first))
                 if isinstance(value, bool) and all(overrides.get(str(src.ordinal)) is value for src in sources[1:]):
                     updated_annotation["seed_overrides"][str(first)] = value
+        updated_annotation["reviews"] = remapped
+        self._save_segment_edit(batch, output, updated, annotation, updated_annotation)
+        return sentences
+
+    def _save_segment_edit(self, batch, output, updated, annotation, updated_annotation):
+        annotation_existed = review_path(batch).exists()
         saved = write_review(batch, {**updated_annotation, "version": "2.0", "batch_id": batch.name,
-                                     "updated_at": time.time(), "reviews": remapped})
+                                     "updated_at": time.time()})
         try:
             _atomic_json(output, updated)
         except Exception:
@@ -2308,7 +2372,6 @@ class StudioBackend:
         if self._batch_changes is not None:
             self._batch_changes.close()
             self._batch_changes = None
-        return sentences
 
     def _replace_segments(self, batch, manifest, annotation, sources, edits, *, concat=False):
         first = sources[0]
@@ -2322,15 +2385,7 @@ class StudioBackend:
                     end = start + duration
                 row = _edited_row(first.row, path.relative_to(batch).as_posix(), start, end, concat=concat)
                 if not concat:
-                    diag = row["diagnostics"]
-                    source_media = (row.get("source_media") or diag.get("source_media")
-                                    or (manifest.get("source_media_map") or {}).get(row.get("target"))
-                                    or manifest.get("source_media"))
-                    if source_media:
-                        row["source_media"] = source_media
-                    track = row.get("audio_stream_index", diag.get("audio_stream_index", manifest.get("audio_stream_index")))
-                    if track is not None:
-                        row["audio_stream_index"] = track
+                    _keep_edit_source_info(row, manifest)
                 if len(sources) > 1:
                     row["accepted"] = True
                 new_rows.append(row)
@@ -2408,6 +2463,302 @@ class StudioBackend:
             self._replace_segments(batch, manifest, annotation, sources, edits, concat=concat)
             return {"detail": self.batch_detail(identifier), "merged_ordinal": ordinals[0],
                     "actual_mode": "concat" if concat else "timeline", "fallback_reason": reason, "stt_queued": 1}
+
+    def reassign_segments(self, identifier, data):
+        raw = _list(data.get("ordinals", [data.get("ordinal")]), "ordinals")
+        if any(type(i) is not int or i < 1 for i in raw):
+            raise ValueError("ordinals 必须全部为正整数")
+        selected = set(raw)
+        ordinals = sorted(selected)
+        if not 1 <= len(ordinals) <= 200:
+            raise ValueError("请选择 1 至 200 段音频归入角色")
+        with self.batch_lock:
+            batch = self._batch_dir(identifier)
+            manifest = self._manifest(batch)
+            label = _edit_target_speaker(manifest, data.get("target_speaker"))
+            valid = {i for i, _, _, _ in reviewable(batch, manifest)}
+            if not selected <= valid:
+                raise ValueError("所选片段中含有无法审听的序号")
+            entries = {_speaker(s): s for s in manifest["speakers"] if isinstance(s, dict)}
+            if label not in entries:
+                entries[label] = {"speaker_label": label}
+                manifest["speakers"].append(entries[label])
+            target_rel = entries[label].get("rel_dir")
+            dst = _relative(batch, target_rel) if target_rel else None
+            sentences = manifest["sentences"]
+            source_dirs = {}
+            for i in ordinals:
+                old_label = _speaker(sentences[i - 1])
+                if old_label != label and old_label not in source_dirs:
+                    rel = entries.get(old_label, {}).get("rel_dir")
+                    source_dirs[old_label] = _relative(batch, rel) if rel else None
+
+            # A single clip or sidecar can also belong to an unselected sentence.
+            transfers, still_used = {}, set()
+            for i, row in enumerate(sentences, 1):
+                if not isinstance(row, dict):
+                    continue
+                src = source_dirs.get(_speaker(row)) if i in selected else None
+                can_move = src and dst and src != dst and src not in dst.parents and dst not in src.parents
+                for key in _FILE_FIELDS:
+                    if not row.get(key):
+                        continue
+                    old = _relative(batch, row[key]) if can_move else batch / row[key]
+                    if can_move and src in old.parents and old.is_file():
+                        candidate = dst / old.relative_to(src)
+                        transfers.setdefault(old, (candidate, []))[1].append((row, key))
+                    else:
+                        still_used.add(old)
+
+            annotation = read_review(batch)
+            reviews = dict(annotation.get("reviews") or {})
+            moved, copied, pending = [], [], []
+            empty_dirs = []
+            try:
+                for old, (candidate, fields) in transfers.items():
+                    new = _relative(batch, candidate.relative_to(batch))
+                    number = 0
+                    while new.exists():
+                        number += 1
+                        new = _relative(batch, candidate.with_name(
+                            f"{candidate.stem}_reassigned_{number}{candidate.suffix}"
+                        ).relative_to(batch))
+                    new.parent.mkdir(parents=True, exist_ok=True)
+                    if old in still_used:
+                        with new.open("xb") as output:
+                            copied.append(new)
+                            with old.open("rb") as source:
+                                shutil.copyfileobj(source, output)
+                    else:
+                        old.rename(new)
+                        moved.append((old, new))
+                    for row, key in fields:
+                        row[key] = new.relative_to(batch).as_posix()
+                        if key == "audio_file" and row.get("stt_pending"):
+                            pending.append(row)
+
+                for i in ordinals:
+                    row = sentences[i - 1]
+                    _set_speaker(row, label)
+                    row["accepted"] = True
+                    for metadata in (row, row["diagnostics"]):
+                        if metadata.get("speaker_kind") == "minor":
+                            metadata.pop("speaker_kind")
+                    review = dict(reviews.get(str(i)) or {})
+                    if not review.get("label") or review["label"] in {"wrong_speaker", "singing", "overlap", "rejected", "skip"}:
+                        review["label"] = "correct"
+                    reviews[str(i)] = {**review, "ordinal": i, "filename": Path(row["audio_file"]).name}
+
+                members = {}
+                for row in sentences:
+                    if isinstance(row, dict):
+                        members.setdefault(_speaker(row), []).append(row)
+                manifest["accepted_count"] = sum(1 for rows in members.values() for r in rows if r.get("accepted"))
+                manifest["rejected_count"] = len(sentences) - manifest["accepted_count"]
+                kept_speakers = []
+                for speaker in manifest["speakers"]:
+                    speaker_label = _speaker(speaker)
+                    if speaker_label in source_dirs and speaker_label not in members:
+                        if source_dirs[speaker_label]:
+                            empty_dirs.append(source_dirs[speaker_label])
+                        continue
+                    accepted = [r for r in members.get(speaker_label, ()) if r.get("accepted")]
+                    _update_speaker_totals(speaker, accepted)
+                    if "top_seeds" in speaker:
+                        files = {Path(r["audio_file"]) for r in accepted if r.get("audio_file")}
+                        speaker["top_seeds"] = [s for s in speaker["top_seeds"] or () if isinstance(s, dict)
+                                                and s.get("audio_file") and Path(s["audio_file"]) in files]
+                    kept_speakers.append(speaker)
+                manifest["speakers"] = kept_speakers
+                self._save_segment_edit(batch, _relative(batch, manifest_path(batch).name), manifest,
+                                        annotation, {**annotation, "reviews": reviews})
+            except Exception:
+                for old, new in reversed(moved):
+                    new.rename(old)
+                for new in copied:
+                    new.unlink(missing_ok=True)
+                raise
+            remaining_dirs = [batch / s["rel_dir"] for s in kept_speakers if s.get("rel_dir")]
+            for src in empty_dirs:
+                if any(src == directory or src in directory.parents or directory in src.parents for directory in remaining_dirs):
+                    continue
+                try:
+                    if src.is_dir():
+                        _clean_episode_metadata(batch, src, not any(src in path.parents for path in still_used))
+                except OSError:
+                    pass
+            if pending:
+                self._enqueue_stt(batch, pending)
+            return {"detail": self.batch_detail(identifier), "moved_ordinals": ordinals, "target_speaker": label}
+
+    def create_segment_from_context(self, identifier, data):
+        ordinal = data.get("anchor_ordinal")
+        if type(ordinal) is not int or ordinal < 1:
+            raise ValueError("anchor_ordinal 必须为正整数")
+        with self.batch_lock:
+            batch, manifest, annotation, sources = self._edit_sources(identifier, [ordinal])
+            anchor = sources[0]
+            if not anchor.context["available"]:
+                raise ValueError("当前片段缺少可供补录的母轨")
+            stem_path = Path(anchor.context["stem_path"])
+            if not stem_path.is_file():
+                raise ValueError("当前片段的母轨文件不存在")
+            start = max(0.0, anchor.start + _edit_seconds(data.get("rel_start")))
+            end = min(float(anchor.context["stem_duration"]), anchor.start + _edit_seconds(data.get("rel_end")))
+            if not 0.20 - 1e-6 <= end - start <= 60.0:
+                raise ValueError("圈选补录区间时长须在 0.20 秒到 60 秒之间")
+            label = _edit_target_speaker(manifest, data.get("target_speaker")) if manifest.get("speakers") else ""
+
+            target = anchor.row.get("target")
+            media = _edit_source_media(anchor.row, manifest)
+            first_in_episode = last_before = None
+            directory = None if label else anchor.clip.parent
+            for i, row in enumerate(manifest["sentences"], 1):
+                if not isinstance(row, dict):
+                    continue
+                if not (i == ordinal or (target and row.get("target") == target)
+                        or (media and _edit_source_media(row, manifest) == media)):
+                    continue
+                if first_in_episode is None:
+                    first_in_episode = i
+                row_start = _finite_number(row.get("start"))
+                if row_start is not None and row_start <= start:
+                    last_before = i
+                if directory is None and _speaker(row) == label and row.get("audio_file"):
+                    clip = _relative(batch, row["audio_file"])
+                    if clip.is_file():
+                        directory = clip.parent
+            created_ordinal = last_before + 1 if last_before is not None else (first_in_episode or ordinal)
+            if label:
+                entries = {_speaker(s): s for s in manifest["speakers"] if isinstance(s, dict)}
+                if label not in entries:
+                    entries[label] = {"speaker_label": label}
+                    manifest["speakers"].append(entries[label])
+                if directory is None:
+                    target_rel = entries[label].get("rel_dir")
+                    target_dir = _relative(batch, target_rel) if target_rel else batch
+                    source_rel = entries.get(_speaker(anchor.row), {}).get("rel_dir")
+                    source_dir = _relative(batch, source_rel) if source_rel else None
+                    if source_dir and anchor.clip.is_relative_to(source_dir):
+                        directory = target_dir / anchor.clip.parent.relative_to(source_dir)
+                    else:
+                        directory = target_dir / "audio"
+            while True:
+                filename = f"manual_{int(round(start * 100)):06d}_{uuid.uuid4().hex[:6]}.wav"
+                dest = _relative(batch, (directory / filename).relative_to(batch))
+                if not os.path.lexists(dest):
+                    break
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                duration = self._write_edit_audio(dest, [(stem_path, start, end)], minimum=0.20)
+                new_row = _edited_row(anchor.row, dest.relative_to(batch).as_posix(),
+                                      round(start, 4), round(start + duration, 4))
+                new_row["accepted"] = True
+                diag = new_row["diagnostics"]
+                diag.pop("is_merged_clip", None)
+                diag.pop("speaker_kind", None)
+                diag["manual_context_extract"] = True
+                if dest.parent != anchor.clip.parent:
+                    diag["aligned_vocal_audio"] = str(stem_path)
+                _keep_edit_source_info(new_row, manifest)
+                if label:
+                    _set_speaker(new_row, label)
+                    new_row.pop("speaker_kind", None)
+
+                # The anchor's measurements describe different audio.
+                for metadata in (new_row, diag):
+                    for key in ("acoustic_qc", "quality_grade", "snr_db"):
+                        metadata.pop(key, None)
+                try:
+                    from extractor.acoustic_qc import evaluate_clip_quality
+                    qc = evaluate_clip_quality(dest)
+                    if isinstance(qc, dict):
+                        diag["acoustic_qc"] = qc
+                        for key in ("quality_grade", "snr_db"):
+                            if key in qc:
+                                diag[key] = qc[key]
+                                new_row[key] = qc[key]
+                except Exception:
+                    pass  # Quality scoring is optional for manually selected audio.
+                self._commit_edit(batch, manifest, annotation, [], [new_row], insert_ordinal=created_ordinal,
+                                  edited_review={"label": "correct"})
+            except Exception:
+                dest.unlink(missing_ok=True)
+                raise
+            self._enqueue_stt(batch, [new_row])
+            return {"detail": self.batch_detail(identifier), "created_ordinal": created_ordinal,
+                    "anchor_ordinal": ordinal + int(ordinal >= created_ordinal), "stt_queued": 1}
+
+    def excise_segment_intervals(self, identifier, data):
+        ordinal = data.get("ordinal")
+        if type(ordinal) is not int or ordinal < 1:
+            raise ValueError("ordinal 必须为正整数")
+        with self.batch_lock:
+            batch, manifest, annotation, sources = self._edit_sources(identifier, [ordinal])
+            src = sources[0]
+            review = (annotation.get("reviews") or {}).get(str(ordinal), {})
+            adjustment = review.get("boundary_adjust") or {}
+            left = data.get("start_adjust")
+            right = data.get("end_adjust")
+            path, start, end, origin = src.audio_interval(
+                _edit_seconds(left if left is not None else adjustment.get("left_delta", 0.0)),
+                _edit_seconds(right if right is not None else adjustment.get("right_delta", 0.0)),
+            )
+
+            cuts = []
+            for interval in _list(data.get("intervals"), "intervals"):
+                if not isinstance(interval, list) or len(interval) != 2:
+                    raise ValueError("每个剪除区间须包含起点和终点")
+                a = max(start, origin + _edit_seconds(interval[0]))
+                b = min(end, origin + _edit_seconds(interval[1]))
+                if b - a >= 0.02 - 1e-9:
+                    cuts.append((a, b))
+            if not cuts:
+                raise ValueError("请先框选要剪除的区间")
+            # Advancing the cursor over sorted cuts also coalesces overlapping cuts.
+            kept = []
+            cursor = start
+            for a, b in sorted(cuts):
+                if a - cursor >= 0.02 - 1e-9:
+                    kept.append((path, cursor, a))
+                cursor = max(cursor, b)
+            if end - cursor >= 0.02 - 1e-9:
+                kept.append((path, cursor, end))
+            if sum(b - a for _, a, b in kept) < 0.20 - 1e-6:
+                raise ValueError("剪除后剩余有效语音不足 0.20 秒；若整句无需保留请选「非目标」")
+
+            dest = _edit_destination(src.clip, "cut")
+            try:
+                if len(kept) == 1:
+                    duration = self._write_edit_audio(dest, kept, minimum=0.20)
+                else:
+                    duration = self._write_edit_audio(dest, kept, minimum=0.20, gap_seconds=0., smooth_joins=True)
+                if len(kept) == 1 and src.context["available"]:
+                    new_start = round(src.start + (kept[0][1] - origin), 4)
+                    new_end = round(new_start + duration, 4)
+                    concat = False
+                else:
+                    new_start, new_end, concat = 0.0, round(duration, 6), True
+                new_row = _edited_row(src.row, dest.relative_to(batch).as_posix(), new_start, new_end, concat=concat)
+                _keep_edit_source_info(new_row, manifest)
+                kept_text = str(review["revised_text"] if review.get("revised_text") is not None
+                                else src.row.get("text") or src.row.get("whisper_text") or "").strip()
+                if kept_text:
+                    new_row.update(text=kept_text, whisper_text=kept_text)
+                    new_row.pop("stt_pending", None)
+                next_review = {key: review[key] for key in ("revised_text", "notes") if key in review}
+                next_review["label"] = review.get("label") or "correct"
+                if next_review["label"] == "partial":
+                    next_review["label"] = "correct"
+                sentences = self._commit_edit(batch, manifest, annotation, sources, [new_row], edited_review=next_review)
+            except Exception:
+                dest.unlink(missing_ok=True)
+                raise
+            if not kept_text:
+                self._enqueue_stt(batch, [new_row])
+            _trash_edit_sources(batch, sources, sentences)
+            return {"detail": self.batch_detail(identifier), "ordinal": ordinal,
+                    "duration": round(duration, 4), "stt_queued": int(not kept_text)}
 
     def change_speaker(self, identifier, action, data):
         with self.batch_lock:
