@@ -19,6 +19,8 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "export_all_sentences": False,
     "export_video_clips": False,
     "export_sample_rate": 16000,
+    "export_fade_ms": 30,
+    "export_pad_ms": 50,
     "cleanup_work": False,
 }
 
@@ -36,7 +38,7 @@ def settings_path() -> Path:
 def _clamp_float(value: object, low: float, high: float, default: float) -> float:
     try:
         num = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     if num != num:  # NaN
         return default
@@ -71,6 +73,8 @@ def sanitize_settings(raw: dict | None) -> dict[str, object]:
         "export_all_sentences": bool(merged.get("export_all_sentences", False)),
         "export_video_clips": bool(merged.get("export_video_clips", False)),
         "export_sample_rate": rate,
+        "export_fade_ms": int(_clamp_float(merged["export_fade_ms"], 0, 200, 30)),
+        "export_pad_ms": int(_clamp_float(merged["export_pad_ms"], 0, 500, 50)),
         "cleanup_work": bool(merged.get("cleanup_work", False)),
     }
 

@@ -297,6 +297,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             return {"path": str(target)}
         if path == "/api/media/probe":
             return backend.probe(data.get("paths"))
+        if path == "/api/media/expand-paths":
+            return backend.expand_paths(data.get("paths"))
         if path == "/api/media/scan-folder":
             return backend.scan_folder(data.get("folder"))
         if path == "/api/jobs/start":
@@ -325,13 +327,19 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             return backend.apply_updates(data)
         if path == "/api/corpus/merge":
             return backend.merge_corpus(data)
-        match = re.fullmatch(r"/api/batches/([^/]+)/(review|export|speakers/(rename|merge|export-seeds))", path)
+        match = re.fullmatch(r"/api/batches/([^/]+)/(review|seeds|export|segments/(?:split|merge)|speakers/(rename|merge|export-seeds))", path)
         if match:
             name, action, speaker_action = match.groups()
             if action == "review":
                 return backend.save_review(name, data)
+            if action == "seeds":
+                return backend.save_seeds(name, data)
             if action == "export":
                 return backend.export(name, data)
+            if action == "segments/split":
+                return backend.split_segment(name, data)
+            if action == "segments/merge":
+                return backend.merge_segments(name, data)
             if speaker_action == "export-seeds":
                 return backend.export_seeds(name, data)
             return backend.change_speaker(name, speaker_action, data)
@@ -360,6 +368,13 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 )
                 with io.BytesIO(wav) as stream:
                     self._stream(stream, len(wav), "audio/wav", media=True)
+                return
+            elif path == "/api/video-slice":
+                payload, mime = self.server.backend.get_video_slice_mp4(
+                    query["path"][0], float(query["start"][0]), float(query["end"][0]),
+                )
+                with io.BytesIO(payload) as stream:
+                    self._stream(stream, len(payload), mime, media=True)
                 return
             elif path == "/api/events" and self.command == "GET":
                 self._events()

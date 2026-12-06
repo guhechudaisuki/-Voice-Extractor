@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal, Sequence
 
 import numpy as np
 
+from ..stages import discovery_clustering as discovery
 from .exclusion_reliability import margin_consensus
 
 Channel = Literal["primary", "secondary"]
@@ -126,6 +127,8 @@ class TurnEvidence:
     anchor_role: str | None = None
     # 可选第三通道（强化后的 WavLM）证据；离线回放与救援仲裁使用。
     tertiary: np.ndarray | None = None
+    anime_char: np.ndarray | None = None
+    anime_va: np.ndarray | None = None
 
     @property
     def duration(self) -> float:
@@ -156,6 +159,10 @@ class Cluster:
     posterior_primary: np.ndarray | None = None
     posterior_secondary: np.ndarray | None = None
     prior_weight: float = 0.
+    anime_char_centroid: np.ndarray | None = None
+    anime_va_centroid: np.ndarray | None = None
+    anime_char_target_score: float = -1.0
+    anime_va_target_score: float = -1.0
 
 
 @dataclass(frozen=True)
@@ -358,6 +365,197 @@ def agglomerative(
     return [members[i] for i in active]
 
 
+def _optional_unit(vector):
+    if vector is None:
+        return None
+    vector = np.asarray(vector, dtype=np.float64).reshape(-1)
+    norm = float(np.linalg.norm(vector))
+    return vector / norm if np.isfinite(norm) and norm > 1e-12 else None
+
+
+def _anime_views(usable):
+    complete = [i for i, t in enumerate(usable) if t.anime_char is not None and t.anime_va is not None]
+    if len(complete) < 4:
+        return None
+    pairs = [(_optional_unit(t.anime_char), _optional_unit(t.anime_va)) for t in usable]
+    complete = [i for i in complete if all(v is not None for v in pairs[i])]
+    if len(complete) < 4:
+        return None
+    sample = [complete[k] for k in np.linspace(0, len(complete) - 1, min(len(complete), 192), dtype=int)]
+    triangle = np.triu_indices(len(sample), 1)
+    active = []
+    for channel in (0, 1):
+        rows = np.stack([pairs[i][channel] for i in sample])
+        active.append(float(np.std((rows @ rows.T)[triangle])) >= 0.05)
+    return (pairs, active) if any(active) else None
+
+
+def _four_view_affinity(scores):
+    p, s, ac, va = scores
+    total, weight = 0.28 * p + 0.14 * s, 0.42
+    if ac is not None:
+        total += 0.28 * ac
+        weight += 0.28
+    if va is not None:
+        total += 0.30 * va
+        weight += 0.30
+    return total / weight
+
+
+@dataclass
+class _IdentityGroup(discovery._DiscoveryGroup):
+    # By construction, a group's set of known roles is empty or a singleton.
+    anchor_role: str | None = None
+
+    def accepts(self, role):
+        return role is None or self.anchor_role is None or self.anchor_role == role
+
+    def join(self, other):
+        if not self.accepts(other.anchor_role):
+            raise ValueError("不能合并不同已知身份的簇")
+        group = super().join(other)
+        group.anchor_role = self.anchor_role if self.anchor_role is not None else other.anchor_role
+        return group
+
+    def merge_score(self, other, *, anchor=False):
+        if not self.accepts(other.anchor_role):
+            return None
+        return super().merge_score(other, anchor=anchor)
+
+
+def _rank_groups(vector, groups, role, skip=None):
+    matches = []
+    for group in groups:
+        if group is skip or not group.accepts(role):
+            continue
+        channels = discovery.similarities(vector, group.centers)
+        matches.append((_four_view_affinity(channels), group.cluster_id, channels))
+    return sorted(matches, key=lambda row: (-row[0], row[1]))
+
+
+def _consolidate_fragments(groups):
+    while True:
+        best = None
+        cores = [g for g in groups if len(g.member_ids) >= 3]
+        for fragment in groups:
+            if len(fragment.member_ids) > 6:
+                continue
+            matches = _rank_groups(fragment.centers, cores, fragment.anchor_role, skip=fragment)
+            if not matches:
+                continue
+            score, parent_id, channels = matches[0]
+            if any(v is not None and v < f for v, f in zip(channels, (0.66, 0.49, 0.50, 0.40))):
+                continue
+            if score >= 0.55 and (len(matches) == 1 or score - matches[1][0] >= 0.04):
+                candidate = (score, fragment.cluster_id, parent_id)
+                if best is None or candidate > best:
+                    best = candidate
+        if best is None:
+            return groups
+        _, left, right = best
+        by_id = {g.cluster_id: g for g in groups}
+        merged = by_id.pop(left).join(by_id.pop(right))
+        groups = [*by_id.values(), merged]
+
+
+def _attachment_ok(channels, score):
+    p, s, ac, va = channels
+    if ac is not None and va is not None:
+        return p >= 0.36 and s >= 0.27 and ac >= 0.33 and va >= 0.20 and score >= 0.44
+    return (p >= 0.58 and s >= 0.44 and (ac is None or ac >= 0.34)
+            and (va is None or va >= 0.24) and score >= 0.55)
+
+
+def _attach_loose(matches):
+    if not matches:
+        return None
+    score, dest, channels = matches[0]
+    margin = score - matches[1][0] if len(matches) > 1 else float("inf")
+    if margin >= 0.055 and _attachment_ok(channels, score):
+        return dest
+    if (len(matches) > 1 and margin >= 0.08 and score >= 0.41
+            and all(v is not None and v >= f for v, f in zip(channels, (0.50, 0.34, 0.38, 0.25)))):
+        leads = [v - max((row[2][k] for row in matches[1:] if row[2][k] is not None), default=-1.)
+                 for k, v in enumerate(channels)]
+        if min(leads) >= -0.05 and sum(lead >= 0 for lead in leads) >= 3:
+            return dest
+    return None
+
+
+def _four_view_groups(turns, primary, secondary, pairs, active):
+    vectors = [(p, s, ac if active[0] else None, va if active[1] else None)
+               for p, s, (ac, va) in zip(primary, secondary, pairs)]
+
+    def aggregate(indices):
+        seeds = []
+        for i in indices:
+            seed = _IdentityGroup.from_members(i, [i], vectors)
+            seed.anchor_role = turns[i].anchor_role
+            seeds.append(seed)
+        return discovery.agglomerate(seeds, anchor=True)
+
+    anchors, loose = [], []
+    for i, (turn, (ac, va)) in enumerate(zip(turns, pairs)):
+        if turn.duration >= 1.5 and ac is not None and va is not None:
+            anchors.append(i)
+        else:
+            loose.append(i)
+    groups = _consolidate_fragments(aggregate(anchors))
+    groups = discovery.agglomerate(groups, anchor=False)
+    cores = [g for g in groups if len(g.member_ids) >= 2] or groups
+    by_id = {g.cluster_id: g for g in groups}
+    members = {cid: list(g.member_ids) for cid, g in by_id.items()}
+    remaining = []
+    for i in loose:
+        role = turns[i].anchor_role
+        dest = _attach_loose(_rank_groups(vectors[i], cores, role))
+        if dest is None:
+            remaining.append(i)
+        else:
+            members[dest].append(i)
+            if role is not None:
+                by_id[dest].anchor_role = role
+    for cid, ids in members.items():
+        if len(ids) > len(by_id[cid].member_ids):
+            group = _IdentityGroup.from_members(cid, ids, vectors)
+            group.anchor_role = by_id[cid].anchor_role
+            by_id[cid] = group
+    groups = discovery.agglomerate([*by_id.values(), *aggregate(remaining)], anchor=False)
+    by_id = {g.cluster_id: g for g in groups}
+
+    # Acoustic centers stay frozen. Reserve incoming roles immediately, even for
+    # an initially unlabelled destination receiving several simultaneous moves.
+    assigned = {cid: [] for cid in by_id}
+    targets = [g for g in by_id.values() if len(g.member_ids) >= 2]
+    for cid, group in by_id.items():
+        if len(group.member_ids) == 1:
+            assigned[cid].extend(group.member_ids)
+            continue
+        for i in group.member_ids:
+            role, vector = turns[i].anchor_role, vectors[i]
+            matches = _rank_groups(vector, targets, role, skip=group)
+            dest = cid
+            if matches:
+                own = discovery.similarities(vector, group.leave_one_out(vector))
+                score, alt, channels = matches[0]
+                runner_up = max(_four_view_affinity(own), matches[1][0] if len(matches) > 1 else -1.)
+                if (score - runner_up >= 0.055 and _attachment_ok(channels, score)
+                        and all(a >= b - 0.10 for a, b in zip(channels, own)
+                                if a is not None and b is not None)):
+                    dest = alt
+                    if role is not None:
+                        by_id[dest].anchor_role = role
+            assigned[dest].append(i)
+    return [assigned[cid] for cid in sorted(assigned) if assigned[cid]]
+
+
+def _anime_center(pairs, indexes, channel):
+    rows = [pairs[i][channel] for i in indexes if pairs[i][channel] is not None]
+    if not rows or np.linalg.norm(np.mean(rows, axis=0)) <= 1e-12:
+        return None
+    return trimmed_centroid(np.stack(rows))
+
+
 def cluster_turns(
     turns: Sequence[TurnEvidence],
     *,
@@ -376,23 +574,27 @@ def cluster_turns(
     # 差异当成相似度差异。
     primary = _stack([turn.primary for turn in usable])
     secondary = _stack([turn.secondary for turn in usable])
-    count = len(usable)
+    anime = _anime_views(usable)
+    if anime is not None:
+        pairs, active = anime
+        grouped = _four_view_groups(usable, primary, secondary, pairs, active)
+    else:
+        count = len(usable)
+        blocked = np.zeros((count, count), dtype=bool)
+        flagged = np.array([turn.anchor_role is not None for turn in usable])
+        if flagged.any():
+            for i in range(count):
+                if not flagged[i]:
+                    continue
+                for j in range(i + 1, count):
+                    if flagged[j] and _exclusion_blocks(usable[i], usable[j]):
+                        blocked[i, j] = blocked[j, i] = True
 
-    blocked = np.zeros((count, count), dtype=bool)
-    flagged = np.array([turn.anchor_role is not None for turn in usable])
-    if flagged.any():
-        for i in range(count):
-            if not flagged[i]:
-                continue
-            for j in range(i + 1, count):
-                if flagged[j] and _exclusion_blocks(usable[i], usable[j]):
-                    blocked[i, j] = blocked[j, i] = True
-
-    grouped = agglomerative(
-        primary, secondary,
-        link_primary=link_primary, veto_floor=veto_floor,
-        blocked=blocked,
-    )
+        grouped = agglomerative(
+            primary, secondary,
+            link_primary=link_primary, veto_floor=veto_floor,
+            blocked=blocked,
+        )
 
     clusters: list[Cluster] = []
     next_id = 0
@@ -403,6 +605,15 @@ def cluster_turns(
             scores = primary[indexes] @ centroid
             if float(scores.min()) >= cohesion_floor:
                 break
+            if anime is not None:
+                va_center = _anime_center(pairs, indexes, 1)
+                if va_center is not None:
+                    for pos, i in enumerate(indexes):
+                        va = pairs[i][1]
+                        if va is not None and float(va @ va_center) >= 0.45:
+                            scores[pos] = np.inf
+                    if float(scores.min()) >= cohesion_floor:
+                        break
             indexes.pop(int(np.argmin(scores)))
         if len(indexes) < min_members:
             continue
@@ -426,6 +637,8 @@ def cluster_turns(
                     float(np.median(primary[indexes] @ primary_centroid)), 6,
                 ),
                 total_speech_seconds=round(speech_seconds, 4),
+                anime_char_centroid=_anime_center(pairs, indexes, 0) if anime is not None else None,
+                anime_va_centroid=_anime_center(pairs, indexes, 1) if anime is not None else None,
             )
         )
         next_id += 1
@@ -460,10 +673,16 @@ def assign_target(
             if 0 <= index < len(cluster_of):
                 cluster_of[index] = cluster.cluster_id
 
+    anime_mode = any(c.anime_char_centroid is not None or c.anime_va_centroid is not None
+                     for c in clusters)
+    if not anime_mode:
+        # The size/cohesion filters may have removed every anime-bearing group.
+        anime_mode = _anime_views([t for t in turns if t.usable]) is not None
     if not clusters:
         return AssignResult(
             clusters=(), target_cluster_id=None, membership=tuple(membership),
             cluster_of=tuple(cluster_of), reason="no_cluster",
+            diagnostics={"anime_4view_clustering": anime_mode},
             borderline_membership=tuple(borderline),
         )
 
@@ -532,6 +751,10 @@ def assign_target(
         return (cluster.target_margin >= floor - 0.02
                 and cluster.secondary_target_margin >= floor + 0.02)
 
+    def has_anime_scores(cluster):
+        return (cluster.anime_char_centroid is not None and cluster.anime_va_centroid is not None
+                and profile.anime_char_centroid is not None and profile.anime_va_centroid is not None)
+
     def rescore(cluster: Cluster, *, is_target: bool = False,
                 outliers: tuple[int, ...] = ()) -> Cluster:
         # Each channel must pass its own floor; margins compare the same model.
@@ -540,6 +763,15 @@ def assign_target(
         secondary_score = profile_score(
             cluster.secondary_centroid, target_centroid_secondary, secondary_refs)
         target_score = min(primary_score, secondary_score)
+        ac_score = va_score = -1.0
+        if cluster.anime_char_centroid is not None and profile.anime_char_centroid is not None:
+            ac_score = profile_score(cluster.anime_char_centroid, profile.anime_char_centroid,
+                                     profile.anime_char_references)
+        if cluster.anime_va_centroid is not None and profile.anime_va_centroid is not None:
+            va_score = profile_score(cluster.anime_va_centroid, profile.anime_va_centroid,
+                                     profile.anime_va_references)
+        if has_anime_scores(cluster):
+            target_score = _four_view_affinity((primary_score, secondary_score, ac_score, va_score))
         nearest_score, nearest_role = -1.0, None
         nearest_secondary = -1.0
         for role, centroid in exclusion_centroids:
@@ -557,17 +789,13 @@ def assign_target(
                 cluster.primary_centroid, target_centroid, cluster.total_speech_seconds, len(cluster.members))
             posterior_s, _ = reference_posterior(
                 cluster.secondary_centroid, target_centroid_secondary, cluster.total_speech_seconds, len(cluster.members))
-        return Cluster(
-            cluster_id=cluster.cluster_id,
-            members=cluster.members,
-            primary_centroid=cluster.primary_centroid,
-            secondary_centroid=cluster.secondary_centroid,
-            primary_cohesion=cluster.primary_cohesion,
-            primary_median=cluster.primary_median,
-            total_speech_seconds=cluster.total_speech_seconds,
+        return replace(
+            cluster,
             target_score=round(target_score, 6),
             primary_target_score=round(primary_score, 6),
             secondary_target_score=round(secondary_score, 6),
+            anime_char_target_score=round(ac_score, 6),
+            anime_va_target_score=round(va_score, 6),
             nearest_other_score=round(nearest_score, 6),
             nearest_other_role=nearest_role,
             target_margin=(
@@ -586,14 +814,24 @@ def assign_target(
 
     scored = [rescore(cluster) for cluster in clusters]
 
-    qualified = [
-        c for c in scored
-        if c.primary_target_score >= profile.primary_reference_floor
-        and c.secondary_target_score >= profile.secondary_reference_floor
-        and cluster_exclusion_ok(c)
-    ]
+    def qualifies(c):
+        acoustic = (c.primary_target_score >= profile.primary_reference_floor
+                    and c.secondary_target_score >= profile.secondary_reference_floor)
+        if has_anime_scores(c):
+            if (c.anime_va_target_score < max(0.34, profile.anime_va_reference_floor)
+                    or c.anime_char_target_score < max(0.36, profile.anime_char_reference_floor - 0.04)):
+                return False
+            if (c.primary_target_score >= profile.primary_reference_floor - 0.04
+                    and c.secondary_target_score >= profile.secondary_reference_floor - 0.08
+                    and c.anime_char_target_score >= profile.anime_char_reference_floor + 0.05
+                    and c.anime_va_target_score >= profile.anime_va_reference_floor + 0.06):
+                acoustic = True
+        return acoustic and cluster_exclusion_ok(c)
+
+    qualified = [c for c in scored if qualifies(c)]
 
     diagnostics = {
+        "anime_4view_clustering": anime_mode,
         "cluster_count": len(scored),
         "qualified_count": len(qualified),
         "largest_cluster_id": scored[0].cluster_id if scored else None,
@@ -618,6 +856,15 @@ def assign_target(
         p_affinity = float(candidate.primary_centroid @ core.primary_centroid)
         s_affinity = float(candidate.secondary_centroid @ core.secondary_centroid)
         margin_ok = cluster_exclusion_ok(candidate)
+        if has_anime_scores(candidate) and has_anime_scores(core):
+            ac_aff = float(candidate.anime_char_centroid @ core.anime_char_centroid)
+            va_aff = float(candidate.anime_va_centroid @ core.anime_va_centroid)
+            if va_aff < 0.44 or ac_aff < 0.46:
+                return False
+            if (margin_ok and ac_aff >= 0.56 and va_aff >= 0.52
+                    and candidate.anime_char_target_score >= max(0.40, profile.anime_char_reference_floor)
+                    and candidate.anime_va_target_score >= max(0.38, profile.anime_va_reference_floor)):
+                return True
         if (p_affinity >= UNION_PRIMARY_AFFINITY
                 and s_affinity >= UNION_SECONDARY_AFFINITY and margin_ok):
             return True
@@ -638,6 +885,11 @@ def assign_target(
     def is_rival(candidate: Cluster) -> bool:
         if candidate.cluster_id == best.cluster_id:
             return False
+        if has_anime_scores(candidate) and has_anime_scores(best):
+            va_aff = float(candidate.anime_va_centroid @ best.anime_va_centroid)
+            ac_aff = float(candidate.anime_char_centroid @ best.anime_char_centroid)
+            if va_aff < 0.44 or ac_aff < 0.46:
+                return True
         if candidate.target_score < best.target_score - RIVAL_SCORE_GAP:
             return False
         p_affinity = float(candidate.primary_centroid @ best.primary_centroid)
@@ -650,19 +902,29 @@ def assign_target(
         contenders = [best, *rivals]
         winner = max(
             contenders,
-            key=lambda c: (c.primary_target_score + c.secondary_target_score) / 2.0,
+            key=lambda c: c.target_score if has_anime_scores(c) else (
+                c.primary_target_score + c.secondary_target_score) / 2.0,
         )
         rival_ids = sorted(c.cluster_id for c in contenders if c.cluster_id != winner.cluster_id)
         best = winner
     diagnostics["rival_cluster_ids"] = rival_ids
 
     target_ids = {best.cluster_id}
+    family_roles = set()
+    if anime_mode:
+        family_roles.update(turns[i].anchor_role for i in best.members if turns[i].anchor_role is not None)
     union_details = []
     for candidate in qualified:
         if candidate.cluster_id == best.cluster_id:
             continue
+        if anime_mode:
+            roles = {turns[i].anchor_role for i in candidate.members if turns[i].anchor_role is not None}
+            if len(family_roles | roles) > 1:
+                continue
         if same_family(candidate, best):
             target_ids.add(candidate.cluster_id)
+            if anime_mode:
+                family_roles.update(roles)
             union_details.append({
                 "cluster_id": candidate.cluster_id,
                 "members": len(candidate.members),
@@ -687,10 +949,12 @@ def assign_target(
         )
 
     # Exclude independently supported target registers from the impostor cohort.
-    family_ids = {c.cluster_id for c in qualified} | set(target_cluster_ids)
+    # A four-view rival outside the selected family is usable cohort evidence,
+    # including lookalikes rejected despite strong primary and secondary scores.
+    family_ids = {c.cluster_id for c in qualified if not has_anime_scores(c)} | target_ids
     family_ids |= {
         c.cluster_id for c in scored
-        if c.primary_target_score >= UNION_STRONG_PRIMARY
+        if not has_anime_scores(c) and c.primary_target_score >= UNION_STRONG_PRIMARY
         and c.secondary_target_score >= UNION_STRONG_SECONDARY
     }
     non_target_clusters = [
@@ -699,6 +963,43 @@ def assign_target(
     ]
     other_primary = [c.primary_centroid for c in non_target_clusters]
     other_secondary = [c.secondary_centroid for c in non_target_clusters]
+    anime_competitors = [c for c in non_target_clusters if has_anime_scores(c)]
+    other_ac = [c.anime_char_centroid for c in anime_competitors]
+    other_ava = [c.anime_va_centroid for c in anime_competitors]
+
+    def anime_cohort_scores(turn, own=None, *, centroid_penalty=0.0):
+        if (not anime_mode or profile.anime_char_centroid is None or profile.anime_va_centroid is None
+                or (own is not None and not has_anime_scores(own))):
+            return None
+        ac, va = _optional_unit(turn.anime_char), _optional_unit(turn.anime_va)
+        if ac is None or va is None:
+            return None
+        own_ac = profile_score(ac, profile.anime_char_centroid, profile.anime_char_references)
+        own_va = profile_score(va, profile.anime_va_centroid, profile.anime_va_references)
+        if own is not None:
+            own_ac = max(own_ac, float(ac @ own.anime_char_centroid) - centroid_penalty)
+            own_va = max(own_va, float(va @ own.anime_va_centroid) - centroid_penalty)
+        max_other_ac = max((float(ac @ c) for c in other_ac), default=-1.)
+        max_other_va = max((float(va @ c) for c in other_ava), default=-1.)
+        return own_ac, own_va, max_other_ac, max_other_va
+
+    def turn_exclusions_ok(u_p, u_s, p_score, s_score, *, cluster_member, anime_lead=0.0):
+        for (role, ex_p), scale in zip(exclusion_centroids, scales):
+            floor = margin_floor * scale
+            ex_primary = float(u_p @ ex_p)
+            p_gap = p_score - ex_primary
+            if p_gap >= (floor - 0.02 if cluster_member else floor):
+                continue
+            ex_s = secondary_by_role.get(role)
+            ex_secondary = float(u_s @ ex_s) if ex_s is not None else None
+            if (cluster_member and anime_lead >= 0.08 and p_score >= ex_primary - 0.01
+                    and (ex_secondary is None or s_score >= ex_secondary - 0.02)):
+                continue
+            if (ex_secondary is not None and (cluster_member or p_gap >= floor - 0.02)
+                    and s_score - ex_secondary >= floor + 0.02):
+                continue
+            return False
+        return True
 
     union_members = set()
     union_by_id = {cid: by_id[cid] for cid in target_cluster_ids if cid in by_id}
@@ -745,7 +1046,27 @@ def assign_target(
         # 竞争守卫：主通道明显败给某个非目标簇、副通道也无优势 → 混入外人。
         cohort_defeat = (max_other_p > p_eff + COHORT_PRIMARY_GUARD
                          and max_other_s > s_eff - COHORT_SECONDARY_GUARD)
-        if p_eff >= p_floor and s_eff >= s_floor and not cohort_defeat:
+        anime_protected = False
+        if anime_competitors and own is not None:
+            anime_scores = anime_cohort_scores(turn, own)
+            if anime_scores is not None:
+                own_ac, own_va, max_other_ac, max_other_va = anime_scores
+                cohort_defeat |= max_other_va > -0.5 and (
+                    (max_other_va >= own_va + 0.06 and max_other_ac >= own_ac + 0.03)
+                    or max_other_va >= own_va + 0.12
+                    or (own_va < 0.28 and own_ac < 0.34)
+                )
+                anime_protected = (own_va >= max_other_va + 0.12 and own_ac >= max_other_ac + 0.08
+                                   and own_va >= max(0.46, profile.anime_va_reference_floor)
+                                   and p_eff >= p_floor - 0.04 and s_eff >= s_floor - 0.10)
+                if (own_va >= max_other_va + 0.04 and own_ac >= max_other_ac + 0.04
+                        and own_va >= 0.30 and own_ac >= 0.38
+                        and p_eff >= 0.45 and s_eff >= 0.28
+                        and turn_exclusions_ok(u_primary, u_secondary, p_eff, s_eff, cluster_member=True,
+                                               anime_lead=min(own_va - max_other_va, own_ac - max_other_ac))):
+                    anime_protected = True
+                    cohort_defeat = False
+        if not cohort_defeat and ((p_eff >= p_floor and s_eff >= s_floor) or anime_protected):
             membership[turn.index] = True
             core_count += 1
         elif (cohort_defeat
@@ -783,6 +1104,54 @@ def assign_target(
     if cohort_stats:
         diagnostics["cohort_membership"] = cohort_stats
 
+    if anime_mode and has_anime_scores(best):
+        from types import SimpleNamespace
+        from .scene_dialogue import SceneDialogue
+
+        anchors = [SimpleNamespace(turn=i) for i, ok in enumerate(membership) if ok]
+        dialogue = (SceneDialogue(turns, scored, profile, anchors, {"primary": 0.08, "secondary": 0.10})
+                    if anchors else None)
+        fragment_ids = {
+            c.cluster_id for c in scored
+            if c.cluster_id not in target_ids and len(c.members) <= 2
+            and all(turns[i].anchor_role in (None, "target") for i in c.members)
+        }
+        rescued = []
+        for turn in turns:
+            if (not turn.usable or membership[turn.index] or cluster_of[turn.index] not in fragment_ids
+                    or turn.anchor_role not in (None, "target")):
+                continue
+            anime_scores = anime_cohort_scores(turn, best, centroid_penalty=0.02)
+            if anime_scores is None:
+                continue
+            acsc, vasc, moac, mova = anime_scores
+            u_p, u_s = _unit(turn.primary), _unit(turn.secondary)
+            psc = profile_score(u_p, target_centroid, primary_refs)
+            ssc = profile_score(u_s, target_centroid_secondary, secondary_refs)
+            if (psc < profile.primary_reference_floor - 0.10 or ssc < 0.31
+                    or not turn_exclusions_ok(u_p, u_s, psc, ssc, cluster_member=False)):
+                continue
+            mop = max((float(u_p @ oc) for oc in other_primary), default=-1.0)
+            mos = max((float(u_s @ oc) for oc in other_secondary), default=-1.0)
+            if mop > psc + 0.05 and mos > ssc + 0.02:
+                continue
+
+            dlg = dialogue.evaluate(turn.primary, turn.secondary, turn.start, turn.end) if dialogue else None
+            scene_bonus = 0.04 if dlg is not None and (
+                dlg["markov_gain"] > 0.05 or dlg["markov_log_odds"] > -0.8) else 0.0
+            if other_ava:
+                anime_margin_ok = (vasc >= mova + (0.09 - scene_bonus)
+                                   and acsc >= moac + (0.09 - scene_bonus))
+            else:
+                anime_margin_ok = (vasc >= max(0.42, profile.anime_va_reference_floor + 0.05)
+                                   and acsc >= max(0.48, profile.anime_char_reference_floor + 0.05))
+            if (anime_margin_ok and vasc >= max(0.28, profile.anime_va_reference_floor - 0.08 - scene_bonus)
+                    and acsc >= max(0.40, profile.anime_char_reference_floor - 0.10 - scene_bonus)):
+                membership[turn.index] = True
+                borderline[turn.index] = False
+                rescued.append(turn.index)
+        diagnostics["scene_anime_rescued_turns"] = rescued
+
     # Keep near matches available for independent tertiary and raw-audio checks.
     near_miss_turns = []
     for turn in turns:
@@ -791,8 +1160,16 @@ def assign_target(
                 and cluster_of[turn.index] != -1):
             p_near = profile_score(turn.primary, target_centroid, primary_refs)
             s_near = profile_score(turn.secondary, target_centroid_secondary, secondary_refs)
-            if (p_near >= profile.primary_reference_floor + 0.03
-                    and s_near >= profile.secondary_reference_floor - 0.20):
+            near = (p_near >= profile.primary_reference_floor + 0.03
+                    and s_near >= profile.secondary_reference_floor - 0.20)
+            if not near and anime_mode and p_near >= profile.primary_reference_floor - 0.02:
+                anime_scores = anime_cohort_scores(turn)
+                if anime_scores is not None:
+                    ac_near, va_near, _, max_other_va = anime_scores
+                    near = (va_near >= profile.anime_va_reference_floor + 0.04
+                            and ac_near >= profile.anime_char_reference_floor + 0.04
+                            and va_near >= max_other_va + 0.08)
+            if near:
                 borderline[turn.index] = True
                 near_miss_turns.append(turn.index)
     if near_miss_turns:

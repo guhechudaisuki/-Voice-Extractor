@@ -21,8 +21,8 @@ from urllib.parse import urlsplit
 import urllib.request
 import zipfile
 
-APP_VERSION = "1.2.1"
-APP_BUILD = 2026120501
+APP_VERSION = "1.2.2"
+APP_BUILD = 2026120601
 GITHUB_REPO = "guhechudaisuki/-Voice-Extractor"
 DEFAULT_MANIFEST_URLS: tuple[str, ...] = (
     f"https://github.com/{GITHUB_REPO}/releases/latest/download/update_manifest.json",
@@ -411,6 +411,7 @@ def compute_update_plan(
     manifest: dict,
     *,
     include_exe: bool | None = None,
+    allow_repair: bool = False,
 ) -> UpdatePlan:
     """Compute exact file-level delta between local installation and remote manifest."""
     validate_manifest(manifest)
@@ -427,11 +428,42 @@ def compute_update_plan(
     state = load_update_state(root)
     raw_sc = state.get("stat_cache")
     old_stat_cache: dict[str, list] = dict(raw_sc) if isinstance(raw_sc, dict) else {}
-    active_stat_cache: dict[str, list] = {}
 
+    def save_check(stat_cache: dict[str, list]) -> None:
+        try:
+            save_update_state(
+                root,
+                {
+                    **state,
+                    "version": cur_ver,
+                    "build": cur_build,
+                    "stat_cache": stat_cache,
+                    "last_checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                },
+            )
+        except OSError:
+            pass
+
+    patch_meta = manifest.get("patch_archive") if isinstance(manifest.get("patch_archive"), dict) else None
+    plan = UpdatePlan(
+        current_version=cur_ver,
+        current_build=cur_build,
+        remote_version=rem_ver,
+        remote_build=rem_build,
+        published_at=str(manifest.get("published_at") or ""),
+        commit=str(manifest.get("commit") or ""),
+        changelog=[str(x) for x in (manifest.get("changelog") or ()) if str(x).strip()],
+        patch_archive=patch_meta,
+        manifest=manifest,
+    )
+    if rem_build < cur_build:
+        save_check(old_stat_cache)
+        return plan
+
+    update_resources = plan.is_newer_version or allow_repair
+    active_stat_cache: dict[str, list] = {}
     raw_base = str(manifest.get("raw_base_url") or "").rstrip("/")
     remote_files: dict[str, dict] = manifest["files"]
-    changed: list[FileDelta] = []
 
     for rel, meta in sorted(remote_files.items()):
         if rel in SKIP_MANIFEST_SYNC_FILES or rel in PROTECTED_RESOURCE_FILES:
@@ -448,10 +480,10 @@ def compute_update_plan(
         local_sha, rel_key = _cached_local_sha256(local_file, root, old_stat_cache)
         if local_sha is not None and rel_key in old_stat_cache:
             active_stat_cache[rel_key] = old_stat_cache[rel_key]
-        if local_sha != expected_sha:
+        if update_resources and local_sha != expected_sha:
             if not file_url and not (in_patch and manifest.get("patch_archive")):
                 continue
-            changed.append(
+            plan.changed_files.append(
                 FileDelta(
                     path=rel,
                     sha256=expected_sha,
@@ -463,33 +495,32 @@ def compute_update_plan(
             )
 
     # Identify obsolete tracked files to remove cleanly
-    raw_prev = state.get("tracked_files")
-    prev_tracked: set[str] = {str(x) for x in raw_prev} if isinstance(raw_prev, list) else set()
-    prog_manifest_path = resource / "program_manifest.json"
-    if prog_manifest_path.is_file():
-        try:
-            pm = json.loads(prog_manifest_path.read_text(encoding="utf-8"))
-            if isinstance(pm, dict) and isinstance(pm.get("files"), list):
-                prev_tracked.update(str(x) for x in pm["files"])
-        except (OSError, ValueError):
-            pass
+    if update_resources:
+        raw_prev = state.get("tracked_files")
+        prev_tracked: set[str] = {str(x) for x in raw_prev} if isinstance(raw_prev, list) else set()
+        prog_manifest_path = resource / "program_manifest.json"
+        if prog_manifest_path.is_file():
+            try:
+                pm = json.loads(prog_manifest_path.read_text(encoding="utf-8"))
+                if isinstance(pm, dict) and isinstance(pm.get("files"), list):
+                    prev_tracked.update(str(x) for x in pm["files"])
+            except (OSError, ValueError):
+                pass
 
-    removed: list[str] = []
-    remote_keys = set(remote_files.keys())
-    for old_rel in sorted(prev_tracked - remote_keys):
-        if not _is_safe_rel_path(old_rel):
-            continue
-        if old_rel in SKIP_MANIFEST_SYNC_FILES or old_rel in PROTECTED_RESOURCE_FILES:
-            continue
-        if any(old_rel.startswith(p) for p in PROTECTED_RESOURCE_PREFIXES):
-            continue
-        if (resource / old_rel).is_file():
-            removed.append(old_rel)
+        remote_keys = set(remote_files.keys())
+        for old_rel in sorted(prev_tracked - remote_keys):
+            if not _is_safe_rel_path(old_rel):
+                continue
+            if old_rel in SKIP_MANIFEST_SYNC_FILES or old_rel in PROTECTED_RESOURCE_FILES:
+                continue
+            if any(old_rel.startswith(p) for p in PROTECTED_RESOURCE_PREFIXES):
+                continue
+            if (resource / old_rel).is_file():
+                plan.removed_files.append(old_rel)
 
     # Check EXE shell delta (including repairing deferred/unswapped EXE at target build)
     exe_path = root / "VoiceExtractor.exe"
     check_exe = (getattr(sys, "frozen", False) or exe_path.is_file()) if include_exe is None else include_exe
-    exe_delta: ExeDelta | None = None
     exe_meta = manifest.get("exe")
     if check_exe and isinstance(exe_meta, dict) and exe_meta.get("url") and exe_meta.get("sha256"):
         expected_exe_sha = str(exe_meta["sha256"]).lower()
@@ -500,8 +531,12 @@ def compute_update_plan(
             if local_exe_sha is not None and exe_key in old_stat_cache:
                 active_stat_cache[exe_key] = old_stat_cache[exe_key]
         has_pending_exe = bool(state.get("pending_exe"))
-        if local_exe_sha != expected_exe_sha and (exe_build > cur_build or (has_pending_exe and exe_build >= cur_build)):
-            exe_delta = ExeDelta(
+        if local_exe_sha != expected_exe_sha and (
+            exe_build > cur_build
+            or (has_pending_exe and exe_build >= cur_build)
+            or (allow_repair and exe_build == cur_build)
+        ):
+            plan.exe_update = ExeDelta(
                 version=str(exe_meta.get("version") or rem_ver),
                 build=exe_build,
                 url=str(exe_meta["url"]),
@@ -509,46 +544,16 @@ def compute_update_plan(
                 size=_safe_int(exe_meta.get("size"), 0),
             )
 
-    patch_meta = manifest.get("patch_archive") if isinstance(manifest.get("patch_archive"), dict) else None
-    patchable = [f for f in changed if f.in_patch]
-    use_patch = False
+    patchable = [f for f in plan.changed_files if f.in_patch]
     if patch_meta and patch_meta.get("url") and patch_meta.get("sha256") and patchable:
         patch_size = _safe_int(patch_meta.get("size"), 0)
         raw_sum = sum(f.size for f in patchable)
         if len(patchable) >= 8 or (patch_size > 0 and raw_sum >= patch_size * 0.75) or any(not f.url for f in patchable):
-            use_patch = True
+            plan.use_patch_archive = True
 
     # Persist pruned portable stat_cache & last_checked_at
-    try:
-        save_update_state(
-            root,
-            {
-                **state,
-                "version": cur_ver,
-                "build": cur_build,
-                "stat_cache": active_stat_cache,
-                "last_checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            },
-        )
-    except OSError:
-        pass
-
-    changelog = [str(x) for x in (manifest.get("changelog") or ()) if str(x).strip()]
-    return UpdatePlan(
-        current_version=cur_ver,
-        current_build=cur_build,
-        remote_version=rem_ver,
-        remote_build=rem_build,
-        published_at=str(manifest.get("published_at") or ""),
-        commit=str(manifest.get("commit") or ""),
-        changelog=changelog,
-        changed_files=changed,
-        removed_files=removed,
-        exe_update=exe_delta,
-        patch_archive=patch_meta,
-        use_patch_archive=use_patch,
-        manifest=manifest,
-    )
+    save_check(active_stat_cache)
+    return plan
 
 
 class _ChecksumMismatchError(RuntimeError):

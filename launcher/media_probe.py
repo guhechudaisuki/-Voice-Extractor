@@ -64,6 +64,19 @@ def _format_audio_label(stream: dict) -> str:
     return " · ".join(parts)
 
 
+def _format_subtitle_label(stream: dict) -> str:
+    parts = [f"内封 #{stream['stream_index']}"]
+    if stream.get("language"):
+        parts.append(str(stream["language"]).upper())
+    if stream.get("codec"):
+        parts.append(str(stream["codec"]).upper())
+    if stream.get("title"):
+        parts.append(str(stream["title"]))
+    if stream.get("default"):
+        parts.append("[默认]")
+    return " · ".join(parts)
+
+
 def parse_ffprobe_streams(payload: dict) -> dict[str, list[dict]]:
     """Parse raw ffprobe JSON stream payload into normalized audio and subtitle lists."""
     audio: list[dict] = []
@@ -102,7 +115,7 @@ def parse_ffprobe_streams(payload: dict) -> dict[str, list[dict]]:
             audio_ordinal += 1
         elif codec_type == "subtitle":
             ext = TEXT_SUBTITLE_CODECS.get(codec, "")
-            subtitles.append({
+            entry = {
                 "stream_index": stream_idx,
                 "subtitle_ordinal": sub_ordinal,
                 "codec": codec,
@@ -111,7 +124,9 @@ def parse_ffprobe_streams(payload: dict) -> dict[str, list[dict]]:
                 "default": is_default,
                 "is_text": bool(ext),
                 "ext": ext,
-            })
+            }
+            entry["label"] = _format_subtitle_label(entry)
+            subtitles.append(entry)
             sub_ordinal += 1
     return {"audio": audio, "subtitles": subtitles}
 

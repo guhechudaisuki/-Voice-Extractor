@@ -11,7 +11,7 @@ import soundfile as sf
 from launcher.review_export import (export_review_zip, _audio_identity, _dataset_report, _finite,
                                     _report_markdown, _quality, save_file,
                                     _FolderSink, _write_framework_manifests, VALID_EXPORT_FORMATS)
-from launcher.training_material import write_training_manifests
+from launcher.training_material import _fade_edges, _pad_silence, write_training_manifests
 
 
 def _short_clip_rms_master(source, destination, target_lufs, true_peak):
@@ -85,7 +85,8 @@ def master_loudness(source, destination, *, target_lufs=-23., true_peak=-1.):
 
 def merge_datasets(batches, destination, *, speaker='target', language='JA', target_lufs=-23.,
                    true_peak=-1., min_quality_grade=None, restore_high_frequencies=False,
-                   export_format='standard', output_mode='zip', progress=None):
+                   export_format='standard', output_mode='zip', progress=None,
+                   fade_ms: float = 20.0, pad_ms: float = 0.0):
     """batches contains (directory, manifest, reviews); never modifies source audio."""
     import shutil
     if not batches:
@@ -95,6 +96,8 @@ def merge_datasets(batches, destination, *, speaker='target', language='JA', tar
     if output_mode not in {'zip', 'folder'}:
         raise ValueError('output_mode 必须为 zip 或 folder')
     progress = progress or (lambda _: None)
+    fade_ms = max(0.0, min(200.0, float(fade_ms)))
+    pad_ms = max(0.0, min(500.0, float(pad_ms)))
     records, seen, duplicates, sources, skipped_quality = [], set(), [], [], []
     destination = Path(destination)
     with tempfile.TemporaryDirectory(prefix='voice_corpus_') as tmp:
@@ -109,7 +112,7 @@ def merge_datasets(batches, destination, *, speaker='target', language='JA', tar
                 reviewed = root / f'batch_{index}.zip'
                 export_review_zip(batch, manifest, reviews, reviewed, speaker=speaker, language=language,
                     min_quality_grade=min_quality_grade, restore_high_frequencies=restore_high_frequencies,
-                    export_format=export_format)
+                    export_format=export_format, fade_ms=fade_ms, pad_ms=0.0)
                 with zipfile.ZipFile(reviewed) as incoming:
                     report = json.loads(incoming.read('dataset_report.json'))
                     sources.append({'batch_id': batch.name, 'selected': report['total_sentences'],
@@ -127,6 +130,12 @@ def merge_datasets(batches, destination, *, speaker='target', language='JA', tar
                             continue
                         mastered = root / 'mastered.wav'
                         audit = master_loudness(source, mastered, target_lufs=target_lufs, true_peak=true_peak)
+                        if fade_ms > 0 or pad_ms > 0:
+                            samples, rate = sf.read(mastered, dtype='float64', always_2d=True)
+                            _fade_edges(samples, rate, fade_ms)
+                            ceiling = np.floor((10 ** (true_peak / 20) - 4 / 32768) * 32768) / 32768
+                            np.clip(samples, -ceiling, ceiling, out=samples)
+                            sf.write(mastered, _pad_silence(samples, rate, pad_ms), rate, subtype='PCM_16')
                         sentences = manifest.get('sentences') or []
                         ordinal = clip['ordinal']
                         row = (sentences[ordinal-1] if isinstance(sentences, list) and isinstance(ordinal, int)
@@ -164,7 +173,7 @@ def merge_datasets(batches, destination, *, speaker='target', language='JA', tar
                 'skipped_empty_text': skipped_empty_text, 'skipped_quality': skipped_quality,
                 'skipped_partial': []}, True, min_quality_grade)
             report.update(batches=sources, target_lufs=target_lufs, true_peak_dbtp=true_peak,
-                          export_format=export_format,
+                          export_format=export_format, fade_ms=float(fade_ms), pad_ms=float(pad_ms),
                           lufs_min=min(r['loudness']['output_lufs'] for r in records),
                           lufs_max=max(r['loudness']['output_lufs'] for r in records),
                           loudness_target_misses=[r['path'] for r in records if not r['loudness']['target_reached']])

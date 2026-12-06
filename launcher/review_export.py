@@ -119,19 +119,19 @@ def _write_framework_manifests(sink, records: list[dict], speaker: str, export_f
 
 
 def _split_long_audio_valleys(audio: Path, text: str, scratch: Path, prefix: str,
-                              min_dur: float, max_dur: float) -> list[tuple[Path, str]]:
+                              min_dur: float, max_dur: float) -> list[tuple[Path, str, float]]:
     import numpy as np
     import soundfile as sf
 
     samples, rate = sf.read(str(audio), dtype="float32", always_2d=True)
     dur = len(samples) / rate
     if dur <= max_dur:
-        return [(audio, text)]
+        return [(audio, text, 0.0)]
     mono = samples.mean(axis=1)
     hop = max(1, round(0.02 * rate))
     frame = max(1, round(0.04 * rate))
     if len(mono) < frame:
-        return [(audio, text)]
+        return [(audio, text, 0.0)]
     rms = np.array([
         float(np.sqrt(np.mean(mono[pos : pos + frame] ** 2)))
         for pos in range(0, len(mono) - frame + 1, hop)
@@ -168,12 +168,12 @@ def _split_long_audio_valleys(audio: Path, text: str, scratch: Path, prefix: str
         cur = nxt
     cuts.append(dur)
     if len(cuts) <= 2:
-        return [(audio, text)]
+        return [(audio, text, 0.0)]
     # Only distribute text if multiple sub-parts can align cleanly by punctuation clauses; else leave empty for safe re-ASR
     import re
     clauses = [c.strip() for c in re.split(r"(?<=[。！？!?.,，、])", text) if c.strip()] if text else []
     use_clauses = len(clauses) >= len(cuts) - 1
-    out: list[tuple[Path, str]] = []
+    out: list[tuple[Path, str, float]] = []
     clause_pos = 0
     for seg_i, (a, b) in enumerate(zip(cuts, cuts[1:])):
         s0, s1 = max(0, round(a * rate)), min(len(samples), round(b * rate))
@@ -190,8 +190,8 @@ def _split_long_audio_valleys(audio: Path, text: str, scratch: Path, prefix: str
             clause_pos += take
         else:
             seg_txt = ""
-        out.append((seg_path, seg_txt))
-    return out or [(audio, text)]
+        out.append((seg_path, seg_txt, s0 / rate))
+    return out or [(audio, text, 0.0)]
 
 
 def _condition_duration_items(items: list[dict], scratch: Path, min_dur: float, max_dur: float) -> tuple[list[dict], dict]:
@@ -207,12 +207,19 @@ def _condition_duration_items(items: list[dict], scratch: Path, min_dur: float, 
             parts = _split_long_audio_valleys(item["audio"], item["text"], scratch, f"cond_{idx:05d}", min_dur, max_dur)
             if len(parts) > 1:
                 split_count += 1
-                for p_idx, (p_wav, p_txt) in enumerate(parts):
+                for p_idx, (p_wav, p_txt, offset) in enumerate(parts):
                     info = sf.info(str(p_wav))
+                    duration = info.frames / max(1, info.samplerate)
+                    video_window = item.get("video_window")
+                    if video_window is not None:
+                        start = video_window[0] + offset
+                        video_window = (start, start + duration)
                     expanded.append({
                         **item,
                         "audio": p_wav,
-                        "duration": info.frames / max(1, info.samplerate),
+                        "duration": duration,
+                        "video_window": video_window,
+                        "whole_clip": False,
                         "text": p_txt,
                         "relative": f"conditioned/{item['ordinal']:06d}_s{p_idx:02d}.wav",
                     })
@@ -253,6 +260,7 @@ def _condition_duration_items(items: list[dict], scratch: Path, min_dur: float, 
         merged.append({
             **first,
             "audio": out_path,
+            "video_window": None,  # Joined clips and inserted silence have no single source interval.
             "duration": len(joined) / target_sr,
             "text": combined_text,
             "relative": f"conditioned/{first['ordinal']:06d}_c{len(buf):02d}.wav",
@@ -431,31 +439,57 @@ def _dataset_report(records: list[dict], skipped: dict, indexed: bool, minimum) 
 
 def _report_markdown(report: dict) -> str:
     def measured(value, unit=''):
-        return '—（未测量）' if value is None else f'{value:.2f}{unit}'
+        return '未测量' if value is None else f'{value:.2f}{unit}'
     count = report['total_sentences']
-    lines = ['# 数据集质量体检报告', '', '## 📊 总体规模', '',
+    lines = ['# 数据集质量体检报告', '', '## 总体规模', '',
         '| 指标 | 数值 |', '|---|---:|',
         f"| 导出音频 | {count} 句 |",
         f"| 完整正确 / 精裁救回 | {report['correct_count']} / {report['partial_count']} 句 |",
         f"| 总时长 | {report['total_duration_seconds']:.2f} 秒 / {report['total_duration_minutes']:.2f} 分钟 |",
         f"| 平均 / 最短 / 最长 | {report['average_duration_seconds']:.2f} / {report['min_duration_seconds']:.2f} / {report['max_duration_seconds']:.2f} 秒 |",
-        '', '## 🏅 声学质量', '', '| 等级 | 句数 | 占比 |', '|---|---:|---:|']
+        '', '## 声学质量', '', '| 等级 | 句数 | 占比 |', '|---|---:|---:|']
     for grade, item in report['quality_distribution'].items():
         lines.append(f"| {grade} | {item['count']} | {item['ratio']:.1%} |")
-    lines += ['', f"平均 SNR：{measured(report['mean_snr_db'], ' dB')}（{report['snr_measured_count']} 句有测量值）。",
-        f"零削波通过率：{measured(None if report['zero_clipping_rate'] is None else report['zero_clipping_rate'] * 100, '%')}（分母为 {report['qc_measured_count']} 句已测音频）。",
-        '', '## 🗣️ 语言与文本', '', '| 语言 | 句数 |', '|---|---:|']
+    lines += ['', f"平均 SNR：{measured(report['mean_snr_db'], ' dB')}，已测 {report['snr_measured_count']} 句。",
+        f"零削波通过率：{measured(None if report['zero_clipping_rate'] is None else report['zero_clipping_rate'] * 100, '%')}，已测 {report['qc_measured_count']} 句。",
+        '', '## 语言与文本', '', '| 语言 | 句数 |', '|---|---:|']
     for language, amount in report['language_distribution'].items():
         lines.append(f'| {language} | {amount} |')
     lines += ['', f"train.list 有效索引：{report['train_list_valid_lines']} 行；平均每句 {report['average_characters']:.2f} 字符。",
         '语言按片段元数据统计，缺失时使用导出语言。',
         f"空白或纯标点台词未写入索引：{len(report['skipped_empty_text'])} 句；音频仍保留。",
-        '', '## ⏱️ 时长分桶', '', '| 时长 | 句数 | 占比 |', '|---|---:|---:|']
+        '', '## 时长分桶', '', '| 时长 | 句数 | 占比 |', '|---|---:|---:|']
     for bucket, item in report['duration_buckets'].items():
         lines.append(f"| {bucket} | {item['count']} | {item['ratio']:.1%} |")
     lines += ['', '分桶边界：1.2 ≤ t < 3，3 ≤ t < 6，6 ≤ t ≤ 10；未知质量不计为通过。',
         f"质量过滤：{len(report['skipped_quality'])} 句；同内容去重：{len(report['duplicate_ordinals'])} 句；裁切失败或不足 {MIN_TARGET_SECONDS:g} 秒：{len(report['skipped_partial'])} 句。", '']
     return '\n'.join(lines)
+
+
+def _write_review_video(sink, batch, manifest, row, audio_name, window, whole_clip, workspace):
+    from launcher.studio_backend import _resolve_segment_video
+
+    start, end = window
+    if end <= start:
+        return False
+    source_row = row if whole_clip else {**row, "video_file": ""}
+    video = _resolve_segment_video(batch, manifest, source_row, end - start)
+    if not video["has_video_source"]:
+        return False
+    source = Path(video["video_path"])
+    name = f"video/{Path(audio_name).stem}.mp4"
+    if video["video_is_clip"] and source.suffix.lower() == ".mp4":
+        sink.write(source, name)
+    else:
+        from extractor.audio import write_video_clip
+        diag = row.get("diagnostics") or {}
+        track = None if video["video_is_clip"] else row.get("audio_stream_index", diag.get("audio_stream_index"))
+        base = video["video_start"]
+        output = workspace / "review_video.mp4"
+        write_video_clip(source, output, base + start, base + end, audio_stream_index=track)
+        sink.write(output, name)
+        output.unlink()
+    return True
 
 
 def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: Path,
@@ -468,7 +502,9 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                       output_mode: str = "zip",
                       condition_duration: bool = False,
                       min_duration: float = 3.0,
-                      max_duration: float = 10.0) -> int:
+                      max_duration: float = 10.0,
+                      export_video_clips: bool = False,
+                      fade_ms: float = 20.0, pad_ms: float = 0.0) -> int:
     """Export a dataset; material mode intentionally retains every reviewed label.
 
     Gold admits Gold; Silver admits Gold and Silver; Review admits all measured
@@ -496,6 +532,7 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
     records = []
     skipped = {'skipped_empty_text': [], 'skipped_quality': [], 'duplicate_ordinals': [], 'skipped_partial': []}
     conditioning_report = None
+    exported_video_count = 0
     destination = Path(destination)
     with tempfile.TemporaryDirectory(prefix='voice_export_') as tmp_dir:
         temporary = Path(tmp_dir)
@@ -504,6 +541,21 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
         if include_material:
             # Training material is a portable, complete annotation history.
             export_stats = export_package(batch, manifest, reviews, archive_path, speaker=speaker, language=language)
+            if export_video_clips:
+                with zipfile.ZipFile(archive_path, 'a') as archive:
+                    items = json.loads(archive.read('material.json'))['items']
+                    for item in items:
+                        ordinal = item['ordinal']
+                        row = manifest['sentences'][ordinal - 1]
+                        review = reviews.get(str(ordinal), {})
+                        origin = float(row.get('start') or 0)
+                        window = (float(item.get('start') or 0) - origin, float(item.get('end') or 0) - origin)
+                        adjustment = review.get('boundary_adjust') or {}
+                        adjusted = any(abs(float(adjustment.get(key) or 0)) > 1e-4
+                                       for key in ('left_delta', 'right_delta'))
+                        whole = not item.get('derived_from') and review.get('label') != 'partial' and not adjusted
+                        exported_video_count += _write_review_video(
+                            archive, batch, manifest, row, item['audio'], window, whole, temporary)
         else:
             from launcher.audio_export import write_clip
             cand_items: list[dict] = []
@@ -514,11 +566,14 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                 cropped = label == 'partial'
                 source_audio = orig_audio
                 source_duration = max(0.0, float(row.get('end') or 0) - float(row.get('start') or 0))
+                applied_left = 0.0
+                whole_clip = not cropped
                 adj = review.get('boundary_adjust')
                 if isinstance(adj, dict):
                     l_del = float(adj.get('left_delta', 0.0) or 0.0)
                     r_del = float(adj.get('right_delta', 0.0) or 0.0)
                     if abs(l_del) > 1e-4 or abs(r_del) > 1e-4:
+                        whole_clip = False
                         stem = _resolve_stem_for_row(batch, row, orig_audio)
                         diag = row.get('diagnostics') or {}
                         src_span = diag.get('source_span') or [row.get('start', 0.0), row.get('end', 0.0)]
@@ -530,6 +585,7 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                                 _, new_dur = _audio_identity(adj_path, source_duration)
                                 source_audio = adj_path
                                 source_duration = new_dur
+                                applied_left = max(0.0, base_a + l_del) - base_a
                             except (OSError, ValueError, RuntimeError):
                                 pass
                         elif l_del >= 0.0 and r_del <= 0.0 and (source_duration + r_del - l_del) >= MIN_TARGET_SECONDS:
@@ -538,6 +594,7 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                                 write_clip(orig_audio, adj_path, l_del, source_duration + r_del, normalize_level=True)
                                 source_audio = adj_path
                                 source_duration = source_duration + r_del - l_del
+                                applied_left = l_del
                             except (OSError, ValueError, RuntimeError):
                                 pass
 
@@ -588,6 +645,9 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                         'label': label, 'cropped': cropped, 'keep': keep,
                         'word_audit': word_audit, 'text': text, 'language': language_code,
                         'duration': duration, 'qc': qc, 'grade': grade,
+                        'video_window': (applied_left + keep[0], applied_left + min(keep[1], source_duration))
+                                        if export_video_clips else None,
+                        'whole_clip': whole_clip,
                     })
 
             if condition_duration and cand_items:
@@ -596,13 +656,15 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                 )
 
             def _emit_to_sink(sink) -> dict:
+                nonlocal exported_video_count
                 from launcher.corpus_curation import acoustic_dimensions, write_curation
                 from launcher.golden_prompts import provenance
+                used_stems = set()
                 for item in cand_items:
                     prepared = temporary / f"prepared_{item['ordinal']:06d}_{item['piece_index']:02d}_{len(records)}.wav"
                     hf_audit = ({'applied': False, 'reason': 'stem_only_policy'}
                                 if restore_high_frequencies else None)
-                    duration = prepare_training_audio(item['audio'], prepared)
+                    duration = prepare_training_audio(item['audio'], prepared, fade_ms=fade_ms, pad_ms=pad_ms)
                     text = item['text']
                     valid_text = any(unicodedata.category(char)[0] in 'LN' for char in text)
                     if not valid_text and export_format != 'rvc':
@@ -612,6 +674,19 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                     qc = item['qc']
                     source_relative = item['source_relative']
                     relative = item['relative']
+                    if export_video_clips:
+                        audio_path = Path(relative)
+                        stem = audio_path.stem
+                        suffix = 1
+                        while stem.casefold() in used_stems:
+                            suffix += 1
+                            stem = f"{audio_path.stem}_{suffix}"
+                        used_stems.add(stem.casefold())
+                        if stem != audio_path.stem:
+                            relative = audio_path.with_name(stem + audio_path.suffix).as_posix()
+                        if item['video_window'] is not None:
+                            exported_video_count += _write_review_video(
+                                sink, batch, manifest, row, relative, item['video_window'], item['whole_clip'], temporary)
                     rec = {
                         'ordinal': item['ordinal'], 'path': relative, 'label': item['label'],
                         'duration_seconds': duration, 'text': text, 'valid_text': valid_text,
@@ -638,7 +713,7 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                 report = _dataset_report(records, skipped, gpt_sovits_list, min_quality_grade)
                 if conditioning_report is not None:
                     report['conditioning'] = conditioning_report
-                report['export_format'] = export_format
+                report.update(export_format=export_format, fade_ms=float(fade_ms), pad_ms=float(pad_ms))
                 report['curation'] = write_curation(sink, records, speaker)
                 sink.writestr('dataset_report.json', json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
                 sink.writestr('dataset_report.md', _report_markdown(report))
@@ -655,6 +730,8 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
         if include_material or output_mode == "zip":
             save_file(archive_path, destination)
         if stats is not None:
+            if export_video_clips:
+                stats['exported_video_count'] = exported_video_count
             stats.update({key: export_stats[key] for key in
                           ('valid_count', 'total_duration_seconds', 'slicer_opt_path', 'metadata_path')})
             sep = "/" if output_mode == "folder" else "!/"

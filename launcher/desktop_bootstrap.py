@@ -244,7 +244,7 @@ COMPONENTS = (
     ),
     ComponentSpec(
         "classifier_v2",
-        "局部身份分类器（已训练）",
+        "局部身份分类器",
         "models/anime_t3",
         "direct",
         9,
@@ -321,6 +321,10 @@ class InstallLayout:
         return self.root / "output"
 
     @property
+    def seeds(self) -> Path:
+        return self.root / "seeds"
+
+    @property
     def work(self) -> Path:
         return self.root / "work"
 
@@ -351,6 +355,7 @@ class InstallLayout:
             self.model,
             self.models,
             self.output,
+            self.seeds,
             self.work,
             self.logs,
             self.tools,
@@ -1082,7 +1087,7 @@ def install_python_runtime(
     )
     reporter(0.62, "正在验证 Python 官方数字签名")
     _verify_python_installer_signature(installer)
-    reporter(0.68, "正在安装本工具使用的 Python（无需填写路径）")
+    reporter(0.68, "正在安装 Python 运行环境")
     command = [
         str(installer),
         "/quiet",
@@ -1597,7 +1602,7 @@ def prepare_context(
     python = discover_python(preferred_python or installed_python, install_root=layout.root)
     if python is None:
         raise RuntimeError(
-            "当前程序目录（resource/python）未找到包含 PyTorch 与 torchaudio 的 Python；"
+            "在程序的 resource/python 目录中找不到包含 PyTorch 与 torchaudio 的 Python 环境。"
             "请点击自动安装或使用 PyTorch/CUDA 官方链接。"
         )
     runtime = probe_python_runtime(python)

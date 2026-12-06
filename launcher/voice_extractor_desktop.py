@@ -67,7 +67,7 @@ def main(argv=None) -> int:
         from launcher.studio_server import default_web_root
 
         if not (default_web_root() / "index.html").is_file():
-            raise RuntimeError("缺少 Studio 界面资源（launcher/web/index.html）")
+            raise RuntimeError("缺少 Studio 界面入口文件 launcher/web/index.html")
         return run_studio_app(dev_port=args.dev_port, no_browser=args.no_browser)
     except BaseException:
         detail = traceback.format_exc()

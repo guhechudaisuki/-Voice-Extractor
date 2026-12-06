@@ -631,14 +631,20 @@ class ClusterAnalyzer:
     @staticmethod
     def _prefetch_vectors(encoder, missing, batch_size=24, progress=None):
         """Bound waveform allocations and preserve the scalar padding contract."""
-        groups = {}
-        for key, wave in missing:
-            groups.setdefault(max(8000, wave.numel()), []).append((key,wave))
+        if getattr(encoder, "_supports_variable_wave_batch", False):
+            groups = (missing,)
+            chunk_size = 256
+        else:
+            by_length = {}
+            for key, wave in missing:
+                by_length.setdefault(max(8000, wave.numel()), []).append((key, wave))
+            groups = by_length.values()
+            chunk_size = batch_size
         output = {}
         completed = 0
-        for group in groups.values():
-            for first in range(0,len(group),batch_size):
-                batch = group[first:first+batch_size]
+        for group in groups:
+            for first in range(0, len(group), chunk_size):
+                batch = group[first:first + chunk_size]
                 vectors = encoder._embeddings_from_waveforms(
                     [wave for _,wave in batch],batch_size=batch_size).detach().cpu().numpy()
                 if len(vectors) != len(batch):
@@ -822,6 +828,9 @@ class ClusterAnalyzer:
             usable = end - start >= .35 - 1e-9
             p, s = self.embed(start, end) if usable else (np.zeros(192), np.zeros(512))
             t = self.embed3(start, end) if (usable and use_tertiary) else None
+            ac = ava = None
+            if usable and getattr(self, 'anime_encoders', None) is not None:
+                ac, ava = self.embed_anime(start, end) or (None, None)
             scores, others = self.scores(p, s) if usable else ((0., 0.), [])
             nearest = max(others, key=lambda row: row[1]) if others else (None, -1., -1.)
             anchor = None
@@ -830,12 +839,23 @@ class ClusterAnalyzer:
                     scores[1] >= self.profile.secondary_reference_floor and
                     all(scores[0] - o[1] >= 0.06 and scores[1] - o[2] >= 0.06 for o in others)):
                     anchor = "target"
+                    if (ac is not None and ava is not None
+                            and self.profile.anime_char_centroid is not None
+                            and self.profile.anime_va_centroid is not None):
+                        ac_sc = profile_score(ac, self.profile.anime_char_centroid,
+                                              self.profile.anime_char_references)
+                        va_sc = profile_score(ava, self.profile.anime_va_centroid,
+                                              self.profile.anime_va_references)
+                        if (ac_sc < self.profile.anime_char_reference_floor - 0.15
+                                and va_sc < self.profile.anime_va_reference_floor - 0.15):
+                            anchor = None
                 elif (nearest[1] >= 0.55 and nearest[2] >= 0.42 and
                       nearest[1] - scores[0] >= 0.06 and nearest[2] - scores[1] >= 0.06):
                     anchor = nearest[0]
             turns.append(TurnEvidence(index, float(start), float(end), max(0, end-start-0.04),
                                       p, s, nearest[1] if others else None, nearest[0],
-                                      usable=usable, anchor_role=anchor, tertiary=t))
+                                      usable=usable, anchor_role=anchor, tertiary=t,
+                                      anime_char=ac, anime_va=ava))
             if (index + 1) % 25 == 0:
                 self.progress(f"簇嵌入 {index + 1}/{len(spans)}")
         return turns

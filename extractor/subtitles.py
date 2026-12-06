@@ -149,8 +149,8 @@ def clean_dialogue_text(text: str) -> str:
     return result if re.search(r"[^\W\d_]", result) else ""
 
 
-def discover_subtitle_for_target(target: Path) -> Path | None:
-    """当用户未显式绑定字幕时，在目标媒体同目录下自动匹配同名或同前缀字幕。
+def discover_subtitles_for_target(target: Path) -> list[Path]:
+    """按自动匹配优先级列出目标媒体同目录下的同名或同前缀字幕。
 
     精确前缀匹配（xxx.mkv -> xxx.ass / xxx.JPSC.ass / xxx.sc.ass / xxx.srt）；
     优先 .ass/.ssa，其次含 jp/ja 的原文字幕，再按文件名长度取最短。
@@ -158,21 +158,25 @@ def discover_subtitle_for_target(target: Path) -> Path | None:
     target = Path(target)
     parent = target.parent
     if not parent.is_dir():
-        return None
+        return []
     stem = target.stem
     candidates = [
         p for p in parent.iterdir()
         if p.is_file() and p.suffix.lower() in SUBTITLE_SUFFIXES
         and (p.stem == stem or p.stem.startswith(stem + "."))
     ]
-    if not candidates:
-        return None
     candidates.sort(key=lambda p: (
         0 if p.suffix.lower() in {".ass", ".ssa"} else 1,
         0 if re.search(r"jp|ja", p.name, re.I) else 1,
         len(p.name),
+        p.name.casefold(),
     ))
-    return candidates[0]
+    return candidates
+
+
+def discover_subtitle_for_target(target: Path) -> Path | None:
+    candidates = discover_subtitles_for_target(target)
+    return candidates[0] if candidates else None
 
 
 def _nearest(values: Sequence[float], value: float) -> float:

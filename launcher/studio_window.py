@@ -13,7 +13,7 @@ import tempfile
 import threading
 
 from launcher.desktop_bootstrap import APP_VERSION
-from launcher.studio_backend import HEX_COLOR
+from launcher.studio_backend import HEX_COLOR, _is_light_hex, _relative_luminance
 from launcher.studio_server import StudioServer
 
 
@@ -29,13 +29,73 @@ def enable_windows_dpi_awareness() -> None:
             pass
 
 
-def _set_titlebar_theme(hwnd, theme, backdrop_color=""):
+def _resolve_app_icon() -> Path | None:
+    bundle = getattr(sys, "_MEIPASS", None)
+    if bundle:
+        icon = Path(bundle) / "launcher" / "app_icon.ico"
+        if icon.is_file():
+            return icon
+    icon = Path(__file__).resolve().with_name("app_icon.ico")
+    return icon if icon.is_file() else None
+
+
+def _apply_window_icon(native_form, icon_path: Path):
+    try:
+        if native_form.InvokeRequired:
+            from System import Action
+            native_form.BeginInvoke(Action(lambda: _apply_window_icon(native_form, icon_path)))
+            return
+        from System.Drawing import Icon
+        icon = Icon(str(icon_path))
+        native_form.Icon = icon
+        native_form.ShowIcon = True
+        native_form.Disposed += lambda sender, args: icon.Dispose()
+    except Exception:
+        pass
+
+    try:
+        from ctypes import wintypes
+        user32 = ctypes.WinDLL("user32")
+        load_image = user32.LoadImageW
+        load_image.argtypes = (wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+                               ctypes.c_int, ctypes.c_int, wintypes.UINT)
+        load_image.restype = wintypes.HICON
+        send = user32.SendMessageW
+        send.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+        send.restype = ctypes.c_ssize_t
+        destroy = user32.DestroyIcon
+        destroy.argtypes = (wintypes.HICON,)
+        handles = []
+        def release_handles(sender, args):
+            for handle in handles:
+                destroy(handle)
+        native_form.Disposed += release_handles
+        hwnd = native_form.Handle.ToInt64()
+        for kind, cx, cy in ((0, 49, 50), (1, 11, 12)):  # ICON_SMALL / ICON_BIG, system icon metrics
+            handle = load_image(None, str(icon_path), 1, user32.GetSystemMetrics(cx),
+                                user32.GetSystemMetrics(cy), 0x0010)  # IMAGE_ICON, LR_LOADFROMFILE
+            if handle:
+                handles.append(handle)
+                send(hwnd, 0x0080, kind, handle)  # WM_SETICON
+    except Exception:
+        pass
+
+
+def _apply_titlebar_theme(hwnd, theme, color=None, text_color=None):
     handle = ctypes.c_void_p(hwnd)
-    dark = theme == "dark"
-    caption = 0x00171311 if dark else 0x00F7F5F4
-    if backdrop_color and HEX_COLOR.fullmatch(backdrop_color):
-        caption = int.from_bytes(bytes.fromhex(backdrop_color[1:]), "little")
-    text = 0x00F4EFEC if dark else 0x00201814
+    if not isinstance(color, str) or not HEX_COLOR.fullmatch(color):
+        color = "#F4F5F7" if theme == "light" else "#111317"
+    dark = not _is_light_hex(color)
+    background_luminance = _relative_luminance(color)
+
+    def contrast(candidate):
+        luminance = _relative_luminance(candidate)
+        return (max(background_luminance, luminance) + 0.05) / (min(background_luminance, luminance) + 0.05)
+
+    if not isinstance(text_color, str) or not HEX_COLOR.fullmatch(text_color) or contrast(text_color) < 4.5:
+        text_color = max(("#F3F4F6", "#181A1F"), key=contrast)
+    caption = int.from_bytes(bytes.fromhex(color[1:]), "little")
+    text = int.from_bytes(bytes.fromhex(text_color[1:]), "little")
     for attribute, value in ((20, dark), (19, dark), (35, caption), (36, text)):
         color = ctypes.c_uint32(value)
         # Older DWM versions ignore unsupported caption/text attributes.
@@ -100,6 +160,7 @@ def _run_native_window(server):
         background_color=background, text_select=True,
     )
     startup_error = None
+    icon_path = _resolve_app_icon()
 
     def require_edge(renderer):
         nonlocal startup_error
@@ -114,11 +175,11 @@ def _run_native_window(server):
             startup_error = str(args.InitializationException)
             server.shutdown_requested.set()
 
-    def apply_theme(value, backdrop_color=""):
+    def apply_theme(value, backdrop_color="", text_color=""):
         from System import Action
 
         def apply():
-            _set_titlebar_theme(window.native.Handle.ToInt64(), value, backdrop_color)
+            _apply_titlebar_theme(window.native.Handle.ToInt64(), value, backdrop_color, text_color)
 
         if window.native.InvokeRequired:
             window.native.BeginInvoke(Action(apply))
@@ -126,11 +187,13 @@ def _run_native_window(server):
             apply()
 
     def attach_window():
+        if icon_path:
+            _apply_window_icon(window.native, icon_path)
         window.native.webview.CoreWebView2InitializationCompleted += initialization_completed
         server.backend.set_native_window_hooks(
             partial(_native_dialog, window), apply_theme,
         )
-        _set_titlebar_theme(window.native.Handle.ToInt64(), theme, settings["backdrop_color"] or settings["surface_tint"])
+        _apply_titlebar_theme(window.native.Handle.ToInt64(), theme, settings["backdrop_color"], settings["text_color"])
 
     def on_drop(event):
         paths = [
@@ -151,8 +214,10 @@ def _run_native_window(server):
             logging.getLogger(__name__).warning("无法注册原生文件拖放", exc_info=True)
 
     def watch_shutdown():
+        if icon_path:
+            _apply_window_icon(window.native, icon_path)
         current = server.backend.get_settings()
-        apply_theme(current["theme"], current["backdrop_color"] or current["surface_tint"])
+        apply_theme(current["theme"], current["backdrop_color"], current["text_color"])
         server.shutdown_requested.wait()
         if not window.events.closed.is_set():
             window.destroy()

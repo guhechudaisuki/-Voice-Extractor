@@ -45,6 +45,16 @@ export function mediaSliceUrl(filePath, start, end) {
   return `/api/media-slice?${params.toString()}`;
 }
 
+export function videoSliceUrl(filePath, start, end) {
+  const params = new URLSearchParams({
+    path: String(filePath || ""),
+    start: Number(start || 0).toFixed(4),
+    end: Number(end || 0).toFixed(4),
+  });
+  if (_authToken) params.set("token", _authToken);
+  return `/api/video-slice?${params.toString()}`;
+}
+
 export function waveformUrl(filePath, bins = 520, start = null, end = null) {
   const params = new URLSearchParams({ path: String(filePath || ""), bins: String(bins) });
   if (start !== null && start !== undefined && Number.isFinite(Number(start))) {
@@ -437,6 +447,7 @@ const SSE_EVENTS = [
   "job_error",
   "export_progress",
   "update_progress",
+  "segment_stt",
 ];
 
 class EventBus {
@@ -541,25 +552,19 @@ function _setConnectionStatus(state, label) {
 // ============================================================================
 
 export const APPEARANCE_DEFAULTS = {
-  dark: {
-    accent_color: "#E5A54B",
-    wave_color: "#8BA3C7",
-    backdrop_color: "#111317",
-    bg_opacity: 0.85,
-    panel_opacity: 0.76,
-    bg_blur: 2,
-    bg_brightness: 0.78,
-  },
-  light: {
-    accent_color: "#C47F17",
-    wave_color: "#3B6EA5",
-    backdrop_color: "#F4F5F7",
-    bg_opacity: 0.85,
-    panel_opacity: 0.76,
-    bg_blur: 2,
-    bg_brightness: 0.78,
-  },
+  accent_color: "#E5A54B",
+  wave_color: "#8BA3C7",
+  backdrop_color: "#111317",
+  panel_color: "#181B21",
+  text_color: "#EEF1F6",
+  bg_opacity: 0.85,
+  panel_opacity: 0.76,
+  bg_blur: 2,
+  bg_brightness: 0.78,
 };
+
+export const CONTRAST_TEXT_LIGHT = "#EEF1F6";
+export const CONTRAST_TEXT_DARK = "#181A1F";
 
 function _clamp(val, min, max) {
   return Math.max(min, Math.min(max, val));
@@ -601,9 +606,66 @@ function _mixRgb(a, b, t) {
 function _relativeLuminance(r, g, b) {
   const toLin = (c) => {
     const s = c / 255;
-    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
   };
   return 0.2126 * toLin(r) + 0.7152 * toLin(g) + 0.0722 * toLin(b);
+}
+
+export function derivePanelHex(backdropHex) {
+  const rgb = _hexToRgb(backdropHex) || [17, 19, 23];
+  const lum = _relativeLuminance(rgb[0], rgb[1], rgb[2]);
+  const derivedRgb = lum >= 0.42
+    ? _mixRgb(rgb, [255, 255, 255], 0.7)
+    : _mixRgb(rgb, [255, 255, 255], 0.06);
+  return _rgbToHex(derivedRgb[0], derivedRgb[1], derivedRgb[2]);
+}
+
+export function contrastRatio(hexA, hexB) {
+  const rgbA = _hexToRgb(hexA);
+  const rgbB = _hexToRgb(hexB);
+  if (!rgbA || !rgbB) return 21;
+  const lumA = _relativeLuminance(rgbA[0], rgbA[1], rgbA[2]);
+  const lumB = _relativeLuminance(rgbB[0], rgbB[1], rgbB[2]);
+  const lighter = Math.max(lumA, lumB);
+  const darker = Math.min(lumA, lumB);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+export function resolveAppearanceColors(settings = store.settings) {
+  const s = settings && typeof settings === "object" ? settings : store.settings;
+  const accentHex = _normalizeHex(s.accent_color, APPEARANCE_DEFAULTS.accent_color);
+  const waveHex = _normalizeHex(s.wave_color, APPEARANCE_DEFAULTS.wave_color);
+  const backdropHex = _normalizeHex(s.backdrop_color || s.surface_tint, APPEARANCE_DEFAULTS.backdrop_color);
+  const backdropRgb = _hexToRgb(backdropHex) || [17, 19, 23];
+
+  const rawPanelHex = _normalizeHex(s.panel_color, "");
+  const panelHex = rawPanelHex || derivePanelHex(backdropHex);
+  const panelRgb = _hexToRgb(panelHex) || [24, 27, 33];
+  const panelLum = _relativeLuminance(panelRgb[0], panelRgb[1], panelRgb[2]);
+  const isLight = panelLum >= 0.42;
+  const theme = isLight ? "light" : "dark";
+
+  const defaultTextHex = isLight ? CONTRAST_TEXT_DARK : CONTRAST_TEXT_LIGHT;
+  const textHex = _normalizeHex(s.text_color, defaultTextHex);
+  const textRgb = _hexToRgb(textHex) || (isLight ? [24, 26, 31] : [238, 241, 246]);
+
+  return {
+    accentHex,
+    accentRgb: _hexToRgb(accentHex) || [229, 165, 75],
+    waveHex,
+    waveRgb: _hexToRgb(waveHex) || [139, 163, 199],
+    backdropHex,
+    backdropRgb,
+    panelHex,
+    panelRgb,
+    panelLum,
+    hasExplicitPanel: Boolean(rawPanelHex),
+    textHex,
+    textRgb,
+    defaultTextHex,
+    isLight,
+    theme,
+  };
 }
 
 let _bgImgWired = false;
@@ -624,20 +686,23 @@ export const store = {
   settings: {
     theme: "dark",
     accent_preset: "",
-    accent_color: APPEARANCE_DEFAULTS.dark.accent_color,
-    wave_color: APPEARANCE_DEFAULTS.dark.wave_color,
+    accent_color: APPEARANCE_DEFAULTS.accent_color,
+    wave_color: APPEARANCE_DEFAULTS.wave_color,
     surface_tint: "",
-    backdrop_color: APPEARANCE_DEFAULTS.dark.backdrop_color,
+    backdrop_color: APPEARANCE_DEFAULTS.backdrop_color,
+    panel_color: "",
+    text_color: "",
     bg_image: "",
     has_bg_image: false,
     bg_version: 0,
     bg_enabled: false,
-    bg_opacity: APPEARANCE_DEFAULTS.dark.bg_opacity,
-    panel_opacity: APPEARANCE_DEFAULTS.dark.panel_opacity,
-    bg_blur: APPEARANCE_DEFAULTS.dark.bg_blur,
-    bg_brightness: APPEARANCE_DEFAULTS.dark.bg_brightness,
+    bg_opacity: APPEARANCE_DEFAULTS.bg_opacity,
+    panel_opacity: APPEARANCE_DEFAULTS.panel_opacity,
+    bg_blur: APPEARANCE_DEFAULTS.bg_blur,
+    bg_brightness: APPEARANCE_DEFAULTS.bg_brightness,
     blind_mode: true,
     auto_next_on_rate: true,
+    merge_audio_mode: "timeline",
     check_updates_on_startup: true,
     speaker_threshold: 0.68,
     silence_min_seconds: 0.2,
@@ -648,6 +713,8 @@ export const store = {
     export_all_sentences: false,
     export_video_clips: false,
     export_sample_rate: 16000,
+    export_fade_ms: 30,
+    export_pad_ms: 50,
     cleanup_work: false,
   },
   activeView: "extract",
@@ -665,15 +732,23 @@ export function applyAppearance(settings = store.settings) {
   const root = document.documentElement;
   const style = root.style;
 
-  const resolvedTheme = s.theme === "light" ? "light" : "dark";
-  const isLight = resolvedTheme === "light";
-  root.setAttribute("data-theme", resolvedTheme);
+  const palette = resolveAppearanceColors(s);
+  const {
+    accentHex,
+    accentRgb,
+    waveHex,
+    waveRgb,
+    backdropHex,
+    backdropRgb,
+    panelHex,
+    panelRgb,
+    textHex,
+    textRgb,
+    isLight,
+    theme: resolvedTheme,
+  } = palette;
 
-  const defaults = APPEARANCE_DEFAULTS[resolvedTheme];
-  const accentHex = _normalizeHex(s.accent_color, defaults.accent_color);
-  const waveHex = _normalizeHex(s.wave_color, defaults.wave_color);
-  const accentRgb = _hexToRgb(accentHex) || [229, 165, 75];
-  const waveRgb = _hexToRgb(waveHex) || [139, 163, 199];
+  root.setAttribute("data-theme", resolvedTheme);
 
   const accentLum = _relativeLuminance(accentRgb[0], accentRgb[1], accentRgb[2]);
   const accentHoverRgb = isLight
@@ -685,6 +760,12 @@ export function applyAppearance(settings = store.settings) {
   const accentInk = accentLum > 0.36 ? "#14110B" : "#FFFFFF";
   const accentRgbStr = `${accentRgb[0]}, ${accentRgb[1]}, ${accentRgb[2]}`;
   const waveRgbStr = `${waveRgb[0]}, ${waveRgb[1]}, ${waveRgb[2]}`;
+  const textRgbStr = `${textRgb[0]}, ${textRgb[1]}, ${textRgb[2]}`;
+
+  // Dynamic text ladder tokens
+  style.setProperty("--text-primary", textHex);
+  style.setProperty("--text-secondary", `rgba(${textRgbStr}, ${isLight ? 0.72 : 0.74})`);
+  style.setProperty("--text-muted", `rgba(${textRgbStr}, ${isLight ? 0.5 : 0.48})`);
 
   // Dynamic accent tokens
   style.setProperty("--accent", accentHex);
@@ -710,60 +791,36 @@ export function applyAppearance(settings = store.settings) {
   style.setProperty("--wave-orig-line", `rgba(${waveRgbStr}, ${isLight ? 0.62 : 0.68})`);
   style.setProperty("--wave-orig-label-text", _rgbToHex(origLabelRgb[0], origLabelRgb[1], origLabelRgb[2]));
 
-  // Backdrop color & derived surface RGB triples (links canvas, glass panels & #app-bg-layer)
-  const rawBackdrop = _normalizeHex(s.backdrop_color, "");
-  let effectiveBackdropHex;
-  if (isLight) {
-    effectiveBackdropHex =
-      !rawBackdrop || rawBackdrop === APPEARANCE_DEFAULTS.dark.backdrop_color
-        ? APPEARANCE_DEFAULTS.light.backdrop_color
-        : rawBackdrop;
-  } else {
-    effectiveBackdropHex =
-      !rawBackdrop || rawBackdrop === APPEARANCE_DEFAULTS.light.backdrop_color
-        ? APPEARANCE_DEFAULTS.dark.backdrop_color
-        : rawBackdrop;
-  }
+  // Backdrop & panel derived surface RGB triples
+  const elevRgb = isLight
+    ? _mixRgb(panelRgb, [0, 0, 0], 0.04)
+    : _mixRgb(panelRgb, [255, 255, 255], 0.09);
+  const elevHoverRgb = isLight
+    ? _mixRgb(panelRgb, [0, 0, 0], 0.08)
+    : _mixRgb(panelRgb, [255, 255, 255], 0.14);
+  const insetRgb = isLight
+    ? _mixRgb(panelRgb, [0, 0, 0], 0.06)
+    : _mixRgb(panelRgb, [0, 0, 0], 0.22);
 
-  const backdropRgb = _hexToRgb(effectiveBackdropHex) || (isLight ? [244, 245, 247] : [17, 19, 23]);
-  const backdropLum = _relativeLuminance(backdropRgb[0], backdropRgb[1], backdropRgb[2]);
-  style.setProperty("--backdrop-color", effectiveBackdropHex);
+  const canvasRgbStr = `${backdropRgb[0]}, ${backdropRgb[1]}, ${backdropRgb[2]}`;
+  const panelRgbStr = `${panelRgb[0]}, ${panelRgb[1]}, ${panelRgb[2]}`;
+  const elevRgbStr = `${elevRgb[0]}, ${elevRgb[1]}, ${elevRgb[2]}`;
+  const elevHoverRgbStr = `${elevHoverRgb[0]}, ${elevHoverRgb[1]}, ${elevHoverRgb[2]}`;
+  const insetRgbStr = `${insetRgb[0]}, ${insetRgb[1]}, ${insetRgb[2]}`;
 
-  if (!isLight) {
-    const panelBaseRgb =
-      backdropLum > 0.42
-        ? _mixRgb(backdropRgb, [17, 19, 23], 0.55)
-        : _mixRgb(backdropRgb, [255, 255, 255], 0.035);
-    const elevRgb = _mixRgb(panelBaseRgb, [255, 255, 255], 0.06);
-    const elevHoverRgb = _mixRgb(panelBaseRgb, [255, 255, 255], 0.105);
-    const insetRgb = _mixRgb(panelBaseRgb, [0, 0, 0], 0.3);
-
-    style.setProperty("--bg-canvas-rgb", `${backdropRgb[0]}, ${backdropRgb[1]}, ${backdropRgb[2]}`);
-    style.setProperty("--bg-panel-rgb", `${panelBaseRgb[0]}, ${panelBaseRgb[1]}, ${panelBaseRgb[2]}`);
-    style.setProperty("--bg-elevated-rgb", `${elevRgb[0]}, ${elevRgb[1]}, ${elevRgb[2]}`);
-    style.setProperty("--bg-elevated-hover-rgb", `${elevHoverRgb[0]}, ${elevHoverRgb[1]}, ${elevHoverRgb[2]}`);
-    style.setProperty("--bg-inset-rgb", `${insetRgb[0]}, ${insetRgb[1]}, ${insetRgb[2]}`);
-  } else {
-    const panelRgb =
-      backdropLum >= 0.45
-        ? _mixRgb(backdropRgb, [255, 255, 255], 0.58)
-        : _mixRgb([255, 255, 255], backdropRgb, 0.12);
-    const elevRgb = _mixRgb(panelRgb, [15, 23, 42], 0.055);
-    const elevHoverRgb = _mixRgb(panelRgb, [15, 23, 42], 0.095);
-    const insetRgb = _mixRgb(panelRgb, [15, 23, 42], 0.065);
-
-    style.setProperty("--bg-canvas-rgb", `${backdropRgb[0]}, ${backdropRgb[1]}, ${backdropRgb[2]}`);
-    style.setProperty("--bg-panel-rgb", `${panelRgb[0]}, ${panelRgb[1]}, ${panelRgb[2]}`);
-    style.setProperty("--bg-elevated-rgb", `${elevRgb[0]}, ${elevRgb[1]}, ${elevRgb[2]}`);
-    style.setProperty("--bg-elevated-hover-rgb", `${elevHoverRgb[0]}, ${elevHoverRgb[1]}, ${elevHoverRgb[2]}`);
-    style.setProperty("--bg-inset-rgb", `${insetRgb[0]}, ${insetRgb[1]}, ${insetRgb[2]}`);
-  }
+  style.setProperty("--backdrop-color", backdropHex);
+  style.setProperty("--panel-color", panelHex);
+  style.setProperty("--bg-canvas-rgb", canvasRgbStr);
+  style.setProperty("--bg-panel-rgb", panelRgbStr);
+  style.setProperty("--bg-elevated-rgb", elevRgbStr);
+  style.setProperty("--bg-elevated-hover-rgb", elevHoverRgbStr);
+  style.setProperty("--bg-inset-rgb", insetRgbStr);
 
   // Custom background glassmorphism & filter parameters
-  const bgOpacity = _clamp(Number(s.bg_opacity ?? 0.85), 0.05, 1.0);
-  const panelOpacity = _clamp(Number(s.panel_opacity ?? 0.76), 0.45, 0.96);
-  const bgBlur = _clamp(Number(s.bg_blur ?? 2), 0, 24);
-  const bgBrightness = _clamp(Number(s.bg_brightness ?? 0.78), 0.2, 1.0);
+  const bgOpacity = _clamp(Number(s.bg_opacity ?? APPEARANCE_DEFAULTS.bg_opacity), 0.05, 1.0);
+  const panelOpacity = _clamp(Number(s.panel_opacity ?? APPEARANCE_DEFAULTS.panel_opacity), 0.45, 0.96);
+  const bgBlur = _clamp(Number(s.bg_blur ?? APPEARANCE_DEFAULTS.bg_blur), 0, 24);
+  const bgBrightness = _clamp(Number(s.bg_brightness ?? APPEARANCE_DEFAULTS.bg_brightness), 0.2, 1.0);
 
   const canvasOpacity = _clamp(panelOpacity - 0.3, 0.16, 0.76);
   const elevatedOpacity = Math.min(0.95, panelOpacity + 0.06);
@@ -783,6 +840,21 @@ export function applyAppearance(settings = store.settings) {
 
   const hasCustomBg = Boolean(s.bg_enabled && s.has_bg_image);
   root.classList.toggle("has-custom-bg", hasCustomBg);
+
+  // Sync resolved surface tokens directly so solid & frosted modes both honor user-selected colors
+  if (hasCustomBg) {
+    style.setProperty("--bg-canvas", `rgba(${canvasRgbStr}, ${canvasOpacity.toFixed(3)})`);
+    style.setProperty("--bg-panel", `rgba(${panelRgbStr}, ${panelOpacity.toFixed(3)})`);
+    style.setProperty("--bg-elevated", `rgba(${elevRgbStr}, ${elevatedOpacity.toFixed(3)})`);
+    style.setProperty("--bg-elevated-hover", `rgba(${elevHoverRgbStr}, ${elevatedHoverOpacity.toFixed(3)})`);
+    style.setProperty("--bg-inset", `rgba(${insetRgbStr}, ${insetOpacity.toFixed(3)})`);
+  } else {
+    style.setProperty("--bg-canvas", `rgb(${canvasRgbStr})`);
+    style.setProperty("--bg-panel", `rgb(${panelRgbStr})`);
+    style.setProperty("--bg-elevated", `rgb(${elevRgbStr})`);
+    style.setProperty("--bg-elevated-hover", `rgb(${elevHoverRgbStr})`);
+    style.setProperty("--bg-inset", `rgb(${insetRgbStr})`);
+  }
 
   const bgImg = document.getElementById("app-bg-img");
   if (bgImg) {
@@ -809,7 +881,9 @@ export function applyAppearance(settings = store.settings) {
         theme: resolvedTheme,
         accent_color: accentHex,
         wave_color: waveHex,
-        backdrop_color: effectiveBackdropHex,
+        backdrop_color: backdropHex,
+        panel_color: panelHex,
+        text_color: textHex,
         bg_opacity: bgOpacity,
         panel_opacity: panelOpacity,
         has_custom_bg: hasCustomBg,
@@ -818,39 +892,14 @@ export function applyAppearance(settings = store.settings) {
   );
 }
 
-export function buildThemeSwitchPatch(nextTheme, currentSettings = store.settings) {
-  const target = nextTheme === "light" ? "light" : "dark";
-  const prev = target === "light" ? "dark" : "light";
-  const prevDef = APPEARANCE_DEFAULTS[prev];
-  const nextDef = APPEARANCE_DEFAULTS[target];
-  const s = currentSettings || store.settings;
-  const patch = { theme: target };
-  const curAccent = _normalizeHex(s.accent_color, prevDef.accent_color);
-  const curWave = _normalizeHex(s.wave_color, prevDef.wave_color);
-  const curBackdrop = _normalizeHex(s.backdrop_color, prevDef.backdrop_color);
-  if (curAccent === prevDef.accent_color) patch.accent_color = nextDef.accent_color;
-  if (curWave === prevDef.wave_color) patch.wave_color = nextDef.wave_color;
-  if (curBackdrop === prevDef.backdrop_color) {
-    patch.backdrop_color = nextDef.backdrop_color;
-    patch.surface_tint = "";
-  }
-  return patch;
-}
-
-export function applyTheme(theme) {
-  const resolved = theme === "light" ? "light" : "dark";
-  store.settings.theme = resolved;
-  applyAppearance(store.settings);
-  bus.emit("theme:change", resolved);
-}
-
 export function syncSettings(saved) {
   if (!saved || typeof saved !== "object") return store.settings;
-  const prevTheme = store.settings.theme;
+  const prevTheme = document.documentElement.getAttribute("data-theme") || store.settings.theme;
   store.settings = { ...store.settings, ...saved };
   applyAppearance(store.settings);
-  if (store.settings.theme !== prevTheme) {
-    bus.emit("theme:change", store.settings.theme);
+  const nextTheme = document.documentElement.getAttribute("data-theme") || store.settings.theme;
+  if (nextTheme !== prevTheme) {
+    bus.emit("theme:change", nextTheme);
   }
   bus.emit("settings:change", store.settings);
   return store.settings;
@@ -919,13 +968,6 @@ export function switchView(viewName, options = {}) {
   }
 }
 
-export function loadSeedsIntoExtract(paths, speakerLabel) {
-  if (store.controllers.extract) {
-    store.controllers.extract.importReferencePaths(paths, speakerLabel);
-  }
-  switchView("extract");
-}
-
 export async function refreshBootstrap() {
   const data = await api.get("/api/bootstrap/state");
   store.bootstrap = data;
@@ -981,17 +1023,20 @@ const _ctx = {
   parsePastedPaths,
   mediaUrl,
   mediaSliceUrl,
+  videoSliceUrl,
   waveformUrl,
   backgroundUrl,
   APPEARANCE_DEFAULTS,
-  buildThemeSwitchPatch,
+  CONTRAST_TEXT_LIGHT,
+  CONTRAST_TEXT_DARK,
+  derivePanelHex,
+  contrastRatio,
+  resolveAppearanceColors,
   applyAppearance,
-  applyTheme,
   syncSettings,
   updateSettings,
   switchView,
   refreshBootstrap,
-  loadSeedsIntoExtract,
   setUpdateIndicator,
   openUpdater: () => openUpdaterModal(_ctx),
 };
@@ -1029,14 +1074,6 @@ function _wireHeader() {
   const btnUpdate = document.getElementById("btn-check-update");
   if (btnUpdate) {
     btnUpdate.addEventListener("click", () => openUpdaterModal(_ctx));
-  }
-
-  const btnTheme = document.getElementById("btn-theme-toggle");
-  if (btnTheme) {
-    btnTheme.addEventListener("click", () => {
-      const next = store.settings.theme === "dark" ? "light" : "dark";
-      updateSettings(buildThemeSwitchPatch(next, store.settings), { silent: true }).catch(() => {});
-    });
   }
 
   bus.on("job_progress", () => {

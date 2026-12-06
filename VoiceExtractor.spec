@@ -15,7 +15,8 @@ a = Analysis(
         + collect_dynamic_libs("clr_loader")
     ),
     datas=(
-        [(str(ROOT / "launcher" / "web"), "launcher/web")]
+        [(str(ROOT / "launcher" / "web"), "launcher/web"),
+         (str(ROOT / "launcher" / "app_icon.ico"), "launcher")]
         + collect_data_files("webview", subdir="js")
         + collect_data_files("pythonnet", includes=["runtime/*.deps.json"])
     ),
@@ -47,6 +48,7 @@ a = Analysis(
         "launcher.voice_extractor_desktop",
         "launcher.studio_backend",
         "launcher.studio_server",
+        "launcher.stt_worker",
         "launcher.studio_window",
         "launcher.desktop_bootstrap",
         "launcher.desktop_settings",
@@ -169,6 +171,7 @@ exe = EXE(
     a.datas,
     [],
     name="VoiceExtractor",
+    icon=str(ROOT / "launcher" / "app_icon.ico"),
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

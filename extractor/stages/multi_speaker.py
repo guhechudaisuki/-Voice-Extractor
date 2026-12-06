@@ -727,6 +727,8 @@ class MultiSpeakerMethods:
         export_all_speakers: bool = False,
         resume_batch_dir: str | Path | None = None,
         audio_tracks: dict[str | Path, int] | None = None,
+        subtitle_tracks: dict[str | Path, int] | None = None,
+        disabled_subtitles: Iterable[str | Path] | None = None,
         on_episode_complete=None,
     ) -> common.BatchPipelineResult:
         """Unified 0 / 1 / N character single-pass extraction + optional remaining-speaker export."""
@@ -759,6 +761,10 @@ class MultiSpeakerMethods:
             raise FileNotFoundError("待提取音频不存在：" + "，".join(missing))
 
         subtitle_paths = common.validate_subtitle_bindings(target_paths, subtitles)
+        subtitle_track_map: dict[Path, int] = {
+            Path(path).resolve(): int(index) for path, index in (subtitle_tracks or {}).items()
+        }
+        disabled_subtitle_set: set[Path] = {Path(path).resolve() for path in (disabled_subtitles or ())}
         audio_track_map: dict[Path, int] = {
             Path(k).resolve(): int(v)
             for k, v in (audio_tracks or {}).items()
@@ -810,6 +816,7 @@ class MultiSpeakerMethods:
         # Resume previously stored records/summaries if resuming an interrupted batch.
         all_episode_results: list[common.PipelineResult] = []
         all_manifest_records: list[dict] = []
+        source_media_map = {target.name: str(target.resolve()) for target in target_paths}
         all_target_summaries: list[dict] = []
         speaker_stats: dict[str, dict] = {}
         if resuming and manifest_path.is_file():
@@ -817,6 +824,12 @@ class MultiSpeakerMethods:
                 old_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
                 for row in old_manifest.get("sentences") or ():
                     if isinstance(row, dict):
+                        source = source_media_map.get(row.get("target"))
+                        if source:
+                            row.setdefault("source_media", source)
+                            track = (row.get("diagnostics") or {}).get("audio_stream_index", audio_track_map.get(Path(source)))
+                            if track is not None:
+                                row.setdefault("audio_stream_index", int(track))
                         all_manifest_records.append(row)
                 for ts in old_manifest.get("targets") or ():
                     if isinstance(ts, dict):
@@ -863,6 +876,7 @@ class MultiSpeakerMethods:
                         "options": common.asdict(self.options),
                         "speakers": speakers_list,
                         "targets": all_target_summaries,
+                        "source_media_map": source_media_map,
                         "sentences": all_manifest_records,
                     },
                     ensure_ascii=False,
@@ -896,6 +910,8 @@ class MultiSpeakerMethods:
                         "references": [str(p) for p in (role_specs[0].references if role_specs else ())],
                         "targets": [str(p) for p in target_paths],
                         "subtitles": {str(k): str(v) for k, v in subtitle_paths.items()},
+                        "subtitle_tracks": {str(path): index for path, index in subtitle_track_map.items()},
+                        "disabled_subtitles": sorted(str(path) for path in disabled_subtitle_set),
                         "negative_groups": [[str(p) for p in grp] for grp in negative_groups],
                         "audio_tracks": {str(k): v for k, v in audio_track_map.items()},
                         "export_all_speakers": effective_export_all,
@@ -938,8 +954,13 @@ class MultiSpeakerMethods:
                             audio_stream_index = int(chosen["stream_index"])
                             report_ep(0.01, f"多音轨媒体：自动选择音轨 #{audio_stream_index}")
 
-                subtitle = subtitle_paths.get(target.resolve())
-                if subtitle is None:
+                target_key = target.resolve()
+                subtitle = subtitle_paths.get(target_key)
+                if target_key in disabled_subtitle_set:
+                    subtitle = None
+                elif subtitle is None and target_key in subtitle_track_map:
+                    subtitle = common.extract_embedded_subtitle(target, paths["root"], stream_index=subtitle_track_map[target_key])
+                elif subtitle is None:
                     discovered_sub = common.discover_subtitle_for_target(target)
                     if discovered_sub is not None:
                         subtitle = discovered_sub
@@ -1499,6 +1520,9 @@ class MultiSpeakerMethods:
                     ep_rows_for_ui: list[dict[str, object]] = []
                     ep_accepted_total = 0
                     ep_rejected_total = 0
+                    episode_media = {"target": target.name, "source_media": str(target.resolve())}
+                    if audio_stream_index is not None:
+                        episode_media["audio_stream_index"] = int(audio_stream_index)
                     for bundle in speaker_bundles:
                         spk_label = bundle["speaker_label"]
                         spk_kind = bundle["kind"]
@@ -1548,7 +1572,7 @@ class MultiSpeakerMethods:
                             if sent.video_file:
                                 sent.video_file = f"{rel_prefix}/{sent.video_file}".replace("\\", "/")
                             rec = common._manifest_record(sent)
-                            rec["target"] = target.name
+                            rec.update(episode_media)
                             rec["speaker_label"] = spk_label
                             rec["speaker_kind"] = spk_kind
                             all_manifest_records.append(rec)
@@ -1588,7 +1612,7 @@ class MultiSpeakerMethods:
                             del stat["top_seeds"][6:]
                         for sent in rej:
                             rec = common._manifest_record(sent)
-                            rec["target"] = target.name
+                            rec.update(episode_media)
                             rec["speaker_label"] = spk_label
                             rec["speaker_kind"] = spk_kind
                             all_manifest_records.append(rec)
@@ -1600,7 +1624,7 @@ class MultiSpeakerMethods:
 
                     for sent in discovery_rejected:
                         rec = common._manifest_record(sent)
-                        rec["target"] = target.name
+                        rec.update(episode_media)
                         rec["speaker_label"] = "_excluded"
                         rec["speaker_kind"] = "excluded"
                         all_manifest_records.append(rec)

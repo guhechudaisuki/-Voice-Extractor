@@ -229,10 +229,37 @@ def estimate_voiced_f0_stats(waveform, sample_rate: int = 16000) -> dict:
     return result
 
 
+_SPEAKER_CHANGE_WINDOW = .6
+
+
+def _speaker_change_starts(start, end):
+    if end - start < 2.2:
+        return np.empty(0)
+    last = end - _SPEAKER_CHANGE_WINDOW
+    starts = np.arange(start, last + 1e-8, .2)
+    if last - starts[-1] > 1e-6:
+        starts = np.r_[starts, last]
+    return starts
+
+
+def _speaker_window_slices(wave, starts, sample_rate):
+    win_samples = round(_SPEAKER_CHANGE_WINDOW * sample_rate)
+    last = len(wave) - win_samples
+    indices = (min(round(start * sample_rate), last) for start in starts)
+    return [wave[index:index + win_samples] for index in indices]
+
+
+def speaker_change_windows(waveform, start, end, sample_rate=16000):
+    """Collect the detector's fixed-length windows for batched embedding."""
+    wave = _wave(waveform)
+    starts = _speaker_change_starts(max(0., start), min(len(wave) / sample_rate, end))
+    return _speaker_window_slices(wave, starts, sample_rate)
+
+
 def detect_speaker_change_valleys(
     waveform, start: float = 0., end: float | None = None, *,
-    embed_windows: Callable, target_centroid=None, target_threshold: float = .55,
-    sample_rate: int = 16000,
+    embed_windows: Callable | None = None, target_centroid=None, target_threshold: float = .55,
+    sample_rate: int = 16000, precomputed_embeddings: np.ndarray | None = None,
 ) -> list[float]:
     """Locate speaker changes with 600 ms embeddings every 200 ms.
 
@@ -249,18 +276,19 @@ def detect_speaker_change_valleys(
     if not np.isfinite(end) or end < start:
         raise ValueError("Invalid speaker-change span")
     start, end = max(0., start), min(duration, end)
-    if end - start < 2.2:
+    starts = _speaker_change_starts(start, end)
+    if not len(starts):
         return []
-    window, step = .6, .2
-    starts = np.arange(start, end - window + 1e-8, step)
-    if end - window - starts[-1] > 1e-6:
-        starts = np.r_[starts, end - window]
-    windows = [wave[round(value * sample_rate):round((value + window) * sample_rate)] for value in starts]
-    embeddings = embed_windows(windows)
+    window = _SPEAKER_CHANGE_WINDOW
+    embeddings = precomputed_embeddings
+    if embeddings is None:
+        if embed_windows is None:
+            raise TypeError("embed_windows or precomputed_embeddings is required")
+        embeddings = embed_windows(_speaker_window_slices(wave, starts, sample_rate))
     if hasattr(embeddings, "detach"):
         embeddings = embeddings.detach().cpu().numpy()
     embeddings = np.asarray(embeddings, dtype=np.float64)
-    if embeddings.ndim != 2 or len(embeddings) != len(windows):
+    if embeddings.ndim != 2 or len(embeddings) != len(starts):
         raise ValueError("embed_windows must return one embedding per window")
     norms = np.linalg.norm(embeddings, axis=1)
     valid = np.isfinite(embeddings).all(axis=1) & (norms > 1e-8)

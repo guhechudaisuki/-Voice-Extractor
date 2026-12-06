@@ -35,21 +35,30 @@ def cached_batch(method):
         for key, wave in zip(keys, waveforms):
             if key not in found:
                 missing.setdefault(key, wave)
-        # Equal lengths prevent WavLM's padded batch from changing a cached vector.
-        groups = {}
-        for key, wave in missing.items():
-            groups.setdefault(max(8000, wave.numel()), []).append((key, wave))
+        variable_batch = getattr(self, "_supports_variable_wave_batch", False)
+        if variable_batch:
+            groups = [missing.items()] if missing else []
+        else:
+            # Equal lengths prevent WavLM's padded batch from changing a cached vector.
+            by_length = {}
+            for key, wave in missing.items():
+                by_length.setdefault(max(8000, wave.numel()), []).append((key, wave))
+            groups = by_length.values()
         fresh = []
-        total_missing = sum(len(g) for g in groups.values())
+        total_missing = len(missing)
         completed = len(waveforms) - total_missing
-        for group in groups.values():
-            vectors = method(self, [wave for _, wave in group], batch_size=batch_size)
+        def report_missing(done, _total):
+            progress(len(waveforms) - total_missing + done, len(waveforms))
+
+        for group in groups:
+            vectors = method(self, [wave for _, wave in group], batch_size=batch_size,
+                             progress=report_missing if variable_batch and progress is not None else None)
             for (key, _), vector in zip(group, vectors):
                 value = vector.detach().cpu().numpy()
                 found[key] = (value, value)
                 fresh.append((key, found[key]))
             completed += len(group)
-            if progress is not None:
+            if progress is not None and not variable_batch:
                 progress(completed, len(waveforms))
         cache.put_many(fresh)
         if progress is not None and total_missing == 0:

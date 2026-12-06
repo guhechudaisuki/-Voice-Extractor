@@ -49,7 +49,7 @@ def extract_embedded_subtitle(source: Path, destination_dir: Path, stream_index:
             if int(item.get("stream_index", -1)) == int(stream_index) and item.get("is_text"):
                 chosen = item
                 break
-    if chosen is None:
+    else:
         chosen = select_best_embedded_subtitle(info.get("subtitles", ()))
     if chosen is None:
         return None
@@ -624,17 +624,24 @@ class UVR5Separator:
                     for index in range(count):
                         start, end = index * step, min(duration, index * step + chunk_seconds)
                         stream.seek(round(start * stream.samplerate))
-                        samples = stream.read(round(end * stream.samplerate) - round(start * stream.samplerate),
-                                              dtype='float32', always_2d=True)
-                        minimum = 6 * stream.samplerate
-                        if len(samples) < minimum:
-                            samples = np.pad(samples, ((0, minimum - len(samples)), (0, 0)))
+                        raw_samples = stream.read(round(end * stream.samplerate) - round(start * stream.samplerate),
+                                                  dtype='float32', always_2d=True)
                         progress(completed / total, f"UVR 分离：文件 {item_index}/{len(items)}，块 {index+1}/{count}")
-                        stem, rate = engine.separate(samples, stream.samplerate)
-                        expected = round((end - start) * rate)
-                        stem = stem[:expected]
-                        if len(stem) < expected:
-                            stem = np.pad(stem, ((0, expected - len(stem)), (0, 0)))
+                        peak = float(np.max(np.abs(raw_samples))) if len(raw_samples) else 0.0
+                        if peak < 1.5e-4:
+                            rate = int(engine.mp.param['sr'])
+                            expected = round((end - start) * rate)
+                            stem = np.zeros((expected, 2), dtype=np.float32)
+                        else:
+                            samples = raw_samples
+                            minimum = 6 * stream.samplerate
+                            if len(samples) < minimum:
+                                samples = np.pad(samples, ((0, minimum - len(samples)), (0, 0)))
+                            stem, rate = engine.separate(samples, stream.samplerate)
+                            expected = round((end - start) * rate)
+                            stem = stem[:expected]
+                            if len(stem) < expected:
+                                stem = np.pad(stem, ((0, expected - len(stem)), (0, 0)))
                         completed += 1
                         progress(completed / total, "UVR 分离：分块完成")
                         yield start, stem, rate

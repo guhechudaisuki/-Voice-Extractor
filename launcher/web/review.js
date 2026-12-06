@@ -1,7 +1,7 @@
 /**
- * Voice Extractor Studio — Review & Export Mastering Deck (🎧 试听与导出)
+ * Voice Extractor Studio — Review & Export Mastering Deck (试听与导出)
  * - 60fps Virtualized Segment List (handles 3000+ clips smoothly)
- * - Speaker Capsule Bar (rename, merge, export seeds, load as extraction reference)
+ * - Speaker Capsule Bar (rename, merge, in-place seed selection & export)
  * - HiDPI WaveformDeck with click-to-seek, master-stem surrounding context expansion (up to ±30s),
  *   draggable boundary handles, one-click reset (0), partial contamination excision & keep-only preview
  * - Full keyboard workflow (Space, W/S/↑/↓, R, 0, 1-6, B, Ctrl+Z) with strict input focus guard
@@ -15,12 +15,12 @@ const OVERSCAN = 6;
 const MAX_UNDO = 60;
 
 const DECISIONS = [
-  { key: "1", label: "correct", icon: "✔", text: "目标", short: "✔ 目标" },
-  { key: "2", label: "wrong", icon: "✖", text: "非目标", short: "✖ 非目标" },
-  { key: "3", label: "partial", icon: "✂", text: "部分混入", short: "✂ 部分" },
-  { key: "4", label: "singing", icon: "♫", text: "歌声", short: "♫ 歌声" },
-  { key: "5", label: "overlap", icon: "👥", text: "重叠", short: "👥 重叠" },
-  { key: "6", label: "skip", icon: "⊘", text: "跳过", short: "⊘ 跳过" },
+  { key: "1", label: "correct", text: "目标", short: "目标" },
+  { key: "2", label: "wrong", text: "非目标", short: "非目标" },
+  { key: "3", label: "partial", text: "部分混入", short: "部分" },
+  { key: "4", label: "singing", text: "歌声", short: "歌声" },
+  { key: "5", label: "overlap", text: "重叠", short: "重叠" },
+  { key: "6", label: "skip", text: "跳过", short: "跳过" },
 ];
 
 const DECISION_MAP = Object.fromEntries(DECISIONS.map((d) => [d.label, d]));
@@ -47,10 +47,12 @@ export function initReviewView(container, ctx) {
     formatDuration,
     mediaUrl,
     mediaSliceUrl,
+    videoSliceUrl,
     waveformUrl,
     updateSettings,
-    loadSeedsIntoExtract,
   } = ctx;
+
+  let seedSaveChain = Promise.resolve();
 
   const state = {
     batches: [],
@@ -58,7 +60,11 @@ export function initReviewView(container, ctx) {
     detail: null, // { name, path, manifest, reviews, review_path, segments, speakers, cluster_summary, languages }
     reviews: {}, // map of str(ordinal) -> review entry
     activeSpeaker: "", // "" = all speakers
-    filter: "all", // all | unreviewed | correct | rejected | partial | borderline
+    filter: "all", // all | unreviewed | correct | rejected | partial | borderline | seeds
+    sort: "ordinal", // ordinal | suspicion | score_asc | score_desc | dur_asc
+    seedMode: false,
+    seedExportBusy: false,
+    filterCounts: { all: 0, unreviewed: 0, correct: 0, rejected: 0, partial: 0, borderline: 0, seeds: 0 },
     search: "",
     filteredIndices: [], // array of indices into detail.segments
     currentSegIndex: -1, // index into detail.segments
@@ -72,6 +78,15 @@ export function initReviewView(container, ctx) {
     contextPadCustomized: false,
     activeContextPad: 0.8,
     vScrollRaf: 0,
+    selectedSegIndices: new Set(),
+    lastAnchorSegIdx: -1,
+    hoveredNeighborSegIdx: -1,
+    segmentOpBusy: false,
+    videoPreviewEnabled: true,
+    loadedVideoSrc: "",
+    videoTimeOffset: 0,
+    transcriptDirtyOrd: null,
+    recentSttByFile: new Map(),
   };
 
   // ============================================================================
@@ -109,7 +124,6 @@ export function initReviewView(container, ctx) {
           <button class="btn btn-xs btn-ghost" id="spk-rename-btn" type="button">重命名</button>
           <button class="btn btn-xs btn-ghost" id="spk-merge-btn" type="button">合并到…</button>
           <button class="btn btn-xs btn-ghost" id="spk-seeds-btn" type="button">导出参考种子</button>
-          <button class="btn btn-xs btn-accent-soft" id="spk-to-extract-btn" type="button">设为提取参考</button>
         </div>
       </div>
 
@@ -126,9 +140,28 @@ export function initReviewView(container, ctx) {
               <button class="filter-chip" data-filter="partial" type="button">部分 <span class="filter-chip-count mono" data-fc="partial">0</span></button>
               <button class="filter-chip" data-filter="borderline" type="button">边界抽检 <span class="filter-chip-count mono" data-fc="borderline">0</span></button>
             </div>
-            <div class="search-box">
-              <svg class="search-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="7" cy="7" r="4.8" stroke="currentColor" stroke-width="1.4"/><path d="M10.8 10.8L14 14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
-              <input class="input" id="rev-search-input" type="search" placeholder="搜索台词、说话人、文件名或 #序号…" />
+            <div class="segment-search-row">
+              <div class="search-box">
+                <svg class="search-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="7" cy="7" r="4.8" stroke="currentColor" stroke-width="1.4"/><path d="M10.8 10.8L14 14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+                <input class="input" id="rev-search-input" type="search" placeholder="搜索台词、说话人、文件名或 #序号…" />
+              </div>
+              <select class="select select-sm" id="rev-sort-sel" aria-label="列表排序" style="width:104px;flex-shrink:0;">
+                <option value="ordinal">默认顺序</option>
+                <option value="suspicion">可疑优先</option>
+                <option value="score_asc">得分升序</option>
+                <option value="score_desc">得分降序</option>
+                <option value="dur_asc">时长升序</option>
+              </select>
+            </div>
+          </div>
+          <div class="multiselect-bar is-hidden" id="rev-multiselect-bar" role="region" aria-label="多选片段操作">
+            <div class="multiselect-info">
+              <span class="multiselect-count mono" id="rev-multiselect-count">已选 0 段</span>
+              <span class="multiselect-mode-badge" id="rev-multiselect-mode" title="可在「偏好设置」中切换默认合并方式">时间轴跨度</span>
+            </div>
+            <div class="multiselect-actions">
+              <button class="btn btn-xs btn-primary" id="rev-merge-segs-btn" type="button">合并为 1 段</button>
+              <button class="btn btn-xs btn-ghost" id="rev-clear-sel-btn" type="button">取消</button>
             </div>
           </div>
           <div class="vlist-viewport" id="rev-vlist-viewport">
@@ -152,7 +185,20 @@ export function initReviewView(container, ctx) {
                 <span class="pill mono" id="deck-dur">0.00s</span>
                 <span class="pill is-hidden" id="deck-spk-pill"></span>
               </div>
-              <div class="deck-telemetry mono is-hidden" id="deck-telemetry"></div>
+              <div class="deck-header-right">
+                <div class="deck-telemetry mono is-hidden" id="deck-telemetry"></div>
+                <label class="check-label video-toggle-chip is-disabled" id="deck-video-toggle-wrap" title="无视频源">
+                  <input type="checkbox" id="deck-video-toggle" disabled />
+                  <span>视频预览</span>
+                </label>
+              </div>
+            </div>
+
+            <!-- Inline Video Clip Preview (shown when seg.has_video_source === true and video preview enabled) -->
+            <div class="deck-video-panel is-hidden" id="deck-video-panel">
+              <div class="deck-video-stage" id="deck-video-stage" title="点击视频画面切换播放 / 暂停">
+                <video class="deck-video-player" id="deck-video-player" muted playsinline preload="metadata"></video>
+              </div>
             </div>
 
             <!-- Signature HiDPI Mastering Waveform Well -->
@@ -179,7 +225,7 @@ export function initReviewView(container, ctx) {
                       <button class="context-quick-pill" data-pad="3" type="button" title="前后扩展 ±3.0s">3s</button>
                     </div>
                   </div>
-                  <span class="context-unavail-tag is-hidden" id="wave-context-unavail">仅当前片段（无整集母带）</span>
+                  <span class="context-unavail-tag is-hidden" id="wave-context-unavail"></span>
                 </div>
                 <div class="waveform-topbar-right">
                   <span class="boundary-status mono" id="wave-boundary-label">边界: 原始 ±0.00s</span>
@@ -194,7 +240,6 @@ export function initReviewView(container, ctx) {
                   <span class="muted">未标记污染区间</span>
                 </div>
                 <div class="waveform-hintbar-right">
-                  <span class="muted" id="wave-usage-hint">单击跳转/试听上下文 · 拖拽标记混入 · 拖琥珀手柄扩缩边界</span>
                   <span class="mono muted" id="wave-sr-info"></span>
                 </div>
               </div>
@@ -203,10 +248,10 @@ export function initReviewView(container, ctx) {
             <!-- Precision Transport Controls -->
             <div class="transport-bar">
               <div class="transport-group">
-                <button class="btn btn-sm" id="tp-prev" type="button" title="上一句 (W / ↑)">◀ 上一句 <span class="kbd">W</span></button>
-                <button class="btn btn-primary" id="tp-play" type="button" title="播放 / 暂停 (Space)">▶ 播放 <span class="kbd" style="color:var(--accent-ink);background:rgba(0,0,0,0.12);border-color:rgba(0,0,0,0.2);">Space</span></button>
-                <button class="btn btn-sm" id="tp-replay" type="button" title="重播当前片段或保留段 (R)">↺ 重播 <span class="kbd">R</span></button>
-                <button class="btn btn-sm" id="tp-next" type="button" title="下一句 (S / ↓)">下一句 <span class="kbd">S</span> ▶</button>
+                <button class="btn btn-sm" id="tp-prev" type="button" title="上一句 (W / ↑)">上一句 <span class="kbd">W</span></button>
+                <button class="btn btn-primary" id="tp-play" type="button" title="播放 / 暂停 (Space)">播放 <span class="kbd" style="color:var(--accent-ink);background:rgba(0,0,0,0.12);border-color:rgba(0,0,0,0.2);">Space</span></button>
+                <button class="btn btn-sm" id="tp-replay" type="button" title="重播当前片段或保留段 (R)">重播 <span class="kbd">R</span></button>
+                <button class="btn btn-sm" id="tp-next" type="button" title="下一句 (S / ↓)">下一句 <span class="kbd">S</span></button>
               </div>
               <div class="transport-group">
                 <div class="speed-pills" id="tp-speed-pills" role="group" aria-label="播放倍速">
@@ -217,7 +262,8 @@ export function initReviewView(container, ctx) {
                 </div>
                 <button class="btn btn-sm btn-ghost" id="tp-keep-play" type="button" disabled title="自动跳过红色污染区间试听保留段">仅听保留段</button>
                 <button class="btn btn-sm btn-ghost tool-toggle" id="tp-mark-mode" type="button" title="开启后在波形上任意位置直接拖拽画红区">标记混入</button>
-                <button class="btn btn-sm btn-ghost reset-bounds-btn" id="tp-reset-bounds" type="button" disabled title="一键重置左右边界回到原始切割位置 (快捷键 0)">↺ 重置边界 <span class="kbd">0</span></button>
+                <button class="btn btn-sm btn-ghost split-seg-btn" id="tp-split-seg" type="button" title="按当前播放头位置切分为 2 段（距左右边界至少 0.15 秒）">切分为 2 段</button>
+                <button class="btn btn-sm btn-ghost reset-bounds-btn" id="tp-reset-bounds" type="button" disabled title="一键重置左右边界回到原始切割位置 (快捷键 0)">重置边界 <span class="kbd">0</span></button>
                 <button class="btn btn-sm btn-ghost" id="tp-clear-partial" type="button" disabled>清除混入</button>
               </div>
             </div>
@@ -225,10 +271,10 @@ export function initReviewView(container, ctx) {
             <!-- Transcript Editor -->
             <div class="transcript-box">
               <div class="transcript-head">
-                <span id="rev-text-label">识别台词（修改后 400ms 自动保存）</span>
+                <span id="rev-text-label">识别台词</span>
                 <span class="save-indicator" id="rev-save-status">就绪</span>
               </div>
-              <textarea class="textarea transcript-input" id="rev-transcript" rows="2" placeholder="输入或校对该句台词文本…"></textarea>
+              <textarea class="textarea transcript-input" id="rev-transcript" rows="2" placeholder="输入或校对台词"></textarea>
             </div>
 
             <!-- 6 Tactile Decision Hotkey Cards -->
@@ -238,7 +284,7 @@ export function initReviewView(container, ctx) {
                 <button class="decision-pad" data-label="${d.label}" type="button">
                   <div class="decision-pad-top">
                     <span class="kbd">${d.key}</span>
-                    <span class="decision-pad-icon">${d.icon}</span>
+                    <span class="decision-pad-dot" aria-hidden="true"></span>
                   </div>
                   <div class="decision-pad-label">${d.text}</div>
                 </button>`
@@ -248,60 +294,95 @@ export function initReviewView(container, ctx) {
 
           <!-- Compact Dataset Export Footer -->
           <div class="export-footer" id="rev-export-footer">
-            <div class="export-row">
-              <label class="export-field">
-                <span>角色名</span>
-                <input class="input input-sm" id="exp-speaker" type="text" value="target" style="width:108px;" />
-              </label>
-              <label class="export-field">
-                <span>语种</span>
-                <select class="select select-sm mono" id="exp-lang">
-                  <option value="JA">JA</option>
-                  <option value="ZH">ZH</option>
-                  <option value="EN">EN</option>
-                  <option value="KO">KO</option>
-                  <option value="YUE">YUE</option>
-                  <option value="auto">auto</option>
-                </select>
-              </label>
-              <label class="export-field">
-                <span>格式</span>
-                <select class="select select-sm" id="exp-format">
-                  <option value="standard">标准结构</option>
-                  <option value="gpt_sovits">GPT-SoVITS</option>
-                  <option value="cosyvoice2">CosyVoice2</option>
-                  <option value="fish_speech">Fish-Speech</option>
-                  <option value="f5_tts">F5-TTS</option>
-                  <option value="rvc">RVC (免文本)</option>
-                  <option value="cleaned_srt">含清洗 SRT</option>
-                </select>
-              </label>
-              <label class="export-field">
-                <span>输出</span>
-                <select class="select select-sm" id="exp-mode">
-                  <option value="zip">ZIP 压缩包</option>
-                  <option value="folder">文件夹直出</option>
-                </select>
-              </label>
-              <label class="export-field">
-                <span>质量</span>
-                <select class="select select-sm" id="exp-quality">
-                  <option value="全部质量">全部质量</option>
-                  <option value="Gold">仅 Gold</option>
-                  <option value="Silver">Silver 及以上</option>
-                </select>
-              </label>
-            </div>
-            <div class="export-row" style="justify-content:space-between;">
+            <div class="export-panel" id="normal-export-panel">
               <div class="export-row">
-                <label class="check-label"><input type="checkbox" id="exp-cond-dur" /><span>3–10s 智能切拼</span></label>
-                <label class="check-label"><input type="checkbox" id="exp-gpt-list" checked /><span>附带 train.list</span></label>
-                <label class="check-label is-hidden" id="exp-only-spk-wrap"><input type="checkbox" id="exp-only-spk" checked /><span>仅导出当前人物</span></label>
+                <label class="export-field">
+                  <span>角色名</span>
+                  <input class="input input-sm" id="exp-speaker" type="text" value="target" style="width:108px;" />
+                </label>
+                <label class="export-field">
+                  <span>语种</span>
+                  <select class="select select-sm mono" id="exp-lang">
+                    <option value="JA">JA</option>
+                    <option value="ZH">ZH</option>
+                    <option value="EN">EN</option>
+                    <option value="KO">KO</option>
+                    <option value="YUE">YUE</option>
+                    <option value="auto">auto</option>
+                  </select>
+                </label>
+                <label class="export-field">
+                  <span>格式</span>
+                  <select class="select select-sm" id="exp-format">
+                    <option value="standard">标准结构</option>
+                    <option value="gpt_sovits">GPT-SoVITS</option>
+                    <option value="cosyvoice2">CosyVoice2</option>
+                    <option value="fish_speech">Fish-Speech</option>
+                    <option value="f5_tts">F5-TTS</option>
+                    <option value="rvc">RVC</option>
+                    <option value="cleaned_srt">含清洗 SRT</option>
+                  </select>
+                </label>
+                <label class="export-field">
+                  <span>输出</span>
+                  <select class="select select-sm" id="exp-mode">
+                    <option value="zip">ZIP 压缩包</option>
+                    <option value="folder">文件夹直出</option>
+                  </select>
+                </label>
+                <label class="export-field">
+                  <span>质量</span>
+                  <select class="select select-sm" id="exp-quality">
+                    <option value="全部质量">全部质量</option>
+                    <option value="Gold">仅 Gold</option>
+                    <option value="Silver">Silver 及以上</option>
+                  </select>
+                </label>
+                <label class="export-field">
+                  <span>淡入淡出</span>
+                  <select class="select select-sm mono" id="exp-fade-ms">
+                    <option value="0">0ms</option>
+                    <option value="30" selected>30ms</option>
+                    <option value="50">50ms</option>
+                    <option value="80">80ms</option>
+                  </select>
+                </label>
+                <label class="export-field">
+                  <span>首尾留白</span>
+                  <select class="select select-sm mono" id="exp-pad-ms">
+                    <option value="0">0ms</option>
+                    <option value="50" selected>50ms</option>
+                    <option value="100">100ms</option>
+                    <option value="150">150ms</option>
+                  </select>
+                </label>
+              </div>
+              <div class="export-row" style="justify-content:space-between;">
+                <div class="export-row">
+                  <label class="check-label"><input type="checkbox" id="exp-cond-dur" /><span>3–10s 智能切拼</span></label>
+                  <label class="check-label"><input type="checkbox" id="exp-gpt-list" checked /><span>附带 train.list</span></label>
+                  <label class="check-label is-disabled" id="exp-video-clips-wrap" title="当前批次均为纯音频输入，无视频源可导出"><input type="checkbox" id="exp-video-clips" disabled /><span>同步导出视频</span></label>
+                  <label class="check-label is-hidden" id="exp-only-spk-wrap"><input type="checkbox" id="exp-only-spk" checked /><span>仅导出当前人物</span></label>
+                </div>
+                <div class="export-row">
+                  <button class="btn btn-sm btn-ghost" id="exp-save-review-btn" type="button" title="立即保存当前审听标注 (Ctrl+S)">保存标注</button>
+                  <button class="btn btn-sm btn-ghost" id="exp-open-dir-btn" type="button">打开标注目录</button>
+                  <button class="btn btn-sm btn-primary" id="exp-run-btn" type="button">导出数据集</button>
+                </div>
+              </div>
+            </div>
+            <div class="export-row seed-export-row is-hidden" id="seed-export-panel">
+              <div class="export-row">
+                <label class="export-field">
+                  <span>角色名</span>
+                  <input class="input input-sm" id="seed-exp-name" type="text" style="width:128px;" />
+                </label>
+                <span class="pill mono" id="seed-exp-stat">已选 0 句 · 0.0s</span>
+                <button class="btn btn-xs btn-ghost" id="seed-reset-auto-btn" type="button">恢复推荐</button>
               </div>
               <div class="export-row">
-                <button class="btn btn-sm btn-ghost" id="exp-save-review-btn" type="button" title="立即保存当前审听标注 (Ctrl+S)">保存标注</button>
-                <button class="btn btn-sm btn-ghost" id="exp-open-dir-btn" type="button">打开标注目录</button>
-                <button class="btn btn-sm btn-primary" id="exp-run-btn" type="button">导出数据集</button>
+                <button class="btn btn-sm btn-ghost" id="seed-cancel-btn" type="button">返回审听</button>
+                <button class="btn btn-primary" id="seed-run-export-btn" type="button">导出种子</button>
               </div>
             </div>
             <div class="export-progress-strip is-hidden" id="exp-progress-strip">
@@ -339,6 +420,7 @@ export function initReviewView(container, ctx) {
             durEl.textContent = `${(coreDur > 0 ? coreDur : effDur).toFixed(2)}s`;
           }
         }
+        _syncVideoTime(cur);
       },
       onMetaLoaded: ({ sampleRate, channels }) => {
         const srEl = container.querySelector("#wave-sr-info");
@@ -349,11 +431,15 @@ export function initReviewView(container, ctx) {
       },
       onPlayStateChange: (playing) => {
         const btn = container.querySelector("#tp-play");
-        if (!btn) return;
-        btn.innerHTML = playing
-          ? `⏸ 暂停 <span class="kbd" style="color:var(--accent-ink);background:rgba(0,0,0,0.12);border-color:rgba(0,0,0,0.2);">Space</span>`
-          : `▶ 播放 <span class="kbd" style="color:var(--accent-ink);background:rgba(0,0,0,0.12);border-color:rgba(0,0,0,0.2);">Space</span>`;
+        if (btn) {
+          btn.innerHTML = playing
+            ? `暂停 <span class="kbd" style="color:var(--accent-ink);background:rgba(0,0,0,0.12);border-color:rgba(0,0,0,0.2);">Space</span>`
+            : `播放 <span class="kbd" style="color:var(--accent-ink);background:rgba(0,0,0,0.12);border-color:rgba(0,0,0,0.2);">Space</span>`;
+        }
+        _syncVideoPlayState(playing);
       },
+      onSeek: (targetSec) => _syncVideoSeek(targetSec),
+      onNeighborHover: (neighbor) => _handleNeighborHover(neighbor),
       onBoundaryPreview: (leftDelta, rightDelta) => _updateBoundaryReadout(leftDelta, rightDelta),
       onBoundaryChange: (leftDelta, rightDelta) => _handleBoundaryChange(leftDelta, rightDelta),
       onIntervalsChange: (intervals) => _handleIntervalsChange(intervals),
@@ -373,6 +459,286 @@ export function initReviewView(container, ctx) {
   function _rev(seg) {
     if (!seg) return null;
     return state.reviews[String(seg.ordinal)] || null;
+  }
+
+  function _hasDraftPayload(entry) {
+    if (!entry || typeof entry !== "object") return false;
+    if (entry.label) return true;
+    if (entry.boundary_adjust && typeof entry.boundary_adjust === "object") {
+      const l = Math.abs(Number(entry.boundary_adjust.left_delta) || 0);
+      const r = Math.abs(Number(entry.boundary_adjust.right_delta) || 0);
+      if (l > 1e-4 || r > 1e-4) return true;
+    }
+    if (entry.revised_text !== undefined && entry.revised_text !== null && String(entry.revised_text) !== "") {
+      return true;
+    }
+    if (entry.notes !== undefined && entry.notes !== null && String(entry.notes).trim() !== "") {
+      return true;
+    }
+    return false;
+  }
+
+  function _padOrd(ord) {
+    return String(ord).padStart(3, "0");
+  }
+
+  function _syncSegmentOpButtons() {
+    const splitBtn = container.querySelector("#tp-split-seg");
+    if (splitBtn) splitBtn.disabled = state.segmentOpBusy || !_seg();
+    const mergeBtn = container.querySelector("#rev-merge-segs-btn");
+    if (mergeBtn) mergeBtn.disabled = state.segmentOpBusy || state.selectedSegIndices.size < 2;
+  }
+
+  function _clearMultiSelection({ render = true } = {}) {
+    if (state.selectedSegIndices.size === 0) return;
+    state.selectedSegIndices.clear();
+    _renderMultiSelectBar();
+    if (render) _renderVirtualRows();
+  }
+
+  function _renderMultiSelectBar() {
+    const bar = container.querySelector("#rev-multiselect-bar");
+    if (!bar) return;
+    const count = state.selectedSegIndices.size;
+    bar.classList.toggle("is-hidden", count < 2);
+    const countEl = container.querySelector("#rev-multiselect-count");
+    if (countEl) countEl.textContent = `已选 ${count} 段`;
+    const modeEl = container.querySelector("#rev-multiselect-mode");
+    if (modeEl) {
+      const mergeMode = store.settings.merge_audio_mode === "concat" ? "concat" : "timeline";
+      modeEl.textContent = mergeMode === "concat" ? "直接拼接" : "时间轴跨度";
+    }
+    _syncSegmentOpButtons();
+  }
+
+  function _getVideoEl() {
+    return container.querySelector("#deck-video-player");
+  }
+
+  function _clearVideoPlayer(videoEl = _getVideoEl()) {
+    const hadLoaded = Boolean(state.loadedVideoSrc);
+    state.loadedVideoSrc = "";
+    state.videoTimeOffset = 0;
+    if (!videoEl) return;
+    videoEl.pause();
+    if (hadLoaded || videoEl.hasAttribute("src")) {
+      videoEl.removeAttribute("src");
+      videoEl.load();
+    }
+  }
+
+  function _videoTargetTime(curSec) {
+    return Number(curSec || 0) - (Number(state.videoTimeOffset) || 0);
+  }
+
+  function _syncVideoSource(seg) {
+    const wrapEl = container.querySelector("#deck-video-toggle-wrap");
+    const chkEl = container.querySelector("#deck-video-toggle");
+    const panelEl = container.querySelector("#deck-video-panel");
+    const videoEl = _getVideoEl();
+    const hasVideo = Boolean(seg && seg.has_video_source === true && String(seg.video_path || "").trim());
+    const showVideo = Boolean(hasVideo && state.videoPreviewEnabled);
+
+    if (chkEl) {
+      chkEl.disabled = !hasVideo;
+      chkEl.checked = showVideo;
+    }
+    if (wrapEl) {
+      wrapEl.classList.toggle("is-disabled", !hasVideo);
+      wrapEl.classList.toggle("is-active", showVideo);
+      wrapEl.title = hasVideo ? "切换视频预览" : "无视频源";
+    }
+    if (panelEl) {
+      panelEl.classList.toggle("is-hidden", !showVideo);
+    }
+
+    if (!showVideo) {
+      _clearVideoPlayer(videoEl);
+      return;
+    }
+    if (!videoEl) return;
+
+    const adj = _rev(seg)?.boundary_adjust;
+    const leftDelta = adj && typeof adj === "object" ? Number(adj.left_delta || 0) : 0;
+    const rightDelta = adj && typeof adj === "object" ? Number(adj.right_delta || 0) : 0;
+
+    let nextSrc = "";
+    let nextOffset = 0;
+    if (seg.video_is_clip) {
+      nextSrc = mediaUrl(seg.video_path);
+      nextOffset = 0;
+    } else {
+      const baseStart = Number(seg.video_start || 0);
+      const baseEnd = Number(seg.video_end || 0);
+      const vStart = Math.max(0, baseStart + leftDelta);
+      const vEnd = Math.max(vStart + 0.15, baseEnd + rightDelta);
+      nextSrc =
+        typeof videoSliceUrl === "function"
+          ? videoSliceUrl(seg.video_path, vStart, vEnd)
+          : mediaUrl(seg.video_path);
+      nextOffset = vStart - baseStart;
+    }
+
+    state.videoTimeOffset = nextOffset;
+    if (nextSrc !== state.loadedVideoSrc) {
+      state.loadedVideoSrc = nextSrc;
+      videoEl.pause();
+      videoEl.muted = true;
+      videoEl.src = nextSrc;
+      videoEl.playbackRate = state.speed;
+      videoEl.load();
+    } else {
+      _syncVideoPlayState(deck.isPlaying());
+    }
+  }
+
+  function _syncVideoPlayState(playing) {
+    const videoEl = _getVideoEl();
+    if (!videoEl || !state.loadedVideoSrc) return;
+    if (!state.videoPreviewEnabled) {
+      videoEl.pause();
+      return;
+    }
+    videoEl.muted = true;
+    videoEl.playbackRate = state.speed;
+    const rawCur = _videoTargetTime(deck.currentTime);
+    const hasDur = Number.isFinite(videoEl.duration) && videoEl.duration > 0;
+    const target = Math.max(0, hasDur ? Math.min(videoEl.duration, rawCur) : rawCur);
+    if (videoEl.readyState >= 1 && !videoEl.seeking && Math.abs((videoEl.currentTime || 0) - target) > 0.18) {
+      try {
+        videoEl.currentTime = target;
+      } catch {
+        // ignore transient seek errors
+      }
+    }
+    if (playing) {
+      if (rawCur >= -0.02 && (!hasDur || rawCur <= videoEl.duration + 0.02)) {
+        if (videoEl.readyState >= 1 && videoEl.paused) {
+          videoEl.play().catch(() => {});
+        }
+      } else {
+        videoEl.pause();
+      }
+    } else {
+      videoEl.pause();
+    }
+  }
+
+  function _syncVideoSeek(targetSec) {
+    const videoEl = _getVideoEl();
+    if (!videoEl || !state.loadedVideoSrc || !state.videoPreviewEnabled || videoEl.readyState < 1) return;
+    const rawCur = _videoTargetTime(targetSec);
+    const hasDur = Number.isFinite(videoEl.duration) && videoEl.duration > 0;
+    const clamped = Math.max(0, hasDur ? Math.min(videoEl.duration, rawCur) : rawCur);
+    try {
+      videoEl.currentTime = clamped;
+    } catch {
+      // ignore transient seek errors
+    }
+  }
+
+  function _syncVideoTime(curSec) {
+    const videoEl = _getVideoEl();
+    if (!videoEl || !state.loadedVideoSrc || !state.videoPreviewEnabled || videoEl.readyState < 1) return;
+    const rawCur = _videoTargetTime(curSec);
+    const hasDur = Number.isFinite(videoEl.duration) && videoEl.duration > 0;
+    const target = Math.max(0, hasDur ? Math.min(videoEl.duration, rawCur) : rawCur);
+    if (deck.isPlaying()) {
+      if (rawCur < -0.02 || (hasDur && rawCur > videoEl.duration + 0.02)) {
+        if (!videoEl.paused) videoEl.pause();
+        if (!videoEl.seeking && Math.abs((videoEl.currentTime || 0) - target) > 0.18) {
+          try {
+            videoEl.currentTime = target;
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+      if (videoEl.playbackRate !== state.speed) videoEl.playbackRate = state.speed;
+      if (!videoEl.seeking && Math.abs((videoEl.currentTime || 0) - target) > 0.18) {
+        try {
+          videoEl.currentTime = target;
+        } catch {
+          // ignore
+        }
+      }
+      if (videoEl.paused) {
+        videoEl.play().catch(() => {});
+      }
+    } else if (!videoEl.seeking && Math.abs((videoEl.currentTime || 0) - target) > 0.18) {
+      try {
+        videoEl.currentTime = target;
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  function _computeDeckNeighbors(seg) {
+    if (!seg || !seg.context?.available || !seg.context.stem_path || !state.detail?.segments) {
+      return [];
+    }
+    const stemPath = seg.context.stem_path;
+    const coreStart = Number(seg.context.core_start);
+    const coreEnd = Number(seg.context.core_end);
+    if (!Number.isFinite(coreStart) || !Number.isFinite(coreEnd) || coreEnd <= coreStart) {
+      return [];
+    }
+    const stemDur = Math.max(coreEnd, Number(seg.context.stem_duration) || coreEnd);
+    const pad = Math.max(0, Number(state.activeContextPad) || 0);
+    const leftPad = Math.min(pad, Math.max(0, coreStart));
+    const rightPad = Math.min(pad, Math.max(0, stemDur - coreEnd));
+    const winStart = coreStart - leftPad;
+    const winEnd = coreEnd + rightPad;
+    const neighbors = [];
+    const segs = state.detail.segments;
+    for (let i = 0; i < segs.length; i++) {
+      const other = segs[i];
+      if (!other || other.ordinal === seg.ordinal) continue;
+      if (!other.context?.available || other.context.stem_path !== stemPath) continue;
+      const oStart = Number(other.context.core_start);
+      const oEnd = Number(other.context.core_end);
+      if (!Number.isFinite(oStart) || !Number.isFinite(oEnd) || oEnd <= oStart) continue;
+      if (oEnd <= winStart + 1e-4 || oStart >= winEnd - 1e-4) continue;
+      const sameSpk = seg.speaker_label
+        ? other.speaker_label === seg.speaker_label
+        : !other.speaker_label;
+      neighbors.push({
+        ordinal: other.ordinal,
+        segIdx: i,
+        start: Number((oStart - coreStart).toFixed(4)),
+        end: Number((oEnd - coreStart).toFixed(4)),
+        speaker_label: other.speaker_label || "",
+        isSameSpeaker: sameSpk,
+      });
+    }
+    return neighbors;
+  }
+
+  function _handleNeighborHover(neighbor) {
+    if (neighbor && Number.isInteger(neighbor.segIdx)) {
+      state.hoveredNeighborSegIdx = neighbor.segIdx;
+      const pos = state.filteredIndices.indexOf(neighbor.segIdx);
+      if (pos >= 0) {
+        const viewport = container.querySelector("#rev-vlist-viewport");
+        if (viewport) {
+          const top = pos * ROW_HEIGHT;
+          const bottom = top + ROW_HEIGHT;
+          const isVisible = top >= viewport.scrollTop && bottom <= viewport.scrollTop + viewport.clientHeight;
+          if (!isVisible) {
+            _scrollSegIntoView(neighbor.segIdx);
+          }
+        }
+      }
+      _renderVirtualRows();
+    } else if (state.hoveredNeighborSegIdx !== -1) {
+      state.hoveredNeighborSegIdx = -1;
+      // Only clear highlight; never jump scrollTop back
+      container.querySelectorAll("#rev-vlist-spacer .vlist-row.is-neighbor-hover").forEach((el) => {
+        el.classList.remove("is-neighbor-hover");
+      });
+    }
   }
 
   function _displayText(seg) {
@@ -476,12 +842,21 @@ export function initReviewView(container, ctx) {
     }
     const sel = container.querySelector("#rev-batch-sel");
     if (!state.batches.length) {
-      sel.innerHTML = `<option value="">（尚无已提取批次）</option>`;
+      sel.innerHTML = `<option value="">暂无批次</option>`;
       state.currentBatch = "";
       state.detail = null;
       state.reviews = {};
+      state.seedMode = false;
+      if (state.filter === "seeds") state.filter = "all";
+      state.filterCounts = { all: 0, unreviewed: 0, correct: 0, rejected: 0, partial: 0, borderline: 0, seeds: 0 };
       state.filteredIndices = [];
       state.currentSegIndex = -1;
+      state.selectedSegIndices.clear();
+      state.lastAnchorSegIdx = -1;
+      state.hoveredNeighborSegIdx = -1;
+      state.transcriptDirtyOrd = null;
+      _syncVideoSource(null);
+      deck.setNeighbors([]);
       _renderAll();
       return;
     }
@@ -495,7 +870,7 @@ export function initReviewView(container, ctx) {
       .map((b) => {
         const modeTag = BATCH_MODE_LABELS[b.mode] || "单角色";
         const spkStr = b.speaker_count ? ` · ${b.speaker_count}人` : "";
-        const flags = `${b.has_review ? " ✔已审" : ""}${b.incomplete ? " ⏸未完" : ""}`;
+        const flags = `${b.has_review ? " · 已审" : ""}${b.incomplete ? " · 未完" : ""}`;
         return `<option value="${escapeHtml(b.name)}" ${b.name === targetName ? "selected" : ""}>${escapeHtml(b.name)} [${modeTag} · ${b.accepted_count || 0}句${spkStr}]${flags}</option>`;
       })
       .join("");
@@ -515,10 +890,50 @@ export function initReviewView(container, ctx) {
   }
 
   function _applyBatchDetail(detail, { keepSpeaker = false, keepOrdinal = null } = {}) {
+    const batchChanged = state.currentBatch !== detail.name;
     state.currentBatch = detail.name;
     state.detail = detail;
     state.reviews = detail.reviews ? JSON.parse(JSON.stringify(detail.reviews)) : {};
     state.undoStack = [];
+    state.selectedSegIndices.clear();
+    state.lastAnchorSegIdx = -1;
+    state.hoveredNeighborSegIdx = -1;
+    state.transcriptDirtyOrd = null;
+    if (batchChanged || !(detail.segments || []).length) {
+      state.seedMode = false;
+      if (state.filter === "seeds") state.filter = "all";
+    }
+    if (batchChanged) {
+      state.recentSttByFile.clear();
+    } else if (state.recentSttByFile.size > 0) {
+      const now = Date.now();
+      for (const [k, rec] of [...state.recentSttByFile.entries()]) {
+        if (now - rec.ts > 15000 || rec.ev?.batch !== detail.name) {
+          state.recentSttByFile.delete(k);
+          continue;
+        }
+        const matchedIdx = _findSegmentIndexForSttEvent(rec.ev);
+        if (matchedIdx >= 0) {
+          const s = detail.segments[matchedIdx];
+          if (rec.ev.status === "running" && !s.text) {
+            s.stt_pending = true;
+          } else if (rec.ev.status === "done") {
+            s.stt_pending = false;
+            const nextText = String(rec.ev.text || "");
+            s.text = nextText;
+            s.raw_text = nextText;
+            if (s.row && typeof s.row === "object") s.row.text = nextText;
+            if (rec.ev.language) {
+              s.language = rec.ev.language;
+              if (s.row && typeof s.row === "object") s.row.language = rec.ev.language;
+            }
+          } else if (rec.ev.status === "error") {
+            s.stt_pending = false;
+          }
+          state.recentSttByFile.delete(k);
+        }
+      }
+    }
     container.querySelector("#rev-undo-btn").disabled = true;
 
     const spkNames = new Set((detail.speakers || []).map((s) => s.speaker_label).filter(Boolean));
@@ -534,7 +949,13 @@ export function initReviewView(container, ctx) {
     }
 
     _syncExportSpeakerState();
+    _syncExportVideoState({ resetChecked: batchChanged });
+    if (state.seedMode) _syncSeedExportName();
     _renderSpeakerStrip();
+    _renderFilterChips();
+    _renderDecisionGrid();
+    _renderExportFooter();
+    _renderMultiSelectBar();
     _rebuildFiltered(false);
 
     let nextIdx = -1;
@@ -549,7 +970,9 @@ export function initReviewView(container, ctx) {
     if (nextIdx >= 0) {
       selectSegment(nextIdx, false);
     } else {
+      deck.setNeighbors([]);
       deck.load({ path: "" });
+      _syncVideoSource(null);
     }
   }
 
@@ -566,47 +989,220 @@ export function initReviewView(container, ctx) {
     }
   }
 
+  function _syncExportVideoState({ resetChecked = false } = {}) {
+    const wrap = container.querySelector("#exp-video-clips-wrap");
+    const chk = container.querySelector("#exp-video-clips");
+    if (!wrap || !chk) return;
+    const batchHasVideo = Boolean(state.detail?.batch_has_video);
+    chk.disabled = !batchHasVideo;
+    if (!batchHasVideo || resetChecked) {
+      chk.checked = false;
+    }
+    wrap.classList.toggle("is-disabled", !batchHasVideo);
+    wrap.title = batchHasVideo
+      ? "为导出的数据集同步裁切对应 .mp4 视频片段（纯音频句自动跳过）"
+      : "当前批次均为纯音频输入，无视频源可导出";
+  }
+
+  function _setSelectNumericOption(sel, rawVal, fallback) {
+    if (!sel) return;
+    const parsed = Number(rawVal);
+    const num = Number.isFinite(parsed) ? Math.round(parsed) : fallback;
+    const strVal = String(num);
+    let opt = [...sel.options].find((o) => o.value === strVal);
+    if (!opt) {
+      opt = document.createElement("option");
+      opt.value = strVal;
+      opt.textContent = `${strVal}ms`;
+      sel.appendChild(opt);
+    }
+    sel.value = strVal;
+  }
+
+  function _buildMsOptions(presets, rawVal, fallback) {
+    const parsed = Number(rawVal);
+    const current = Number.isFinite(parsed) ? Math.round(parsed) : fallback;
+    const values = presets.includes(current) ? presets : [...presets, current].sort((a, b) => a - b);
+    return values
+      .map((v) => `<option value="${v}" ${v === current ? "selected" : ""}>${v}ms</option>`)
+      .join("");
+  }
+
+  function _syncExportEdgeControls() {
+    _setSelectNumericOption(container.querySelector("#exp-fade-ms"), store.settings.export_fade_ms, 30);
+    _setSelectNumericOption(container.querySelector("#exp-pad-ms"), store.settings.export_pad_ms, 50);
+  }
+
+  function _scopedSegments() {
+    const segs = state.detail?.segments || [];
+    if (!state.activeSpeaker) return segs;
+    return segs.filter((s) => s.speaker_label === state.activeSpeaker);
+  }
+
+  function _defaultSeedSpeakerName() {
+    const spk = state.activeSpeaker && state.activeSpeaker !== "_minor_speakers" ? state.activeSpeaker : "";
+    return (
+      spk ||
+      (state.detail?.default_speaker_name || "").trim() ||
+      container.querySelector("#exp-speaker")?.value?.trim() ||
+      "target"
+    );
+  }
+
+  function _syncSeedExportName() {
+    const input = container.querySelector("#seed-exp-name");
+    if (input) input.value = _defaultSeedSpeakerName();
+  }
+
+  function _updateSeedStats() {
+    const statEl = container.querySelector("#seed-exp-stat");
+    if (!statEl) return;
+    const picked = _scopedSegments().filter((s) => Boolean(s.is_seed));
+    const totalSec = picked.reduce((sum, s) => sum + (Number(s.duration) || 0), 0);
+    statEl.textContent = `已选 ${picked.length} 句 · ${totalSec.toFixed(1)}s`;
+  }
+
+  function _renderFilterChips() {
+    const chipsEl = container.querySelector("#rev-filter-chips");
+    if (!chipsEl) return;
+    const fc = state.filterCounts || {};
+    if (state.seedMode) {
+      chipsEl.innerHTML = `
+        <button class="filter-chip ${state.filter === "all" ? "is-active" : ""}" data-filter="all" type="button">全部候选 <span class="filter-chip-count mono" data-fc="all">${fc.all ?? 0}</span></button>
+        <button class="filter-chip ${state.filter === "seeds" ? "is-active" : ""}" data-filter="seeds" type="button">已选种子 <span class="filter-chip-count mono" data-fc="seeds">${fc.seeds ?? 0}</span></button>
+      `;
+    } else {
+      chipsEl.innerHTML = `
+        <button class="filter-chip ${state.filter === "all" ? "is-active" : ""}" data-filter="all" type="button">全部 <span class="filter-chip-count mono" data-fc="all">${fc.all ?? 0}</span></button>
+        <button class="filter-chip ${state.filter === "unreviewed" ? "is-active" : ""}" data-filter="unreviewed" type="button">未审 <span class="filter-chip-count mono" data-fc="unreviewed">${fc.unreviewed ?? 0}</span></button>
+        <button class="filter-chip ${state.filter === "correct" ? "is-active" : ""}" data-filter="correct" type="button">目标 <span class="filter-chip-count mono" data-fc="correct">${fc.correct ?? 0}</span></button>
+        <button class="filter-chip ${state.filter === "rejected" ? "is-active" : ""}" data-filter="rejected" type="button">非目标/剔除 <span class="filter-chip-count mono" data-fc="rejected">${fc.rejected ?? 0}</span></button>
+        <button class="filter-chip ${state.filter === "partial" ? "is-active" : ""}" data-filter="partial" type="button">部分 <span class="filter-chip-count mono" data-fc="partial">${fc.partial ?? 0}</span></button>
+        <button class="filter-chip ${state.filter === "borderline" ? "is-active" : ""}" data-filter="borderline" type="button">边界抽检 <span class="filter-chip-count mono" data-fc="borderline">${fc.borderline ?? 0}</span></button>
+      `;
+    }
+  }
+
+  function _renderDecisionGrid() {
+    const grid = container.querySelector("#rev-decision-grid");
+    if (!grid) return;
+    grid.classList.toggle("is-seed-grid", state.seedMode);
+    if (state.seedMode) {
+      const seg = _seg();
+      grid.innerHTML = `
+        <button class="decision-pad ${seg && seg.is_seed === true ? "is-selected" : ""}" data-seed-action="keep" type="button">
+          <div class="decision-pad-top">
+            <span class="kbd">1</span>
+            <span class="decision-pad-dot" aria-hidden="true"></span>
+          </div>
+          <div class="decision-pad-label">设为种子</div>
+        </button>
+        <button class="decision-pad ${seg && seg.is_seed === false ? "is-selected" : ""}" data-seed-action="remove" type="button">
+          <div class="decision-pad-top">
+            <span class="kbd">2</span>
+            <span class="decision-pad-dot" aria-hidden="true"></span>
+          </div>
+          <div class="decision-pad-label">移出种子</div>
+        </button>
+      `;
+    } else {
+      const seg = _seg();
+      const rev = _rev(seg) || {};
+      grid.innerHTML = DECISIONS.map(
+        (d) => `
+          <button class="decision-pad ${Boolean(rev.label) && rev.label === d.label ? "is-active" : ""}" data-label="${d.label}" type="button">
+            <div class="decision-pad-top">
+              <span class="kbd">${d.key}</span>
+              <span class="decision-pad-dot" aria-hidden="true"></span>
+            </div>
+            <div class="decision-pad-label">${d.text}</div>
+          </button>`
+      ).join("");
+    }
+  }
+
+  function _renderExportFooter() {
+    const normalPanel = container.querySelector("#normal-export-panel");
+    const seedPanel = container.querySelector("#seed-export-panel");
+    if (normalPanel) normalPanel.classList.toggle("is-hidden", state.seedMode);
+    if (seedPanel) seedPanel.classList.toggle("is-hidden", !state.seedMode);
+    if (state.seedMode) _updateSeedStats();
+  }
+
   function _renderSpeakerStrip() {
     const strip = container.querySelector("#rev-speaker-strip");
     const caps = container.querySelector("#rev-speaker-capsules");
     const acts = container.querySelector("#rev-speaker-actions");
+    const renameBtn = container.querySelector("#spk-rename-btn");
+    const mergeBtn = container.querySelector("#spk-merge-btn");
+    const seedsBtn = container.querySelector("#spk-seeds-btn");
     const speakers = (state.detail?.speakers || []).filter((s) => s.speaker_label);
-    if (!speakers.length) {
+    const segs = state.detail?.segments || [];
+
+    if (!speakers.length && !segs.length) {
       strip.classList.add("is-hidden");
       return;
     }
+
     strip.classList.remove("is-hidden");
-    const totalClips = state.detail.segments.length;
+    const totalClips = segs.length;
 
-    const allPill = `
-      <button class="speaker-capsule ${state.activeSpeaker === "" ? "is-active" : ""}" data-spk="" type="button">
-        <span>全部人物</span>
-        <span class="speaker-capsule-meta mono">(${totalClips})</span>
-      </button>
-    `;
+    if (!speakers.length) {
+      const singleName = (state.detail?.default_speaker_name || "").trim() || "target";
+      const totalDur = segs.reduce((sum, s) => sum + (Number(s.duration) || 0), 0);
+      caps.innerHTML = `
+        <button class="speaker-capsule is-active" data-spk="" type="button" title="${escapeHtml(singleName)} · ${totalClips} 句 · ${formatDuration(totalDur)}">
+          <span>${escapeHtml(singleName)}</span>
+          <span class="speaker-capsule-meta mono">${totalClips}句 · ${formatDuration(totalDur)}</span>
+        </button>
+      `;
+      acts.classList.remove("is-hidden");
+      renameBtn.classList.add("is-hidden");
+      mergeBtn.classList.add("is-hidden");
+      seedsBtn.classList.remove("is-hidden");
+      seedsBtn.disabled = false;
+    } else {
+      const allPill = `
+        <button class="speaker-capsule ${state.activeSpeaker === "" ? "is-active" : ""}" data-spk="" type="button">
+          <span>全部人物</span>
+          <span class="speaker-capsule-meta mono">(${totalClips})</span>
+        </button>
+      `;
 
-    const spkPills = speakers
-      .map((s) => {
-        const label = s.speaker_label;
-        const active = state.activeSpeaker === label;
-        const isMinor = label === "_minor_speakers" || s.kind === "minor";
-        const cnt = s.reviewable_count ?? s.accepted_count ?? 0;
-        const dur = s.reviewable_duration ?? s.total_duration ?? 0;
-        return `
-          <button class="speaker-capsule ${active ? "is-active" : ""} ${isMinor ? "is-minor" : ""}" data-spk="${escapeHtml(label)}" type="button" title="${escapeHtml(label)} · ${cnt} 句 · ${formatDuration(dur)}">
-            <span>${escapeHtml(label)}</span>
-            <span class="speaker-capsule-meta mono">${cnt}句 · ${formatDuration(dur)}</span>
-          </button>
-        `;
-      })
-      .join("");
+      const spkPills = speakers
+        .map((s) => {
+          const label = s.speaker_label;
+          const active = state.activeSpeaker === label;
+          const isMinor = label === "_minor_speakers" || s.kind === "minor";
+          const cnt = s.reviewable_count ?? s.accepted_count ?? 0;
+          const dur = s.reviewable_duration ?? s.total_duration ?? 0;
+          return `
+            <button class="speaker-capsule ${active ? "is-active" : ""} ${isMinor ? "is-minor" : ""}" data-spk="${escapeHtml(label)}" type="button" title="${escapeHtml(label)} · ${cnt} 句 · ${formatDuration(dur)}">
+              <span>${escapeHtml(label)}</span>
+              <span class="speaker-capsule-meta mono">${cnt}句 · ${formatDuration(dur)}</span>
+            </button>
+          `;
+        })
+        .join("");
 
-    caps.innerHTML = allPill + spkPills;
-    acts.classList.toggle("is-hidden", !state.activeSpeaker);
-    const isMinorActive = state.activeSpeaker === "_minor_speakers";
-    container.querySelector("#spk-rename-btn").disabled = isMinorActive;
-    container.querySelector("#spk-seeds-btn").disabled = isMinorActive;
-    container.querySelector("#spk-to-extract-btn").disabled = isMinorActive;
+      caps.innerHTML = allPill + spkPills;
+      const hasValidSpeaker = speakers.some((s) => s.speaker_label !== "_minor_speakers" && s.kind !== "minor");
+      const hasActive = Boolean(state.activeSpeaker);
+      const isMinorActive = state.activeSpeaker === "_minor_speakers";
+
+      acts.classList.toggle("is-hidden", !hasActive && !hasValidSpeaker);
+      renameBtn.classList.toggle("is-hidden", !hasActive);
+      mergeBtn.classList.toggle("is-hidden", !hasActive);
+      renameBtn.disabled = isMinorActive;
+      mergeBtn.disabled = false;
+      seedsBtn.classList.remove("is-hidden");
+      seedsBtn.disabled = false;
+    }
+
+    seedsBtn.textContent = state.seedMode ? "退出选种" : "导出参考种子";
+    seedsBtn.classList.toggle("btn-accent-soft", state.seedMode);
+    seedsBtn.classList.toggle("btn-ghost", !state.seedMode);
+
     _syncSpeakerStripFade();
     window.requestAnimationFrame(_syncSpeakerStripFade);
   }
@@ -625,6 +1221,9 @@ export function initReviewView(container, ctx) {
   // ============================================================================
 
   function _matchesFilter(seg, filterKey) {
+    if (filterKey === "seeds") {
+      return Boolean(seg.is_seed);
+    }
     const rev = _rev(seg);
     const lbl = rev?.label || "";
     switch (filterKey) {
@@ -643,10 +1242,14 @@ export function initReviewView(container, ctx) {
     }
   }
 
+  function _hasNumericScore(seg) {
+    return seg && seg.score !== null && seg.score !== undefined && seg.score !== "" && Number.isFinite(Number(seg.score));
+  }
+
   function _rebuildFiltered(keepScroll = true) {
     const segs = state.detail?.segments || [];
     const q = state.search.trim().toLowerCase();
-    const counts = { all: 0, unreviewed: 0, correct: 0, rejected: 0, partial: 0, borderline: 0 };
+    const counts = { all: 0, unreviewed: 0, correct: 0, rejected: 0, partial: 0, borderline: 0, seeds: 0 };
     const indices = [];
 
     let reviewedTotal = 0;
@@ -656,6 +1259,7 @@ export function initReviewView(container, ctx) {
       if (state.activeSpeaker && seg.speaker_label !== state.activeSpeaker) continue;
 
       counts.all++;
+      if (seg.is_seed) counts.seeds++;
       if (_matchesFilter(seg, "unreviewed")) counts.unreviewed++;
       if (_matchesFilter(seg, "correct")) counts.correct++;
       if (_matchesFilter(seg, "rejected")) counts.rejected++;
@@ -670,7 +1274,32 @@ export function initReviewView(container, ctx) {
       indices.push(i);
     }
 
+    if (state.sort && state.sort !== "ordinal" && indices.length > 1) {
+      indices.sort((ai, bi) => {
+        const aSeg = segs[ai];
+        const bSeg = segs[bi];
+        let diff = 0;
+        if (state.sort === "suspicion") {
+          diff = (Number(bSeg.suspicion_score ?? 0) || 0) - (Number(aSeg.suspicion_score ?? 0) || 0);
+        } else if (state.sort === "score_asc" || state.sort === "score_desc") {
+          const aHas = _hasNumericScore(aSeg);
+          const bHas = _hasNumericScore(bSeg);
+          if (aHas !== bHas) return aHas ? -1 : 1;
+          if (aHas && bHas) {
+            diff =
+              state.sort === "score_asc"
+                ? Number(aSeg.score) - Number(bSeg.score)
+                : Number(bSeg.score) - Number(aSeg.score);
+          }
+        } else if (state.sort === "dur_asc") {
+          diff = (Number(aSeg.duration) || 0) - (Number(bSeg.duration) || 0);
+        }
+        return diff !== 0 ? diff : (aSeg.ordinal || 0) - (bSeg.ordinal || 0);
+      });
+    }
+
     state.filteredIndices = indices;
+    state.filterCounts = counts;
 
     // Update progress pill & filter chip counts
     container.querySelector("#rev-progress-pill").textContent = `已复核 ${reviewedTotal} / ${segs.length}`;
@@ -678,6 +1307,7 @@ export function initReviewView(container, ctx) {
       const el = container.querySelector(`[data-fc="${key}"]`);
       if (el) el.textContent = String(val);
     }
+    if (state.seedMode) _updateSeedStats();
 
     const viewport = container.querySelector("#rev-vlist-viewport");
     const spacer = container.querySelector("#rev-vlist-spacer");
@@ -709,6 +1339,8 @@ export function initReviewView(container, ctx) {
       const rev = _rev(seg);
       const dec = rev?.label ? DECISION_MAP[rev.label] : null;
       const isActive = segIdx === state.currentSegIndex;
+      const isMultiSel = state.selectedSegIndices.has(segIdx);
+      const isNeighborHover = segIdx === state.hoveredNeighborSegIdx;
       const text = _displayText(seg) || "(无文本)";
       const qc = seg.row?.diagnostics?.acoustic_qc || {};
       const grade = qc.quality_grade || "";
@@ -716,19 +1348,40 @@ export function initReviewView(container, ctx) {
       const scoreHtml = !blind && seg.score != null ? `<span class="seg-score mono">${Number(seg.score).toFixed(2)}</span>` : "";
       const gradeHtml = !blind && grade ? `<span class="seg-grade ${gradeCls}">${escapeHtml(grade)}</span>` : "";
       const spkHtml = seg.speaker_label ? `<span class="seg-spk-tag truncate">${escapeHtml(seg.speaker_label)}</span>` : "";
+      const multiCheckHtml = isMultiSel ? `<span class="seg-multi-check" aria-hidden="true"></span>` : "";
+      const textPreviewHtml = seg.stt_pending
+        ? `<span class="seg-stt-pending"><span class="stt-pulse-dot" aria-hidden="true"></span>STT 识别中…</span>`
+        : `<span class="seg-text-preview truncate">${escapeHtml(text)}</span>`;
+      const rowClasses = [
+        "vlist-row",
+        isActive ? "is-active" : "",
+        isMultiSel ? "is-multi-selected" : "",
+        isNeighborHover ? "is-neighbor-hover" : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+
+      const badgeHtml = state.seedMode
+        ? seg.is_seed
+          ? `<span class="dec-badge dec-seed">种子</span>`
+          : ""
+        : dec
+        ? `<span class="dec-badge dec-${dec.label}">${dec.short}</span>`
+        : "";
 
       html += `
-        <div class="vlist-row ${isActive ? "is-active" : ""}" data-seg-idx="${segIdx}" style="top:${pos * ROW_HEIGHT}px;">
+        <div class="${rowClasses}" data-seg-idx="${segIdx}" style="top:${pos * ROW_HEIGHT}px;">
           <div class="vlist-row-top">
             <span class="seg-ord mono">#${String(seg.ordinal).padStart(3, "0")}</span>
             ${spkHtml}
             ${gradeHtml}
             ${scoreHtml}
             <span class="seg-dur mono">${Number(seg.duration || 0).toFixed(2)}s</span>
+            ${multiCheckHtml}
           </div>
           <div class="vlist-row-bottom">
-            <span class="seg-text-preview truncate">${escapeHtml(text)}</span>
-            ${dec ? `<span class="dec-badge dec-${dec.label}">${dec.short}</span>` : ""}
+            ${textPreviewHtml}
+            ${badgeHtml}
           </div>
         </div>
       `;
@@ -839,16 +1492,10 @@ export function initReviewView(container, ctx) {
   function _renderContextControls(seg) {
     const barEl = container.querySelector("#wave-context-bar");
     const unavailEl = container.querySelector("#wave-context-unavail");
-    const hintEl = container.querySelector("#wave-usage-hint");
     const hasCtx = Boolean(seg?.context?.available && seg.context.stem_path);
 
     barEl.classList.toggle("is-hidden", !hasCtx);
-    unavailEl.classList.toggle("is-hidden", hasCtx);
-    if (hintEl) {
-      hintEl.textContent = hasCtx
-        ? "单击跳转/试听上下文 · 拖拽标记混入 · 拖琥珀手柄扩缩边界"
-        : "单击跳转 · 拖拽标记混入 · 拖琥珀手柄修剪边界";
-    }
+    if (unavailEl) unavailEl.classList.add("is-hidden");
     if (!hasCtx) return;
 
     const maxPad = Number.isFinite(Number(seg.context.max_pad)) ? Math.max(0, Number(seg.context.max_pad)) : 30.0;
@@ -877,6 +1524,7 @@ export function initReviewView(container, ctx) {
 
   function _loadSegmentIntoDeck(seg, { autoPlay = false } = {}) {
     if (!seg) {
+      deck.setNeighbors([]);
       deck.load({ path: "" });
       return;
     }
@@ -896,6 +1544,7 @@ export function initReviewView(container, ctx) {
       intervals,
       autoPlay: Boolean(autoPlay && store.activeView === "review"),
     });
+    deck.setNeighbors(_computeDeckNeighbors(seg));
   }
 
   function _setContextPad(rawPad, { forceReload = false } = {}) {
@@ -946,6 +1595,9 @@ export function initReviewView(container, ctx) {
       rDel = Math.abs(clampedR) <= 1e-4 ? 0 : Number(clampedR.toFixed(4));
       if (lDel === 0 && rDel === 0) {
         delete rev.boundary_adjust;
+        if (!_hasDraftPayload(rev)) {
+          delete state.reviews[ordStr];
+        }
       } else {
         rev.boundary_adjust = { left_delta: lDel, right_delta: rDel };
       }
@@ -957,6 +1609,9 @@ export function initReviewView(container, ctx) {
 
     _renderDeck();
     _loadSegmentIntoDeck(seg, { autoPlay: false });
+    if (wasClamped && !seg.video_is_clip && state.videoPreviewEnabled) {
+      _syncVideoSource(seg);
+    }
   }
 
   function selectSegment(segIdx, autoPlay = true) {
@@ -966,6 +1621,11 @@ export function initReviewView(container, ctx) {
     if (state.saveTimer) saveReviewsNow(true);
 
     state.currentSegIndex = segIdx;
+    state.hoveredNeighborSegIdx = -1;
+    state.transcriptDirtyOrd = null;
+    if (state.selectedSegIndices.size === 0) {
+      state.lastAnchorSegIdx = segIdx;
+    }
     const seg = segs[segIdx];
     const rev = _rev(seg) || {};
     const adj = rev.boundary_adjust && typeof rev.boundary_adjust === "object" ? rev.boundary_adjust : {};
@@ -978,6 +1638,12 @@ export function initReviewView(container, ctx) {
     _renderVirtualRows();
     _renderDeck();
     _loadSegmentIntoDeck(seg, { autoPlay });
+    _syncVideoSource(seg);
+    if (seg.stt_pending) {
+      _setSaveIndicator("stt", "STT 识别中…");
+    } else if (!state.saveTimer) {
+      _setSaveIndicator("", "就绪");
+    }
   }
 
   function _renderDeck() {
@@ -987,6 +1653,8 @@ export function initReviewView(container, ctx) {
     if (!seg) {
       emptyEl.classList.remove("is-hidden");
       mainEl.classList.add("is-hidden");
+      _syncVideoSource(null);
+      _syncSegmentOpButtons();
       return;
     }
     emptyEl.classList.add("is-hidden");
@@ -1058,20 +1726,28 @@ export function initReviewView(container, ctx) {
     const ta = container.querySelector("#rev-transcript");
     const labelEl = container.querySelector("#rev-text-label");
     if (rev.label === "partial") {
-      labelEl.textContent = "保留段台词（多段保留请用 ;; 分隔，留空则按词时间戳自动切分）";
+      labelEl.textContent = "保留段台词";
       ta.value = rev.partial_text || "";
-      ta.placeholder = seg.text || "留空将自动按词时间戳截取保留段文本…";
+      ta.placeholder = "多段以 ;; 分隔，留空自动截取";
     } else {
-      labelEl.textContent = "识别台词（修改将自动保存至 revised_text）";
+      labelEl.textContent = "识别台词";
       ta.value = rev.revised_text !== undefined && rev.revised_text !== null ? rev.revised_text : seg.text || "";
-      ta.placeholder = "输入或校对该句台词文本…";
+      ta.placeholder = "输入或校对台词";
     }
     _autoGrowTextarea(ta);
 
-    // Decision pad highlights
-    container.querySelectorAll(".decision-pad").forEach((btn) => {
-      btn.classList.toggle("is-active", btn.dataset.label === rev.label);
-    });
+    // Decision / Seed pad highlights
+    if (state.seedMode) {
+      container.querySelectorAll("#rev-decision-grid [data-seed-action]").forEach((btn) => {
+        const want = btn.dataset.seedAction === "keep";
+        btn.classList.toggle("is-selected", Boolean(seg.is_seed) === want);
+      });
+    } else {
+      container.querySelectorAll("#rev-decision-grid [data-label]").forEach((btn) => {
+        btn.classList.toggle("is-active", Boolean(rev.label) && btn.dataset.label === rev.label);
+      });
+    }
+    _syncSegmentOpButtons();
   }
 
   function _autoGrowTextarea(ta) {
@@ -1083,7 +1759,13 @@ export function initReviewView(container, ctx) {
   function _renderAll() {
     container.querySelector("#rev-blind-chk").checked = Boolean(store.settings.blind_mode);
     container.querySelector("#rev-autonext-chk").checked = Boolean(store.settings.auto_next_on_rate);
+    _syncExportEdgeControls();
+    _syncExportVideoState();
     _renderSpeakerStrip();
+    _renderFilterChips();
+    _renderDecisionGrid();
+    _renderExportFooter();
+    _renderMultiSelectBar();
     _renderVirtualRows();
     _renderDeck();
   }
@@ -1103,21 +1785,28 @@ export function initReviewView(container, ctx) {
       : {
           ordinal: seg.ordinal,
           filename: seg.filename,
-          label: "correct",
         };
     const cleanL = Math.abs(Number(leftDelta) || 0) <= 1e-4 ? 0 : Number(Number(leftDelta).toFixed(4));
     const cleanR = Math.abs(Number(rightDelta) || 0) <= 1e-4 ? 0 : Number(Number(rightDelta).toFixed(4));
     if (cleanL === 0 && cleanR === 0) {
       delete entry.boundary_adjust;
+      if (!_hasDraftPayload(entry)) {
+        delete state.reviews[ordStr];
+      } else {
+        state.reviews[ordStr] = entry;
+      }
     } else {
       entry.boundary_adjust = {
         left_delta: cleanL,
         right_delta: cleanR,
       };
+      state.reviews[ordStr] = entry;
     }
-    state.reviews[ordStr] = entry;
     _rebuildFiltered(true);
     _renderDeck();
+    if (!seg.video_is_clip && state.videoPreviewEnabled) {
+      _syncVideoSource(seg);
+    }
     scheduleSaveReviews(200);
   }
 
@@ -1139,9 +1828,16 @@ export function initReviewView(container, ctx) {
     _pushUndo([ordStr]);
     if (prev && prev.boundary_adjust) {
       delete prev.boundary_adjust;
+      if (!_hasDraftPayload(prev)) {
+        delete state.reviews[ordStr];
+      }
     }
     deck.setBoundaryDeltas(0, 0);
+    _rebuildFiltered(true);
     _renderDeck();
+    if (!seg.video_is_clip && state.videoPreviewEnabled) {
+      _syncVideoSource(seg);
+    }
     await saveReviewsNow(true);
     toast.success("已重置回原始边界", 2000);
     deck.play(0, false, { previewToEdge: false });
@@ -1225,6 +1921,7 @@ export function initReviewView(container, ctx) {
     };
     if (prev.revised_text !== undefined && prev.revised_text !== null) entry.revised_text = prev.revised_text;
     if (prev.boundary_adjust) entry.boundary_adjust = prev.boundary_adjust;
+    if (prev.notes !== undefined && prev.notes !== null) entry.notes = prev.notes;
     state.reviews[ordStr] = entry;
 
     deck.setIntervals([]);
@@ -1253,13 +1950,12 @@ export function initReviewView(container, ctx) {
     const dur = deck.duration || seg.duration || 0;
 
     modal.open({
-      title: `标记部分混入 (#${String(seg.ordinal).padStart(3, "0")} · 总长 ${dur.toFixed(2)}s)`,
+      title: `标记部分混入 #${String(seg.ordinal).padStart(3, "0")}`,
       bodyHtml: `
-        <div class="muted" style="font-size:12px;">输入一个或多个他人混入区间（秒），用分号隔开；也可直接关闭并在波形图上拖拽画红区。</div>
-        <label style="font-size:12px;font-weight:550;">污染区间（例如 0.50-1.20; 2.80-3.40）</label>
-        <input class="input mono" id="pm-intervals" type="text" value="${escapeHtml(defaultVal)}" placeholder="0.50-1.20" />
-        <label style="font-size:12px;font-weight:550;">保留段文本（可选，多段保留用 ;; 分隔，留空自动词对齐）</label>
-        <input class="input" id="pm-text" type="text" value="${escapeHtml(prev.partial_text || "")}" placeholder="${escapeHtml(seg.text || "")}" />
+        <label style="font-size:12px;font-weight:550;">污染区间</label>
+        <input class="input mono" id="pm-intervals" type="text" value="${escapeHtml(defaultVal)}" placeholder="0.50-1.20; 2.80-3.40" />
+        <label style="font-size:12px;font-weight:550;">保留段文本</label>
+        <input class="input" id="pm-text" type="text" value="${escapeHtml(prev.partial_text || "")}" placeholder="多段以 ;; 分隔，留空自动截取" />
       `,
       footerButtons: [
         {
@@ -1363,14 +2059,16 @@ export function initReviewView(container, ctx) {
     const scopeLabel = state.activeSpeaker ? `「${state.activeSpeaker}」的 ` : "";
     const ok = await modal.confirm({
       title: "一键信任主输出",
-      message: `将把 ${scopeLabel}${pending.length} 段未标注的主输出全部标为「✔ 目标」，随时可 Ctrl+Z 撤销。继续？`,
+      message: `将把 ${scopeLabel}${pending.length} 段未标注的主输出全部标为「目标」，随时可 Ctrl+Z 撤销。继续？`,
       confirmText: `标为目标 (${pending.length})`,
     });
     if (!ok) return;
 
     _pushUndo(pending.map((s) => s.ordinal));
     for (const seg of pending) {
+      const prev = state.reviews[String(seg.ordinal)];
       state.reviews[String(seg.ordinal)] = {
+        ...(prev && typeof prev === "object" ? prev : {}),
         ordinal: seg.ordinal,
         filename: seg.filename,
         label: "correct",
@@ -1379,7 +2077,7 @@ export function initReviewView(container, ctx) {
     _rebuildFiltered(true);
     _renderDeck();
     await saveReviewsNow(true);
-    toast.success(`已将 ${pending.length} 段主输出标为「✔ 目标」`);
+    toast.success(`已将 ${pending.length} 段主输出标为「目标」`);
   }
 
   async function renameActiveSpeaker() {
@@ -1448,28 +2146,195 @@ export function initReviewView(container, ctx) {
     });
   }
 
-  async function exportActiveSpeakerSeeds(sendToExtract = false) {
-    if (!state.currentBatch || !state.activeSpeaker) return;
-    try {
-      const res = await api.post(`/api/batches/${encodeURIComponent(state.currentBatch)}/speakers/export-seeds`, {
-        speaker_label: state.activeSpeaker,
-      });
-      const paths = res?.paths || [];
-      if (!paths.length) {
-        toast.warn((res?.warnings && res.warnings[0]) || "没有可导出的纯净种子切片");
-        return;
-      }
-      if (sendToExtract) {
-        loadSeedsIntoExtract(paths, state.activeSpeaker);
-        toast.success(`已导出 ${paths.length} 段种子并载入提取工作台`);
-      } else {
-        toast.success(`已导出 ${paths.length} 段参考种子至 ${res.output_dir}`);
-        if (res.output_dir) {
-          api.post("/api/open-path", { path: res.output_dir }).catch(() => {});
+  function exitSeedMode() {
+    if (!state.seedMode) return;
+    state.seedMode = false;
+    if (state.filter === "seeds") state.filter = "all";
+    _renderSpeakerStrip();
+    _renderFilterChips();
+    _renderDecisionGrid();
+    _renderExportFooter();
+    _rebuildFiltered(false);
+    if (state.filteredIndices.length && !state.filteredIndices.includes(state.currentSegIndex)) {
+      selectSegment(state.filteredIndices[0], false);
+    } else {
+      _renderDeck();
+    }
+  }
+
+  function toggleSeedMode() {
+    if (!state.currentBatch || !state.detail) return;
+    if (state.seedMode) {
+      exitSeedMode();
+      return;
+    }
+
+    const speakers = (state.detail.speakers || []).filter((s) => s.speaker_label);
+    if (speakers.length > 0) {
+      if (!state.activeSpeaker || state.activeSpeaker === "_minor_speakers") {
+        const firstValid = speakers.find((s) => s.speaker_label !== "_minor_speakers" && s.kind !== "minor");
+        if (!firstValid) {
+          toast.warn("当前批次没有可导出种子的有效人物");
+          return;
         }
+        state.activeSpeaker = firstValid.speaker_label;
+        _clearMultiSelection({ render: false });
+        _syncExportSpeakerState();
+      }
+    } else if (!(state.detail.segments || []).length) {
+      return;
+    }
+
+    state.seedMode = true;
+    state.filter = "all";
+    _syncSeedExportName();
+    _renderSpeakerStrip();
+    _renderFilterChips();
+    _renderDecisionGrid();
+    _renderExportFooter();
+    _rebuildFiltered(false);
+    if (state.filteredIndices.length && !state.filteredIndices.includes(state.currentSegIndex)) {
+      selectSegment(state.filteredIndices[0], false);
+    } else {
+      _renderDeck();
+    }
+    _updateSeedStats();
+  }
+
+  function setCurrentSeed(isSeed) {
+    const seg = _seg();
+    if (!seg || !state.currentBatch) return;
+
+    const posBefore = state.filteredIndices.indexOf(state.currentSegIndex);
+    const nextCandidate =
+      posBefore >= 0 && posBefore + 1 < state.filteredIndices.length
+        ? state.filteredIndices[posBefore + 1]
+        : posBefore > 0
+        ? state.filteredIndices[posBefore - 1]
+        : -1;
+
+    seg.is_seed = Boolean(isSeed);
+    _rebuildFiltered(true);
+    if (state.filteredIndices.length && !state.filteredIndices.includes(state.currentSegIndex)) {
+      selectSegment(state.filteredIndices[0], false);
+    } else if (!state.filteredIndices.length && state.currentSegIndex >= 0) {
+      state.currentSegIndex = -1;
+      deck.load({ path: "" });
+      _renderDeck();
+    } else {
+      _renderDeck();
+    }
+    _updateSeedStats();
+
+    const batchName = state.currentBatch;
+    const ordKey = String(seg.ordinal);
+    const nextVal = seg.is_seed;
+    seedSaveChain = seedSaveChain
+      .catch(() => {})
+      .then(() =>
+        api.post(`/api/batches/${encodeURIComponent(batchName)}/seeds`, {
+          seed_overrides: { [ordKey]: nextVal },
+        })
+      )
+      .catch((err) => {
+        toast.error(`保存选种状态失败：${err.message}`);
+      });
+
+    if (container.querySelector("#rev-autonext-chk")?.checked) {
+      if (state.filteredIndices.includes(state.currentSegIndex)) {
+        stepSegment(1);
+      } else if (nextCandidate >= 0 && state.filteredIndices.includes(nextCandidate)) {
+        selectSegment(nextCandidate, true);
+      } else if (state.filteredIndices.length > 0) {
+        selectSegment(state.filteredIndices[0], true);
+      } else {
+        state.currentSegIndex = -1;
+        deck.load({ path: "" });
+        _renderDeck();
+      }
+    }
+  }
+
+  function resetScopedSeedsToAuto() {
+    if (!state.currentBatch || !state.detail) return;
+    const scoped = _scopedSegments();
+    if (!scoped.length) return;
+    const overrides = {};
+    for (const seg of scoped) {
+      seg.is_seed = Boolean(seg.seed_auto);
+      overrides[String(seg.ordinal)] = null;
+    }
+    _rebuildFiltered(true);
+    if (state.filteredIndices.length && !state.filteredIndices.includes(state.currentSegIndex)) {
+      selectSegment(state.filteredIndices[0], false);
+    } else if (!state.filteredIndices.length && state.currentSegIndex >= 0) {
+      state.currentSegIndex = -1;
+      deck.load({ path: "" });
+      _renderDeck();
+    } else {
+      _renderDeck();
+    }
+    _updateSeedStats();
+
+    const batchName = state.currentBatch;
+    seedSaveChain = seedSaveChain
+      .catch(() => {})
+      .then(() =>
+        api.post(`/api/batches/${encodeURIComponent(batchName)}/seeds`, {
+          seed_overrides: overrides,
+        })
+      )
+      .catch((err) => {
+        toast.error(`恢复推荐种子失败：${err.message}`);
+      });
+    toast.info("已恢复推荐种子");
+  }
+
+  async function exportSelectedSeeds() {
+    if (!state.currentBatch || !state.detail || state.seedExportBusy) return;
+    const ordinals = _scopedSegments()
+      .filter((s) => s.is_seed === true)
+      .map((s) => Number(s.ordinal))
+      .filter(Number.isFinite)
+      .sort((a, b) => a - b);
+
+    if (ordinals.length === 0) {
+      toast.warn("请至少保留或选择 1 句种子音频");
+      return;
+    }
+
+    const nameInput = container.querySelector("#seed-exp-name");
+    const speakerName =
+      nameInput?.value.trim() ||
+      (state.activeSpeaker && state.activeSpeaker !== "_minor_speakers" ? state.activeSpeaker : "") ||
+      "target";
+
+    const btn = container.querySelector("#seed-run-export-btn");
+    state.seedExportBusy = true;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "导出中…";
+    }
+    try {
+      await seedSaveChain.catch(() => {});
+      const res = await api.post(`/api/batches/${encodeURIComponent(state.currentBatch)}/speakers/export-seeds`, {
+        speaker_label: state.activeSpeaker || "",
+        speaker_name: speakerName,
+        ordinals,
+      });
+      const count = res?.count || res?.paths?.length || ordinals.length;
+      toast.success(`已导出 ${count} 句参考种子至 ${res?.output_dir || ""}`);
+      if (res?.output_dir) {
+        api.post("/api/open-path", { path: res.output_dir }).catch(() => {});
       }
     } catch (err) {
       toast.error(`导出种子失败：${err.message}`);
+    } finally {
+      state.seedExportBusy = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "导出种子";
+      }
     }
   }
 
@@ -1485,7 +2350,11 @@ export function initReviewView(container, ctx) {
     const quality = container.querySelector("#exp-quality").value;
     const conditionDuration = container.querySelector("#exp-cond-dur").checked;
     const gptList = container.querySelector("#exp-gpt-list").checked;
+    const expVideoChk = container.querySelector("#exp-video-clips");
+    const exportVideoClips = Boolean(expVideoChk && !expVideoChk.disabled && expVideoChk.checked);
     const onlyActiveSpk = Boolean(state.activeSpeaker && container.querySelector("#exp-only-spk").checked);
+    const fadeMs = Number(container.querySelector("#exp-fade-ms").value);
+    const padMs = Number(container.querySelector("#exp-pad-ms").value);
 
     let destination = null;
     try {
@@ -1521,6 +2390,9 @@ export function initReviewView(container, ctx) {
         output_mode: outputMode,
         condition_duration: conditionDuration,
         gpt_list: gptList,
+        export_video_clips: exportVideoClips,
+        fade_ms: fadeMs,
+        pad_ms: padMs,
         ...(onlyActiveSpk ? { speaker_label_filter: state.activeSpeaker } : {}),
       });
     } catch (err) {
@@ -1554,10 +2426,9 @@ export function initReviewView(container, ctx) {
     }
 
     modal.open({
-      title: "合并多批次数据集（响度母带化 + 跨集去重）",
+      title: "合并多批次数据集",
       size: "lg",
       bodyHtml: `
-        <div class="muted" style="font-size:12px;">勾选要合并的已复核批次，系统将按 EBU R128 统一响度、去重音频指纹并生成训练索引：</div>
         <div class="merge-batch-list" id="cm-batch-list">
           ${batches
             .map(
@@ -1567,7 +2438,7 @@ export function initReviewView(container, ctx) {
                 <input type="checkbox" value="${escapeHtml(b.name)}" ${b.has_review ? "checked" : ""} />
                 <span class="mono truncate">${escapeHtml(b.name)}</span>
               </span>
-              <span class="mono muted" style="font-size:11px;">${b.accepted_count || 0}句 ${b.has_review ? "· ✔已审" : "· 未审"}</span>
+              <span class="mono muted" style="font-size:11px;">${b.accepted_count || 0}句 ${b.has_review ? "· 已审" : "· 未审"}</span>
             </label>
           `
             )
@@ -1596,7 +2467,7 @@ export function initReviewView(container, ctx) {
               <option value="cosyvoice2">CosyVoice2</option>
               <option value="fish_speech">Fish-Speech</option>
               <option value="f5_tts">F5-TTS</option>
-              <option value="rvc">RVC (免文本)</option>
+              <option value="rvc">RVC</option>
               <option value="cleaned_srt">含清洗 SRT</option>
             </select>
           </div>
@@ -1619,8 +2490,20 @@ export function initReviewView(container, ctx) {
               <option value="Silver">Silver 及以上</option>
             </select>
           </div>
+          <div class="param-control">
+            <div class="param-control-head"><span>淡入淡出</span></div>
+            <select class="select select-sm mono" id="cm-fade-ms">
+              ${_buildMsOptions([0, 30, 50, 80], store.settings.export_fade_ms, 30)}
+            </select>
+          </div>
+          <div class="param-control">
+            <div class="param-control-head"><span>首尾留白</span></div>
+            <select class="select select-sm mono" id="cm-pad-ms">
+              ${_buildMsOptions([0, 50, 100, 150], store.settings.export_pad_ms, 50)}
+            </select>
+          </div>
         </div>
-        <label class="check-label"><input type="checkbox" id="cm-restore-hf" /><span>启用高频声学修复（restore_high_frequencies）</span></label>
+        <label class="check-label"><input type="checkbox" id="cm-restore-hf" /><span>高频声学修复</span></label>
       `,
       footerButtons: [
         { label: "取消", className: "btn-ghost" },
@@ -1639,6 +2522,8 @@ export function initReviewView(container, ctx) {
             const exportFormat = body.querySelector("#cm-format").value;
             const targetLufs = Number(body.querySelector("#cm-lufs").value || -23.0);
             const minQuality = body.querySelector("#cm-quality").value || null;
+            const fadeMs = Number(body.querySelector("#cm-fade-ms").value);
+            const padMs = Number(body.querySelector("#cm-pad-ms").value);
             const restoreHf = body.querySelector("#cm-restore-hf").checked;
 
             let dest = null;
@@ -1674,6 +2559,8 @@ export function initReviewView(container, ctx) {
                   restore_high_frequencies: restoreHf,
                   export_format: exportFormat,
                   output_mode: outputMode,
+                  fade_ms: fadeMs,
+                  pad_ms: padMs,
                 },
               });
             } catch (err) {
@@ -1685,6 +2572,182 @@ export function initReviewView(container, ctx) {
         },
       ],
     });
+  }
+
+  async function splitCurrentSegment() {
+    const seg = _seg();
+    if (!seg || !state.currentBatch || state.segmentOpBusy) return;
+
+    const coreDur = deck.duration > 0 ? deck.duration : _getSegmentCoreDuration(seg);
+    const splitTime = Number(deck.currentTime || 0);
+    const effStart = deck.duration > 0 ? deck.effectiveStart() : Number(deck.leftDelta || 0);
+    const effEnd = deck.duration > 0 ? deck.effectiveEnd() : coreDur + Number(deck.rightDelta || 0);
+
+    if (!Number.isFinite(splitTime) || splitTime <= effStart + 0.15 || splitTime >= effEnd - 0.15) {
+      toast.warn("请先在波形上单击定位切分点（距左右边界至少 0.15 秒）");
+      return;
+    }
+
+    deck.pause();
+    if (state.saveTimer) {
+      await saveReviewsNow(true);
+    }
+
+    state.segmentOpBusy = true;
+    _syncSegmentOpButtons();
+    try {
+      const res = await api.post(`/api/batches/${encodeURIComponent(state.currentBatch)}/segments/split`, {
+        ordinal: seg.ordinal,
+        split_time: Number(splitTime.toFixed(4)),
+        start_adjust: Number((deck.leftDelta || 0).toFixed(4)),
+        end_adjust: Number((deck.rightDelta || 0).toFixed(4)),
+      });
+      const created = Array.isArray(res?.created_ordinals) ? res.created_ordinals : [];
+      const keepOrd = created.length ? created[0] : seg.ordinal;
+      if (res?.detail) {
+        _applyBatchDetail(res.detail, { keepSpeaker: true, keepOrdinal: keepOrd });
+      }
+      if (created.length >= 2) {
+        toast.success(`已切分为 #${_padOrd(created[0])} 与 #${_padOrd(created[1])}，后台正在静默识别台词…`, 4200);
+      } else {
+        toast.success("片段已切分，后台正在静默识别台词…", 4000);
+      }
+    } catch (err) {
+      toast.error(`切分片段失败：${err.message}`);
+    } finally {
+      state.segmentOpBusy = false;
+      _syncSegmentOpButtons();
+    }
+  }
+
+  async function mergeSelectedSegments() {
+    if (!state.currentBatch || !state.detail || state.segmentOpBusy) return;
+    const segs = state.detail.segments || [];
+    const ordinalSet = new Set();
+    for (const idx of state.selectedSegIndices) {
+      const s = segs[idx];
+      if (s && s.ordinal != null) ordinalSet.add(Number(s.ordinal));
+    }
+    const ordinals = [...ordinalSet].filter(Number.isFinite).sort((a, b) => a - b);
+    if (ordinals.length < 2) return;
+
+    deck.pause();
+    if (state.saveTimer) {
+      await saveReviewsNow(true);
+    }
+
+    state.segmentOpBusy = true;
+    _syncSegmentOpButtons();
+    try {
+      const res = await api.post(`/api/batches/${encodeURIComponent(state.currentBatch)}/segments/merge`, {
+        ordinals,
+      });
+      const mergedOrd = res?.merged_ordinal ?? ordinals[0];
+      state.selectedSegIndices.clear();
+      _renderMultiSelectBar();
+      if (res?.detail) {
+        _applyBatchDetail(res.detail, { keepSpeaker: true, keepOrdinal: mergedOrd });
+      }
+      const n = ordinals.length;
+      if (res?.fallback_reason) {
+        toast.success(`已合并为 #${_padOrd(mergedOrd)}（${res.fallback_reason}），后台正在静默识别台词…`, 4800);
+      } else if (res?.actual_mode === "timeline") {
+        toast.success(`已按时间轴合并 ${n} 段为 #${_padOrd(mergedOrd)}，后台正在静默识别台词…`, 4200);
+      } else {
+        toast.success(`已直接拼接 ${n} 段为 #${_padOrd(mergedOrd)}，后台正在静默识别台词…`, 4200);
+      }
+    } catch (err) {
+      toast.error(`合并片段失败：${err.message}`);
+    } finally {
+      state.segmentOpBusy = false;
+      _syncSegmentOpButtons();
+    }
+  }
+
+  function _findSegmentIndexForSttEvent(ev) {
+    const segs = state.detail?.segments;
+    if (!Array.isArray(segs) || !ev) return -1;
+    const evFile = String(ev.audio_file || "").replace(/\\/g, "/");
+    const evBase = evFile ? basename(evFile) : "";
+    if (evFile) {
+      const byRel = segs.findIndex((s) => String(s.relative || "").replace(/\\/g, "/") === evFile);
+      if (byRel >= 0) return byRel;
+      if (evBase) {
+        const byBase = segs.findIndex((s) => (s.filename || basename(s.path || s.audio_file || "")) === evBase);
+        if (byBase >= 0) return byBase;
+      }
+    }
+    if (ev.ordinal != null) {
+      return segs.findIndex((s) => s.ordinal === Number(ev.ordinal));
+    }
+    return -1;
+  }
+
+  function _handleSegmentSttEvent(ev) {
+    if (!ev || ev.batch !== state.currentBatch || !state.detail) return;
+    const segIdx = _findSegmentIndexForSttEvent(ev);
+    if (segIdx < 0) {
+      const cacheKey = String(ev.audio_file || "").replace(/\\/g, "/") || `ord:${ev.ordinal}`;
+      state.recentSttByFile.set(cacheKey, { ev, ts: Date.now() });
+      return;
+    }
+
+    const seg = state.detail.segments[segIdx];
+    const isCurrent = segIdx === state.currentSegIndex;
+
+    if (ev.status === "running") {
+      seg.stt_pending = true;
+      _renderVirtualRows();
+      if (isCurrent) {
+        _setSaveIndicator("stt", "STT 识别中…");
+      }
+      return;
+    }
+
+    if (ev.status === "done") {
+      seg.stt_pending = false;
+      const nextText = String(ev.text || "");
+      seg.text = nextText;
+      seg.raw_text = nextText;
+      if (seg.row && typeof seg.row === "object") {
+        seg.row.text = nextText;
+      }
+      if (ev.language) {
+        seg.language = ev.language;
+        if (seg.row && typeof seg.row === "object") {
+          seg.row.language = ev.language;
+        }
+      }
+      _renderVirtualRows();
+
+      if (isCurrent) {
+        const rev = _rev(seg);
+        const ta = container.querySelector("#rev-transcript");
+        const isPartial = rev?.label === "partial";
+        const hasManualRevision = Boolean(
+          rev && (isPartial ? Boolean(rev.partial_text) : rev.revised_text !== undefined && rev.revised_text !== null)
+        );
+        const isDirty = state.transcriptDirtyOrd === seg.ordinal;
+        if (ta && !hasManualRevision && !isDirty) {
+          if (isPartial) {
+            ta.placeholder = "多段以 ;; 分隔，留空自动截取";
+          } else {
+            ta.value = nextText;
+            _autoGrowTextarea(ta);
+          }
+          _setSaveIndicator("saved", "后台 STT 已更新");
+        }
+      }
+      return;
+    }
+
+    if (ev.status === "error") {
+      seg.stt_pending = false;
+      _renderVirtualRows();
+      if (isCurrent) {
+        _setSaveIndicator("error", "STT 失败");
+      }
+    }
   }
 
   // ============================================================================
@@ -1715,12 +2778,18 @@ export function initReviewView(container, ctx) {
   spkCapsEl.addEventListener("click", (ev) => {
     const cap = ev.target.closest("[data-spk]");
     if (!cap) return;
-    state.activeSpeaker = cap.dataset.spk || "";
+    const nextSpk = cap.dataset.spk || "";
+    if (nextSpk === state.activeSpeaker) return;
+    state.activeSpeaker = nextSpk;
+    _clearMultiSelection({ render: false });
     _syncExportSpeakerState();
+    if (state.seedMode) _syncSeedExportName();
     _renderSpeakerStrip();
     _rebuildFiltered(false);
     if (state.filteredIndices.length && !state.filteredIndices.includes(state.currentSegIndex)) {
       selectSegment(state.filteredIndices[0], false);
+    } else if (state.seedMode) {
+      _renderDeck();
     }
   });
   spkCapsEl.addEventListener(
@@ -1742,8 +2811,7 @@ export function initReviewView(container, ctx) {
 
   container.querySelector("#spk-rename-btn").addEventListener("click", renameActiveSpeaker);
   container.querySelector("#spk-merge-btn").addEventListener("click", mergeActiveSpeaker);
-  container.querySelector("#spk-seeds-btn").addEventListener("click", () => exportActiveSpeakerSeeds(false));
-  container.querySelector("#spk-to-extract-btn").addEventListener("click", () => exportActiveSpeakerSeeds(true));
+  container.querySelector("#spk-seeds-btn").addEventListener("click", toggleSeedMode);
 
   // Filter chips
   container.querySelector("#rev-filter-chips").addEventListener("click", (ev) => {
@@ -1754,9 +2822,14 @@ export function initReviewView(container, ctx) {
     _rebuildFiltered(false);
   });
 
-  // Instant search
+  // Instant search & sort
   container.querySelector("#rev-search-input").addEventListener("input", (ev) => {
     state.search = ev.target.value;
+    _rebuildFiltered(false);
+  });
+
+  container.querySelector("#rev-sort-sel").addEventListener("change", (ev) => {
+    state.sort = ev.target.value || "ordinal";
     _rebuildFiltered(false);
   });
 
@@ -1777,7 +2850,97 @@ export function initReviewView(container, ctx) {
   vViewport.addEventListener("click", (ev) => {
     const row = ev.target.closest("[data-seg-idx]");
     if (!row) return;
-    selectSegment(Number(row.dataset.segIdx), true);
+    const segIdx = Number(row.dataset.segIdx);
+    if (!Number.isInteger(segIdx) || segIdx < 0) return;
+
+    if (ev.ctrlKey || ev.metaKey) {
+      ev.preventDefault();
+      if (
+        state.selectedSegIndices.size === 0 &&
+        state.currentSegIndex >= 0 &&
+        state.currentSegIndex !== segIdx
+      ) {
+        state.selectedSegIndices.add(state.currentSegIndex);
+      }
+      if (state.selectedSegIndices.has(segIdx)) {
+        state.selectedSegIndices.delete(segIdx);
+      } else {
+        state.selectedSegIndices.add(segIdx);
+      }
+      state.lastAnchorSegIdx = segIdx;
+      _renderMultiSelectBar();
+      _renderVirtualRows();
+      return;
+    }
+
+    if (ev.shiftKey) {
+      ev.preventDefault();
+      const anchor = state.lastAnchorSegIdx >= 0 ? state.lastAnchorSegIdx : state.currentSegIndex;
+      const posA = state.filteredIndices.indexOf(anchor);
+      const posB = state.filteredIndices.indexOf(segIdx);
+      if (posA >= 0 && posB >= 0) {
+        const lo = Math.min(posA, posB);
+        const hi = Math.max(posA, posB);
+        for (let p = lo; p <= hi; p++) {
+          state.selectedSegIndices.add(state.filteredIndices[p]);
+        }
+      } else {
+        state.selectedSegIndices.add(segIdx);
+      }
+      if (state.lastAnchorSegIdx < 0) state.lastAnchorSegIdx = anchor >= 0 ? anchor : segIdx;
+      _renderMultiSelectBar();
+      _renderVirtualRows();
+      return;
+    }
+
+    _clearMultiSelection({ render: false });
+    state.lastAnchorSegIdx = segIdx;
+    selectSegment(segIdx, true);
+  });
+
+  // Multi-select merge action bar
+  container.querySelector("#rev-merge-segs-btn").addEventListener("click", mergeSelectedSegments);
+  container.querySelector("#rev-clear-sel-btn").addEventListener("click", () => _clearMultiSelection());
+
+  // Inline video preview toggle & click-to-play/pause
+  const videoEl = _getVideoEl();
+  if (videoEl) {
+    videoEl.muted = true;
+    videoEl.addEventListener("loadedmetadata", () => {
+      if (!state.loadedVideoSrc || !state.videoPreviewEnabled) return;
+      videoEl.muted = true;
+      videoEl.playbackRate = state.speed;
+      const rawCur = _videoTargetTime(deck.currentTime);
+      const hasDur = Number.isFinite(videoEl.duration) && videoEl.duration > 0;
+      const clamped = Math.max(0, hasDur ? Math.min(videoEl.duration, rawCur) : rawCur);
+      try {
+        videoEl.currentTime = clamped;
+      } catch {
+        // ignore transient seek errors
+      }
+      if (deck.isPlaying() && state.videoPreviewEnabled && rawCur >= -0.02 && (!hasDur || rawCur <= videoEl.duration + 0.02)) {
+        videoEl.play().catch(() => {});
+      }
+    });
+  }
+
+  container.querySelector("#deck-video-toggle").addEventListener("change", (ev) => {
+    const seg = _seg();
+    if (!seg || seg.has_video_source !== true) {
+      ev.target.checked = false;
+      return;
+    }
+    state.videoPreviewEnabled = Boolean(ev.target.checked);
+    ev.target.blur();
+    _syncVideoSource(seg);
+  });
+
+  container.querySelector("#exp-video-clips").addEventListener("change", (ev) => {
+    ev.target.blur();
+  });
+
+  container.querySelector("#deck-video-stage").addEventListener("click", () => {
+    deck.togglePlay();
   });
 
   // Interval pill delete buttons
@@ -1836,6 +2999,7 @@ export function initReviewView(container, ctx) {
   container.querySelector("#tp-play").addEventListener("click", () => deck.togglePlay());
   container.querySelector("#tp-replay").addEventListener("click", () => deck.replay());
   container.querySelector("#tp-keep-play").addEventListener("click", () => deck.playKeepOnly());
+  container.querySelector("#tp-split-seg").addEventListener("click", splitCurrentSegment);
   container.querySelector("#tp-reset-bounds").addEventListener("click", () => _resetBoundaryAdjust());
   container.querySelector("#tp-clear-partial").addEventListener("click", _clearPartialIntervals);
 
@@ -1850,18 +3014,21 @@ export function initReviewView(container, ctx) {
     if (!pill) return;
     state.speed = Number(pill.dataset.speed);
     deck.setSpeed(state.speed);
+    const v = _getVideoEl();
+    if (v) v.playbackRate = state.speed;
     container.querySelectorAll(".speed-pill").forEach((p) => p.classList.toggle("is-active", p === pill));
   });
 
-  // Transcript editor (400ms debounced auto-save to revised_text / partial_text)
+  // Transcript editor (400ms debounced auto-save to revised_text / partial_text; never auto-assigns label)
   container.querySelector("#rev-transcript").addEventListener("input", (ev) => {
     _autoGrowTextarea(ev.target);
     const seg = _seg();
     if (!seg) return;
+    state.transcriptDirtyOrd = seg.ordinal;
     const ordStr = String(seg.ordinal);
     let rev = state.reviews[ordStr];
     if (!rev) {
-      rev = { ordinal: seg.ordinal, filename: seg.filename, label: "correct" };
+      rev = { ordinal: seg.ordinal, filename: seg.filename };
       state.reviews[ordStr] = rev;
     }
     if (rev.label === "partial") {
@@ -1870,17 +3037,38 @@ export function initReviewView(container, ctx) {
       rev.revised_text = ev.target.value;
     }
     _renderVirtualRows();
-    container.querySelectorAll(".decision-pad").forEach((btn) => {
-      btn.classList.toggle("is-active", btn.dataset.label === rev.label);
-    });
+    if (!state.seedMode) {
+      container.querySelectorAll("#rev-decision-grid [data-label]").forEach((btn) => {
+        btn.classList.toggle("is-active", Boolean(rev.label) && btn.dataset.label === rev.label);
+      });
+    }
     scheduleSaveReviews(400);
   });
 
-  // 6 Decision Hotkey Cards
+  // Decision / Seed Hotkey Cards
   container.querySelector("#rev-decision-grid").addEventListener("click", (ev) => {
+    if (state.seedMode) {
+      const seedPad = ev.target.closest("[data-seed-action]");
+      if (!seedPad) return;
+      setCurrentSeed(seedPad.dataset.seedAction === "keep");
+      return;
+    }
     const pad = ev.target.closest("[data-label]");
     if (!pad) return;
     applyDecision(pad.dataset.label);
+  });
+
+  // Seed mode footer actions
+  container.querySelector("#seed-reset-auto-btn").addEventListener("click", resetScopedSeedsToAuto);
+  container.querySelector("#seed-cancel-btn").addEventListener("click", exitSeedMode);
+  container.querySelector("#seed-run-export-btn").addEventListener("click", exportSelectedSeeds);
+
+  // Export fade/pad settings sync
+  container.querySelector("#exp-fade-ms").addEventListener("change", (ev) => {
+    updateSettings({ export_fade_ms: Number(ev.target.value) }).catch(() => {});
+  });
+  container.querySelector("#exp-pad-ms").addEventListener("change", (ev) => {
+    updateSettings({ export_pad_ms: Number(ev.target.value) }).catch(() => {});
   });
 
   // Export footer actions
@@ -1911,10 +3099,17 @@ export function initReviewView(container, ctx) {
 
     const key = ev.key.toLowerCase();
 
+    // Esc clears multi-selection in left list
+    if (ev.key === "Escape" && state.selectedSegIndices.size > 0) {
+      ev.preventDefault();
+      _clearMultiSelection();
+      return;
+    }
+
     // Ctrl+Z / Cmd+Z Undo
     if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey && key === "z") {
       ev.preventDefault();
-      undoLast();
+      if (!state.seedMode) undoLast();
       return;
     }
 
@@ -1924,6 +3119,11 @@ export function initReviewView(container, ctx) {
     const numMap = { "1": "correct", "2": "wrong", "3": "partial", "4": "singing", "5": "overlap", "6": "skip" };
     if (numMap[key]) {
       ev.preventDefault();
+      if (state.seedMode) {
+        if (key === "1") setCurrentSeed(true);
+        else if (key === "2") setCurrentSeed(false);
+        return;
+      }
       applyDecision(numMap[key]);
       return;
     }
@@ -1963,9 +3163,13 @@ export function initReviewView(container, ctx) {
   bus.on("settings:change", (prefs) => {
     container.querySelector("#rev-blind-chk").checked = Boolean(prefs.blind_mode);
     container.querySelector("#rev-autonext-chk").checked = Boolean(prefs.auto_next_on_rate);
+    _syncExportEdgeControls();
+    _renderMultiSelectBar();
     _renderVirtualRows();
     _renderDeck();
   });
+
+  bus.on("segment_stt", _handleSegmentSttEvent);
 
   bus.on("export_progress", (ev) => {
     if (ev.status === "running") {
@@ -1984,6 +3188,8 @@ export function initReviewView(container, ctx) {
     }
   });
 
+  _syncExportEdgeControls();
+
   return {
     saveReview: () => saveReviewsNow(false),
     onActivate: (options = {}) => {
@@ -1992,6 +3198,8 @@ export function initReviewView(container, ctx) {
     },
     onDeactivate: () => {
       deck.pause();
+      const v = _getVideoEl();
+      if (v) v.pause();
       if (state.saveTimer) saveReviewsNow(true);
     },
   };

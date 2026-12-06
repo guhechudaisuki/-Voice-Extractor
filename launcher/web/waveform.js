@@ -72,6 +72,7 @@ export class WaveformDeck {
     this.ctx = canvas.getContext("2d");
     this.loadingEl = loadingEl;
     this.callbacks = callbacks;
+    this.onNeighborHover = typeof callbacks.onNeighborHover === "function" ? callbacks.onNeighborHover : null;
 
     this.audio = new Audio();
     this.audio.preload = "auto";
@@ -84,6 +85,8 @@ export class WaveformDeck {
     this.leftDelta = 0;
     this.rightDelta = 0;
     this.intervals = [];
+    this.neighbors = [];
+    this._hoveredNeighborOrd = null;
     this.markMode = false;
     this.speed = 1.0;
 
@@ -158,6 +161,18 @@ export class WaveformDeck {
       partStroke: read("--wave-partial-stroke", "rgba(224,93,93,0.85)"),
       rulerBg: read("--wave-ruler-bg", "rgba(17,19,23,0.75)"),
       rulerText: read("--wave-ruler-text", "#7A8699"),
+      nbSameFill: read("--wave-neighbor-same-fill", "rgba(74, 163, 223, 0.13)"),
+      nbSameHoverFill: read("--wave-neighbor-same-hover-fill", "rgba(74, 163, 223, 0.25)"),
+      nbSameStroke: read("--wave-neighbor-same-stroke", "rgba(104, 194, 248, 0.68)"),
+      nbSameHoverStroke: read("--wave-neighbor-same-hover-stroke", "rgba(128, 212, 255, 0.96)"),
+      nbSameBadgeBg: read("--wave-neighbor-same-badge-bg", "rgba(14, 22, 34, 0.88)"),
+      nbSameBadgeText: read("--wave-neighbor-same-badge-text", "#9BD6FA"),
+      nbOtherFill: read("--wave-neighbor-other-fill", "rgba(155, 138, 224, 0.12)"),
+      nbOtherHoverFill: read("--wave-neighbor-other-hover-fill", "rgba(155, 138, 224, 0.24)"),
+      nbOtherStroke: read("--wave-neighbor-other-stroke", "rgba(173, 158, 236, 0.62)"),
+      nbOtherHoverStroke: read("--wave-neighbor-other-hover-stroke", "rgba(196, 182, 255, 0.95)"),
+      nbOtherBadgeBg: read("--wave-neighbor-other-badge-bg", "rgba(22, 18, 34, 0.88)"),
+      nbOtherBadgeText: read("--wave-neighbor-other-badge-text", "#C4B9F5"),
     };
     return this._colors;
   }
@@ -236,6 +251,10 @@ export class WaveformDeck {
       contextActive: this.contextActive,
       previewContext: this._previewContext,
     });
+  }
+
+  get currentTime() {
+    return this._playheadSec;
   }
 
   viewStart() {
@@ -320,6 +339,44 @@ export class WaveformDeck {
     return null;
   }
 
+  _hitNeighbor(x, y) {
+    if (this.duration <= 0 || !this.neighbors.length) return null;
+    const waveH = Math.max(40, this._height - _RULER_H);
+    if (y < 0 || y > waveH) return null;
+    const sec = this._xToSec(x);
+    // Avoid hijacking hover inside the current clip's core region
+    if (sec >= 0 && sec <= this.duration) return null;
+    const vStart = this.viewStart();
+    const vEnd = this.viewEnd();
+    let best = null;
+    let bestSpan = Infinity;
+    let bestDist = Infinity;
+    for (const n of this.neighbors) {
+      const ns = Math.max(vStart, n.start);
+      const ne = Math.min(vEnd, n.end);
+      if (ne <= ns) continue;
+      if (sec >= ns && sec <= ne) {
+        const nSpan = ne - ns;
+        const nDist = Math.abs(sec - (ns + ne) * 0.5);
+        if (nSpan < bestSpan - 1e-4 || (Math.abs(nSpan - bestSpan) <= 1e-4 && nDist < bestDist)) {
+          best = n;
+          bestSpan = nSpan;
+          bestDist = nDist;
+        }
+      }
+    }
+    return best;
+  }
+
+  _clearNeighborHover(emit = true) {
+    if (this._hoveredNeighborOrd === null) return false;
+    this._hoveredNeighborOrd = null;
+    if (emit) {
+      this.onNeighborHover?.(null);
+    }
+    return true;
+  }
+
   _bindPointer() {
     this.canvas.addEventListener("pointermove", (ev) => {
       if (this.duration <= 0) return;
@@ -329,8 +386,19 @@ export class WaveformDeck {
       if (!this._dragKind) {
         const hitBox = this._hitCloseBox(x, y) >= 0;
         const hitH = !hitBox && !this.markMode ? this._hitHandle(x) : null;
+        const hitNb = !hitBox && !hitH ? this._hitNeighbor(x, y) : null;
+        let needRender = false;
         if (hitH !== this._hoverHandle) {
           this._hoverHandle = hitH;
+          needRender = true;
+        }
+        const nextNbOrd = hitNb ? hitNb.ordinal : null;
+        if (nextNbOrd !== this._hoveredNeighborOrd) {
+          this._hoveredNeighborOrd = nextNbOrd;
+          needRender = true;
+          this.onNeighborHover?.(hitNb || null);
+        }
+        if (needRender) {
           this.render();
         }
         if (hitBox) {
@@ -368,6 +436,7 @@ export class WaveformDeck {
       } else if (this._dragKind === "pending") {
         if (Math.abs(x - this._dragStartX) >= 7) {
           this._dragKind = "select";
+          this._clearNeighborHover(true);
           this._dragCurrentSec = sec;
           this.render();
         }
@@ -401,6 +470,7 @@ export class WaveformDeck {
       if (handle) {
         this._dragKind = handle;
         this._hoverHandle = handle;
+        this._clearNeighborHover(true);
         this._dragOrigLeft = this.leftDelta;
         this._dragOrigRight = this.rightDelta;
         this.render();
@@ -482,11 +552,44 @@ export class WaveformDeck {
     this.canvas.addEventListener("pointercancel", finishDrag);
     this.canvas.addEventListener("pointerleave", () => {
       this._hoverX = -1;
+      let needRender = false;
       if (this._hoverHandle) {
         this._hoverHandle = null;
+        needRender = true;
+      }
+      if (this._clearNeighborHover(true)) {
+        needRender = true;
+      }
+      if (needRender) {
         this.render();
       }
     });
+  }
+
+  setNeighbors(neighbors) {
+    const clean = [];
+    for (const item of Array.isArray(neighbors) ? neighbors : []) {
+      if (!item || typeof item !== "object") continue;
+      const s = Number(item.start);
+      const e = Number(item.end);
+      if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) continue;
+      clean.push({
+        ordinal: item.ordinal,
+        segIdx: item.segIdx,
+        start: s,
+        end: e,
+        speaker_label: item.speaker_label || "",
+        isSameSpeaker: Boolean(item.isSameSpeaker),
+      });
+    }
+    this.neighbors = clean;
+    if (
+      this._hoveredNeighborOrd !== null &&
+      !clean.some((n) => n.ordinal === this._hoveredNeighborOrd)
+    ) {
+      this._hoveredNeighborOrd = null;
+    }
+    this.render();
   }
 
   setMarkMode(enabled) {
@@ -535,6 +638,7 @@ export class WaveformDeck {
   }) {
     const seq = ++this._loadSeq;
     this.stop();
+    this._hoveredNeighborOrd = null;
 
     this.path = path || "";
     this.context = context && typeof context === "object" ? context : null;
@@ -755,6 +859,11 @@ export class WaveformDeck {
 
   pause() {
     this._cancelPendingPlay();
+    if (this._playing && !this.audio.seeking && this.audio.readyState >= 1) {
+      const curRel = this._audioToRel(this.audio.currentTime || 0);
+      this._playheadSec = Math.max(this.viewStart(), Math.min(this.viewEnd(), curRel));
+      this._emitTimeUpdate();
+    }
     this.audio.pause();
   }
 
@@ -931,6 +1040,29 @@ export class WaveformDeck {
       }
     }
 
+    // 2.5 Already-extracted neighbor segments on the same master stem (soft translucent fill below bars)
+    const visibleNeighbors = [];
+    if (this.duration > 0 && this.neighbors.length > 0 && span > 0) {
+      for (const n of this.neighbors) {
+        if (n.end <= vStart + 1e-4 || n.start >= vEnd - 1e-4) continue;
+        const x1 = this._secToX(Math.max(vStart, n.start));
+        const x2 = this._secToX(Math.min(vEnd, n.end));
+        const bw = x2 - x1;
+        if (bw < 1) continue;
+        const isHovered = this._hoveredNeighborOrd !== null && n.ordinal === this._hoveredNeighborOrd;
+        const fill = n.isSameSpeaker
+          ? isHovered
+            ? pal.nbSameHoverFill
+            : pal.nbSameFill
+          : isHovered
+          ? pal.nbOtherHoverFill
+          : pal.nbOtherFill;
+        ctx.fillStyle = fill;
+        ctx.fillRect(x1, 0, bw, waveH);
+        visibleNeighbors.push({ n, x1, x2, bw, isHovered });
+      }
+    }
+
     // 3. Time grid + Ruler
     ctx.fillStyle = cRulerBg;
     ctx.fillRect(0, waveH, W, _RULER_H);
@@ -1016,6 +1148,72 @@ export class WaveformDeck {
         }
         ctx.fillRect(x, y, barW, barH);
       }
+    }
+
+    // 4.5 Neighbor top indicator strips, hover border emphasis & compact #ordinal badge (never floating text)
+    if (visibleNeighbors.length > 0) {
+      const origRxRef = this._secToX(this.duration);
+      const origLxRef = this._secToX(0);
+      const origTight = origRxRef - origLxRef < 68;
+      ctx.save();
+      for (const { n, x1, x2, bw, isHovered } of visibleNeighbors) {
+        const stroke = n.isSameSpeaker
+          ? isHovered
+            ? pal.nbSameHoverStroke
+            : pal.nbSameStroke
+          : isHovered
+          ? pal.nbOtherHoverStroke
+          : pal.nbOtherStroke;
+        const badgeBg = n.isSameSpeaker ? pal.nbSameBadgeBg : pal.nbOtherBadgeBg;
+        const badgeText = n.isSameSpeaker ? pal.nbSameBadgeText : pal.nbOtherBadgeText;
+
+        // Top 2px indicator strip (3px on hover)
+        ctx.fillStyle = stroke;
+        ctx.fillRect(x1, 0, bw, isHovered ? 3 : 2);
+
+        // Edge lines (crisp bright outline on hover, subtle boundary guides when idle)
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = isHovered ? 1.5 : 1;
+        if (!isHovered) {
+          ctx.globalAlpha = 0.45;
+        }
+        ctx.beginPath();
+        ctx.moveTo(Math.round(x1) + 0.5, 0);
+        ctx.lineTo(Math.round(x1) + 0.5, waveH);
+        ctx.moveTo(Math.round(x2) - 0.5, 0);
+        ctx.lineTo(Math.round(x2) - 0.5, waveH);
+        if (isHovered) {
+          ctx.moveTo(x1, waveH - 0.75);
+          ctx.lineTo(x2, waveH - 0.75);
+        }
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+
+        // Small #002 ordinal badge in top corner when band width >= 32px
+        if (bw >= 32) {
+          const tag = `#${String(n.ordinal).padStart(3, "0")}`;
+          ctx.font = '600 9.5px "Cascadia Code", "JetBrains Mono", Consolas, monospace';
+          const pillW = Math.ceil(ctx.measureText(tag).width) + 8;
+          const pillH = 14;
+          if (bw >= pillW + 4) {
+            const pillY = 4;
+            let pillX = x1 + 3;
+            // Avoid colliding with 原止 tag when right-side neighbor touches a narrow core
+            if (origTight && n.start >= this.duration - 0.05 && pillX < origRxRef + 34 && x2 - pillW - 3 > origRxRef + 34) {
+              pillX = x2 - pillW - 3;
+            }
+            pillX = Math.max(2, Math.min(W - pillW - 2, pillX));
+            ctx.lineWidth = isHovered ? 1.2 : 1;
+            this._fillStrokeRoundRect(ctx, pillX, pillY, pillW, pillH, 3, badgeBg, stroke);
+            ctx.fillStyle = badgeText;
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(tag, pillX + pillW / 2, pillY + pillH / 2 + 0.5);
+            ctx.textAlign = "start";
+          }
+        }
+      }
+      ctx.restore();
     }
 
     // 5. Crimson contamination intervals + close badges (relative to original clip [0, duration])

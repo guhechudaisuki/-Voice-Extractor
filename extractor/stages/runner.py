@@ -18,6 +18,9 @@ class RunnerMethods:
         subtitle: str | common.Path | None = None,
         cross_bank: tuple = (),
         audio_stream_index: int | None = None,
+        *,
+        subtitle_stream_index: int | None = None,
+        disable_subtitle: bool = False,
     ) -> common.PipelineResult:
         progress = progress or common._noop_progress
         self._active_cross_bank = tuple(cross_bank or ())
@@ -58,7 +61,14 @@ class RunnerMethods:
                 if chosen_audio is not None:
                     audio_stream_index = int(chosen_audio["stream_index"])
                     progress(0.01, f"多音轨媒体：自动选择音轨 #{audio_stream_index}（{chosen_audio.get('label', '')}）")
-        if subtitle is None:
+        if disable_subtitle:
+            subtitle = None
+        elif subtitle is None and subtitle_stream_index is not None:
+            embedded = common.extract_embedded_subtitle(target, paths["root"], stream_index=int(subtitle_stream_index))
+            if embedded is not None:
+                subtitle = embedded
+                progress(0.01, f"使用指定内封字幕轨 #{subtitle_stream_index}：{embedded.name}")
+        elif subtitle is None:
             # Prefer a matching subtitle alongside the source media.
             discovered = common.discover_subtitle_for_target(target)
             if discovered is not None:

@@ -1,5 +1,5 @@
 /**
- * Voice Extractor Studio — Settings View (⚙️ 偏好设置), Setup Gate & Online Updater Modal
+ * Voice Extractor Studio — Settings View (偏好设置), Setup Gate & Online Updater Modal
  */
 
 // ============================================================================
@@ -114,8 +114,8 @@ export function renderSetupGate(container, ctx) {
             <button class="btn" id="setup-scan-btn" type="button">重新扫描</button>
             <button class="btn btn-ghost" id="setup-update-btn" type="button">检查更新</button>
             <div class="setup-links">
-              ${boot.cuda_url ? `<a href="${escapeHtml(boot.cuda_url)}" target="_blank" rel="noreferrer">CUDA 官方下载 ↗</a>` : ""}
-              ${boot.pytorch_url ? `<a href="${escapeHtml(boot.pytorch_url)}" target="_blank" rel="noreferrer">PyTorch 指南 ↗</a>` : ""}
+              ${boot.cuda_url ? `<a href="${escapeHtml(boot.cuda_url)}" target="_blank" rel="noreferrer">CUDA 官方下载</a>` : ""}
+              ${boot.pytorch_url ? `<a href="${escapeHtml(boot.pytorch_url)}" target="_blank" rel="noreferrer">PyTorch 指南</a>` : ""}
             </div>
           </div>
 
@@ -223,7 +223,7 @@ export function renderSetupGate(container, ctx) {
 }
 
 // ============================================================================
-// 1. Settings View (⚙️ 偏好设置)
+// 1. Settings View (偏好设置)
 // ============================================================================
 
 export function initSettingsView(container, ctx) {
@@ -236,26 +236,21 @@ export function initSettingsView(container, ctx) {
     escapeHtml,
     backgroundUrl,
     APPEARANCE_DEFAULTS = {
-      dark: {
-        accent_color: "#E5A54B",
-        wave_color: "#8BA3C7",
-        backdrop_color: "#111317",
-        bg_opacity: 0.85,
-        panel_opacity: 0.76,
-        bg_blur: 2,
-        bg_brightness: 0.78,
-      },
-      light: {
-        accent_color: "#C47F17",
-        wave_color: "#3B6EA5",
-        backdrop_color: "#F4F5F7",
-        bg_opacity: 0.85,
-        panel_opacity: 0.76,
-        bg_blur: 2,
-        bg_brightness: 0.78,
-      },
+      accent_color: "#E5A54B",
+      wave_color: "#8BA3C7",
+      backdrop_color: "#111317",
+      panel_color: "#181B21",
+      text_color: "#EEF1F6",
+      bg_opacity: 0.85,
+      panel_opacity: 0.76,
+      bg_blur: 2,
+      bg_brightness: 0.78,
     },
-    buildThemeSwitchPatch,
+    CONTRAST_TEXT_LIGHT = "#EEF1F6",
+    CONTRAST_TEXT_DARK = "#181A1F",
+    derivePanelHex,
+    contrastRatio,
+    resolveAppearanceColors,
     applyAppearance,
     syncSettings,
     updateSettings,
@@ -272,24 +267,13 @@ export function initSettingsView(container, ctx) {
         <section class="settings-group">
           <div class="settings-group-title">外观、自定义背景与配色</div>
 
-          <div class="settings-row">
-            <div class="settings-row-info">
-              <span class="settings-row-label">工作台视觉主题</span>
-              <span class="settings-row-desc">切换低眩光暗房母带模式或高对比浅色晴昼模式，立即生效并持久保存</span>
-            </div>
-            <div class="theme-switch-group" id="set-theme-group">
-              <button class="theme-opt" data-theme-val="dark" type="button">深色暗房</button>
-              <button class="theme-opt" data-theme-val="light" type="button">浅色晴昼</button>
-            </div>
-          </div>
-
           <div class="settings-subsection">
             <div class="settings-subhead">
               <span class="settings-row-label">自由配色</span>
               <button class="btn btn-xs btn-ghost" id="set-reset-colors" type="button">恢复默认配色</button>
             </div>
             <div class="custom-color-bar">
-              <label class="color-picker-chip" for="set-accent-color">
+              <label class="color-picker-chip" for="set-accent-color" title="主强调色">
                 <span class="color-swatch-wrap">
                   <input class="color-swatch-input" id="set-accent-color" type="color" value="#E5A54B" aria-label="主强调色" />
                 </span>
@@ -298,7 +282,7 @@ export function initSettingsView(container, ctx) {
                   <span class="color-picker-hex mono" id="set-accent-hex">#E5A54B</span>
                 </span>
               </label>
-              <label class="color-picker-chip" for="set-wave-color">
+              <label class="color-picker-chip" for="set-wave-color" title="波形主色">
                 <span class="color-swatch-wrap">
                   <input class="color-swatch-input" id="set-wave-color" type="color" value="#8BA3C7" aria-label="波形主色" />
                 </span>
@@ -307,7 +291,7 @@ export function initSettingsView(container, ctx) {
                   <span class="color-picker-hex mono" id="set-wave-hex">#8BA3C7</span>
                 </span>
               </label>
-              <label class="color-picker-chip" for="set-backdrop-color">
+              <label class="color-picker-chip" for="set-backdrop-color" title="背板底色">
                 <span class="color-swatch-wrap">
                   <input class="color-swatch-input" id="set-backdrop-color" type="color" value="#111317" aria-label="背板底色" />
                 </span>
@@ -316,13 +300,30 @@ export function initSettingsView(container, ctx) {
                   <span class="color-picker-hex mono" id="set-backdrop-hex">#111317</span>
                 </span>
               </label>
+              <label class="color-picker-chip" for="set-panel-color" title="面板底色">
+                <span class="color-swatch-wrap">
+                  <input class="color-swatch-input" id="set-panel-color" type="color" value="#181B21" aria-label="面板底色" />
+                </span>
+                <span class="color-picker-meta">
+                  <span class="color-picker-label">面板底色</span>
+                  <span class="color-picker-hex mono" id="set-panel-hex">#181B21</span>
+                </span>
+              </label>
+              <label class="color-picker-chip" for="set-text-color" title="文字主色">
+                <span class="color-swatch-wrap">
+                  <input class="color-swatch-input" id="set-text-color" type="color" value="#EEF1F6" aria-label="文字主色" />
+                </span>
+                <span class="color-picker-meta">
+                  <span class="color-picker-label">文字主色</span>
+                  <span class="color-picker-hex mono" id="set-text-hex">#EEF1F6</span>
+                </span>
+              </label>
             </div>
           </div>
 
           <div class="settings-subsection">
             <div class="settings-subhead">
               <span class="settings-row-label">自定义背景图片</span>
-              <span class="settings-row-desc">固定 GPU 合成层 + 玻璃磨砂面板，构图居中偏上自动保护人物面部</span>
             </div>
             <div class="bg-manager-card">
               <div class="bg-thumb-box" id="set-bg-thumb-box">
@@ -339,8 +340,7 @@ export function initSettingsView(container, ctx) {
               </div>
               <div class="bg-controls-col">
                 <div class="bg-status-line">
-                  <span class="settings-row-label truncate" id="set-bg-filename" style="font-size:12.5px;">尚未设置自定义背景图片</span>
-                  <span class="settings-row-desc" id="set-bg-hint">支持 PNG / JPG / WEBP / BMP 等本地图片，导入后自动持久化保存</span>
+                  <span class="settings-row-label truncate" id="set-bg-filename" style="font-size:12.5px;">未选择图片</span>
                 </div>
                 <div class="bg-actions-row">
                   <button class="btn btn-sm btn-accent-soft" id="set-bg-pick" type="button">选择背景图片</button>
@@ -384,8 +384,7 @@ export function initSettingsView(container, ctx) {
 
           <div class="settings-subsection">
             <div class="settings-subhead">
-              <span class="settings-row-label">预设文件 <span class="mono muted theme-preset-path">(themes/*.json)</span></span>
-              <span class="settings-row-desc">从本地 JSON 预设一键切换配色与背景图，或导出为含图片的单个 .json 文件分享</span>
+              <span class="settings-row-label">主题预设</span>
             </div>
             <div class="theme-preset-bar" id="set-theme-preset-bar">
               <div class="theme-preset-select-wrap">
@@ -409,16 +408,23 @@ export function initSettingsView(container, ctx) {
           <div class="settings-row">
             <div class="settings-row-info">
               <span class="settings-row-label">默认开启盲听模式</span>
-              <span class="settings-row-desc">在审听列表与波形顶部隐藏声纹分和质量等级，避免打标受分数锚定</span>
             </div>
             <label class="check-label"><input type="checkbox" id="set-blind" /><span>启用</span></label>
           </div>
           <div class="settings-row">
             <div class="settings-row-info">
               <span class="settings-row-label">打标后自动跳至下一句</span>
-              <span class="settings-row-desc">按 1–6 完成判定后自动播放下一句（部分混入模式除外）</span>
             </div>
             <label class="check-label"><input type="checkbox" id="set-autonext" /><span>启用</span></label>
+          </div>
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <span class="settings-row-label">多段音频合并方式</span>
+            </div>
+            <div class="theme-switch-group" id="set-merge-mode-group">
+              <button class="theme-opt" data-merge-mode="timeline" type="button">按时间轴跨度</button>
+              <button class="theme-opt" data-merge-mode="concat" type="button">直接拼接</button>
+            </div>
           </div>
         </section>
 
@@ -428,7 +434,6 @@ export function initSettingsView(container, ctx) {
           <div class="settings-row">
             <div class="settings-row-info">
               <span class="settings-row-label">默认声纹相似度阈值</span>
-              <span class="settings-row-desc">范围 0.50 – 0.90，越高越严格，推荐 0.65 – 0.72</span>
             </div>
             <div style="display:flex;align-items:center;gap:10px;width:220px;">
               <input class="slider" id="set-thresh" type="range" min="0.50" max="0.90" step="0.01" style="flex:1;" />
@@ -438,7 +443,6 @@ export function initSettingsView(container, ctx) {
           <div class="settings-row">
             <div class="settings-row-info">
               <span class="settings-row-label">默认导出采样率</span>
-              <span class="settings-row-desc">提取输出 WAV 切片的默认目标采样率</span>
             </div>
             <select class="select select-sm mono" id="set-sr" style="width:140px;">
               <option value="16000">16000 Hz</option>
@@ -451,28 +455,24 @@ export function initSettingsView(container, ctx) {
           <div class="settings-row">
             <div class="settings-row-info">
               <span class="settings-row-label">默认过滤多人重叠</span>
-              <span class="settings-row-desc">使用重叠检测模型拦截背景串音与多人同时发言</span>
             </div>
             <label class="check-label"><input type="checkbox" id="set-overlap" /><span>启用</span></label>
           </div>
           <div class="settings-row">
             <div class="settings-row-info">
               <span class="settings-row-label">默认过滤有人唱歌</span>
-              <span class="settings-row-desc">使用 PANNs 声学检测拦截 OP/ED 与角色插曲歌声</span>
             </div>
             <label class="check-label"><input type="checkbox" id="set-singing" /><span>启用</span></label>
           </div>
           <div class="settings-row">
             <div class="settings-row-info">
               <span class="settings-row-label">默认启用双路合流追加校验</span>
-              <span class="settings-row-desc">额外交叉核对两路人声分离支路，提高纯净度</span>
             </div>
             <label class="check-label"><input type="checkbox" id="set-branch" /><span>启用</span></label>
           </div>
           <div class="settings-row">
             <div class="settings-row-info">
-              <span class="settings-row-label">完成后自动清理中间缓存 (work)</span>
-              <span class="settings-row-desc">每次提取完毕自动删除中间分离音频以节省磁盘空间</span>
+              <span class="settings-row-label">完成后自动清理中间缓存</span>
             </div>
             <label class="check-label"><input type="checkbox" id="set-cleanup" /><span>启用</span></label>
           </div>
@@ -483,24 +483,24 @@ export function initSettingsView(container, ctx) {
           <div class="settings-group-title">工作目录与缓存维护</div>
           <div class="path-row">
             <div class="settings-row-info">
-              <span class="settings-row-label" style="font-size:12px;">输出目录 (output)</span>
+              <span class="settings-row-label" style="font-size:12px;">输出目录</span>
               <span class="mono muted truncate" id="set-dir-output" style="font-size:11.5px;">—</span>
             </div>
             <button class="btn btn-xs btn-ghost" id="set-open-output" type="button">打开目录</button>
           </div>
           <div class="path-row">
             <div class="settings-row-info">
-              <span class="settings-row-label" style="font-size:12px;">日志目录 (logs)</span>
+              <span class="settings-row-label" style="font-size:12px;">日志目录</span>
               <span class="mono muted truncate" id="set-dir-logs" style="font-size:11.5px;">—</span>
             </div>
             <button class="btn btn-xs btn-ghost" id="set-open-logs" type="button">打开目录</button>
           </div>
           <div class="path-row">
             <div class="settings-row-info">
-              <span class="settings-row-label" style="font-size:12px;">临时缓存目录 (work)</span>
+              <span class="settings-row-label" style="font-size:12px;">临时缓存目录</span>
               <span class="mono muted truncate" id="set-dir-work" style="font-size:11.5px;">—</span>
             </div>
-            <button class="btn btn-xs btn-danger" id="set-clear-work" type="button">一键清理 work 缓存</button>
+            <button class="btn btn-xs btn-danger" id="set-clear-work" type="button">清理临时缓存</button>
           </div>
         </section>
 
@@ -517,7 +517,6 @@ export function initSettingsView(container, ctx) {
           <div class="settings-row">
             <div class="settings-row-info">
               <span class="settings-row-label">启动时自动检查更新</span>
-              <span class="settings-row-desc">后台静默检测新版本并在顶栏提示红点</span>
             </div>
             <label class="check-label"><input type="checkbox" id="set-auto-update" /><span>启用</span></label>
           </div>
@@ -531,32 +530,41 @@ export function initSettingsView(container, ctx) {
     return Math.abs(num - Math.round(num)) < 1e-4 ? `${Math.round(num)}px` : `${num.toFixed(1)}px`;
   }
 
+  function _resolveColors(settings = store.settings) {
+    if (typeof resolveAppearanceColors === "function") {
+      return resolveAppearanceColors(settings);
+    }
+    return {
+      accentHex: String(settings.accent_color || APPEARANCE_DEFAULTS.accent_color).toUpperCase(),
+      waveHex: String(settings.wave_color || APPEARANCE_DEFAULTS.wave_color).toUpperCase(),
+      backdropHex: String(settings.backdrop_color || APPEARANCE_DEFAULTS.backdrop_color).toUpperCase(),
+      panelHex: String(settings.panel_color || APPEARANCE_DEFAULTS.panel_color).toUpperCase(),
+      textHex: String(settings.text_color || APPEARANCE_DEFAULTS.text_color).toUpperCase(),
+      defaultTextHex: CONTRAST_TEXT_LIGHT,
+      hasExplicitPanel: Boolean(settings.panel_color),
+      isLight: false,
+      theme: "dark",
+    };
+  }
+
   function syncUI() {
     const s = store.settings;
-    container.querySelectorAll("[data-theme-val]").forEach((btn) => {
-      btn.classList.toggle("is-active", btn.dataset.themeVal === s.theme);
-    });
 
-    // Free color pickers (sync with active theme & resolved backdrop color)
-    const themeKey = s.theme === "light" ? "light" : "dark";
-    const def = APPEARANCE_DEFAULTS[themeKey] || APPEARANCE_DEFAULTS.dark;
-    const accentHex = String(s.accent_color || def.accent_color).toUpperCase();
-    const waveHex = String(s.wave_color || def.wave_color).toUpperCase();
-    const resolvedBackdrop =
-      getComputedStyle(document.documentElement).getPropertyValue("--backdrop-color").trim().toUpperCase() ||
-      String(s.backdrop_color || def.backdrop_color).toUpperCase();
-    const accentInput = container.querySelector("#set-accent-color");
-    const waveInput = container.querySelector("#set-wave-color");
-    const backdropInput = container.querySelector("#set-backdrop-color");
-    if (accentInput && /^#[0-9A-F]{6}$/.test(accentHex)) accentInput.value = accentHex;
-    if (waveInput && /^#[0-9A-F]{6}$/.test(waveHex)) waveInput.value = waveHex;
-    if (backdropInput && /^#[0-9A-F]{6}$/.test(resolvedBackdrop)) backdropInput.value = resolvedBackdrop;
-    const accentHexEl = container.querySelector("#set-accent-hex");
-    const waveHexEl = container.querySelector("#set-wave-hex");
-    const backdropHexEl = container.querySelector("#set-backdrop-hex");
-    if (accentHexEl) accentHexEl.textContent = accentHex;
-    if (waveHexEl) waveHexEl.textContent = waveHex;
-    if (backdropHexEl) backdropHexEl.textContent = resolvedBackdrop;
+    // 5 free color pickers synced with resolved palette
+    const resolved = _resolveColors(s);
+    const colorBindings = [
+      ["#set-accent-color", "#set-accent-hex", resolved.accentHex],
+      ["#set-wave-color", "#set-wave-hex", resolved.waveHex],
+      ["#set-backdrop-color", "#set-backdrop-hex", resolved.backdropHex],
+      ["#set-panel-color", "#set-panel-hex", resolved.panelHex],
+      ["#set-text-color", "#set-text-hex", resolved.textHex],
+    ];
+    for (const [inputSel, hexSel, hexVal] of colorBindings) {
+      const inputEl = container.querySelector(inputSel);
+      const hexEl = container.querySelector(hexSel);
+      if (inputEl && /^#[0-9A-F]{6}$/.test(hexVal)) inputEl.value = hexVal;
+      if (hexEl) hexEl.textContent = hexVal;
+    }
 
     syncPresetControls();
 
@@ -567,7 +575,6 @@ export function initSettingsView(container, ctx) {
     const emptyEl = container.querySelector("#set-bg-empty");
     const pausedEl = container.querySelector("#set-bg-paused-badge");
     const bgNameEl = container.querySelector("#set-bg-filename");
-    const bgHintEl = container.querySelector("#set-bg-hint");
     const bgEnabledChk = container.querySelector("#set-bg-enabled");
     const bgClearBtn = container.querySelector("#set-bg-clear");
 
@@ -593,14 +600,7 @@ export function initSettingsView(container, ctx) {
     if (bgNameEl) {
       bgNameEl.textContent = hasBg
         ? `当前背景：${s.bg_image || "自定义背景图片"}`
-        : "尚未设置自定义背景图片";
-    }
-    if (bgHintEl) {
-      bgHintEl.textContent = hasBg
-        ? bgEnabled
-          ? "自定义背景已生效，可调节下方不透明度、模糊与亮度实时预览"
-          : "背景已保存但处于暂停状态，勾选「启用背景」即可立即恢复显示"
-        : "支持 PNG / JPG / WEBP / BMP 等本地图片，导入后自动持久化保存";
+        : "未选择图片";
     }
     if (bgEnabledChk) {
       bgEnabledChk.disabled = !hasBg;
@@ -636,6 +636,10 @@ export function initSettingsView(container, ctx) {
 
     container.querySelector("#set-blind").checked = Boolean(s.blind_mode);
     container.querySelector("#set-autonext").checked = Boolean(s.auto_next_on_rate);
+    const mergeMode = s.merge_audio_mode === "concat" ? "concat" : "timeline";
+    container.querySelectorAll("[data-merge-mode]").forEach((btn) => {
+      btn.classList.toggle("is-active", btn.dataset.mergeMode === mergeMode);
+    });
     const thr = Number(s.speaker_threshold ?? 0.68);
     container.querySelector("#set-thresh").value = thr.toFixed(2);
     container.querySelector("#set-thresh-val").textContent = thr.toFixed(2);
@@ -671,23 +675,18 @@ export function initSettingsView(container, ctx) {
 
   function _currentAppearanceSnapshot() {
     const s = store.settings;
-    const theme = s.theme === "light" ? "light" : "dark";
-    const def = APPEARANCE_DEFAULTS[theme] || APPEARANCE_DEFAULTS.dark;
-    const normHex = (val, fallback) => {
-      const str = String(val || "").trim();
-      return /^#[0-9a-fA-F]{6}$/.test(str) ? str.toUpperCase() : fallback;
-    };
-    const resolvedBackdrop =
-      getComputedStyle(document.documentElement).getPropertyValue("--backdrop-color").trim().toUpperCase() || "";
+    const resolved = _resolveColors(s);
     return {
-      theme,
-      accent_color: normHex(s.accent_color, def.accent_color),
-      wave_color: normHex(s.wave_color, def.wave_color),
-      backdrop_color: normHex(resolvedBackdrop || s.backdrop_color, def.backdrop_color),
-      bg_opacity: Math.max(0.05, Math.min(1.0, Number(s.bg_opacity ?? def.bg_opacity))),
-      panel_opacity: Math.max(0.45, Math.min(0.96, Number(s.panel_opacity ?? def.panel_opacity))),
-      bg_blur: Math.max(0, Math.min(24, Number(s.bg_blur ?? def.bg_blur))),
-      bg_brightness: Math.max(0.2, Math.min(1.0, Number(s.bg_brightness ?? def.bg_brightness))),
+      theme: resolved.theme,
+      accent_color: resolved.accentHex,
+      wave_color: resolved.waveHex,
+      backdrop_color: resolved.backdropHex,
+      panel_color: resolved.panelHex,
+      text_color: resolved.textHex,
+      bg_opacity: Math.max(0.05, Math.min(1.0, Number(s.bg_opacity ?? APPEARANCE_DEFAULTS.bg_opacity))),
+      panel_opacity: Math.max(0.45, Math.min(0.96, Number(s.panel_opacity ?? APPEARANCE_DEFAULTS.panel_opacity))),
+      bg_blur: Math.max(0, Math.min(24, Number(s.bg_blur ?? APPEARANCE_DEFAULTS.bg_blur))),
+      bg_brightness: Math.max(0.2, Math.min(1.0, Number(s.bg_brightness ?? APPEARANCE_DEFAULTS.bg_brightness))),
     };
   }
 
@@ -717,7 +716,7 @@ export function initSettingsView(container, ctx) {
       `<option value="">选择本地预设 (${themePresets.length})…</option>`,
       ...themePresets.map(
         (p) =>
-          `<option value="${escapeHtml(p.file)}">${escapeHtml(p.name)} · ${p.theme === "light" ? "浅色" : "深色"}${p.has_bg_image ? " · 含背景图" : ""}</option>`
+          `<option value="${escapeHtml(p.file)}">${escapeHtml(p.name)}${p.has_bg_image ? " · 含背景图" : ""}</option>`
       ),
     ].join("");
     themePresetSelect.innerHTML = optionsHtml;
@@ -740,80 +739,143 @@ export function initSettingsView(container, ctx) {
     syncPresetControls();
   }
 
-  container.querySelector("#set-theme-group").addEventListener("click", (ev) => {
-    const btn = ev.target.closest("[data-theme-val]");
-    if (!btn) return;
-    const nextTheme = btn.dataset.themeVal;
-    const patch = buildThemeSwitchPatch ? buildThemeSwitchPatch(nextTheme, store.settings) : { theme: nextTheme };
-    savePatch(patch, nextTheme === "dark" ? "已切换深色暗房主题" : "已切换浅色晴昼主题");
-  });
-
-  // Free Accent, Waveform & Backdrop Color Pickers (60fps live preview on input, persist on change)
+  // 5 Free Color Pickers (60fps live preview on input, persist on change + auto text contrast guard)
   const accentColorInput = container.querySelector("#set-accent-color");
   const waveColorInput = container.querySelector("#set-wave-color");
   const backdropColorInput = container.querySelector("#set-backdrop-color");
+  const panelColorInput = container.querySelector("#set-panel-color");
+  const textColorInput = container.querySelector("#set-text-color");
 
-  const previewCustomColors = (includeBackdrop = false) => {
-    const def = APPEARANCE_DEFAULTS[store.settings.theme === "light" ? "light" : "dark"] || APPEARANCE_DEFAULTS.dark;
-    const accent = String(accentColorInput.value || def.accent_color).toUpperCase();
-    const wave = String(waveColorInput.value || def.wave_color).toUpperCase();
-    const backdrop = String(backdropColorInput.value || def.backdrop_color).toUpperCase();
-    container.querySelector("#set-accent-hex").textContent = accent;
-    container.querySelector("#set-wave-hex").textContent = wave;
-    container.querySelector("#set-backdrop-hex").textContent = backdrop;
+  const accentHexEl = container.querySelector("#set-accent-hex");
+  const waveHexEl = container.querySelector("#set-wave-hex");
+  const backdropHexEl = container.querySelector("#set-backdrop-hex");
+  const panelHexEl = container.querySelector("#set-panel-hex");
+  const textHexEl = container.querySelector("#set-text-hex");
 
-    const preview = {
-      ...store.settings,
-      accent_color: accent,
-      wave_color: wave,
-    };
-    if (includeBackdrop) {
-      preview.backdrop_color = backdrop;
-      preview.surface_tint = "";
+  function _computeContrastGuardedText(nextSettings, baseTextHex) {
+    const nextResolved = _resolveColors(nextSettings);
+    const ratio = typeof contrastRatio === "function" ? contrastRatio(baseTextHex, nextResolved.panelHex) : 21;
+    if (ratio < 3.5) {
+      const darkRatio = contrastRatio(CONTRAST_TEXT_DARK, nextResolved.panelHex);
+      const lightRatio = contrastRatio(CONTRAST_TEXT_LIGHT, nextResolved.panelHex);
+      const textHex = darkRatio >= lightRatio ? CONTRAST_TEXT_DARK : CONTRAST_TEXT_LIGHT;
+      return { adjusted: true, textHex, nextResolved };
     }
-    applyAppearance?.(preview);
-  };
+    return { adjusted: false, textHex: baseTextHex, nextResolved };
+  }
 
-  accentColorInput.addEventListener("input", () => previewCustomColors(false));
-  waveColorInput.addEventListener("input", () => previewCustomColors(false));
-  backdropColorInput.addEventListener("input", () => previewCustomColors(true));
+  accentColorInput.addEventListener("input", () => {
+    const accent = String(accentColorInput.value || APPEARANCE_DEFAULTS.accent_color).toUpperCase();
+    accentHexEl.textContent = accent;
+    applyAppearance?.({ ...store.settings, accent_color: accent });
+  });
+
+  waveColorInput.addEventListener("input", () => {
+    const wave = String(waveColorInput.value || APPEARANCE_DEFAULTS.wave_color).toUpperCase();
+    waveHexEl.textContent = wave;
+    applyAppearance?.({ ...store.settings, wave_color: wave });
+  });
+
+  backdropColorInput.addEventListener("input", () => {
+    const savedResolved = _resolveColors(store.settings);
+    const backdrop = String(backdropColorInput.value || APPEARANCE_DEFAULTS.backdrop_color).toUpperCase();
+    backdropHexEl.textContent = backdrop;
+    const candidate = { ...store.settings, backdrop_color: backdrop, surface_tint: "" };
+    const { textHex, nextResolved } = _computeContrastGuardedText(candidate, savedResolved.textHex);
+    if (!savedResolved.hasExplicitPanel) {
+      const derivedPanel = typeof derivePanelHex === "function" ? derivePanelHex(backdrop) : nextResolved.panelHex;
+      if (/^#[0-9A-F]{6}$/.test(derivedPanel)) panelColorInput.value = derivedPanel;
+      panelHexEl.textContent = derivedPanel;
+    }
+    if (/^#[0-9A-F]{6}$/.test(textHex)) textColorInput.value = textHex;
+    textHexEl.textContent = textHex;
+    applyAppearance?.({ ...candidate, text_color: textHex, theme: nextResolved.theme });
+  });
+
+  panelColorInput.addEventListener("input", () => {
+    const savedResolved = _resolveColors(store.settings);
+    const panel = String(panelColorInput.value || APPEARANCE_DEFAULTS.panel_color).toUpperCase();
+    panelHexEl.textContent = panel;
+    const candidate = { ...store.settings, panel_color: panel };
+    const { textHex, nextResolved } = _computeContrastGuardedText(candidate, savedResolved.textHex);
+    if (/^#[0-9A-F]{6}$/.test(textHex)) textColorInput.value = textHex;
+    textHexEl.textContent = textHex;
+    applyAppearance?.({ ...candidate, text_color: textHex, theme: nextResolved.theme });
+  });
+
+  textColorInput.addEventListener("input", () => {
+    const text = String(textColorInput.value || APPEARANCE_DEFAULTS.text_color).toUpperCase();
+    textHexEl.textContent = text;
+    applyAppearance?.({ ...store.settings, text_color: text });
+  });
 
   accentColorInput.addEventListener("change", () => {
-    const def = APPEARANCE_DEFAULTS[store.settings.theme === "light" ? "light" : "dark"] || APPEARANCE_DEFAULTS.dark;
-    const accent = String(accentColorInput.value || def.accent_color).toUpperCase();
+    const accent = String(accentColorInput.value || APPEARANCE_DEFAULTS.accent_color).toUpperCase();
     selectedPresetFile = "";
     savePatch({ accent_preset: "", accent_color: accent }, "主强调色已保存");
   });
+
   waveColorInput.addEventListener("change", () => {
-    const def = APPEARANCE_DEFAULTS[store.settings.theme === "light" ? "light" : "dark"] || APPEARANCE_DEFAULTS.dark;
-    const wave = String(waveColorInput.value || def.wave_color).toUpperCase();
+    const wave = String(waveColorInput.value || APPEARANCE_DEFAULTS.wave_color).toUpperCase();
     selectedPresetFile = "";
     savePatch({ accent_preset: "", wave_color: wave }, "波形主色已保存");
   });
+
   backdropColorInput.addEventListener("change", () => {
-    const def = APPEARANCE_DEFAULTS[store.settings.theme === "light" ? "light" : "dark"] || APPEARANCE_DEFAULTS.dark;
-    const backdrop = String(backdropColorInput.value || def.backdrop_color).toUpperCase();
+    const savedResolved = _resolveColors(store.settings);
+    const backdrop = String(backdropColorInput.value || APPEARANCE_DEFAULTS.backdrop_color).toUpperCase();
+    const candidate = { ...store.settings, backdrop_color: backdrop, surface_tint: "" };
+    const { adjusted, textHex, nextResolved } = _computeContrastGuardedText(candidate, savedResolved.textHex);
     selectedPresetFile = "";
-    savePatch({ accent_preset: "", backdrop_color: backdrop, surface_tint: "" }, "背板底色已保存");
+    const patch = {
+      accent_preset: "",
+      backdrop_color: backdrop,
+      surface_tint: "",
+      theme: nextResolved.theme,
+    };
+    if (adjusted) patch.text_color = textHex;
+    savePatch(patch, adjusted ? "背板底色已保存（已自动适配文字对比度）" : "背板底色已保存");
+  });
+
+  panelColorInput.addEventListener("change", () => {
+    const savedResolved = _resolveColors(store.settings);
+    const panel = String(panelColorInput.value || APPEARANCE_DEFAULTS.panel_color).toUpperCase();
+    const candidate = { ...store.settings, panel_color: panel };
+    const { adjusted, textHex, nextResolved } = _computeContrastGuardedText(candidate, savedResolved.textHex);
+    selectedPresetFile = "";
+    const patch = {
+      accent_preset: "",
+      panel_color: panel,
+      theme: nextResolved.theme,
+    };
+    if (adjusted) patch.text_color = textHex;
+    savePatch(patch, adjusted ? "面板底色已保存（已自动适配文字对比度）" : "面板底色已保存");
+  });
+
+  textColorInput.addEventListener("change", () => {
+    const text = String(textColorInput.value || APPEARANCE_DEFAULTS.text_color).toUpperCase();
+    selectedPresetFile = "";
+    savePatch({ accent_preset: "", text_color: text }, "文字主色已保存");
   });
 
   container.querySelector("#set-reset-colors").addEventListener("click", () => {
-    const mode = store.settings.theme === "light" ? "light" : "dark";
-    const def = APPEARANCE_DEFAULTS[mode] || APPEARANCE_DEFAULTS.dark;
     selectedPresetFile = "";
     savePatch(
       {
+        theme: "dark",
         accent_preset: "",
-        accent_color: def.accent_color,
-        wave_color: def.wave_color,
-        backdrop_color: def.backdrop_color,
+        accent_color: APPEARANCE_DEFAULTS.accent_color,
+        wave_color: APPEARANCE_DEFAULTS.wave_color,
+        backdrop_color: APPEARANCE_DEFAULTS.backdrop_color,
+        panel_color: APPEARANCE_DEFAULTS.panel_color,
+        text_color: APPEARANCE_DEFAULTS.text_color,
         surface_tint: "",
-        bg_opacity: def.bg_opacity,
-        panel_opacity: def.panel_opacity,
-        bg_blur: def.bg_blur,
-        bg_brightness: def.bg_brightness,
+        bg_opacity: APPEARANCE_DEFAULTS.bg_opacity,
+        panel_opacity: APPEARANCE_DEFAULTS.panel_opacity,
+        bg_blur: APPEARANCE_DEFAULTS.bg_blur,
+        bg_brightness: APPEARANCE_DEFAULTS.bg_brightness,
       },
-      mode === "light" ? "已恢复浅色默认配色" : "已恢复深色默认配色"
+      "已恢复默认配色"
     );
   });
 
@@ -849,7 +911,6 @@ export function initSettingsView(container, ctx) {
     const rawName = await modal.prompt({
       title: "存为本地主题预设",
       label: "预设名称",
-      hint: "保存当前深浅模式、配色、背景参数及当前启用中的背景图到 themes/*.json（1–64 个字符）",
       placeholder: "例如：暖夜琥珀 / 晴昼晴蓝",
       value: activePreset?.name || store.settings.accent_preset || "",
       confirmText: "保存预设",
@@ -1063,6 +1124,16 @@ export function initSettingsView(container, ctx) {
   };
   bindCheck("#set-blind", "blind_mode");
   bindCheck("#set-autonext", "auto_next_on_rate");
+
+  container.querySelector("#set-merge-mode-group").addEventListener("click", (ev) => {
+    const btn = ev.target.closest("[data-merge-mode]");
+    if (!btn) return;
+    const mode = btn.dataset.mergeMode === "concat" ? "concat" : "timeline";
+    savePatch(
+      { merge_audio_mode: mode },
+      mode === "timeline" ? "多段合并方式已设为「按时间轴跨度」" : "多段合并方式已设为「直接拼接」"
+    );
+  });
   bindCheck("#set-overlap", "use_overlap_detector");
   bindCheck("#set-singing", "use_singing_detector");
   bindCheck("#set-branch", "branch_validation");
@@ -1094,8 +1165,8 @@ export function initSettingsView(container, ctx) {
   container.querySelector("#set-clear-work").addEventListener("click", async () => {
     const workDir = store.bootstrap?.directories?.work || "work";
     const ok = await modal.confirm({
-      title: "清理中间缓存 (work)",
-      message: `将永久删除以下目录中的全部临时分离文件（不会影响 output 中的提取结果）：\n${workDir}\n\n确认继续？`,
+      title: "清理临时缓存",
+      message: `确认清空目录 ${workDir} 中的临时文件？`,
       confirmText: "确认清理",
       danger: true,
     });
@@ -1196,7 +1267,7 @@ export async function openUpdaterModal(ctx) {
             <div class="updater-error-msg">${escapeHtml(errText)}</div>
             <div class="muted" style="font-size:11.5px;">请检查网络连接或稍后重试。</div>
           </div>
-          <button class="btn btn-primary" id="upd-retry-btn" type="button">↻ 重新检查</button>
+          <button class="btn btn-primary" id="upd-retry-btn" type="button">重新检查</button>
         </div>
       `;
       handle.body.querySelector("#upd-retry-btn")?.addEventListener("click", () => {
@@ -1223,7 +1294,7 @@ export async function openUpdaterModal(ctx) {
       const recheckBtn = document.createElement("button");
       recheckBtn.type = "button";
       recheckBtn.className = "btn btn-sm";
-      recheckBtn.textContent = "↻ 重新检查";
+      recheckBtn.textContent = "重新检查";
       recheckBtn.addEventListener("click", () => runCheck());
       setSimpleFooter([recheckBtn]);
       return;
@@ -1234,7 +1305,7 @@ export async function openUpdaterModal(ctx) {
         <div>
           <div style="font-size:14px;font-weight:650;">发现可用更新：v${escapeHtml(info.remote_version)}</div>
           <div class="mono muted" style="font-size:11.5px;margin-top:2px;">
-            当前 v${escapeHtml(info.current_version)} (${escapeHtml(info.current_build)}) → 最新 v${escapeHtml(info.remote_version)} (${escapeHtml(info.remote_build)})
+            当前 v${escapeHtml(info.current_version)} (${escapeHtml(info.current_build)}) / 最新 v${escapeHtml(info.remote_version)} (${escapeHtml(info.remote_build)})
             ${info.published_at ? ` · ${escapeHtml(info.published_at)}` : ""}
           </div>
         </div>

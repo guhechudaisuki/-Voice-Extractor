@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .. import pipeline_common as common
+from ..acoustic_qc import speaker_change_windows
 
 
 class S03GuardsMethods:
@@ -53,13 +54,27 @@ class S03GuardsMethods:
             return verifier.primary._embeddings_from_waveforms([
                 common.torch.as_tensor(window, dtype=common.torch.float32) for window in windows])
 
-        for index, span in enumerate(spans):
-            points = common.detect_speaker_change_valleys(
-                waveform, span.start, span.end, embed_windows=embed_windows,
-                target_centroid=(profile.primary.centroid if profile is not None else None))
-            points = sorted(set(points) | {point for point in getattr(self,'_candidate_cut_anchors',())
-                if span.start < point < span.end})
-            points = splitter.confirm_boundary_proposals(waveform, span, points)
+        all_windows = []
+        offsets = [0]
+        for span in spans:
+            if span.end - span.start >= 2.2:
+                all_windows.extend(speaker_change_windows(waveform, span.start, span.end))
+            offsets.append(len(all_windows))
+        embeddings = embed_windows(all_windows) if all_windows else None
+        anchors = getattr(self, '_candidate_cut_anchors', ())
+        centroid = profile.primary.centroid if profile is not None else None
+        span_proposals = []
+        for span, first, last in zip(spans, offsets, offsets[1:]):
+            points = []
+            if first < last:
+                points = common.detect_speaker_change_valleys(
+                    waveform, span.start, span.end, target_centroid=centroid,
+                    precomputed_embeddings=embeddings[first:last])
+            points = sorted(set(points) | {point for point in anchors if span.start < point < span.end})
+            span_proposals.append((span, points))
+
+        confirmed = splitter.confirm_many_boundary_proposals(waveform, span_proposals)
+        for index, (span, points) in enumerate(zip(spans, confirmed)):
             edges = [span.start, *points, span.end]
             output.extend(common.TimeSpan(start, end) for start, end in zip(edges, edges[1:]))
             cuts.extend(points)

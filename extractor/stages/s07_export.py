@@ -42,7 +42,13 @@ class S07ExportMethods:
             export_stem, raw_master, export_rate = prepare_masters(
                 stem, source_media, output_dir, self.options.export_sample_rate,
                 preserve_stem=bool(getattr(self.options, 'cleanup_work', False)))
+        media_fields = {}
+        if source_media is not None:
+            media_fields["source_media"] = str(common.Path(source_media).resolve())
+            if audio_stream_index is not None:
+                media_fields["audio_stream_index"] = int(audio_stream_index)
         for candidate in [*accepted, *rejected]:
+            candidate.diagnostics.update(media_fields)
             candidate.diagnostics['aligned_vocal_audio'] = str(export_stem.resolve())
             if raw_master:
                 candidate.diagnostics['aligned_raw_audio'] = str(raw_master.resolve())
@@ -261,6 +267,7 @@ class S07ExportMethods:
             common.json.dumps(
                 {
                     "target": target_name,
+                    **media_fields,
                     "accepted_count": len(accepted),
                     "remaining_count": len(remaining),
                     "rejected_count": len(rejected),
@@ -336,6 +343,8 @@ class S07ExportMethods:
         *,
         resume_batch_dir: str | common.Path | None = None,
         audio_tracks: dict[str | common.Path, int] | None = None,
+        subtitle_tracks: dict[str | common.Path, int] | None = None,
+        disabled_subtitles: common.Iterable[str | common.Path] | None = None,
         on_episode_complete=None,
     ) -> common.BatchPipelineResult:
         """Process target files sequentially with cross-episode memory and incremental checkpoints."""
@@ -360,6 +369,10 @@ class S07ExportMethods:
         if missing:
             raise FileNotFoundError("待提取音频不存在：" + "，".join(missing))
         subtitle_paths = common.validate_subtitle_bindings(target_paths, subtitles)
+        subtitle_track_map: dict[common.Path, int] = {
+            common.Path(path).resolve(): int(index) for path, index in (subtitle_tracks or {}).items()
+        }
+        disabled_subtitle_set: set[common.Path] = {common.Path(path).resolve() for path in (disabled_subtitles or ())}
         audio_track_map: dict[common.Path, int] = {}
         for k, v in (audio_tracks or {}).items():
             if k is not None and v is not None:
@@ -393,6 +406,7 @@ class S07ExportMethods:
             batch_dir.mkdir(parents=True, exist_ok=False)
 
         results: list[common.PipelineResult] = []
+        source_media_map = {target.name: str(target.resolve()) for target in target_paths}
         target_count = len(target_paths)
         manifest_path = batch_dir / "batch_manifest.json"
         csv_path = batch_dir / "batch_manifest.csv"
@@ -411,6 +425,8 @@ class S07ExportMethods:
             srt_parts: list[str] = []
             srt_index = 1
             for target_item, res in zip(target_paths, results):
+                source_path = target_item.resolve()
+                selected_track = audio_track_map.get(source_path)
                 target_summaries.append(
                     {
                         "target": target_item.name,
@@ -428,6 +444,10 @@ class S07ExportMethods:
                 for sentence in [*res.accepted, *res.rejected]:
                     record = common._manifest_record(sentence)
                     record["target"] = target_item.name
+                    record["source_media"] = str(source_path)
+                    track = sentence.diagnostics.get("audio_stream_index", selected_track)
+                    if track is not None:
+                        record["audio_stream_index"] = int(track)
                     records.append(record)
                 for sentence in res.accepted:
                     srt_parts.append(
@@ -449,6 +469,7 @@ class S07ExportMethods:
                         "rejected_count": sum(len(r.rejected) for r in results),
                         "options": common.asdict(self.options),
                         "targets": target_summaries,
+                        "source_media_map": source_media_map,
                         "sentences": records,
                     },
                     ensure_ascii=False,
@@ -480,6 +501,8 @@ class S07ExportMethods:
                         "references": [str(p) for p in reference_paths],
                         "targets": [str(p) for p in target_paths],
                         "subtitles": {str(k): str(v) for k, v in subtitle_paths.items()},
+                        "subtitle_tracks": {str(path): index for path, index in subtitle_track_map.items()},
+                        "disabled_subtitles": sorted(str(path) for path in disabled_subtitle_set),
                         "negative_groups": [[str(p) for p in grp] for grp in negative_reference_groups],
                         "audio_tracks": {str(k): v for k, v in audio_track_map.items()},
                         "options": common.asdict(self.options),
@@ -513,6 +536,10 @@ class S07ExportMethods:
                     tf = str(common.Path(dest_name) / tf)
                 if vf and not vf.startswith(dest_name + "/") and not vf.startswith(dest_name + "\\"):
                     vf = str(common.Path(dest_name) / vf)
+                diagnostics = dict(row.get("diagnostics") or {})
+                for key in ("source_media", "audio_stream_index"):
+                    if row.get(key) is not None:
+                        diagnostics[key] = row[key]
                 sent = common.CandidateSentence(
                     start=float(row.get("start", 0.0)),
                     end=float(row.get("end", 0.0)),
@@ -532,7 +559,7 @@ class S07ExportMethods:
                     audio_file=af,
                     text_file=tf,
                     video_file=vf,
-                    diagnostics=dict(row.get("diagnostics") or {}),
+                    diagnostics=diagnostics,
                 )
                 if sent.accepted:
                     accepted_list.append(sent)
@@ -572,6 +599,7 @@ class S07ExportMethods:
 
                 report_target(0.0, "准备处理")
                 child_job_id = f"{batch_id}_{target_index:03d}"
+                target_key = target.resolve()
                 result = self.run(
                     reference_paths,
                     target,
@@ -579,9 +607,11 @@ class S07ExportMethods:
                     progress=report_target,
                     job_id=child_job_id,
                     create_archive=False,
-                    subtitle=subtitle_paths.get(target.resolve()),
+                    subtitle=subtitle_paths.get(target_key),
+                    subtitle_stream_index=subtitle_track_map.get(target_key),
+                    disable_subtitle=(target_key in disabled_subtitle_set),
                     cross_bank=tuple(accumulated_cross) if self.options.cluster_cross_episode_pool else (),
-                    audio_stream_index=audio_track_map.get(target.resolve()),
+                    audio_stream_index=audio_track_map.get(target_key),
                 )
                 if destination.exists():
                     common.shutil.rmtree(destination)

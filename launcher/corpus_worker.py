@@ -81,6 +81,13 @@ def invoke(operation: str, payload: dict) -> dict:
 
 
 def execute(operation: str, payload: dict) -> dict:
+    if operation == "prepare_seeds":
+        from launcher.training_material import prepare_training_audio
+
+        for source, destination in payload["files"]:
+            prepare_training_audio(Path(source), Path(destination), fade_ms=15.0, pad_ms=0.0)
+        return {}
+
     if operation == "export_review":
         from launcher.review_export import export_review_zip
         from launcher.review_store import read_review
@@ -107,8 +114,11 @@ def execute(operation: str, payload: dict) -> dict:
             export_format=str(options.get("export_format", "standard")),
             output_mode=str(options.get("output_mode", "zip")),
             condition_duration=bool(options.get("condition_duration", False)),
+            export_video_clips=bool(options.get("export_video_clips", False)),
             min_duration=float(options.get("min_duration", 3.0)),
             max_duration=float(options.get("max_duration", 10.0)),
+            fade_ms=float(options.get("fade_ms", 20.0)),
+            pad_ms=float(options.get("pad_ms", 0.0)),
         )
         return {"count": count, "stats": stats}
 
@@ -125,6 +135,9 @@ def execute(operation: str, payload: dict) -> dict:
             )
             for path in paths
         ]
-        return merge_datasets(batches, Path(payload["destination"]), **payload["options"])
+        supported = {"speaker", "language", "target_lufs", "true_peak", "min_quality_grade",
+                     "restore_high_frequencies", "export_format", "output_mode", "fade_ms", "pad_ms"}
+        options = {key: value for key, value in (payload.get("options") or {}).items() if key in supported}
+        return merge_datasets(batches, Path(payload["destination"]), **options)
 
     raise ValueError("未知批次操作")

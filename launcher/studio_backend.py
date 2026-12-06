@@ -7,7 +7,7 @@ import copy
 import ctypes
 from ctypes import wintypes
 from collections import OrderedDict, deque
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from functools import lru_cache
 import io
 import json
@@ -31,7 +31,7 @@ try:
 except ImportError:  # Python 3.13+ no longer ships audioop.
     _signed_pcm_max = None
 
-from extractor.subtitles import SUBTITLE_SUFFIXES, discover_subtitle_for_target
+from extractor.subtitles import SUBTITLE_SUFFIXES, discover_subtitle_for_target, discover_subtitles_for_target
 from launcher.app_updater import (
     APP_BUILD, apply_update_plan, compute_update_plan, fetch_remote_manifest,
     format_bytes, local_version_info, relaunch_application,
@@ -42,16 +42,19 @@ from launcher.desktop_bootstrap import (
     finalize_inspected_context, inspect_installation, install_python_runtime,
     load_cached_context, prepare_context, prepare_portable_context, suggested_install_root,
 )
-from launcher.desktop_settings import DEFAULT_SETTINGS, load_settings, sanitize_settings, save_settings, settings_path
-from launcher.media_probe import probe_media_streams, resolve_ffprobe, select_default_audio_stream
+from launcher.desktop_settings import DEFAULT_SETTINGS, _clamp_float, load_settings, sanitize_settings, save_settings, settings_path
+from launcher.media_probe import probe_media_streams, resolve_ffprobe, select_best_embedded_subtitle, select_default_audio_stream
+from launcher.portable_resources import resolve_frozen_python
 from launcher.review_store import existing_review_path, read_review, review_path, write_review
 from launcher.training_material import (
-    _resolve_stem_for_row, discover_batch_speakers, export_batch_seeds, high_confidence_borderline, information_rank,
-    partial_intervals, partial_keep_segments, review_rank, reviewable, validated_rows,
+    _resolve_stem_for_row, _sanitize_seed_folder_name, discover_batch_speakers, export_batch_seeds,
+    high_confidence_borderline, information_rank,
+    LABELS, partial_intervals, partial_keep_segments, review_rank, reviewable, validate_review_item,
 )
 
-AUDIO_EXTENSIONS = frozenset(".wav .mp3 .flac .m4a .aac .ogg .wma".split())
-MEDIA_EXTENSIONS = AUDIO_EXTENSIONS | frozenset(".mp4 .mkv .avi .mov .webm .m4v".split())
+AUDIO_EXTENSIONS = frozenset(".wav .mp3 .flac .m4a .aac .ogg .wma .opus".split())
+VIDEO_EXTENSIONS = frozenset(".mp4 .mkv .avi .mov .webm .m4v".split())
+MEDIA_EXTENSIONS = AUDIO_EXTENSIONS | VIDEO_EXTENSIONS
 IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp"})
 _MAX_IMAGE_BYTES = 25 * 1024 * 1024
 _MAX_PRESET_BYTES = 36 * 1024 * 1024
@@ -126,7 +129,7 @@ def _plain_path(path: Path) -> Path:
     parts = path.parts[1:] if path.anchor else path.parts
     if (path.anchor.startswith(("\\\\?\\", "\\\\.\\")) or any(":" in part for part in parts)
             or _linked(path) or any(_linked(parent) for parent in path.parents)):
-        raise ValueError("预设及图片不支持链接或数据流路径")
+        raise ValueError("不支持链接、设备或数据流路径")
     return path.absolute()
 
 
@@ -256,20 +259,37 @@ def _remove_unused_assets(root: Path, candidates: set[Path]):
         path.unlink(missing_ok=True)
 
 
+def _relative_luminance(hex_color: str) -> float:
+    channels = (channel / 255 for channel in bytes.fromhex(hex_color[1:]))
+    red, green, blue = (c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in channels)
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+
+
+def _is_light_hex(hex_color: str) -> bool:
+    return _relative_luminance(hex_color) >= 0.42
+
+
 def _clean_theme_preset(raw: dict) -> dict:
     if not isinstance(raw, dict):
         raise ValueError("外观预设必须是 JSON 对象")
     name = raw.get("name")
     if not isinstance(name, str) or not 1 <= len(name.strip()) <= 64:
         raise ValueError("外观预设名称须为 1 至 64 个字符")
-    if raw.get("theme") not in ("dark", "light"):
+    if "theme" in raw and raw["theme"] not in ("dark", "light"):
         raise ValueError("theme 须为 dark 或 light")
-    cleaned = {"name": name.strip(), "theme": raw["theme"]}
+    cleaned = {"name": name.strip()}
     for key in ("accent_color", "wave_color", "backdrop_color"):
         value = raw.get(key)
         if not isinstance(value, str) or not HEX_COLOR.fullmatch(value):
             raise ValueError(f"{key} 须为 #RRGGBB 颜色")
         cleaned[key] = value
+    for key in ("panel_color", "text_color"):
+        value = raw.get(key, "")
+        if value != "" and (not isinstance(value, str) or not HEX_COLOR.fullmatch(value)):
+            raise ValueError(f"{key} 须为空或 #RRGGBB 颜色")
+        cleaned[key] = value
+    effective_color = cleaned["panel_color"] or cleaned["backdrop_color"]
+    cleaned["theme"] = raw.get("theme", "light" if _is_light_hex(effective_color) else "dark")
     for key, low, high, _ in _APPEARANCE_RANGES:
         value = raw.get(key)
         if type(value) not in (int, float) or not low <= value <= high:
@@ -298,12 +318,14 @@ def _appearance(values, root, *, strict=False):
 
     result = {
         "theme": checked("theme", "dark", lambda v: v in ("light", "dark")),
+        "merge_audio_mode": checked("merge_audio_mode", "timeline", lambda v: v in ("timeline", "concat")),
         "accent_preset": checked("accent_preset", "", lambda v: isinstance(v, str) and (len(v) <= 64 or
                                  (len(v) <= 255 and PureWindowsPath(v).name == v and v.lower().endswith(".json")))),
     }
-    for key, default in (("accent_color", "#E5A54B"), ("wave_color", "#8BA3C7"), ("surface_tint", "")):
-        result[key] = checked(key, default, lambda v: isinstance(v, str) and
-                              (HEX_COLOR.fullmatch(v) or (key == "surface_tint" and v == "")))
+    for key, default in (("accent_color", "#E5A54B"), ("wave_color", "#8BA3C7")):
+        result[key] = checked(key, default, lambda v: isinstance(v, str) and HEX_COLOR.fullmatch(v))
+    for key in ("surface_tint", "panel_color", "text_color"):
+        result[key] = checked(key, "", lambda v: isinstance(v, str) and (v == "" or HEX_COLOR.fullmatch(v)))
     result["backdrop_color"] = checked("backdrop_color", result["surface_tint"] or "#111317",
                                        lambda v: isinstance(v, str) and HEX_COLOR.fullmatch(v))
     for key, low, high, default in _APPEARANCE_RANGES:
@@ -334,6 +356,89 @@ def _speaker(row):
 
 def _speaker_labels(manifest):
     return {_speaker(row) for key in ("speakers", "sentences") for row in manifest.get(key) or () if isinstance(row, dict)}
+
+
+def _finite_number(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        value = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _suspicion_score(segment, diagnostics):
+    row = segment["row"]
+    view = segment["view"]
+    total = 0.0
+    if view == "B":
+        total += 0.28 if segment["high_confidence_borderline"] else 0.42
+    elif view in ("removed", "remaining"):
+        total += 0.45
+    if any(diagnostics.get(key) for key in
+           ("cluster_outlier", "discovery_outlier", "suspected_cross_speaker", "cohort_defeat")):
+        total += 0.32
+    score = _finite_number(row.get("speaker_score"))
+    total += 0.12 if score is None else max(0.0, min(0.32, (0.78 - score) * 0.85))
+    margins = (_finite_number(diagnostics.get(key)) for key in
+               ("distinctiveness_margin", "cohort_margin_p", "excluded_primary_direct_margin"))
+    margin = min((value for value in margins if value is not None), default=0.08)
+    total += max(0.0, min(0.28, (0.08 - margin) * 2.0))
+    qc = diagnostics.get("acoustic_qc") or row.get("acoustic_qc") or {}
+    if isinstance(qc, dict):
+        total += {"Review": 0.12, "Silver": 0.04}.get(qc.get("quality_grade"), 0.0)
+    contamination = max((_finite_number(source.get(key)) or 0.0
+                         for source in (row, diagnostics) for key in ("overlap_score", "singing_score")))
+    total += min(0.18, max(0.0, contamination) * 0.35)
+    if segment["duration"] < 1.1 or segment["duration"] > 11.0:
+        total += 0.05
+    return round(min(1.0, max(0.0, total)), 4)
+
+
+def _auto_seed_ordinals(segments, speakers):
+    groups = {}
+    for segment in segments:
+        label = segment["speaker_label"]
+        if label != "_minor_speakers" and (label or not speakers):
+            groups.setdefault(label if speakers else "", []).append(segment)
+
+    chosen = set()
+    for label, group in groups.items():
+        by_file = {PureWindowsPath(s["relative"]): s for s in group}
+        selected = {}
+        for seed in speakers.get(label, {}).get("top_seeds") or ():
+            if isinstance(seed, dict):
+                match = by_file.get(PureWindowsPath(str(seed.get("audio_file") or "")))
+                span = seed.get("span") or (seed.get("start"), seed.get("end"))
+            else:
+                match, span = None, seed
+            if match is None and isinstance(span, (list, tuple)) and len(span) == 2:
+                start, end = map(_finite_number, span)
+                if start is not None and end is not None:
+                    match = next((s for s in group
+                                  if abs(float(s["row"].get("start") or 0) - start) <= 0.05 + 1e-9
+                                  and abs(float(s["row"].get("end") or 0) - end) <= 0.05 + 1e-9), None)
+            if match is not None:
+                selected[match["ordinal"]] = match
+                if len(selected) == 4:
+                    break
+
+        candidates = {s["ordinal"]: s for s in group if s["view"] == "A" and s["ordinal"] not in selected}
+        centers = {s["ordinal"]: float(s["row"].get("start") or 0) + s["duration"] / 2 for s in group}
+        spread = max(centers.values()) - min(centers.values())
+
+        def priority(ordinal):
+            segment = candidates[ordinal]
+            score = _finite_number(segment["score"]) or 0.0
+            distance = min((abs(centers[ordinal] - centers[i]) for i in selected), default=0.0)
+            return (1.5 <= segment["duration"] <= 6.5, score + (distance / spread if spread else 0.0), score)
+
+        while len(selected) < 4 and candidates:
+            ordinal = max(candidates, key=priority)
+            selected[ordinal] = candidates.pop(ordinal)
+        chosen.update(selected)
+    return chosen
 
 
 def _set_speaker(row, label):
@@ -664,6 +769,140 @@ def _slice_bounds(start, end):
     return start, end
 
 
+def _video_path(value) -> Path:
+    path = _path(value)
+    windows_path = PureWindowsPath(path)
+    if windows_path.drive and not windows_path.is_absolute():
+        raise ValueError("请使用完整的视频文件路径")
+    if path.suffix.lower() not in VIDEO_EXTENSIONS:
+        raise ValueError("请选择支持的视频文件")
+    try:
+        path = _plain_path(path).resolve(strict=True)
+    except ValueError as exc:
+        raise ValueError("视频文件路径无效") from exc
+    if not path.is_file():
+        raise ValueError("请选择普通视频文件")
+    return path
+
+
+def _resolve_segment_video(batch: Path, manifest: dict, row: dict, duration: float) -> dict:
+    empty = {"has_video_source": False, "video_path": "", "video_filename": "",
+             "video_is_clip": False, "video_start": 0.0, "video_end": 0.0}
+    diag = row.get("diagnostics")
+    diag = diag if isinstance(diag, dict) else {}
+    if diag.get("is_merged_clip"):
+        return empty
+    if row.get("video_file"):
+        try:
+            clip = Path(row["video_file"])
+            relative = clip.relative_to(batch) if clip.is_absolute() else clip
+            clip = _video_path(_relative(batch, relative))
+            return {"has_video_source": True, "video_path": str(clip), "video_filename": clip.name,
+                    "video_is_clip": True, "video_start": 0.0, "video_end": round(duration, 4)}
+        except (TypeError, ValueError, OSError):
+            pass
+
+    span = diag.get("source_span") or (row.get("start"), row.get("end"))
+    try:
+        start, end = map(float, span)
+        if not (0 <= start < end and math.isfinite(end)):
+            return empty
+    except (TypeError, ValueError):
+        return empty
+    source_map = manifest.get("source_media_map") or {}
+    for value in (row.get("source_media"), diag.get("source_media"),
+                  source_map.get(row.get("target") or ""), manifest.get("source_media")):
+        if not value:
+            continue
+        try:
+            source = Path(value)
+            if not source.is_absolute():
+                source = _relative(batch, source)
+            if source.suffix.lower() in AUDIO_EXTENSIONS:
+                return empty
+            source = _video_path(source)
+        except (TypeError, ValueError, OSError):
+            continue
+        return {"has_video_source": True, "video_path": str(source), "video_filename": source.name,
+                "video_is_clip": False, "video_start": round(start, 4), "video_end": round(end, 4)}
+    return empty
+
+
+def _edit_seconds(value):
+    if type(value) not in (float, int) or not math.isfinite(value):
+        raise ValueError("编辑位置必须是有限秒数")
+    return float(value)
+
+
+@dataclass
+class _EditSource:
+    ordinal: int
+    row: dict
+    clip: Path
+    context: dict
+    start: float
+    end: float
+
+    def audio_interval(self, left, right):
+        """Return source, effective bounds on that source, and the clip's time origin."""
+        if self.context["available"] and (left < -0.0001 or right > 0.0001):
+            return (Path(self.context["stem_path"]), max(0., self.start + left),
+                    min(self.context["stem_duration"], self.end + right), self.start)
+        duration = self.end - self.start
+        return self.clip, max(0., left), min(duration, duration + right), 0.
+
+
+def _edited_row(source, relative, start, end, *, concat=False):
+    row = copy.deepcopy(source)
+    row.update(audio_file=relative, video_file="", text_file="", start=start, end=end,
+               duration=round(end - start, 6), text="", whisper_text="", stt_pending=True)
+    if not isinstance(row.get("diagnostics"), dict):
+        row["diagnostics"] = {}
+    row["diagnostics"]["source_span"] = [start, end]
+    if concat:
+        row["diagnostics"]["is_merged_clip"] = True
+    return row
+
+
+def _edit_destination(source, suffix):
+    while True:
+        path = source.with_name(f"{source.stem}_{suffix}_{uuid.uuid4().hex[:6]}.wav")
+        if not os.path.lexists(path):
+            return path
+
+
+def _pcm_format(path):
+    try:
+        with wave.open(str(path), "rb") as wav:
+            if wav.getcomptype() == "NONE" and wav.getsampwidth() in (1, 2, 3, 4):
+                return wav.getframerate(), wav.getnchannels(), wav.getsampwidth()
+    except (wave.Error, EOFError):
+        pass
+    return None
+
+
+def _trash_edit_sources(batch, sources, sentences):
+    remaining = {Path(src.context["stem_path"]) for src in sources if src.context["available"]}
+    for row in sentences:
+        if isinstance(row, dict) and isinstance(row.get("audio_file"), str) and row["audio_file"]:
+            try:
+                remaining.add((batch / row["audio_file"]).resolve())
+            except (ValueError, OSError, RuntimeError):
+                continue
+    for src in sources:
+        if src.clip in remaining:
+            continue
+        try:
+            rel = Path("_edit_trash") / src.clip.relative_to(batch)
+            target = _relative(batch, rel)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists():
+                target = _edit_destination(target, "old")
+            os.replace(src.clip, target)
+        except (OSError, ValueError):
+            pass
+
+
 def _audio_track(path, ffprobe):
     streams = probe_media_streams(path, ffprobe_path=ffprobe)
     track = select_default_audio_stream(streams["audio"])
@@ -786,6 +1025,14 @@ def _file_signature(path):
             getattr(info, "st_file_attributes", 0))
 
 
+_VIDEO_SLICE_ENCODERS = (
+    ("h264_nvenc", "video/mp4", ".mp4", ["-c:v", "h264_nvenc", "-preset", "p1", "-cq", "26", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]),
+    ("h264_mf", "video/mp4", ".mp4", ["-c:v", "h264_mf", "-b:v", "1800k", "-pix_fmt", "nv12", "-movflags", "+faststart"]),
+    ("libx264", "video/mp4", ".mp4", ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]),
+    ("libvpx", "video/webm", ".webm", ["-c:v", "libvpx", "-b:v", "1200k", "-deadline", "realtime", "-cpu-used", "8", "-pix_fmt", "yuv420p"]),
+)
+
+
 class StudioBackend:
     def __init__(self, install_root: Path | None = None):
         self.lock = threading.RLock()
@@ -806,9 +1053,14 @@ class StudioBackend:
         self._plans = {}
         self._peaks = OrderedDict()
         self._media_slices = OrderedDict()
+        self._video_slices = OrderedDict()
+        self._video_slice_encoder = None
         self._logs = deque(maxlen=1500)
         self._job = {"running": False, "status": "idle", "progress": 0, "message": "", "rows": []}
         self._process = self._process_job = self._reader = None
+        self._stt_queue = queue.Queue()
+        self._stt_ready = threading.Condition(self.lock)
+        self._stt_proc = self._stt_job = self._stt_replies = self._stt_thread = None
         self._cancelled = False
         self._last_heartbeat = None
         self._on_theme_changed = None
@@ -887,12 +1139,16 @@ class StudioBackend:
             if "bg_image" in changes and changes["bg_image"] != current["bg_image"] and "bg_enabled" not in changes:
                 del values["bg_enabled"]
             appearance, _ = _appearance(values, path.parent, strict=True)
+            if "theme" not in changes and any(appearance[k] != current[k] for k in ("panel_color", "backdrop_color")):
+                effective_color = appearance["panel_color"] or appearance["backdrop_color"]
+                appearance["theme"] = "light" if _is_light_hex(effective_color) else "dark"
             if DEFAULT_SETTINGS.keys() & changes.keys():
                 save_settings(sanitize_settings({**load_settings(), **changes}))
             path.parent.mkdir(parents=True, exist_ok=True)
             _atomic_json(path, appearance)
-            if self._on_theme_changed and any(current[k] != appearance[k] for k in ("theme", "surface_tint", "backdrop_color")):
-                self._on_theme_changed(appearance["theme"], appearance["backdrop_color"] or appearance["surface_tint"])
+            theme_keys = ("theme", "surface_tint", "backdrop_color", "panel_color", "text_color")
+            if self._on_theme_changed and any(current[k] != appearance[k] for k in theme_keys):
+                self._on_theme_changed(appearance["theme"], appearance["backdrop_color"], appearance["text_color"])
             return self.get_settings()
 
     def list_theme_presets(self) -> list[dict]:
@@ -959,6 +1215,7 @@ class StudioBackend:
                 ext, content = image.suffix.lower(), _image_file(image)
 
             changes = {key: preset[key] for key in ("theme", "accent_color", "wave_color", "backdrop_color",
+                                                     "panel_color", "text_color",
                                                      "bg_opacity", "panel_opacity", "bg_blur", "bg_brightness")}
             changes.update(surface_tint=preset["backdrop_color"], accent_preset=filename, bg_enabled=False)
             if content is not None:
@@ -1087,7 +1344,8 @@ class StudioBackend:
                 "python": str(ctx.python if ctx else scan.get("python") or scan.get("any_python") or ""),
                 "runtime": runtime, "gpu": gpu, "cuda": runtime.get("cuda_build") or gpu.get("cuda_toolkit"),
                 "cuda_url": CUDA_OFFICIAL_URL, "pytorch_url": PYTORCH_OFFICIAL_URL,
-                "directories": {"output": str(self.output_root), "work": str(root / "work"), "logs": str(root / "logs")},
+                "directories": {"output": str(self.output_root), "work": str(root / "work"),
+                                "logs": str(root / "logs"), "seeds": str(root / "seeds")},
                 "inspection": scan, "settings": self.get_settings(), "tasks": dict(self._task_state),
             }
 
@@ -1125,14 +1383,52 @@ class StudioBackend:
             path = media_path(value)
             streams = probe_media_streams(path, ffprobe_path=probe)
             selected = select_default_audio_stream(streams["audio"])
-            subtitle = discover_subtitle_for_target(path)
-            items.append({"path": str(path), **streams, "default_audio_track": selected["stream_index"] if selected else None,
-                          "subtitle": str(subtitle) if subtitle else None})
+            candidates = discover_subtitles_for_target(path)
+            best_sub = select_best_embedded_subtitle(streams["subtitles"])
+            items.append({
+                "path": str(path), **streams,
+                "default_audio_track": selected["stream_index"] if selected else None,
+                "subtitle": str(candidates[0]) if candidates else None,
+                "subtitle_candidates": [str(p) for p in candidates],
+                "default_subtitle_track": best_sub["stream_index"] if best_sub else None,
+            })
         return items
 
     def scan_folder(self, folder):
         return [str(media_path(p)) for p in sorted(_path(folder).iterdir(), key=lambda p: p.name.casefold())
                 if p.suffix.lower() in MEDIA_EXTENSIONS and p.is_file()]
+
+    def expand_paths(self, raw_paths):
+        items = []
+        for raw in _list(raw_paths, "paths"):
+            path = _path(raw)
+            if ".." in path.parts or (path.drive and not path.is_absolute()):
+                raise ValueError("媒体路径包含无效的目录引用")
+            path = _plain_path(path).resolve(strict=True)
+            is_dir = path.is_dir()
+            if not is_dir and not path.is_file():
+                raise ValueError("请选择普通文件或文件夹")
+            item = {"input": str(path), "is_dir": is_dir, "name": path.name if is_dir else path.stem,
+                    "audio_files": [], "video_files": [], "subtitle_files": []}
+            files = sorted(path.iterdir(), key=lambda p: tuple(
+                int(part) if part.isdecimal() else part for part in re.split(r"(\d+)", p.name.casefold())
+            )) if is_dir else (path,)
+            for file in files:
+                ext = file.suffix.lower()
+                if ext in AUDIO_EXTENSIONS:
+                    key = "audio_files"
+                elif ext in VIDEO_EXTENSIONS:
+                    key = "video_files"
+                elif ext in SUBTITLE_SUFFIXES:
+                    key = "subtitle_files"
+                else:
+                    continue
+                if is_dir:
+                    file = _relative(path, file.name)
+                if file.is_file():
+                    item[key].append(str(file))
+            items.append(item)
+        return {"items": items, "seeds_root": str((self.install_root / "seeds").resolve())}
 
     def _audio_tools(self):
         with self.lock:
@@ -1174,6 +1470,48 @@ class StudioBackend:
             raise ValueError("指定范围内没有可解码的音频")
         return decoded.stdout, rate, channels, 2, round(start * rate) / rate
 
+    def _write_edit_audio(self, output, intervals, *, minimum=0., gap_seconds=0.12):
+        if any(start < 0 or end <= start for _, start, end in intervals):
+            raise ValueError("调整后的音频区间为空")
+        formats = {_pcm_format(path) for path, _, _ in intervals} if len(intervals) > 1 else set()
+        convert = len(formats) > 1 or None in formats
+
+        def read_pcm(path, start, end):
+            if not convert:
+                return self._read_pcm_slice(path, start, end)[:4]
+            ffmpeg, _ = self._audio_tools()
+            command = [str(ffmpeg), "-nostdin", "-v", "error", "-ss", str(start), "-i", str(path),
+                       "-t", str(end - start), "-map", "0:a:0", "-ar", "48000", "-ac", "2",
+                       "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1"]
+            result = subprocess.run(command, capture_output=True, creationflags=_NO_WINDOW)
+            if result.returncode or not result.stdout:
+                raise ValueError("FFmpeg 无法解码所选音频区间")
+            return result.stdout, 48000, 2, 2
+
+        chunks = (read_pcm(*interval) for interval in intervals)
+        pcm, rate, channels, width = next(chunks)
+        frame_size = width * channels
+        frames = len(pcm) // frame_size
+        gap = round(rate * gap_seconds)
+        silence = bytes([128 if width == 1 else 0]) * (gap * frame_size)
+        descriptor, name = tempfile.mkstemp(dir=output.parent, suffix=".tmp")
+        try:
+            with os.fdopen(descriptor, "wb") as stream, wave.open(stream, "wb") as wav:
+                wav.setparams((channels, width, rate, 0, "NONE", "not compressed"))
+                wav.writeframesraw(pcm)
+                for pcm, part_rate, part_channels, part_width in chunks:
+                    if (rate, channels, width) != (part_rate, part_channels, part_width):
+                        raise ValueError("片段音频格式发生变化")
+                    wav.writeframesraw(silence)
+                    wav.writeframesraw(pcm)
+                    frames += gap + len(pcm) // frame_size
+            if frames < math.floor(minimum * rate):
+                raise ValueError("切分后的每段音频至少需要 0.15 秒")
+            os.replace(name, output)
+            return frames / rate
+        finally:
+            Path(name).unlink(missing_ok=True)
+
     def get_media_slice_wav(self, audio_path, start: float, end: float) -> bytes:
         path = media_path(audio_path)
         start, end = _slice_bounds(start, end)
@@ -1196,6 +1534,52 @@ class StudioBackend:
                 while len(self._media_slices) > 24 or sum(map(len, self._media_slices.values())) > limit:
                     self._media_slices.popitem(last=False)
         return payload
+
+    def get_video_slice_mp4(self, path_str: str, start: float, end: float) -> tuple[bytes, str]:
+        src = _video_path(path_str)
+        start, end = _slice_bounds(start, end)
+        st = src.stat()
+        key = (str(src), st.st_mtime_ns, st.st_size, round(start, 3), round(end, 3))
+        with self.lock:
+            if key in self._video_slices:
+                self._video_slices.move_to_end(key)
+                return self._video_slices[key]
+            preferred = self._video_slice_encoder
+            ffmpeg = self.context.ffmpeg if self.context else None
+        if not ffmpeg:
+            from extractor.config import FFMPEG
+            ffmpeg = FFMPEG
+        with tempfile.TemporaryDirectory(prefix="voice_video_slice_") as directory:
+            candidates = sorted(_VIDEO_SLICE_ENCODERS, key=lambda candidate: candidate[0] != preferred)
+            for encoder, mime, suffix, options in candidates:
+                output = Path(directory) / (encoder + suffix)
+                command = [str(ffmpeg), "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{start:.4f}",
+                           "-i", str(src), "-t", f"{end - start:.4f}", "-map", "0:v:0", "-an", "-sn", "-dn",
+                           "-vf", "scale=w='min(854,max(2,trunc(iw/2)*2))':h=-2", *options, str(output)]
+                try:
+                    result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True,
+                                            timeout=30, creationflags=_NO_WINDOW)
+                except subprocess.TimeoutExpired as exc:
+                    detail = "编码超过 30 秒 " + (exc.stderr or b"").decode("utf-8", "replace")[-1000:]
+                else:
+                    if result.returncode == 0 and output.is_file() and output.stat().st_size:
+                        payload = output.read_bytes()
+                        break
+                    detail = result.stderr.decode("utf-8", "replace").strip()[-1000:] or f"退出码 {result.returncode}，无可用视频切片"
+                with self.lock:
+                    if self._video_slice_encoder == encoder:
+                        self._video_slice_encoder = None
+            else:
+                raise ValueError(f"FFmpeg 已尝试所有候选编码器，仍无法生成视频切片。{encoder}：{detail}")
+        limit = 32 * 1024 * 1024
+        with self.lock:
+            self._video_slice_encoder = encoder
+            if len(payload) <= limit:
+                self._video_slices[key] = (payload, mime)
+                self._video_slices.move_to_end(key)
+                while len(self._video_slices) > 16 or sum(len(data) for data, _ in self._video_slices.values()) > limit:
+                    self._video_slices.popitem(last=False)
+        return payload, mime
 
     def get_waveform_peaks(self, audio_path: Path, bins: int = 480, start=None, end=None) -> dict:
         path = media_path(audio_path)
@@ -1304,18 +1688,30 @@ class StudioBackend:
                 raise ValueError(f"无效字幕：{name}")
             subtitles[str(media_path(target))] = str(path)
         tracks = {str(media_path(k)): int(v) for k, v in _object(data.get("audio_tracks", {}), "audio_tracks").items()}
-        if (set(subtitles) | set(tracks)) - set(targets) or any(v < 0 for v in tracks.values()):
+        sub_tracks = {str(media_path(k)): int(v) for k, v in _object(data.get("subtitle_tracks", {}), "subtitle_tracks").items()}
+        disabled_subs = sorted({str(media_path(p)) for p in _list(data.get("disabled_subtitles", []), "disabled_subtitles") if p})
+        target_set = set(targets)
+        if (set(subtitles) | set(tracks)) - target_set or any(v < 0 for v in tracks.values()):
             raise ValueError("字幕或音轨绑定无效")
+        if (set(sub_tracks) | set(disabled_subs)) - target_set or any(v < 0 for v in sub_tracks.values()):
+            raise ValueError("字幕轨或禁用字幕绑定无效")
+        for target in disabled_subs:
+            subtitles.pop(target, None)
+            sub_tracks.pop(target, None)
+        for target in subtitles:
+            sub_tracks.pop(target, None)
         prefs = self.get_settings()
-        options = {k: prefs[k] for k in DEFAULT_SETTINGS if k not in ("blind_mode", "auto_next_on_rate", "check_updates_on_startup")}
+        excluded = ("blind_mode", "auto_next_on_rate", "check_updates_on_startup", "export_fade_ms", "export_pad_ms")
+        options = {k: prefs[k] for k in DEFAULT_SETTINGS if k not in excluded}
         options["cluster_identity_mode"] = "enforce"
-        options.update(_object(data.get("options", {}), "options"))
+        options.update((k, v) for k, v in _object(data.get("options", {}), "options").items() if k not in excluded)
         if not 0.50 <= float(options["speaker_threshold"]) <= 0.90:
             raise ValueError("声纹阈值应在 0.50 到 0.90 之间")
         if options.get("cluster_bootstrap") and options.get("export_all_sentences"):
             raise ValueError("单集自适应扩充参考与输出全部单句不能同时开启")
         request = {"targets": targets, "target_roles": roles, "references": roles[0]["references"] if roles else [],
-                   "subtitles": subtitles, "audio_tracks": tracks, "negative_groups": groups,
+                   "subtitles": subtitles, "subtitle_tracks": sub_tracks, "disabled_subtitles": disabled_subs,
+                   "audio_tracks": tracks, "negative_groups": groups,
                    "export_all_speakers": bool(data.get("export_all_speakers") or not roles),
                    "options": options, "output_root": str(output)}
         if resume:
@@ -1332,6 +1728,7 @@ class StudioBackend:
                     raise ValueError("请先完成安装或环境扫描")
                 output = _path(data.get("output_root") or self.output_root).resolve()
                 request = self._job_request(data, output)
+                self._stop_stt_worker()
                 output.mkdir(parents=True, exist_ok=True)
                 ctx.layout.requests.mkdir(parents=True, exist_ok=True)
                 ctx.layout.logs.mkdir(parents=True, exist_ok=True)
@@ -1339,9 +1736,12 @@ class StudioBackend:
                 request_path = ctx.layout.requests / f"request_{job_id}.json"
                 _atomic_json(request_path, request)
                 log = (ctx.layout.logs / f"job_{job_id}.log").open("w", encoding="utf-8", buffering=1)
+                env = ctx.backend_environment(output)
+                if not request["options"].get("cleanup_work", False):
+                    env.setdefault("VOICE_EXTRACT_PERSIST_CACHE", "1")
                 process = subprocess.Popen(
                     [str(ctx.python), "-u", str(ctx.source_root / "desktop_worker.py"), str(request_path)],
-                    cwd=ctx.source_root, env=ctx.backend_environment(output), stdin=subprocess.DEVNULL,
+                    cwd=ctx.source_root, env=env, stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
                     creationflags=_NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
                 )
@@ -1368,6 +1768,7 @@ class StudioBackend:
                     request_path.unlink(missing_ok=True)
                 self._process = self._process_job = self._activity = None
                 self._job.update(running=False, status="idle")
+                self._stt_ready.notify_all()
                 raise
 
     def _read_worker(self, process, job, request_path, log):
@@ -1419,6 +1820,7 @@ class StudioBackend:
                                      result=terminal)
                     self._logs.append(self._job["message"])
                     self._process = self._process_job = self._activity = None
+                    self._stt_ready.notify_all()
                     self.events.publish("job_complete" if success else "job_error", terminal)
 
     def cancel_job(self):
@@ -1533,10 +1935,164 @@ class StudioBackend:
         _relative(batch, manifest_path(batch).name)
         return load_batch_manifest(batch)
 
+    def _start_stt_worker(self):
+        python, resource, environment, preamble = resolve_frozen_python(self.install_root)
+        if not getattr(sys, "frozen", False):
+            source = Path(__file__).resolve().parent.parent
+            if not python.is_file():
+                python = self.context.python if self.context else Path(sys.executable)
+            preamble += f"sys.path.insert(0, {str(source)!r}); "
+            resource = source
+        if self.context:
+            environment.update(self.context.backend_environment(self.output_root))
+        environment["PYTHONIOENCODING"] = "utf-8"
+        script = preamble + "from launcher.stt_worker import main; main()"
+        proc = subprocess.Popen([str(python), "-B", "-X", "utf8", "-u", "-c", script],
+                                cwd=resource, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, encoding="utf-8", creationflags=_NO_WINDOW)
+        replies = queue.Queue()
+
+        def read_replies():
+            try:
+                with proc.stdout as stream:
+                    for line in stream:
+                        replies.put(line)
+            finally:
+                replies.put(None)
+
+        job = None
+        try:
+            job = _WorkerJob(proc)
+            threading.Thread(target=read_replies, name="studio-stt-output", daemon=True).start()
+        except Exception:
+            if job:
+                job.close()
+            proc.kill()
+            proc.wait()
+            proc.stdin.close()
+            proc.stdout.close()
+            raise
+        self._stt_proc, self._stt_job, self._stt_replies = proc, job, replies
+
+    def _stop_stt_worker(self):
+        # Called with self.lock held. The stdout reader never takes this lock.
+        proc, job = self._stt_proc, self._stt_job
+        self._stt_proc = self._stt_job = self._stt_replies = None
+        if proc is None:
+            return
+        try:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        finally:
+            job.close()
+
+    def _request_stt(self, audio, language):
+        request_id = uuid.uuid4().hex
+        line = json.dumps({"id": request_id, "audio_path": str(audio), "language": language}) + "\n"
+        failures = 0
+        while True:
+            proc = None
+            try:
+                with self._stt_ready:
+                    self._stt_ready.wait_for(lambda: self._activity != "extraction" or self.shutdown_requested.is_set())
+                    if self.shutdown_requested.is_set():
+                        raise RuntimeError("工作室已关闭")
+                    if self._stt_proc is None or self._stt_proc.poll() is not None:
+                        self._stop_stt_worker()
+                        self._start_stt_worker()
+                    proc, replies = self._stt_proc, self._stt_replies
+                    proc.stdin.write(line)
+                    proc.stdin.flush()
+                response = replies.get(timeout=120)
+                if response is None:
+                    raise BrokenPipeError("语音识别进程意外退出")
+            except (OSError, queue.Empty) as exc:
+                with self.lock:
+                    if proc is not None and proc is not self._stt_proc:
+                        continue  # Extraction preempted this request. Resume after it finishes.
+                    self._stop_stt_worker()
+                if isinstance(exc, queue.Empty):
+                    raise TimeoutError("语音识别超时（120 秒）") from exc
+                if proc is None or failures:
+                    raise
+                failures += 1
+                continue
+            reply = json.loads(response)
+            if reply.get("id") != request_id:
+                raise ValueError("语音识别响应编号不匹配")
+            if not reply.get("ok"):
+                raise ValueError(reply.get("error") or "语音识别失败")
+            return {"text": reply["text"], "language": reply["language"]}
+
+    def _stt_segment(self, batch, relative):
+        def locate(manifest):
+            return next(((i, row) for i, row in enumerate(manifest["sentences"], 1)
+                         if isinstance(row, dict) and row.get("audio_file") == relative and row.get("stt_pending")),
+                        (None, None))
+
+        event = {"batch": batch.name, "audio_file": relative}
+        with self.batch_lock:
+            ordinal, row = locate(self._manifest(batch))
+            if row is None:
+                return
+            event["ordinal"] = ordinal
+            self.events.publish("segment_stt", {**event, "status": "running"})
+        try:
+            audio = _relative(batch, relative)
+            language = str(row.get("language") or row.get("language_code") or "").upper()
+            aliases = {"JAPANESE": "JA", "CHINESE": "ZH", "MANDARIN": "ZH", "ENGLISH": "EN",
+                       "KOREAN": "KO", "CANTONESE": "YUE"}
+            language = aliases.get(language, language)
+            result = self._request_stt(audio, language if language in ("JA", "ZH", "EN", "KO", "YUE") else "auto")
+        except Exception as exc:
+            result = {"error": str(exc)}
+        with self.batch_lock:
+            manifest = self._manifest(batch)
+            ordinal, row = locate(manifest)
+            if row is None:
+                return
+            if "error" not in result:
+                row.update(**result, whisper_text=result["text"])
+            row.pop("stt_pending", None)
+            _atomic_json(_relative(batch, manifest_path(batch).name), manifest)
+            self.events.publish("segment_stt", {**event, "ordinal": ordinal, **result,
+                                                "status": "error" if "error" in result else "done"})
+
+    def _consume_stt(self):
+        while True:
+            task = self._stt_queue.get()
+            try:
+                if task is None:
+                    return
+                batch, relative = task
+                self._stt_segment(batch, relative)
+            except Exception as exc:
+                self.events.publish("segment_stt", {"batch": batch.name, "audio_file": relative,
+                                                    "status": "error", "error": str(exc)})
+            finally:
+                self._stt_queue.task_done()
+
+    def _enqueue_stt(self, batch, rows):
+        # Segment edits and close() serialize queue producers under batch_lock.
+        if self._stt_thread is None:
+            self._stt_thread = threading.Thread(target=self._consume_stt, name="studio-stt", daemon=True)
+            self._stt_thread.start()
+        for row in rows:
+            self._stt_queue.put((batch, row["audio_file"]))
+
     def _resolve_segment_context(self, batch: Path, row: dict, audio_path: Path) -> dict:
         diag = row.get("diagnostics") or {}
         if not isinstance(diag, dict):
             diag = {}
+        if diag.get("is_merged_clip"):
+            return {"available": False}
         span = diag.get("source_span") or [row.get("start", 0.0), row.get("end", 0.0)]
         try:
             core_start, core_end = map(float, span)
@@ -1556,7 +2112,9 @@ class StudioBackend:
         with self.batch_lock:
             batch = self._batch_dir(identifier)
             manifest = self._manifest(batch)
-            reviews = read_review(batch).get("reviews", {})
+            annotation = read_review(batch)
+            reviews = annotation.get("reviews", {})
+            seed_overrides = annotation.get("seed_overrides") or {}
             segments, languages = [], set()
             speakers = {_speaker(s): dict(s) for s in manifest.get("speakers") or () if isinstance(s, dict)}
             for ordinal, row, path, relative in reviewable(batch, manifest):
@@ -1583,22 +2141,36 @@ class StudioBackend:
                     speaker["reviewable_duration"] = speaker.get("reviewable_duration", 0) + duration
                 segment = {"ordinal": ordinal, "path": str(path), "file": str(path), "filename": path.name,
                            "context": self._resolve_segment_context(batch, row, path),
+                           **_resolve_segment_video(batch, manifest, row, duration),
+                           "stt_pending": bool(row.get("stt_pending")),
                            "audio_file": str(path), "relative": relative, "duration": duration, "text": text,
                            "raw_text": text, "view": view, "language": language, "row": row, "speaker_label": label,
                            "speaker_kind": row.get("speaker_kind") or diagnostics.get("speaker_kind", ""),
                            "tier": diagnostics.get("speaker_tier", ""), "score": row.get("speaker_score"),
                            "review_rank": rank if math.isfinite(rank) else None, "information_rank": information_rank(row),
                            "high_confidence_borderline": high_confidence_borderline(row), "review": item}
+                segment["suspicion_score"] = _suspicion_score(segment, diagnostics)
                 if item.get("label") == "partial":
                     segment["partial_intervals"] = partial_intervals(row, item)
                     segment["partial_keep_segments"] = partial_keep_segments(row, item)
                 segments.append(segment)
+            labels = {s["speaker_label"] for s in segments if s["speaker_label"]}
+            if not labels or (len(labels) == 1 and not manifest.get("speakers")):
+                speakers = {}
+            auto_seed_ordinals = _auto_seed_ordinals(segments, speakers)
+            for segment in segments:
+                ordinal = segment["ordinal"]
+                segment["seed_auto"] = ordinal in auto_seed_ordinals
+                segment["is_seed"] = bool(seed_overrides.get(str(ordinal), segment["seed_auto"]))
             for speaker in speakers.values():
                 if speaker.get("accepted_count") is None:
                     speaker["accepted_count"] = speaker.get("reviewable_count") or 0
                 if speaker.get("total_duration") is None:
                     speaker["total_duration"] = round(speaker.get("reviewable_duration") or 0.0, 3)
             return {"name": batch.name, "path": str(batch), "manifest": manifest, "reviews": reviews,
+                    "default_speaker_name": str(manifest.get("speaker") or manifest.get("target_name") or "target"),
+                    "seeds_root": str((self.install_root / "seeds").resolve()),
+                    "batch_has_video": any(segment["has_video_source"] for segment in segments),
                     "review_path": str(review_path(batch)), "segments": segments, "speakers": list(speakers.values()),
                     "cluster_summary": self._cluster_summary(batch), "languages": sorted(languages)}
 
@@ -1607,12 +2179,235 @@ class StudioBackend:
             batch = self._batch_dir(identifier)
             reviews = _object(data.get("reviews"), "reviews")
             if reviews:
-                rows = validated_rows(batch, self._manifest(batch), reviews)
-                if len(rows) != len(reviews):
-                    raise ValueError("标注中含有无法对应到片段的序号")
+                rows = {str(i): (i, row, clip) for i, row, clip, _ in reviewable(batch, self._manifest(batch))}
+                for key, item in reviews.items():
+                    if key not in rows:
+                        raise ValueError("标注中含有无法对应到片段的序号")
+                    validate_review_item(*rows[key], item)
             payload = {**read_review(batch), "version": "2.0", "batch_id": batch.name, "reviewer": "desktop_user",
                        "updated_at": time.time(), "reviews": reviews}
             return {"path": str(write_review(batch, payload)), "count": len(reviews)}
+
+    def save_seeds(self, identifier, data):
+        updates = _object(data.get("seed_overrides"), "seed_overrides")
+        with self.batch_lock:
+            batch = self._batch_dir(identifier)
+            valid = {i for i, _, _, _ in reviewable(batch, self._manifest(batch))}
+            annotation = read_review(batch)
+            overrides = {} if data.get("replace") is True else dict(annotation.get("seed_overrides") or {})
+            for key, value in updates.items():
+                try:
+                    ordinal = int(str(key))
+                except ValueError:
+                    raise ValueError(f"选种序号无效：{key}") from None
+                if ordinal not in valid:
+                    raise ValueError(f"选种序号无效：{key}")
+                key = str(ordinal)
+                if value is None:
+                    overrides.pop(key, None)
+                elif type(value) is bool:
+                    overrides[key] = value
+                else:
+                    raise ValueError("选种状态须为布尔值或 null")
+            write_review(batch, {**annotation, "seed_overrides": overrides})
+            return {"ok": True, "seed_overrides": overrides}
+
+    def _edit_sources(self, identifier, ordinals):
+        if self.shutdown_requested.is_set():
+            raise BusyError("工作室正在关闭")
+        batch = self._batch_dir(identifier)
+        manifest = self._manifest(batch)
+        rows = {i: (row, clip, rel) for i, row, clip, rel in reviewable(batch, manifest)}
+        sources = []
+        for ordinal in ordinals:
+            if ordinal not in rows:
+                raise ValueError(f"第 {ordinal} 段没有可编辑的音频")
+            row, clip, relative = rows[ordinal]
+            _relative(batch, relative)
+            context = self._resolve_segment_context(batch, row, clip)
+            diagnostics = row.get("diagnostics") or {}
+            span = diagnostics.get("source_span") if isinstance(diagnostics, dict) else None
+            start, end = span or (row.get("start", 0.), row.get("end"))
+            start, end = _edit_seconds(start), _edit_seconds(end)
+            if start < 0 or end <= start:
+                raise ValueError(f"第 {ordinal} 段的原始时间范围无效")
+            sources.append(_EditSource(ordinal, row, clip, context, start, end))
+        return batch, manifest, read_review(batch), sources
+
+    def _commit_edit(self, batch, manifest, annotation, sources, new_rows):
+        first = sources[0].ordinal
+        selected = {src.ordinal for src in sources}
+        sentences, mapping = [], {}
+        for i, row in enumerate(manifest["sentences"], 1):
+            if i == first:
+                sentences.extend(new_rows)
+            if i not in selected:
+                sentences.append(row)
+                mapping[i] = len(sentences)
+
+        reviews = annotation.get("reviews", {})
+        remapped = {}
+        for key, item in reviews.items():
+            ordinal = int(key)
+            if ordinal in selected:
+                continue
+            if ordinal not in mapping:
+                raise ValueError(f"标注中含有无法对应到片段的序号：{key}")
+            current = mapping[ordinal]
+            remapped[str(current)] = {**item, "ordinal": current}
+        if len(sources) > 1:
+            source_reviews = [reviews.get(str(src.ordinal), {}) for src in sources]
+            label = source_reviews[0].get("label")
+            if label in LABELS - {"partial"} and all(item.get("label") == label for item in source_reviews[1:]):
+                remapped[str(first)] = {"ordinal": first, "filename": Path(new_rows[0]["audio_file"]).name,
+                                        "label": label}
+                notes = source_reviews[0].get("notes")
+                if notes and all(item.get("notes") == notes for item in source_reviews[1:]):
+                    remapped[str(first)]["notes"] = notes
+
+        updated = {**manifest, "sentences": sentences}
+        accepted = [row for row in sentences if isinstance(row, dict) and row.get("accepted")]
+        if "accepted_count" in updated:
+            updated["accepted_count"] = len(accepted)
+        if "rejected_count" in updated:
+            updated["rejected_count"] = len(sentences) - len(accepted)
+        if manifest.get("speakers"):
+            affected = {_speaker(src.row) for src in sources}
+            speakers = copy.deepcopy(manifest["speakers"])
+            for speaker in speakers:
+                if not isinstance(speaker, dict) or _speaker(speaker) not in affected:
+                    continue
+                members = [r for r in accepted if _speaker(r) == _speaker(speaker)]
+                speaker["accepted_count"] = len(members)
+                speaker["total_duration"] = round(sum(float(r["end"]) - float(r["start"]) for r in members), 3)
+            updated["speakers"] = speakers
+
+        output = _relative(batch, "batch_manifest.json")
+        annotation_existed = review_path(batch).exists()
+        updated_annotation = dict(annotation)
+        if "seed_overrides" in annotation:
+            overrides = annotation.get("seed_overrides") or {}
+            updated_annotation["seed_overrides"] = {str(new): overrides[str(old)] for old, new in mapping.items()
+                                                   if str(old) in overrides}
+            if len(sources) > 1:
+                value = overrides.get(str(first))
+                if isinstance(value, bool) and all(overrides.get(str(src.ordinal)) is value for src in sources[1:]):
+                    updated_annotation["seed_overrides"][str(first)] = value
+        saved = write_review(batch, {**updated_annotation, "version": "2.0", "batch_id": batch.name,
+                                     "updated_at": time.time(), "reviews": remapped})
+        try:
+            _atomic_json(output, updated)
+        except Exception:
+            if annotation_existed:
+                write_review(batch, annotation)
+            else:
+                saved.unlink(missing_ok=True)  # Restore legacy annotation lookup, if applicable.
+            raise
+
+        self._batch_cache.pop(batch.name, None)
+        if self._batch_changes is not None:
+            self._batch_changes.close()
+            self._batch_changes = None
+        return sentences
+
+    def _replace_segments(self, batch, manifest, annotation, sources, edits, *, concat=False):
+        first = sources[0]
+        created, new_rows = [], []
+        try:
+            for suffix, start, end, intervals in edits:
+                path = _edit_destination(first.clip, suffix)
+                duration = self._write_edit_audio(path, intervals, minimum=0.15 if len(sources) == 1 else 0.)
+                created.append(path)
+                if concat:
+                    end = start + duration
+                row = _edited_row(first.row, path.relative_to(batch).as_posix(), start, end, concat=concat)
+                if not concat:
+                    diag = row["diagnostics"]
+                    source_media = (row.get("source_media") or diag.get("source_media")
+                                    or (manifest.get("source_media_map") or {}).get(row.get("target"))
+                                    or manifest.get("source_media"))
+                    if source_media:
+                        row["source_media"] = source_media
+                    track = row.get("audio_stream_index", diag.get("audio_stream_index", manifest.get("audio_stream_index")))
+                    if track is not None:
+                        row["audio_stream_index"] = track
+                if len(sources) > 1:
+                    row["accepted"] = True
+                new_rows.append(row)
+            sentences = self._commit_edit(batch, manifest, annotation, sources, new_rows)
+        except Exception:
+            for path in created:
+                path.unlink(missing_ok=True)
+            raise
+        self._enqueue_stt(batch, new_rows)
+        _trash_edit_sources(batch, sources, sentences)
+
+    def split_segment(self, identifier, data):
+        ordinal = data.get("ordinal")
+        if type(ordinal) is not int or ordinal < 1:
+            raise ValueError("ordinal 必须为正整数")
+        split = _edit_seconds(data.get("split_time"))
+        left = _edit_seconds(data.get("start_adjust", 0.))
+        right = _edit_seconds(data.get("end_adjust", 0.))
+        with self.batch_lock:
+            batch, manifest, annotation, sources = self._edit_sources(identifier, [ordinal])
+            src = sources[0]
+            path, start, end, origin = src.audio_interval(left, right)
+            cut = origin + split
+            if cut - start < 0.15 - 1e-9 or end - cut < 0.15 - 1e-9:
+                raise ValueError("切分点两侧均须保留至少 0.15 秒")
+            split_at = src.start + split
+            edits = [("p1", src.start + (start - origin), split_at, [(path, start, cut)]),
+                     ("p2", split_at, src.start + (end - origin), [(path, cut, end)])]
+            self._replace_segments(batch, manifest, annotation, sources, edits)
+            return {"detail": self.batch_detail(identifier), "created_ordinals": [ordinal, ordinal + 1],
+                    "stt_queued": 2}
+
+    def merge_segments(self, identifier, data):
+        raw = _list(data.get("ordinals"), "ordinals")
+        if any(type(i) is not int or i < 1 for i in raw):
+            raise ValueError("ordinals 必须全部为正整数")
+        ordinals = sorted(set(raw))
+        if not 2 <= len(ordinals) <= 30:
+            raise ValueError("请选择 2 至 30 段音频合并")
+        mode = data["mode"] if "mode" in data else self.get_settings()["merge_audio_mode"]
+        if mode not in ("timeline", "concat"):
+            raise ValueError("合并模式无效")
+        with self.batch_lock:
+            batch, manifest, annotation, sources = self._edit_sources(identifier, ordinals)
+            reviews = annotation.get("reviews", {})
+            intervals, timeline = [], []
+            for src in sources:
+                adjustment = reviews.get(str(src.ordinal), {}).get("boundary_adjust") or {}
+                left = _edit_seconds(adjustment.get("left_delta", 0.))
+                right = _edit_seconds(adjustment.get("right_delta", 0.))
+                path, start, end, _ = src.audio_interval(left, right)
+                if end <= start:
+                    raise ValueError(f"第 {src.ordinal} 段调整后的音频区间为空")
+                intervals.append((path, start, end))
+                if src.context["available"]:
+                    timeline.append((Path(src.context["stem_path"]), src.start + left, src.end + right))
+
+            reason = ""
+            if mode == "timeline":
+                if len(timeline) != len(sources) or len({path for path, _, _ in timeline}) != 1:
+                    reason = "所选片段跨集或缺少整集母带，已自动直接拼接"
+                else:
+                    start = max(0., min(a for _, a, _ in timeline))
+                    end = min(sources[0].context["stem_duration"], max(b for _, _, b in timeline))
+                    if end - start > 120.0:
+                        reason = "时间轴跨度超过 120 秒，已自动直接拼接"
+                    elif end - start < 0.15 - 1e-9:
+                        reason = "时间轴跨度不足 0.15 秒，已自动直接拼接"
+                    else:
+                        intervals = [(timeline[0][0], start, end)]
+            concat = mode == "concat" or bool(reason)
+            if concat:
+                start = end = 0.
+            edits = [(f"m{len(sources)}", start, end, intervals)]
+            self._replace_segments(batch, manifest, annotation, sources, edits, concat=concat)
+            return {"detail": self.batch_detail(identifier), "merged_ordinal": ordinals[0],
+                    "actual_mode": "concat" if concat else "timeline", "fallback_reason": reason, "stt_queued": 1}
 
     def change_speaker(self, identifier, action, data):
         with self.batch_lock:
@@ -1640,30 +2435,125 @@ class StudioBackend:
             cards = discover_batch_speakers(self._batch_dir(identifier))
             return [{**card, "top_seeds": card.get("recommended_seeds", [])} for card in cards]
 
+    def _seed_audio_source(self, batch, segment, scratch):
+        clip = _relative(batch, segment["relative"])
+        row, review = segment["row"], segment["review"]
+        adjustment = review.get("boundary_adjust") or {}
+        left = _edit_seconds(adjustment.get("left_delta", 0.0))
+        right = _edit_seconds(adjustment.get("right_delta", 0.0))
+        partial = review.get("label") == "partial"
+        if not (left or right or partial):
+            return clip
+
+        context = segment["context"]
+        source = _EditSource(segment["ordinal"], row, clip, context,
+                             float(context.get("core_start", row.get("start") or 0.0)),
+                             float(context.get("core_end", row.get("end") or 0.0)))
+        path, start, end, origin = source.audio_interval(left, right)
+        intervals = []
+        cursor = start
+        for a, b in partial_intervals(row, review) if partial else ():
+            stop = min(end, origin + a)
+            if stop > cursor:
+                intervals.append((path, cursor, stop))
+            cursor = max(cursor, origin + b)
+        if end > cursor:
+            intervals.append((path, cursor, end))
+        if not intervals:
+            raise ValueError(f"第 {segment['ordinal']} 段调整后没有可用的种子音频")
+        cropped = scratch / f"clip_{segment['ordinal']}.wav"
+        self._write_edit_audio(cropped, intervals, gap_seconds=0.0)
+        return cropped
+
     def export_seeds(self, identifier, data):
+        label = str(data.get("speaker_label") or "").strip()
+        safe_name = _sanitize_seed_folder_name(str(data.get("speaker_name") or label or "target"), 1)
+        seeds_root = _plain_path(_path(data.get("destination") or self.install_root / "seeds")).resolve()
+        role_dir = _relative(seeds_root, safe_name)
         with self.batch_lock:
             batch = self._batch_dir(identifier)
-            label = data.get("speaker_label")
-            result = export_batch_seeds(batch, [label] if label else None)
-            if data.get("destination"):
-                directory = _path(data["destination"]).resolve()
-                directory.mkdir(parents=True, exist_ok=True)
-                source_root = Path(result["output_dir"]).resolve()
-                paths = []
-                for value in result["paths"]:
-                    source = _relative(source_root, Path(value).relative_to(source_root))
-                    dest = _relative(directory, source.relative_to(source_root))
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    if dest != source:
-                        shutil.copy2(source, dest)
-                    paths.append(str(dest))
-                result.update(output_dir=str(directory), paths=paths)
-            return result
+            try:
+                segments = self.batch_detail(identifier)["segments"]
+            except FileNotFoundError:
+                if manifest_path(batch).exists():
+                    raise
+                segments = []  # Older discovery-only batches can contain just per-episode reports.
+            scoped = {s["ordinal"]: s for s in segments if not label or s["speaker_label"] == label}
+            annotation = read_review(batch)
+            overrides = dict(annotation.get("seed_overrides") or {})
+            explicit = "ordinals" in data
+            if explicit:
+                ordinals = _list(data["ordinals"], "ordinals")
+                if any(type(i) is not int or i not in scoped for i in ordinals):
+                    raise ValueError("种子序号无效或不属于所选角色")
+                ordinals = list(dict.fromkeys(ordinals))
+                selected = set(ordinals)
+                selected_labels = {scoped[i]["speaker_label"] for i in ordinals}
+                overrides.update({str(i): i in selected for i, s in scoped.items()
+                                  if not selected_labels or s["speaker_label"] in selected_labels})
+            else:
+                ordinals = [i for i, s in scoped.items() if s["is_seed"]]
+
+            seeds_root.mkdir(parents=True, exist_ok=True)
+            warnings = []
+            with tempfile.TemporaryDirectory(prefix=".seed_export_", dir=seeds_root) as tmp:
+                scratch = Path(tmp)
+                inputs = [self._seed_audio_source(batch, scoped[i], scratch) for i in ordinals]
+                if not inputs and not explicit and not any(str(i) in overrides for i in scoped):
+                    legacy_root = _relative(batch, "discovered_seeds")
+                    legacy = export_batch_seeds(batch, [label] if label else None)
+                    inputs = [_relative(legacy_root, Path(p).relative_to(legacy_root)) for p in legacy["paths"]]
+                    warnings.extend(legacy.get("warnings") or ())
+                    if not inputs:
+                        return {"paths": [], "output_dir": str(role_dir), "seeds_root": str(seeds_root),
+                                "speaker_name": safe_name, "count": 0, "warnings": warnings}
+
+                staged_dir = scratch / "prepared"
+                staged_dir.mkdir()
+                staged = [staged_dir / f"{safe_name}_{n:02d}.wav" for n in range(1, len(inputs) + 1)]
+                if inputs:
+                    runner = invoke if getattr(sys, "frozen", False) else execute
+                    runner("prepare_seeds", {"files": [(str(src), str(dest)) for src, dest in zip(inputs, staged)]})
+
+                role_dir = _relative(seeds_root, safe_name)
+                role_dir.mkdir(parents=True, exist_ok=True)
+                previous = [_relative(role_dir, p.name) for p in role_dir.iterdir() if p.suffix.lower() == ".wav"]
+                originals = {Path(s["path"]) for s in segments}
+                if any(p in originals or not p.is_file() for p in previous):
+                    raise ValueError("种子输出目录与原始切片或同名目录冲突")
+                backup = scratch / "previous"
+                backup.mkdir()
+                moved, written = [], []
+                try:
+                    for old in previous:
+                        old.replace(backup / old.name)
+                        moved.append(old)
+                    for prepared in staged:
+                        dest = _relative(role_dir, prepared.name)
+                        prepared.replace(dest)
+                        written.append(dest)
+                    if explicit:
+                        write_review(batch, {**annotation, "seed_overrides": overrides})
+                except Exception:
+                    for path in written:
+                        path.unlink(missing_ok=True)
+                    for old in moved:
+                        (backup / old.name).replace(old)
+                    raise
+            return {"paths": [str(p) for p in written], "output_dir": str(role_dir), "seeds_root": str(seeds_root),
+                    "speaker_name": safe_name, "count": len(written), "warnings": warnings}
  
+
+    def _export_edges(self, options):
+        settings = self.get_settings()
+        return {name: _clamp_float(options.get(name, settings["export_" + name]), 0, limit,
+                                   settings["export_" + name])
+                for name, limit in (("fade_ms", 200), ("pad_ms", 500))}
 
     def export(self, identifier, data):
         batch = self._batch_dir(identifier)
         dest = _path(data.get("destination")).resolve()
+        edges = self._export_edges(data)
         def run(report):
             with self.batch_lock:
                 manifest = self._manifest(batch)
@@ -1673,9 +2563,10 @@ class StudioBackend:
                     reviews = {str(i): reviews[str(i)] for i, row, _, _ in reviewable(batch, manifest)
                                if _speaker(row) == label and str(i) in reviews}
                 quality = data.get("quality")
-                options = {"speaker": data.get("speaker") or "target", "language": data.get("language") or "JA",
+                options = {**edges, "speaker": data.get("speaker") or "target", "language": data.get("language") or "JA",
                            "min_quality_grade": None if quality in (None, "", "全部质量", "all") else quality,
                            "export_format": data.get("export_format") or "standard", "output_mode": data.get("output_mode") or "zip",
+                           "export_video_clips": bool(data.get("export_video_clips", False)),
                            "condition_duration": bool(data.get("condition_duration")), "gpt_sovits_list": bool(data.get("gpt_list", True))}
                 report(0.05, "正在导出复核数据集")
                 runner = invoke if getattr(sys, "frozen", False) else execute
@@ -1689,6 +2580,7 @@ class StudioBackend:
             raise ValueError("请选择批次")
         dest = _path(data.get("destination")).resolve()
         options = _object(data.get("options", {}), "options")
+        options = {**options, **self._export_edges(options)}
         def run(report):
             with self.batch_lock:
                 report(0.05, "正在合并复核语料")
@@ -1754,13 +2646,21 @@ class StudioBackend:
         return self._background_task("update", "update_progress", run)
 
     def close(self):
+        self.shutdown()
+
+    def shutdown(self):
         self.shutdown_requested.set()
+        with self._stt_ready:
+            self._stop_stt_worker()
+            self._stt_ready.notify_all()
         self.cancel_job()
         with self.batch_lock:
+            if self._stt_thread is not None:
+                self._stt_queue.put(None)
             if self._batch_changes is not None:
                 self._batch_changes.close()
         with self.lock:
-            threads = [self._reader, self._background]
+            threads = [self._reader, self._background, self._stt_thread]
         for thread in threads:
             if thread and thread.is_alive() and thread != threading.current_thread():
                 thread.join()

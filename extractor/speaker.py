@@ -199,7 +199,39 @@ class SpeakerSplitResult:
 from .embedding_reuse import cached_batch, configure_cache
 
 
+def _embed_fbank_batches(model, device, waveforms, fbank, batch_size, progress):
+    """Batch identical fbank shapes and return vectors in waveform order."""
+    if not waveforms:
+        return torch.empty((0, 0))
+    groups: dict[int, list[tuple[int, torch.Tensor]]] = {}
+    for index, waveform in enumerate(waveforms):
+        wave = waveform.detach().float().cpu().flatten()
+        if wave.numel() < 8000:
+            wave = F.pad(wave, (0, 8000 - wave.numel()))
+        feature = fbank(wave)
+        groups.setdefault(feature.shape[0], []).append((index, feature))
+
+    output = [None] * len(waveforms)
+    batch_size = max(1, batch_size)
+    completed = 0
+    with torch.inference_mode():
+        for frames in sorted(groups):
+            group = groups[frames]
+            for offset in range(0, len(group), batch_size):
+                batch = group[offset:offset + batch_size]
+                features = torch.stack([feature for _, feature in batch]).to(device)
+                embeddings = F.normalize(model(features), p=2, dim=1).cpu()
+                for (index, _), embedding in zip(batch, embeddings):
+                    output[index] = embedding
+                completed += len(batch)
+                if progress is not None:
+                    progress(completed, len(waveforms))
+    return torch.stack(output)
+
+
 class SpeakerVerifier:
+    _supports_variable_wave_batch = True
+
     def __init__(self, device: str = "cuda") -> None:
         self.device = torch.device("cuda" if device == "cuda" and torch.cuda.is_available() else "cpu")
         code_path = str(SV_CODE)
@@ -228,42 +260,12 @@ class SpeakerVerifier:
         batch_size: int = 48,
         progress: Callable[[int, int], None] | None = None,
     ) -> torch.Tensor:
-        if not waveforms:
-            return torch.empty((0, 0))
-        prepared: list[torch.Tensor] = []
-        groups: dict[int, list[int]] = {}
-        for index, waveform in enumerate(waveforms):
-            value = waveform.detach().float().cpu().flatten()
-            if value.numel() < 8000:
-                value = F.pad(value, (0, 8000 - value.numel()))
-            prepared.append(value)
-            groups.setdefault(value.numel(), []).append(index)
+        def feature(waveform):
+            return shared_fbank(waveform, lambda wave: self.kaldi.fbank(
+                wave.unsqueeze(0), num_mel_bins=80, sample_frequency=16000, dither=0,
+            ), 'eres-kaldi-80-v1')
 
-        output: list[torch.Tensor | None] = [None] * len(prepared)
-        completed = 0
-        for indexes in groups.values():
-            for offset in range(0, len(indexes), max(1, batch_size)):
-                batch_indexes = indexes[offset : offset + max(1, batch_size)]
-                features = torch.stack(
-                    [
-                        shared_fbank(prepared[index], lambda wave: self.kaldi.fbank(
-                            wave.unsqueeze(0),
-                            num_mel_bins=80,
-                            sample_frequency=16000,
-                            dither=0,
-                        ), 'eres-kaldi-80-v1')
-                        for index in batch_indexes
-                    ]
-                )
-                with torch.inference_mode():
-                    embeddings = self.model(features.to(self.device))
-                    embeddings = F.normalize(embeddings.float(), p=2, dim=1).cpu()
-                for index, embedding in zip(batch_indexes, embeddings):
-                    output[index] = embedding
-                completed += len(batch_indexes)
-                if progress is not None:
-                    progress(completed, len(prepared))
-        return torch.stack([value for value in output if value is not None])
+        return _embed_fbank_batches(self.model, self.device, waveforms, feature, batch_size, progress)
 
     def _embedding_from_waveform(self, waveform: torch.Tensor) -> torch.Tensor:
         return self._embeddings_from_waveforms([waveform], batch_size=1)[0]
@@ -407,6 +409,8 @@ class SpeakerVerifier:
 class CAMPlusVerifier:
     """Independent VoxCeleb verifier used only for conservative border cases."""
 
+    _supports_variable_wave_batch = True
+
     def __init__(self, device: str = "cuda") -> None:
         self.device = torch.device("cuda" if device == "cuda" and torch.cuda.is_available() else "cpu")
         from funasr.models.campplus.model import CAMPPlus
@@ -431,39 +435,12 @@ class CAMPlusVerifier:
         batch_size: int = 64,
         progress: Callable[[int, int], None] | None = None,
     ) -> torch.Tensor:
-        if not waveforms:
-            return torch.empty((0, 0))
-        prepared: list[torch.Tensor] = []
-        groups: dict[int, list[int]] = {}
-        for index, waveform in enumerate(waveforms):
-            value = waveform.detach().float().cpu().flatten()
-            if value.numel() < 8000:
-                value = F.pad(value, (0, 8000 - value.numel()))
-            prepared.append(value)
-            groups.setdefault(value.numel(), []).append(index)
+        def feature(waveform):
+            return shared_fbank_centered(waveform, lambda wave: torchaudio.compliance.kaldi.fbank(
+                wave.unsqueeze(0), num_mel_bins=80, sample_frequency=16000,
+            ), 'torchaudio-kaldi-80-v1')
 
-        output: list[torch.Tensor | None] = [None] * len(prepared)
-        completed = 0
-        for indexes in groups.values():
-            for offset in range(0, len(indexes), max(1, batch_size)):
-                batch_indexes = indexes[offset : offset + max(1, batch_size)]
-                features = []
-                for index in batch_indexes:
-                    feature = shared_fbank_centered(prepared[index], lambda wave: torchaudio.compliance.kaldi.fbank(
-                        wave.unsqueeze(0),
-                        num_mel_bins=80,
-                        sample_frequency=16000,
-                    ), 'torchaudio-kaldi-80-v1')
-                    features.append(feature)
-                with torch.inference_mode():
-                    embeddings = self.model(torch.stack(features).to(self.device))
-                    embeddings = F.normalize(embeddings.float(), p=2, dim=1).cpu()
-                for index, embedding in zip(batch_indexes, embeddings):
-                    output[index] = embedding
-                completed += len(batch_indexes)
-                if progress is not None:
-                    progress(completed, len(prepared))
-        return torch.stack([value for value in output if value is not None])
+        return _embed_fbank_batches(self.model, self.device, waveforms, feature, batch_size, progress)
 
     def _embedding_from_waveform(self, waveform: torch.Tensor) -> torch.Tensor:
         return self._embeddings_from_waveforms([waveform], batch_size=1)[0]
@@ -3131,34 +3108,48 @@ class LocalSpeakerTurnSplitter:
         speaker is never averaged together with speech beyond the next cut.
         An invalid or silent context supplies no evidence for a hard boundary.
         """
+        return self.confirm_many_boundary_proposals(
+            waveform, [(span, proposals)], context_seconds=context_seconds,
+            minimum_context_seconds=minimum_context_seconds, primary_threshold=primary_threshold,
+            secondary_threshold=secondary_threshold, minimum_similarity_drop=minimum_similarity_drop,
+            silence_db=silence_db,
+        )[0]
+
+    def confirm_many_boundary_proposals(
+        self, waveform: torch.Tensor, items: Sequence[tuple[TimeSpan, Iterable[float]]],
+        *, context_seconds: float = 1.2, minimum_context_seconds: float = .35,
+        primary_threshold: float = .68, secondary_threshold: float = .52,
+        minimum_similarity_drop: float = .06, silence_db: float = -60.,
+    ) -> list[list[float]]:
+        """Score unique contexts once per encoder, keeping each span's neighbouring cuts."""
         if not (0 < minimum_context_seconds <= context_seconds):
             raise ValueError("Invalid boundary confirmation context")
-        points = sorted({float(point) for point in proposals
-                         if math.isfinite(float(point))
-                         and span.start + minimum_context_seconds <= float(point)
-                         <= span.end - minimum_context_seconds})
-        if not points:
-            return []
         wave = waveform.detach().reshape(-1)
-        edges = [span.start, *points, span.end]
+        confirmed = [[] for _ in items]
         plans = []
-        for index, point in enumerate(points, 1):
-            left = max(edges[index - 1], point - context_seconds)
-            right = min(edges[index + 1], point + context_seconds)
-            if min(point - left, right - point) < minimum_context_seconds - 1e-9:
-                continue
-            a, b, c = [round(value * self.SAMPLE_RATE) for value in (left, point, right)]
-            if not 0 <= a < b < c <= wave.numel():
-                continue
-            middle_left, middle_right = (a + b) // 2, (b + c) // 2
-            ranges = ((a, b), (b, c), (a, middle_left), (middle_left, b),
-                      (b, middle_right), (middle_right, c))
-            if any(end <= start or not bool(torch.isfinite(wave[start:end]).all())
-                   or self._rms_db(wave[start:end]) <= silence_db for start, end in ranges):
-                continue
-            plans.append((point, ranges))
+        for item_index, (span, proposals) in enumerate(items):
+            points = sorted({float(point) for point in proposals
+                             if math.isfinite(float(point))
+                             and span.start + minimum_context_seconds <= float(point)
+                             <= span.end - minimum_context_seconds})
+            edges = [span.start, *points, span.end]
+            for index, point in enumerate(points, 1):
+                left = max(edges[index - 1], point - context_seconds)
+                right = min(edges[index + 1], point + context_seconds)
+                if min(point - left, right - point) < minimum_context_seconds - 1e-9:
+                    continue
+                a, b, c = [round(value * self.SAMPLE_RATE) for value in (left, point, right)]
+                if not 0 <= a < b < c <= wave.numel():
+                    continue
+                middle_left, middle_right = (a + b) // 2, (b + c) // 2
+                ranges = ((a, b), (b, c), (a, middle_left), (middle_left, b),
+                          (b, middle_right), (middle_right, c))
+                if any(end <= start or not bool(torch.isfinite(wave[start:end]).all())
+                       or self._rms_db(wave[start:end]) <= silence_db for start, end in ranges):
+                    continue
+                plans.append(((item_index, point), ranges))
         if not plans:
-            return []
+            return confirmed
 
         def similarities(encoder, active):
             ranges = list(dict.fromkeys(pair for _, pairs in active for pair in pairs))
@@ -3172,27 +3163,29 @@ class LocalSpeakerTurnSplitter:
             cache = {key: (embedding if ok else None)
                      for key, embedding, ok in zip(ranges, embeddings, valid)}
             scores = {}
-            for point, pairs in active:
+            for key, pairs in active:
                 rows = [cache[pair] for pair in pairs]
                 if any(row is None for row in rows):
                     continue
                 cross = float(rows[0] @ rows[1])
                 baseline = min(float(rows[2] @ rows[3]), float(rows[4] @ rows[5]))
-                scores[point] = cross, baseline - cross
+                scores[key] = cross, baseline - cross
             return scores
 
         primary = similarities(self.primary, plans)
-        candidates = [(point, pairs) for point, pairs in plans if point in primary
-                      and primary[point][0] <= primary_threshold
-                      and primary[point][1] >= minimum_similarity_drop * .25]
+        candidates = [(key, pairs) for key, pairs in plans if key in primary
+                      and primary[key][0] <= primary_threshold
+                      and primary[key][1] >= minimum_similarity_drop * .25]
         if not candidates:
-            return []
+            return confirmed
         secondary = similarities(self._ensure_secondary(), candidates)
-        return [point for point, _ in candidates if point in secondary
-                and self._is_confirmed_change(
-                    primary[point][0], secondary[point][0],
-                    primary[point][1], secondary[point][1],
-                    primary_threshold, secondary_threshold, minimum_similarity_drop)]
+        for key, _ in candidates:
+            if key in secondary and self._is_confirmed_change(
+                    primary[key][0], secondary[key][0], primary[key][1], secondary[key][1],
+                    primary_threshold, secondary_threshold, minimum_similarity_drop):
+                item_index, point = key
+                confirmed[item_index].append(point)
+        return confirmed
 
     @staticmethod
     def _collapse_candidates(

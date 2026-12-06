@@ -31,23 +31,46 @@ def training_text(row: dict, review: dict | None = None) -> str:
     return ''
 
 
-def prepare_training_audio(source: Path, destination: Path) -> float:
-    """Apply 20 ms linear fades and preserve 1 dB of peak headroom."""
+def _fade_edges(samples, rate, fade_ms, *, linear=False):
+    import numpy as np
+
+    fade = min(round(rate * (fade_ms / 1000.0)), len(samples) // 2)
+    if fade > 0:
+        if linear:
+            ramp = np.linspace(0.0, 1.0, fade)[:, None]
+        else:
+            ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, fade)))[:, None]
+        samples[:fade] *= ramp
+        samples[-fade:] *= ramp[::-1]
+
+
+def _pad_silence(samples, rate, pad_ms):
+    import numpy as np
+
+    frames = round(rate * (pad_ms / 1000.0))
+    if frames > 0:
+        silence = np.zeros((frames, samples.shape[1]), dtype=samples.dtype)
+        return np.concatenate((silence, samples, silence))
+    return samples
+
+
+def prepare_training_audio(source: Path, destination: Path, *, fade_ms: float = 20.0,
+                           pad_ms: float = 0.0) -> float:
+    """Fade speech edges, preserve 1 dB of peak headroom and add digital silence."""
     import numpy as np
     import soundfile as sf
 
     samples, rate = sf.read(str(source), dtype='float64', always_2d=True)
     if not len(samples) or not np.isfinite(samples).all():
         raise ValueError('训练音频为空或包含非有限采样值')
-    fade = min(round(rate * 0.020), len(samples) // 2)
-    if fade:
-        ramp = np.linspace(0.0, 1.0, fade)[:, None]
-        samples[:fade] *= ramp
-        samples[-fade:] *= ramp[::-1]
+    fade_ms = max(0.0, min(200.0, float(fade_ms)))
+    pad_ms = max(0.0, min(500.0, float(pad_ms)))
+    _fade_edges(samples, rate, fade_ms, linear=abs(fade_ms - 20.0) < 1e-6 and pad_ms == 0.0)
     ceiling = np.floor(10 ** (-1.0 / 20) * 32768) / 32768
     peak = float(np.max(np.abs(samples)))
     if peak > ceiling:
         samples *= ceiling / peak
+    samples = _pad_silence(samples, rate, pad_ms)
     sf.write(str(destination), samples, rate, subtype='PCM_16', format='WAV')
     return len(samples) / rate
 
@@ -577,6 +600,8 @@ def _resolve_stem_for_row(batch: Path, row: dict, source_audio: Path) -> Path | 
     diag = row.get("diagnostics") or {}
     if not isinstance(diag, dict):
         diag = {}
+    if diag.get("is_merged_clip"):
+        return None
     root = batch.resolve()
     stored = str(diag.get("aligned_vocal_audio") or "").replace("\\", "/")
     folder = source_audio.parent.parent if source_audio.parent.name in {"audio", "remaining_audio"} else source_audio.parent
@@ -833,6 +858,23 @@ def _cut_to_archive(archive: zipfile.ZipFile, clip: Path, start: float, end: flo
     return temporary
 
 
+def validate_review_item(ordinal, row, clip, item, *, require_label=False):
+    if not isinstance(item, dict):
+        raise ValueError(f"第 {ordinal} 段标注格式无效")
+    if type(item.get("ordinal")) is not int or item["ordinal"] != ordinal or item.get("filename") != clip.name:
+        raise ValueError(f"第 {ordinal} 段标注与音频不对应")
+    label = item.get("label")
+    if label in (None, "") and not require_label and any(
+        item.get(field) is not None for field in ("boundary_adjust", "revised_text", "notes")
+    ):
+        return False
+    if not isinstance(label, str) or label not in LABELS:
+        raise ValueError(f"第 {ordinal} 段标注无效或未打标")
+    if label == "partial":
+        partial_intervals(row, item)
+    return True
+
+
 def validated_rows(batch_dir: Path, manifest: dict, reviews: dict, *, require_all: bool = False) -> list[tuple[int, dict, Path, str, dict]]:
     rows = reviewable(batch_dir, manifest)
     if not rows:
@@ -840,18 +882,16 @@ def validated_rows(batch_dir: Path, manifest: dict, reviews: dict, *, require_al
     if not isinstance(reviews, dict):
         raise ValueError("标注格式无效")
     result = []
+    has_draft = False
     for ordinal, row, clip, relative in rows:
         item = reviews.get(str(ordinal))
         if item is None and not require_all:
             continue
-        if not isinstance(item, dict) or item.get("label") not in LABELS:
-            raise ValueError(f"第 {ordinal} 段标注无效或未打标")
-        if item.get("ordinal") != ordinal or item.get("filename") != clip.name:
-            raise ValueError(f"第 {ordinal} 段标注与音频不对应")
-        if item["label"] == "partial":
-            partial_intervals(row, item)
+        if not validate_review_item(ordinal, row, clip, item, require_label=require_all):
+            has_draft = True
+            continue
         result.append((ordinal, row, clip, relative, item))
-    if not result:
+    if not result and not has_draft:
         raise ValueError("没有已标注的可导出片段")
     return result
 
