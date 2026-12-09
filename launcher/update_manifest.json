@@ -36,9 +36,9 @@
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/LICENSE"
     },
     "README.md": {
-      "sha256": "e1fb7d3755a978ee41384f2686ae8c35ed4969e2cbbc6a15c2ad2913caab6a51",
-      "size": 5434,
-      "in_patch": true,
+      "sha256": "e96170202b432fb4e41596308ef33b9bbb41298fa254dea8d75a5d6bc65e7a36",
+      "size": 5550,
+      "in_patch": false,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/README.md"
     },
     "dependencies/LICENSE.GPT-SoVITS": {
