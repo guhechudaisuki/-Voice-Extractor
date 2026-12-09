@@ -78,6 +78,7 @@ jobs:
                             'LICENSE', 'requirements-extra.txt'}
               code_roots = {'extractor', 'launcher', 'vendor', 'dependencies', 'themes'}
               assets = {'tools/ffmpeg.exe', 'tools/ffprobe.exe',
+                        'models/panns/class_labels_indices.csv',
                         'models/anime_t3/classifier_v2.pt',
                         'models/anime-speaker-char/anime_speaker_char_ecapa.onnx',
                         'models/anime-speaker-va/anime_speaker_va_ecapa.onnx'}

@@ -11,7 +11,7 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-URL = 'https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.2.3/VoiceExtractor_resources.zip'
+URL = 'https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.2.4/VoiceExtractor_resources.zip'
 EXCLUDED_DIRECTORIES = {'__pycache__', 'bin', 'obj', 'tests', 'test', 'evaluation', 'docs', 'examples'}
 EXCLUDED_FILES = {'launcher/update_manifest.json'}
 RUNTIME_SUFFIXES = {'.py', '.json', '.yaml', '.yml', '.txt', '.csv', '.html', '.css', '.js',
@@ -112,6 +112,7 @@ def collect_files(gpt_root: Path) -> dict[str, Path]:
     for name in ('desktop_worker.py', 'extract_cli.py', 'README.md', 'LICENSE',
                  'requirements-extra.txt'):
         add(ROOT / name, name, ROOT)
+    add(ROOT / 'models/panns/class_labels_indices.csv', 'models/panns/class_labels_indices.csv', ROOT)
     for name in MODEL_FILES:
         file = ROOT / name
         add(file, name, ROOT)

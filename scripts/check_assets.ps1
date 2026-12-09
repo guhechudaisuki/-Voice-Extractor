@@ -28,7 +28,7 @@ $checks = @(
     @{ Name='Paraformer'; Path=(Join-Path $modelRoot 'stt\speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-pytorch\model.pt') },
     @{ Name='FSMN-VAD'; Path=(Join-Path $modelRoot 'stt\speech_fsmn_vad_zh-cn-16k-common-pytorch\model.pt') },
     @{ Name='CT-Punc'; Path=(Join-Path $modelRoot 'stt\punc_ct-transformer_zh-cn-common-vocab272727-pytorch\model.pt') },
-    @{ Name='CAM++'; Path=(Join-Path $modelRoot 'speaker\campplus_voxceleb\campplus_voxceleb.bin') },
+    @{ Name='CAM++'; Path=(Join-Path $modelRoot 'speaker\campplus_voxceleb\campplus_voxceleb.bin'); Hash='5b1a88b6f8d85826fabef804779c3372b42f3af21457fa48bd5c097c0686b2de' },
     @{ Name='WavLM SV'; Path=(Join-Path $modelRoot 'speaker\wavlm-base-plus-sv\pytorch_model.bin'); Hash='e906bce2fa42fb497a1d1a9ecf81548adb7e03b12a5644e32d2f42f0d6500fad' },
     @{ Name='Identity classifier'; Path=(Join-Path $toolRoot 'models\anime_t3\classifier_v2.pt'); Hash='a43ed3b3d0285d61b72d52b102ab5b0aae388e5e3e2dc88a26c0f56a108747a4' },
     @{ Name='Anime character ONNX'; Path=(Join-Path $toolRoot 'models\anime-speaker-char\anime_speaker_char_ecapa.onnx') },

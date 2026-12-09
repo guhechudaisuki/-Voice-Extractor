@@ -415,8 +415,21 @@ class CAMPlusVerifier:
         self.device = torch.device("cuda" if device == "cuda" and torch.cuda.is_available() else "cpu")
         from funasr.models.campplus.model import CAMPPlus
 
-        model = CAMPPlus(feat_dim=80, embedding_size=512)
         state = torch.load(CAMPLUS_MODEL, map_location="cpu", weights_only=False)
+        if (
+            isinstance(state, dict)
+            and isinstance(state.get("state_dict"), dict)
+            and "xvector.dense.linear.weight" not in state
+        ):
+            state = state["state_dict"]
+        dense_w = state.get("xvector.dense.linear.weight") if isinstance(state, dict) else None
+        embedding_size = (
+            int(dense_w.shape[0])
+            if isinstance(dense_w, torch.Tensor) and dense_w.ndim >= 1 and int(dense_w.shape[0]) > 0
+            else 512
+        )
+        self.embedding_size = embedding_size
+        model = CAMPPlus(feat_dim=80, embedding_size=embedding_size)
         model.load_state_dict(state)
         self.model = model.eval().to(self.device)
         configure_cache(self, CAMPLUS_MODEL)

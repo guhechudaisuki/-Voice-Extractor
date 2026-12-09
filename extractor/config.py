@@ -92,10 +92,12 @@ PANNS_MODEL = (
     _configured_path("VOICE_EXTRACT_PANNS_MODEL")
     or ASSET_ROOT / "models" / "panns" / "Cnn10_mAP=0.380.pth"
 )
-PANNS_LABELS = (
-    _configured_path("VOICE_EXTRACT_PANNS_LABELS")
-    or ASSET_ROOT / "models" / "panns" / "class_labels_indices.csv"
-)
+_panns_labels_path = Path("models/panns/class_labels_indices.csv")
+PANNS_LABELS = _configured_path("VOICE_EXTRACT_PANNS_LABELS")
+if PANNS_LABELS is None:
+    PANNS_LABELS = ASSET_ROOT / _panns_labels_path
+    if not PANNS_LABELS.is_file() and (TOOL_ROOT / _panns_labels_path).is_file():
+        PANNS_LABELS = TOOL_ROOT / _panns_labels_path
 
 VENDOR_ROOT = TOOL_ROOT / "vendor"
 DATA_ROOT = _configured_path("VOICE_EXTRACT_DATA_ROOT") or TOOL_ROOT

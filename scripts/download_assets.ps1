@@ -14,6 +14,7 @@ function Fetch-File {
         [string]$Url,
         [string]$Destination,
         [string]$ExpectedSha256 = '',
+        [string[]]$FallbackUrls = @(),
         [switch]$PreserveExisting
     )
 
@@ -32,18 +33,30 @@ function Fetch-File {
         return
     }
 
-    Write-Host ('DOWNLOAD {0} -> {1}' -f $Url, $Destination)
+    $urls = @($Url) + $FallbackUrls
+    if ($Url.StartsWith('https://huggingface.co/')) {
+        $urls = @($Url.Replace('https://huggingface.co/', 'https://hf-mirror.com/')) + $urls
+    }
+    Write-Host ('DOWNLOAD {0} -> {1}' -f $urls[0], $Destination)
     if ($WhatIf) { return }
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Destination) | Out-Null
     $partial = $Destination + '.part'
     Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue
     try {
-        Invoke-WebRequest -Uri $Url -OutFile $partial -UseBasicParsing
-        if ((Get-Item -LiteralPath $partial).Length -eq 0) {
-            throw "Downloaded an empty file: $Url"
-        }
-        if ($ExpectedSha256 -and (Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash -ne $ExpectedSha256) {
-            throw "Checksum mismatch: $Destination"
+        for ($i = 0; $i -lt $urls.Count; $i++) {
+            try {
+                Invoke-WebRequest -Uri $urls[$i] -OutFile $partial -UseBasicParsing
+                if ((Get-Item -LiteralPath $partial).Length -eq 0) {
+                    throw "Downloaded an empty file: $($urls[$i])"
+                }
+                if ($ExpectedSha256 -and (Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash -ne $ExpectedSha256) {
+                    throw "Checksum mismatch: $Destination"
+                }
+                break
+            } catch {
+                if ($i + 1 -eq $urls.Count) { throw }
+                Write-Warning ("Download failed. Retrying {0}" -f $urls[$i + 1])
+            }
         }
         Move-Item -LiteralPath $partial -Destination $Destination -Force
     } finally {
@@ -58,7 +71,7 @@ if (-not (Test-Path -LiteralPath $gptRoot)) {
 
 Fetch-File 'https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main/uvr5_weights/HP2_all_vocals.pth?download=true' (Join-Path $gptRoot 'tools\uvr5\uvr5_weights\HP2_all_vocals.pth')
 Fetch-File 'https://huggingface.co/lj1995/GPT-SoVITS/resolve/main/sv/pretrained_eres2netv2w24s4ep4.ckpt?download=true' (Join-Path $modelRoot 'speaker\eres2net\pretrained_eres2netv2w24s4ep4.ckpt')
-Fetch-File 'https://modelscope.cn/models/iic/speech_campplus_sv_zh-cn_16k-common/resolve/master/campplus_cn_common.bin' (Join-Path $modelRoot 'speaker\campplus_voxceleb\campplus_voxceleb.bin')
+Fetch-File 'https://modelscope.cn/models/iic/speech_campplus_sv_en_voxceleb_16k/resolve/master/campplus_voxceleb.bin' (Join-Path $modelRoot 'speaker\campplus_voxceleb\campplus_voxceleb.bin') '5b1a88b6f8d85826fabef804779c3372b42f3af21457fa48bd5c097c0686b2de'
 Fetch-File 'https://huggingface.co/microsoft/wavlm-base-plus-sv/resolve/feb593a6c23c1cc3d9510425c29b0a14d2b07b1e/config.json?download=true' (Join-Path $modelRoot 'speaker\wavlm-base-plus-sv\config.json')
 Fetch-File 'https://huggingface.co/microsoft/wavlm-base-plus-sv/resolve/feb593a6c23c1cc3d9510425c29b0a14d2b07b1e/preprocessor_config.json?download=true' (Join-Path $modelRoot 'speaker\wavlm-base-plus-sv\preprocessor_config.json')
 Fetch-File 'https://huggingface.co/microsoft/wavlm-base-plus-sv/resolve/feb593a6c23c1cc3d9510425c29b0a14d2b07b1e/pytorch_model.bin?download=true' (Join-Path $modelRoot 'speaker\wavlm-base-plus-sv\pytorch_model.bin') 'e906bce2fa42fb497a1d1a9ecf81548adb7e03b12a5644e32d2f42f0d6500fad'
@@ -69,7 +82,7 @@ Fetch-File 'https://github.com/guhechudaisuki/-Voice-Extractor/releases/download
 Fetch-File 'https://huggingface.co/onnx-community/wespeaker-voxceleb-resnet34-LM/resolve/6a61a1833ff2583aabeba044f5c8221f00b67ceb/onnx/model.onnx?download=true' (Join-Path $modelRoot 'speaker\wespeaker-resnet34-lm\onnx\model.onnx') '3955447B0499DC9E0A4541A895DF08B03C69098EBA4E56C02B5603E9F7F4FCBB'
 Fetch-File 'https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/main/model.onnx?download=true' (Join-Path $toolRoot 'models\overlap\model.onnx') '220AD67CA923BEF2FA91F2390C786097BF305BCEB5E261D4AF67B38E938E1079'
 Fetch-File 'https://zenodo.org/records/3987831/files/Cnn10_mAP%3D0.380.pth?download=1' (Join-Path $toolRoot 'models\panns\Cnn10_mAP=0.380.pth')
-Fetch-File 'https://storage.googleapis.com/us_audioset/youtube_corpus/v1/csv/class_labels_indices.csv' (Join-Path $toolRoot 'models\panns\class_labels_indices.csv')
+Fetch-File 'https://github.com/guhechudaisuki/-Voice-Extractor/raw/main/models/panns/class_labels_indices.csv' (Join-Path $toolRoot 'models\panns\class_labels_indices.csv') -FallbackUrls @('https://storage.googleapis.com/us_audioset/youtube_corpus/v1/csv/class_labels_indices.csv')
 
 $whisperCache = Join-Path $modelRoot 'stt\whisper\hf_cache'
 $whisperSnapshots = Join-Path $whisperCache 'models--openai--whisper-large-v3-turbo\snapshots'
@@ -84,8 +97,24 @@ if ($whisperReady) {
         if ($WhatIf) {
             Write-Host ('DOWNLOAD openai/whisper-large-v3-turbo -> {0}' -f $whisperCache)
         } else {
-            & $hf.Source download openai/whisper-large-v3-turbo --cache-dir $whisperCache
-            if ($LASTEXITCODE -ne 0) { throw 'Whisper download failed.' }
+            $whisperArgs = @('download', 'openai/whisper-large-v3-turbo', '--cache-dir', $whisperCache)
+            if (-not $env:HF_ENDPOINT) {
+                try {
+                    $env:HF_ENDPOINT = 'https://hf-mirror.com'
+                    & $hf.Source @whisperArgs
+                    if ($LASTEXITCODE -ne 0) { throw 'Whisper mirror failed.' }
+                } catch {
+                    Write-Warning 'Whisper mirror failed. Retrying Hugging Face.'
+                    Remove-Item -LiteralPath Env:HF_ENDPOINT -ErrorAction SilentlyContinue
+                    & $hf.Source @whisperArgs
+                    if ($LASTEXITCODE -ne 0) { throw 'Whisper download failed.' }
+                } finally {
+                    Remove-Item -LiteralPath Env:HF_ENDPOINT -ErrorAction SilentlyContinue
+                }
+            } else {
+                & $hf.Source @whisperArgs
+                if ($LASTEXITCODE -ne 0) { throw 'Whisper download failed.' }
+            }
         }
     } else {
         Write-Warning 'hf/huggingface-cli not found; download Whisper manually.'

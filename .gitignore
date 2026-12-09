@@ -99,6 +99,9 @@ modelscope_cache/
 !/models/anime_t3/
 /models/anime_t3/*
 !models/anime_t3/classifier_v2.pt
+!/models/panns/
+/models/panns/*
+!/models/panns/class_labels_indices.csv
 /model/*
 !/model/speaker/
 /model/speaker/*

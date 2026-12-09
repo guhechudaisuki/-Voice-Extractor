@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import sys
 import tempfile
+from typing import Iterable
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -68,29 +72,67 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def download(url: str, destination: Path, reporter, expected_hash: str = '') -> None:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    partial = destination.with_suffix(destination.suffix + '.part')
-    try:
-        request = urllib.request.Request(url, headers={'User-Agent': 'VoiceExtractor/1.0'})
-        with urllib.request.urlopen(request, timeout=90) as response, partial.open('wb') as output:
-            size = int(response.headers.get('Content-Length') or 0)
-            received = 0
-            while True:
-                block = response.read(1024 * 1024)
-                if not block:
-                    break
+def _download_partial(url: str, partial: Path, reporter, label: str) -> None:
+    while True:
+        offset = partial.stat().st_size if partial.is_file() else 0
+        headers = {'User-Agent': 'VoiceExtractor/1.0', 'Accept-Encoding': 'identity'}
+        if offset:
+            headers['Range'] = f'bytes={offset}-'
+        try:
+            response = urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=90)
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            if exc.code != 416 or not offset:
+                raise
+            partial.unlink()
+            continue
+        break
+
+    with response:
+        resuming = response.getcode() == 206
+        received = offset if resuming else 0
+        length = response.headers.get('Content-Length')
+        total = received + int(length) if length is not None else None
+        content_range = response.headers.get('Content-Range')
+        if resuming and content_range:
+            match = re.fullmatch(r'bytes (\d+)-(\d+)/(\d+|\*)', content_range.strip(), re.I)
+            if not match or int(match[1]) != offset:
+                raise RuntimeError(f'{label} 下载源返回了错误的续传位置')
+            end = int(match[2]) + 1
+            if end <= offset or (total is not None and total != end):
+                raise RuntimeError(f'{label} 下载源返回了错误的续传长度')
+            total = end if match[3] == '*' else int(match[3])
+            if total < end:
+                raise RuntimeError(f'{label} 下载源返回了错误的文件大小')
+        with partial.open('ab' if resuming else 'wb') as output:
+            while block := response.read(1024 * 1024):
                 output.write(block)
                 received += len(block)
-                reporter(received / size if size else 0,
-                         f'正在下载运行文件：{received / 1024**2:.1f} MB')
-            if size and received != size:
-                raise RuntimeError('运行文件下载不完整，请重新启动程序重试')
-        if expected_hash and sha256(partial) != expected_hash:
-            raise RuntimeError('运行文件 SHA-256 校验失败')
+                reporter(received / total if total else 0, f'正在下载{label}：{received / 1024**2:.1f} MB')
+        if not received or (total is not None and received != total):
+            raise RuntimeError(f'{label} 下载不完整，请重试')
+
+
+def download(url: str | Iterable[str], destination: Path, reporter, expected_hash: str = '',
+             *, label: str = '运行文件') -> None:
+    urls = [url] if isinstance(url, str) else list(dict.fromkeys(url))
+    if not urls:
+        raise ValueError('缺少下载地址')
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    partial = destination.with_suffix(destination.suffix + '.part')
+    for index, candidate in enumerate(urls):
+        try:
+            _download_partial(candidate, partial, reporter, label)
+            if expected_hash and sha256(partial).lower() != expected_hash.lower():
+                partial.unlink()
+                raise RuntimeError(f'{label} SHA-256 校验失败')
+        except (OSError, http.client.HTTPException, RuntimeError, ValueError) as exc:
+            if index + 1 == len(urls):
+                raise
+            reporter(0, f'{label} 下载失败，切换到备用源：{exc}')
+            continue
         partial.replace(destination)
-    finally:
-        partial.unlink(missing_ok=True)
+        return
 
 
 def extract_checked(archive: Path, destination: Path) -> None:
@@ -349,7 +391,8 @@ def install_embedded_python(root: Path, reporter) -> Path:
     archive = resource / 'python-3.9.13-embed-amd64.zip'
     marker = destination / '.python-ready'
     if not python.is_file() or not marker.is_file():
-        download('https://www.python.org/ftp/python/3.9.13/python-3.9.13-embed-amd64.zip',
+        download(('https://repo.huaweicloud.com/python/3.9.13/python-3.9.13-embed-amd64.zip',
+                  'https://www.python.org/ftp/python/3.9.13/python-3.9.13-embed-amd64.zip'),
                  archive, reporter, '938a1f3b80d580320836260612084d74ce094a261e36f9ff3ac7b9463df5f5e4')
         try:
             extract_checked(archive, destination)
@@ -378,11 +421,22 @@ def install_embedded_python(root: Path, reporter) -> Path:
     if probe.returncode:
         download('https://bootstrap.pypa.io/pip/3.9/get-pip.py', pip_script, reporter)
         try:
-            run([str(pip_script), '--no-warn-script-location'])
+            pip_args = [str(pip_script), '--no-warn-script-location', '--timeout', '120']
+            try:
+                run([*pip_args, '-i', 'https://pypi.tuna.tsinghua.edu.cn/simple'])
+            except RuntimeError:
+                reporter(0.8, '清华镜像安装 pip 失败，正在重试官方 PyPI')
+                run([*pip_args, '-i', 'https://pypi.org/simple'])
         finally:
             pip_script.unlink(missing_ok=True)
     reporter(0.8, '正在安装便携 PyTorch 和 torchaudio（首次约需下载 2.5 GB）')
-    run(['-m', 'pip', 'install', '--no-input', '--no-warn-script-location',
-         'torch==2.0.0+cu118', 'torchaudio==2.0.1+cu118',
-         '--index-url', 'https://download.pytorch.org/whl/cu118'])
+    torch_args = ['-m', 'pip', 'install', '--no-input', '--no-warn-script-location',
+                  '--timeout', '180', '--retries', '5', 'torch==2.0.0+cu118', 'torchaudio==2.0.1+cu118']
+    try:
+        run([*torch_args, '--index-url', 'https://mirror.sjtu.edu.cn/pytorch-wheels/cu118',
+             '--find-links', 'https://mirrors.aliyun.com/pytorch-wheels/cu118/',
+             '--extra-index-url', 'https://pypi.tuna.tsinghua.edu.cn/simple'])
+    except RuntimeError:
+        reporter(0.8, '国内镜像安装 PyTorch 失败，正在重试 PyTorch 官方源')
+        run([*torch_args, '--index-url', 'https://download.pytorch.org/whl/cu118'])
     return python

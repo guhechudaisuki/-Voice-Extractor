@@ -826,7 +826,9 @@ class ClusterAnalyzer:
             self.prefetch(usable_spans, tertiary_filter=(lambda _a, _b: True) if use_tertiary else None)
         for index, (start, end) in enumerate(spans):
             usable = end - start >= .35 - 1e-9
-            p, s = self.embed(start, end) if usable else (np.zeros(192), np.zeros(512))
+            p_dim = int(self.profile.primary_centroid.shape[0]) if getattr(self.profile, "primary_centroid", None) is not None else 192
+            s_dim = int(self.profile.secondary_centroid.shape[0]) if getattr(self.profile, "secondary_centroid", None) is not None else 512
+            p, s = self.embed(start, end) if usable else (np.zeros(p_dim), np.zeros(s_dim))
             t = self.embed3(start, end) if (usable and use_tertiary) else None
             ac = ava = None
             if usable and getattr(self, 'anime_encoders', None) is not None:

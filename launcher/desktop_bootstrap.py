@@ -9,14 +9,13 @@ import shutil
 import subprocess
 import sys
 import time
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable
 
 from launcher.app_updater import APP_VERSION
-from launcher.portable_resources import (copy_if_missing, ensure_program_files,
+from launcher.portable_resources import (copy_if_missing, download, ensure_program_files,
     ensure_source_dependencies, install_embedded_python, portable_bundle_ready,
     portable_environment, program_ready)
 
@@ -32,6 +31,10 @@ PYTHON_INSTALLER_URL = (
     "python-3.9.13-amd64.exe"
 )
 PYTHON_INSTALLER_FILENAME = f"python-{PYTHON_INSTALLER_VERSION}-amd64.exe"
+PYTHON_INSTALLER_MIRROR_URL = "https://repo.huaweicloud.com/python/3.9.13/python-3.9.13-amd64.exe"
+TSINGHUA_PYPI_URL = "https://pypi.tuna.tsinghua.edu.cn/simple"
+OFFICIAL_PYPI_URL = "https://pypi.org/simple"
+HF_MIRROR_ENDPOINT = "https://hf-mirror.com"
 PYTHON_DOWNLOAD_MB = 28
 PYTHON_PORTABLE_TORCH_MB = 2650
 PYTHON_INSTALLED_MB = 120
@@ -83,6 +86,17 @@ class DirectFile:
     filename: str
     url: str
     expected_hash: str | None = None
+    fallback_urls: tuple[str, ...] = ()
+    expected_size: int | None = None
+
+
+def _candidate_urls(source: DirectFile) -> list[str]:
+    urls = []
+    hf_prefix = "https://huggingface.co/"
+    if source.url.startswith(hf_prefix):
+        endpoint = os.environ.get("HF_ENDPOINT") or HF_MIRROR_ENDPOINT
+        urls.append(endpoint.rstrip("/") + "/" + source.url[len(hf_prefix):])
+    return list(dict.fromkeys([*urls, source.url, *source.fallback_urls]))
 
 
 REPO_RAW = "https://github.com/guhechudaisuki/-Voice-Extractor/raw/main"
@@ -121,7 +135,7 @@ COMPONENTS = (
         "ERes2NetV2 声纹模型",
         "model/speaker/eres2net",
         "direct",
-        55,
+        103,
         (
             DirectFile(
                 "pretrained_eres2netv2w24s4ep4.ckpt",
@@ -139,7 +153,9 @@ COMPONENTS = (
         (
             DirectFile(
                 "campplus_voxceleb.bin",
-                "https://modelscope.cn/models/iic/speech_campplus_sv_zh-cn_16k-common/resolve/master/campplus_cn_common.bin",
+                "https://modelscope.cn/models/iic/speech_campplus_sv_en_voxceleb_16k/resolve/master/campplus_voxceleb.bin",
+                "5b1a88b6f8d85826fabef804779c3372b42f3af21457fa48bd5c097c0686b2de",
+                expected_size=29357703,
             ),
         ),
         check_file="campplus_voxceleb.bin",
@@ -210,7 +226,8 @@ COMPONENTS = (
             ),
             DirectFile(
                 "class_labels_indices.csv",
-                "https://storage.googleapis.com/us_audioset/youtube_corpus/v1/csv/class_labels_indices.csv",
+                f"{REPO_RAW}/models/panns/class_labels_indices.csv",
+                fallback_urls=("https://storage.googleapis.com/us_audioset/youtube_corpus/v1/csv/class_labels_indices.csv",),
             ),
         ),
         check_file="Cnn10_mAP=0.380.pth",
@@ -815,21 +832,13 @@ def ensure_python_modules(
         constraints = layout.resource / "runtime-constraints.txt"
         constraints.write_text("torch==2.0.0+cu118\ntorchaudio==2.0.1+cu118\nnumpy<2\nrotary-embedding-torch==0.6.4\n", encoding="utf-8")
         install_options.extend(("--constraint", str(constraints)))
-    _stream_process(
-        [
-            str(python),
-            "-m",
-            "pip",
-            "install",
-            "--disable-pip-version-check",
-            "--no-input",
-            *install_options,
-            *missing,
-        ],
-        env,
-        reporter,
-        0.10,
-    )
+    command = [str(python), "-m", "pip", "install", "--disable-pip-version-check", "--no-input",
+               "--timeout", "120", "--retries", "5", *install_options, *missing]
+    try:
+        _stream_process([*command, "-i", TSINGHUA_PYPI_URL], env, reporter, 0.10)
+    except RuntimeError:
+        reporter(0.10, "清华镜像安装依赖失败，正在重试官方 PyPI")
+        _stream_process([*command, "-i", OFFICIAL_PYPI_URL], env, reporter, 0.10)
     state = probe_modules(python, extra_paths)
     still_missing = [name for name in MODULE_PACKAGES if not state.get(name)]
     if still_missing:
@@ -908,7 +917,16 @@ def _component_quick_ready(spec: ComponentSpec, path: Path) -> bool:
             for snapshot in snapshots.glob("*")
         )
     if spec.kind == "direct":
-        return all((path / item.filename).is_file() for item in spec.files)
+        try:
+            for item in spec.files:
+                file = path / item.filename
+                if not file.is_file() or (
+                    item.expected_size is not None and file.stat().st_size != item.expected_size
+                ):
+                    return False
+        except OSError:
+            return False
+        return True
     return (path / spec.check_file).is_file()
 
 
@@ -991,38 +1009,9 @@ def _download_file(
 ) -> None:
     if _valid_file(destination, source.expected_hash):
         return
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    partial = destination.with_suffix(destination.suffix + ".part")
-    partial.unlink(missing_ok=True)
-    request = urllib.request.Request(
-        source.url,
-        headers={"User-Agent": "VoiceExtractorDesktop/1.0"},
-    )
-    with urllib.request.urlopen(request, timeout=90) as response, partial.open("wb") as output:
-        total = int(response.headers.get("Content-Length") or 0)
-        received = 0
-        last_percent = -1
-        while True:
-            block = response.read(1024 * 1024)
-            if not block:
-                break
-            output.write(block)
-            received += len(block)
-            if total:
-                percent = int(received * 100 / total)
-                if percent >= last_percent + 2 or percent == 100:
-                    reporter(
-                        base + span * percent / 100.0,
-                        f"{label}：{percent}%（{received / 1024 / 1024:.1f} MB）",
-                    )
-                    last_percent = percent
-    if total and received != total:
-        partial.unlink(missing_ok=True)
-        raise RuntimeError(f"{label} 下载不完整，请重试")
-    if not _valid_file(partial) or (source.expected_hash and _sha256(partial).lower() != source.expected_hash.lower()):
-        partial.unlink(missing_ok=True)
-        raise RuntimeError(f"{label} 校验失败")
-    os.replace(partial, destination)
+    download(_candidate_urls(source), destination,
+             lambda progress, message: reporter(base + span * progress, message),
+             source.expected_hash or "", label=label)
 
 
 def _verify_python_installer_signature(installer: Path) -> None:
@@ -1078,7 +1067,8 @@ def install_python_runtime(
     installer = layout.work / PYTHON_INSTALLER_FILENAME
     reporter(0.02, f"正在下载 Python {PYTHON_INSTALLER_VERSION} 官方安装包")
     _download_file(
-        DirectFile(PYTHON_INSTALLER_FILENAME, PYTHON_INSTALLER_URL),
+        DirectFile(PYTHON_INSTALLER_FILENAME, PYTHON_INSTALLER_MIRROR_URL,
+                   fallback_urls=(PYTHON_INSTALLER_URL,)),
         installer,
         reporter,
         0.02,
@@ -1167,16 +1157,23 @@ def _download_whisper(
     destination.mkdir(parents=True, exist_ok=True)
     code = (
         "from huggingface_hub import snapshot_download; "
-        "import sys; snapshot_download(sys.argv[1], cache_dir=sys.argv[2])"
+        "import sys; snapshot_download(sys.argv[1], cache_dir=sys.argv[2], "
+        "allow_patterns=['config.json', 'generation_config.json', 'preprocessor_config.json', "
+        "'model.safetensors', 'tokenizer.json', 'tokenizer_config.json', 'vocab.json', "
+        "'merges.txt', 'normalizer.json', 'special_tokens_map.json', 'added_tokens.json'])"
     )
     env = _python_probe_environment([layout.packages, source_root / "vendor"])
     env.pop("HF_HUB_OFFLINE", None)
-    _stream_process(
-        [str(python), "-c", code, spec.model_id, str(destination)],
-        env,
-        reporter,
-        progress,
-    )
+    command = [str(python), "-c", code, spec.model_id, str(destination)]
+    if env.get("HF_ENDPOINT"):
+        _stream_process(command, env, reporter, progress)
+        return
+    try:
+        _stream_process(command, {**env, "HF_ENDPOINT": HF_MIRROR_ENDPOINT}, reporter, progress)
+    except RuntimeError:
+        reporter(progress, "Whisper 镜像下载失败，正在重试 Hugging Face 官方源")
+        env.pop("HF_ENDPOINT", None)
+        _stream_process(command, env, reporter, progress)
 
 
 def ensure_assets(
@@ -1198,6 +1195,10 @@ def ensure_assets(
         reporter(base, f"正在安装 {spec.label}（{index + 1}/{total}）")
         if spec.kind == "direct":
             for file_index, item in enumerate(spec.files):
+                if spec.key == "panns_model" and item.filename == "class_labels_indices.csv":
+                    bundled = source_root / spec.relative_path / item.filename
+                    if _valid_file(bundled):
+                        copy_if_missing(bundled, destination / item.filename)
                 _download_file(
                     item,
                     destination / item.filename,
@@ -1335,7 +1336,7 @@ def load_cached_context(
     legacy_settings_path = root / "voice_extractor_installation.json"
     if not settings and legacy_settings_path.is_file():
         settings = _read_json(legacy_settings_path)
-    if not settings or settings.get("complete") is False:
+    if settings.get("complete") is False:
         return None
     schema = settings.get("cache_schema")
     if schema not in (None, CACHE_SCHEMA_VERSION):
@@ -1360,7 +1361,7 @@ def load_cached_context(
     if python is None:
         return None
 
-    stored_assets = settings.get("assets")
+    stored_assets = settings.get("assets") if settings else {}
     if not isinstance(stored_assets, dict):
         return None
     assets: dict[str, Path] = {}
