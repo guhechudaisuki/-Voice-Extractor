@@ -71,6 +71,7 @@ class AnimeSpeakerOnnx:
         options.log_severity_level = 3
         options.enable_mem_pattern = False
         self._options = options
+        self._cpu_session = None
         self._cuda_provider_options = {
             "cudnn_conv_algo_search": "HEURISTIC",
             "arena_extend_strategy": "kSameAsRequested",
@@ -101,7 +102,7 @@ class AnimeSpeakerOnnx:
         if session is not None and hasattr(session, "set_providers"):
             try:
                 session.set_providers(["CPUExecutionProvider"])
-                self.device = session.get_providers()[0]
+                self.device = "CPUExecutionProvider"
                 return
             except Exception:
                 pass
@@ -129,18 +130,42 @@ class AnimeSpeakerOnnx:
 
     def _encode(self, waveform):
         features = speechbrain_compatible_fbank(waveform)
-        result = self.run_features(features.numpy()[None])
-        vector = np.asarray(result, dtype=np.float32).reshape(-1)
-        if vector.shape != (192,) or not np.isfinite(vector).all():
-            raise ValueError("Anime speaker ONNX returned an invalid embedding")
-        norm = float(np.linalg.norm(vector))
-        if norm <= 1e-8:
-            raise ValueError("Anime speaker ONNX returned a zero embedding")
-        return vector / norm
+        feat_batch = features.numpy()[None]
+        for run in (self.run_features, self.run_features_cpu):
+            vector = np.asarray(run(feat_batch), dtype=np.float32).reshape(-1)
+            if vector.shape == (192,) and np.isfinite(vector).all():
+                norm = float(np.linalg.norm(vector))
+                if norm > 1e-8:
+                    return vector / norm
+        raise InsufficientSpeech("Anime speaker ONNX returned a degenerate embedding")
 
     def run_features(self, features: np.ndarray) -> np.ndarray:
         """Keep batched session calls inside the owning model-pool lease."""
         return self.session.run(None, {"features": features})[0]
 
+    def run_features_cpu(self, features: np.ndarray) -> np.ndarray:
+        session = getattr(self, "session", None)
+        providers = session.get_providers() if hasattr(session, "get_providers") else []
+        if providers:
+            preferred = providers[0]
+            if isinstance(preferred, tuple):
+                preferred = preferred[0]
+            if preferred == "CPUExecutionProvider":
+                return session.run(None, {"features": features})[0]
+
+        if getattr(self, "_cpu_session", None) is None:
+            path = getattr(self, "path", None)
+            if path is None:
+                self.cpu_fallback()
+                return self.session.run(None, {"features": features})[0]
+            if not Path(path).is_file():
+                raise FileNotFoundError(path)
+            import onnxruntime as ort
+            self._cpu_session = ort.InferenceSession(
+                str(path), sess_options=getattr(self, "_options", None), providers=["CPUExecutionProvider"]
+            )
+        return self._cpu_session.run(None, {"features": features})[0]
+
     def close(self) -> None:
         self.session = None
+        self._cpu_session = None

@@ -18,9 +18,8 @@ if str(ROOT) not in sys.path:
 from launcher.app_updater import APP_BUILD, APP_VERSION, GITHUB_REPO, SKIP_MANIFEST_SYNC_FILES
 
 DEFAULT_CHANGELOG = [
-    "修复一键安装下载了 192 维中文 CAM++ 权重导致提取加载 CAMPPlus 时报维度不匹配崩溃的问题（Issue #1），修正为 512 维 VoxCeleb 官方源并支持新旧权重维度自适应兼容与自动修复",
-    "优化首次安装与依赖下载体验：新增 HuggingFace、PyPI、Python 与 PyTorch 国内镜像自动优先与官方源回退，支持大文件断点续传",
-    "内置 PANNs 音频分类标签表至本地资源包，避免海外存储源受阻导致歌声检测初始化失败，并新增全量离线整合包封装脚本",
+    "修复多角色提取在 80% 句间缝隙修补阶段因极端静音残片触发 ONNX CUDA 数值非有限而报 Invalid batched anime embeddings 中断任务的问题",
+    "收紧句间缝隙动漫声纹预取过滤条件，跳过屏蔽区与无声空白缝隙，并为动漫声纹批量与单条推理新增自动 CPU 逐条重算与退化片段安全跳过兜底",
 ]
 
 
@@ -155,7 +154,7 @@ def generate(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", default="v1.2.4", help="GitHub Release tag for asset URLs")
+    parser.add_argument("--tag", default="v1.2.5", help="GitHub Release tag for asset URLs")
     parser.add_argument("--dist", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
     dist_dir = args.dist.resolve()

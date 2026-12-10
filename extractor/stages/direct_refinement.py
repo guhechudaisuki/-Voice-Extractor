@@ -1269,21 +1269,42 @@ def refine_direct_selections(
         refined.append(candidate)
 
     # 7. Intra-monologue gap healing: rejoin fragments of the same target parent turn across short pure interior speech
+    def gap_healing_blocked(a1: float, b2: float) -> bool:
+        return (
+            any(min(b2, bb) > max(a1, ba) for ba, bb in blocks)
+            or any(min(b2, ob) > max(a1, oa) for oa, ob in cue_overlaps)
+            or any(a1 < cp < b2 for cp in change_points)
+            or any(pa - 0.05 <= a1 and b2 <= pb + 0.05 for pa, pb, _ in rival_raw_parents)
+        )
+
     if len(refined) >= 2 and target_parent_turns:
         refined.sort(key=lambda item: (item.start, item.end))
-        gap_batch_spans: list[tuple[float, float]] = []
+        gap_candidates: list[list[tuple[float, float]]] = []
         for gi in range(len(refined) - 1):
             l_c, r_c = refined[gi], refined[gi + 1]
             ga1, gb1, ga2, gb2 = float(l_c.start), float(l_c.end), float(r_c.start), float(r_c.end)
             ggap = ga2 - gb1
-            if 0.0 < ggap <= 2.0 and gb2 - ga1 <= effective_max_seconds:
-                gap_batch_spans.extend([(gb1, ga2), (ga1, gb2)])
-                if ggap >= 0.80:
-                    gmid = (gb1 + ga2) * 0.5
-                    gap_batch_spans.extend([(gb1, gmid), (gmid, ga2)])
-        if gap_batch_spans:
-            prefetch_measure_spans(gap_batch_spans)
-            prefetch_anime_spans(gap_batch_spans)
+            if not (0.0 < ggap <= 2.0 and gb2 - ga1 <= effective_max_seconds):
+                continue
+            if not any(pa - 0.05 <= ga1 and gb2 <= pb + 0.05 for pa, pb in target_parent_turns):
+                continue
+            if gap_healing_blocked(ga1, gb2):
+                continue
+            spans = [(gb1, ga2), (ga1, gb2)]
+            if ggap >= 0.80:
+                gmid = (gb1 + ga2) * 0.5
+                spans.extend((ha, hb) for ha, hb in ((gb1, gmid), (gmid, ga2)) if hb - ha >= 0.35)
+            gap_candidates.append(spans)
+        if gap_candidates:
+            gap_measure_spans = [span for spans in gap_candidates for span in spans]
+            prefetch_measure_spans(gap_measure_spans)
+            if char_cent is not None:
+                gap_anime_spans = []
+                for spans in gap_candidates:
+                    gap_m = measure_span(*spans[0])
+                    if gap_m.get("voiced") and not gap_m.get("excl"):
+                        gap_anime_spans.extend(spans)
+                prefetch_anime_spans(gap_anime_spans)
         acf = ac_floor if ac_floor is not None else 0.32
         avf = av_floor if av_floor is not None else 0.26
         idx_heal = 0
@@ -1298,12 +1319,7 @@ def refine_direct_selections(
             if not any(pa - 0.05 <= a1 and b2 <= pb + 0.05 for pa, pb in target_parent_turns):
                 idx_heal += 1
                 continue
-            if (
-                any(min(b2, bb) > max(a1, ba) for ba, bb in blocks)
-                or any(min(b2, ob) > max(a1, oa) for oa, ob in cue_overlaps)
-                or any(a1 < cp < b2 for cp in change_points)
-                or any(pa - 0.05 <= a1 and b2 <= pb + 0.05 for pa, pb, _ in rival_raw_parents)
-            ):
+            if gap_healing_blocked(a1, b2):
                 idx_heal += 1
                 continue
             gap_m = measure_span(b1, a2)
@@ -1399,6 +1415,10 @@ def refine_direct_selections(
 
     # 7b. Short quiet inter-clause pause healing (<=0.32s pause between adjacent short clauses <=5.5s combined)
     if len(refined) >= 2:
+        def short_gap_rms(b1: float, a2: float) -> float:
+            gap_seg = wave_np[max(0, round(b1 * 16000)) : min(len(wave_np), round(a2 * 16000))]
+            return float(np.sqrt(np.mean(gap_seg * gap_seg) + 1e-12)) if len(gap_seg) > 0 else 0.0
+
         refined.sort(key=lambda item: (item.start, item.end))
         short_heal_max_seconds = min(5.5, effective_max_seconds)
         short_gap_spans: list[tuple[float, float]] = []
@@ -1411,11 +1431,19 @@ def refine_direct_selections(
                 and (gb1 - ga1) <= 3.0
                 and (gb2 - ga2) <= 3.0
                 and gb2 - ga1 <= short_heal_max_seconds
+                and not gap_healing_blocked(ga1, gb2)
+                and short_gap_rms(gb1, ga2) < 0.015
             ):
                 short_gap_spans.append((ga1, gb2))
         if short_gap_spans:
             prefetch_measure_spans(short_gap_spans)
-            prefetch_anime_spans(short_gap_spans)
+            if char_cent is not None:
+                short_anime_spans = []
+                for ga1, gb2 in short_gap_spans:
+                    full_m = measure_span(ga1, gb2)
+                    if full_m.get("voiced") and not full_m.get("excl"):
+                        short_anime_spans.append((ga1, gb2))
+                prefetch_anime_spans(short_anime_spans)
         acf = ac_floor if ac_floor is not None else 0.32
         avf = av_floor if av_floor is not None else 0.26
         idx_heal = 0
@@ -1432,17 +1460,10 @@ def refine_direct_selections(
             ):
                 idx_heal += 1
                 continue
-            if (
-                any(min(b2, bb) > max(a1, ba) for ba, bb in blocks)
-                or any(min(b2, ob) > max(a1, oa) for oa, ob in cue_overlaps)
-                or any(a1 < cp < b2 for cp in change_points)
-                or any(pa - 0.05 <= a1 and b2 <= pb + 0.05 for pa, pb, _ in rival_raw_parents)
-            ):
+            if gap_healing_blocked(a1, b2):
                 idx_heal += 1
                 continue
-            gap_seg = wave_np[max(0, round(b1 * 16000)) : min(len(wave_np), round(a2 * 16000))]
-            gap_rms = float(np.sqrt(np.mean(gap_seg * gap_seg) + 1e-12)) if len(gap_seg) > 0 else 0.0
-            if gap_rms >= 0.015:
+            if short_gap_rms(b1, a2) >= 0.015:
                 idx_heal += 1
                 continue
             full_m = measure_span(a1, b2)
