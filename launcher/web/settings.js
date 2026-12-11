@@ -7,9 +7,26 @@
 // ============================================================================
 
 let _setupBound = false;
+let _setupSelectedGroups = new Set(["diarize", "target_extract", "stt"]);
+
+const SETUP_GROUP_SUBTITLES = {
+  diarize: "按说话人自动聚类切分对白（含人声分离与切句底座）",
+  target_extract: "按参考音频定向提取目标角色（需开启声纹切人）",
+  stt: "自动识别多语种台词文本（独立可选）",
+};
 
 export function renderSetupGate(container, ctx) {
-  const { api, bus, store, toast, escapeHtml, refreshBootstrap, openUpdater } = ctx;
+  const {
+    api,
+    bus,
+    store,
+    toast,
+    escapeHtml,
+    refreshBootstrap,
+    openUpdater,
+    getFeatureGroups,
+    calcGroupsDownloadStats,
+  } = ctx;
   const boot = store.bootstrap || {};
   const scan = boot.inspection || {};
   const gpu = boot.gpu || {};
@@ -17,6 +34,8 @@ export function renderSetupGate(container, ctx) {
   const compRows = Array.isArray(scan.component_rows) ? scan.component_rows : [];
   const toolRows = scan.tools?.rows ? Object.entries(scan.tools.rows) : [];
   const missingModules = Array.isArray(scan.missing_modules) ? scan.missing_modules : [];
+  const groups = getFeatureGroups(boot);
+  const readyCompCount = compRows.filter((r) => r.ready).length;
 
   const gpuText = gpu.gpu_name
     ? `${gpu.gpu_name}${gpu.driver_version ? ` · 驱动 ${gpu.driver_version}` : ""}`
@@ -27,7 +46,6 @@ export function renderSetupGate(container, ctx) {
     ? `${boot.python}${runtime.cuda_available ? " (CUDA 可用)" : runtime.torch ? " (仅 CPU)" : ""}`
     : "尚未检测到可用 Python 环境";
   const cudaText = boot.cuda ? `CUDA ${boot.cuda}` : runtime.cuda_available ? "CUDA 已就绪" : "待检测 / 待安装";
-  const estMb = scan.missing_mb ? `预计下载约 ${scan.missing_mb} MB` : "点击「重新扫描」评估缺失组件";
 
   container.innerHTML = `
     <div class="setup-scroll">
@@ -35,9 +53,9 @@ export function renderSetupGate(container, ctx) {
         <div class="setup-hero">
           <div>
             <h1>运行环境初始化</h1>
-            <p>检测到本地 Python 依赖或声学模型尚未就绪。可重新扫描已有目录，或一键部署独立便携环境。</p>
+            <p>按需勾选要部署的功能模块，或全部取消跳过下载直接进入音频工作台。</p>
           </div>
-          <span class="pill pill-amber mono">${escapeHtml(estMb)}</span>
+          <span class="pill pill-amber mono" id="setup-est-pill">预计下载计算中…</span>
         </div>
 
         <div class="setup-section">
@@ -83,34 +101,64 @@ export function renderSetupGate(container, ctx) {
           }
         </div>
 
-        ${
-          compRows.length
-            ? `<div class="setup-section">
-                <div class="setup-section-title">模型权重检查 (${compRows.filter((r) => r.ready).length} / ${compRows.length} 已就绪)</div>
-                <table class="component-table">
-                  <thead>
-                    <tr><th>组件名称</th><th>状态</th><th style="text-align:right;">需下载</th></tr>
-                  </thead>
-                  <tbody>
-                    ${compRows
-                      .map(
-                        (r) => `
-                      <tr>
-                        <td>${escapeHtml(r.label || r.key)}</td>
-                        <td><span class="pill ${r.ready ? "pill-success" : "pill-amber"}">${r.ready ? "已就绪" : "缺失"}</span></td>
-                        <td class="mono" style="text-align:right;">${r.ready ? "—" : `${r.download_mb || 0} MB`}</td>
-                      </tr>`
-                      )
-                      .join("")}
-                  </tbody>
-                </table>
-              </div>`
-            : ""
-        }
+        <div class="setup-section">
+          <div class="setup-section-head">
+            <span class="setup-section-title">按需选择功能模型</span>
+            <span class="muted mono" id="setup-runtime-hint" style="font-size:11.5px;"></span>
+          </div>
+          <div class="feature-group-list" id="setup-feature-list">
+            ${groups
+              .map((g) => {
+                const checked = _setupSelectedGroups.has(g.key);
+                const sub = SETUP_GROUP_SUBTITLES[g.key] || g.description || "";
+                const ownMb = Math.round(Number(g.own_missing_mb || 0));
+                const badge = g.ready
+                  ? `<span class="pill pill-success">已就绪</span>`
+                  : `<span class="pill pill-amber mono">${ownMb > 0 ? `待下载 ${ownMb} MB` : "待安装"}</span>`;
+                return `
+                  <label class="feature-group-item ${checked ? "is-selected" : ""}" data-setup-group-row="${escapeHtml(g.key)}">
+                    <div class="feature-group-main">
+                      <input type="checkbox" class="setup-group-chk" data-group-key="${escapeHtml(g.key)}" ${checked ? "checked" : ""} />
+                      <div class="feature-group-info">
+                        <span class="feature-group-title">${escapeHtml(g.label)}</span>
+                        <span class="feature-group-desc">${escapeHtml(sub)}</span>
+                      </div>
+                    </div>
+                    ${badge}
+                  </label>
+                `;
+              })
+              .join("")}
+          </div>
+          ${
+            compRows.length
+              ? `<details class="setup-details">
+                  <summary>查看底层模型明细 (已就绪 ${readyCompCount} / ${compRows.length})</summary>
+                  <table class="component-table">
+                    <thead>
+                      <tr><th>组件名称</th><th>状态</th><th style="text-align:right;">需下载</th></tr>
+                    </thead>
+                    <tbody>
+                      ${compRows
+                        .map(
+                          (r) => `
+                        <tr>
+                          <td>${escapeHtml(r.label || r.key)}</td>
+                          <td><span class="pill ${r.ready ? "pill-success" : "pill-amber"}">${r.ready ? "已就绪" : "缺失"}</span></td>
+                          <td class="mono" style="text-align:right;">${r.ready ? "—" : `${r.download_mb || 0} MB`}</td>
+                        </tr>`
+                        )
+                        .join("")}
+                    </tbody>
+                  </table>
+                </details>`
+              : ""
+          }
+        </div>
 
         <div class="setup-section" style="border-bottom:none;">
           <div class="setup-actions">
-            <button class="btn btn-primary btn-lg" id="setup-install-btn" type="button">一键部署便携运行环境</button>
+            <button class="btn btn-primary btn-lg" id="setup-install-btn" type="button">一键部署所选环境</button>
             <button class="btn" id="setup-scan-btn" type="button">重新扫描</button>
             <button class="btn btn-ghost" id="setup-update-btn" type="button">检查更新</button>
             <div class="setup-links">
@@ -136,10 +184,72 @@ export function renderSetupGate(container, ctx) {
   const btnScan = container.querySelector("#setup-scan-btn");
   const btnInstall = container.querySelector("#setup-install-btn");
   const progBox = container.querySelector("#setup-progress-box");
+  const estPill = container.querySelector("#setup-est-pill");
+  const runtimeHint = container.querySelector("#setup-runtime-hint");
+
+  const getSelectedGroupKeys = () => groups.map((g) => g.key).filter((k) => _setupSelectedGroups.has(k));
+
+  const syncSelectionUI = () => {
+    const selectedKeys = getSelectedGroupKeys();
+    container.querySelectorAll(".setup-group-chk").forEach((chk) => {
+      const isOn = _setupSelectedGroups.has(chk.dataset.groupKey);
+      chk.checked = isOn;
+      chk.closest("[data-setup-group-row]")?.classList.toggle("is-selected", isOn);
+    });
+
+    const stats = calcGroupsDownloadStats(boot, selectedKeys);
+    if (selectedKeys.length === 0) {
+      if (estPill) {
+        estPill.textContent = "跳过模型 · 0 MB";
+        estPill.className = "pill mono";
+      }
+      if (runtimeHint) runtimeHint.textContent = "0 下载，后续可按需一键补装";
+      btnInstall.textContent = "跳过模型，直接进入工作台";
+    } else if (stats.allReady) {
+      if (estPill) {
+        estPill.textContent = "所选环境已就绪 · 0 MB";
+        estPill.className = "pill pill-success mono";
+      }
+      if (runtimeHint) runtimeHint.textContent = "";
+      btnInstall.textContent = "直接进入工作台";
+    } else {
+      if (estPill) {
+        estPill.textContent = stats.totalMb > 0 ? `预计下载约 ${stats.totalMb} MB` : "点击「重新扫描」评估缺失组件";
+        estPill.className = "pill pill-amber mono";
+      }
+      if (runtimeHint) {
+        runtimeHint.textContent = stats.runtimeMb > 0 ? `含 Python / PyTorch 运行环境约 ${stats.runtimeMb} MB` : "";
+      }
+      btnInstall.textContent = "一键部署所选环境";
+    }
+  };
+
+  container.querySelector("#setup-feature-list").addEventListener("change", (ev) => {
+    const chk = ev.target.closest(".setup-group-chk");
+    if (!chk) return;
+    const key = chk.dataset.groupKey;
+    if (chk.checked) {
+      _setupSelectedGroups.add(key);
+      if (key === "target_extract") {
+        _setupSelectedGroups.add("diarize");
+      }
+    } else {
+      _setupSelectedGroups.delete(key);
+      if (key === "diarize") {
+        _setupSelectedGroups.delete("target_extract");
+      }
+    }
+    syncSelectionUI();
+  });
+
+  syncSelectionUI();
 
   const setBusy = (busy) => {
     btnScan.disabled = busy;
     btnInstall.disabled = busy;
+    container.querySelectorAll(".setup-group-chk").forEach((chk) => {
+      chk.disabled = busy;
+    });
     progBox.classList.toggle("is-hidden", !busy && !container.querySelector("#setup-prog-log").textContent);
   };
 
@@ -167,10 +277,16 @@ export function renderSetupGate(container, ctx) {
   });
 
   btnInstall.addEventListener("click", async () => {
+    const selectedGroups = getSelectedGroupKeys();
     setBusy(true);
-    container.querySelector("#setup-prog-log").textContent = "正在启动便携运行环境部署…\n";
+    container.querySelector("#setup-prog-log").textContent =
+      selectedGroups.length === 0 ? "正在以零模型模式进入音频工作台…\n" : "正在启动所选运行环境部署…\n";
     try {
-      await api.post("/api/bootstrap/install", { install_root: rootInput.value, mode: "portable" });
+      await api.post("/api/bootstrap/install", {
+        install_root: rootInput.value,
+        mode: "portable",
+        selected_groups: selectedGroups,
+      });
     } catch (err) {
       setBusy(false);
       toast.error(`部署启动失败：${err.message}`);
@@ -191,6 +307,7 @@ export function renderSetupGate(container, ctx) {
   if (!_setupBound) {
     _setupBound = true;
     bus.on("bootstrap_progress", async (ev) => {
+      if (store.activeView !== "setup") return;
       const box = container.querySelector("#setup-progress-box");
       const msgEl = container.querySelector("#setup-prog-msg");
       const pctEl = container.querySelector("#setup-prog-pct");
@@ -209,13 +326,23 @@ export function renderSetupGate(container, ctx) {
       }
 
       if (ev.status === "complete") {
-        toast.success(ev.result?.status === "ready" ? "运行环境已就绪，正在进入工作台…" : "环境扫描完成");
-        await refreshBootstrap();
+        const zeroEntry = Boolean(ev.result?.zero_model_entry);
+        toast.success(
+          zeroEntry
+            ? "已跳过模型下载，正在进入音频工作台…"
+            : ev.result?.status === "ready"
+            ? "运行环境已就绪，正在进入工作台…"
+            : "环境扫描完成"
+        );
+        await refreshBootstrap({ fromSetup: true, zeroModelEntry: zeroEntry });
       } else if (ev.status === "error") {
         const sBtn = container.querySelector("#setup-scan-btn");
         const iBtn = container.querySelector("#setup-install-btn");
         if (sBtn) sBtn.disabled = false;
         if (iBtn) iBtn.disabled = false;
+        container.querySelectorAll(".setup-group-chk").forEach((chk) => {
+          chk.disabled = false;
+        });
         toast.error(`环境初始化失败：${ev.error || ev.message}`, 7000);
       }
     });
@@ -255,6 +382,8 @@ export function initSettingsView(container, ctx) {
     syncSettings,
     updateSettings,
     openUpdater,
+    getFeatureGroups,
+    openInstallModal,
   } = ctx;
 
   let themePresets = [];
@@ -480,7 +609,10 @@ export function initSettingsView(container, ctx) {
 
         <!-- Directories & Work Cache Maintenance -->
         <section class="settings-group">
-          <div class="settings-group-title">工作目录与缓存维护</div>
+          <div class="settings-group-head">
+            <div class="settings-group-title">工作目录与缓存维护</div>
+            <span class="pill mono" id="set-models-badge">已就绪 0/3 组</span>
+          </div>
           <div class="path-row">
             <div class="settings-row-info">
               <span class="settings-row-label" style="font-size:12px;">输出目录</span>
@@ -501,6 +633,13 @@ export function initSettingsView(container, ctx) {
               <span class="mono muted truncate" id="set-dir-work" style="font-size:11.5px;">—</span>
             </div>
             <button class="btn btn-xs btn-danger" id="set-clear-work" type="button">清理临时缓存</button>
+          </div>
+          <div class="path-row">
+            <div class="settings-row-info">
+              <span class="settings-row-label" style="font-size:12px;">AI 模型组件</span>
+              <span class="muted truncate" id="set-models-summary" style="font-size:11.5px;">按需查看或补装本地模型</span>
+            </div>
+            <button class="btn btn-xs btn-ghost" id="set-manage-models" type="button">管理 AI 模型组件</button>
           </div>
         </section>
 
@@ -656,6 +795,26 @@ export function initSettingsView(container, ctx) {
     container.querySelector("#set-dir-logs").textContent = dirs.logs || "—";
     container.querySelector("#set-dir-work").textContent = dirs.work || "—";
     container.querySelector("#set-ver-info").textContent = `Voice Extractor v${boot.version || "—"} (Build ${boot.build || "—"})`;
+
+    const groups = typeof getFeatureGroups === "function" ? getFeatureGroups(boot) : [];
+    const totalGroups = groups.length || 3;
+    const readyGroups = groups.filter((g) => g.ready);
+    const badgeEl = container.querySelector("#set-models-badge");
+    const summaryEl = container.querySelector("#set-models-summary");
+    if (badgeEl) {
+      badgeEl.textContent = `已就绪 ${readyGroups.length}/${totalGroups} 组`;
+      badgeEl.className = `pill mono ${
+        readyGroups.length >= totalGroups ? "pill-success" : readyGroups.length > 0 ? "pill-amber" : ""
+      }`.trim();
+    }
+    if (summaryEl) {
+      summaryEl.textContent =
+        readyGroups.length >= totalGroups
+          ? "全部 AI 模型组件已就绪"
+          : readyGroups.length === 0
+          ? "尚未安装本地 AI 模型（可按需补装）"
+          : `${readyGroups.map((g) => g.label).join(" · ")} 已就绪`;
+    }
   }
 
   async function savePatch(patch, label = "设置已保存") {
@@ -1179,6 +1338,7 @@ export function initSettingsView(container, ctx) {
     }
   });
 
+  container.querySelector("#set-manage-models").addEventListener("click", () => openInstallModal?.());
   container.querySelector("#set-check-update-btn").addEventListener("click", () => openUpdater());
 
   bus.on("settings:change", syncUI);

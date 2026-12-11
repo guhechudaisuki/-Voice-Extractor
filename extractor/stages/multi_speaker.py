@@ -717,6 +717,35 @@ class MultiSpeakerMethods:
             )
         return role_clips, neg_clips, raw_neg_clips
 
+    def _preprocess_sentences(self, spans, blocked, target_duration):
+        spans = sorted(spans, key=lambda s: (s.start, s.end))
+        minimum = self.options.min_output_seconds
+        if target_duration <= 30 or all(s.duration < minimum for s in spans):
+            minimum = 0.25
+        maximum = self.options.max_sentence_seconds
+        if maximum <= 0:
+            raise ValueError("最长单句时长必须大于零")
+        merged = []
+        for span in spans:
+            if merged:
+                prev = merged[-1]
+                if (span.start - prev.end <= self.options.silence_min_seconds
+                        and max(span.end, prev.end) - prev.start <= min(15.0, maximum)
+                        and not any(b.start < span.start and b.end > prev.end for b in blocked)):
+                    merged[-1] = common.TimeSpan(prev.start, max(prev.end, span.end))
+                    continue
+            merged.append(span)
+        result = []
+        for span in merged:
+            pieces = max(1, common.math.ceil(span.duration / maximum))
+            for index in range(pieces):
+                start = span.start + span.duration * index / pieces
+                end = span.start + span.duration * (index + 1) / pieces
+                if end - start >= minimum - 1e-9:
+                    result.append(common.CandidateSentence(start, end, "", accepted=True, speaker_score=1.0,
+                                  diagnostics={"speaker_kind": "preprocess", "speaker_label": ""}))
+        return result
+
     def run_multi_many(
         self,
         target_roles: Sequence[common.TargetRoleSpec | dict | tuple],
@@ -735,7 +764,6 @@ class MultiSpeakerMethods:
         """Unified 0 / 1 / N character single-pass extraction + optional remaining-speaker export."""
         import gc
         from contextlib import ExitStack
-        from ..config import UVR_MODEL
         from ..nextgen import bootstrap_bank
         from ..nextgen.embedding_cache import file_digest
         from ..stages.export_timeline import attach_transcripts
@@ -743,15 +771,22 @@ class MultiSpeakerMethods:
         from ..training_context import save_training_context
 
         progress = progress or common._noop_progress
-        role_specs = _unique_role_specs(target_roles)
-        effective_export_all = bool(export_all_speakers or len(role_specs) == 0)
+        diarize = self.options.use_diarization
+        with_targets = diarize and self.options.use_target_extract
+        role_specs = _unique_role_specs(target_roles) if with_targets else []
+        effective_export_all = diarize and bool(export_all_speakers or not role_specs)
+        use_uvr = diarize or not self.options.use_stt or common.UVR_MODEL.is_file()
+        use_singing = use_uvr and self.options.use_singing_detector and (diarize or common.PANNS_MODEL.is_file())
+        use_overlap = use_uvr and self.options.use_overlap_detector and (diarize or common.OVERLAP_MODEL.is_file())
         mode = (
             "zero_ref" if len(role_specs) == 0
             else ("target_plus_all" if effective_export_all else "multi_target")
         )
+        if not diarize:
+            mode = "stt_only" if self.options.use_stt and not use_uvr else "preprocess"
         negative_groups = [
             [Path(p) for p in grp if p]
-            for grp in (negative_references or [])
+            for grp in ((negative_references or []) if with_targets else [])
         ]
         negative_groups = [grp for grp in negative_groups if grp]
         target_paths = [Path(p) for p in targets if p]
@@ -812,7 +847,7 @@ class MultiSpeakerMethods:
             else:
                 cross_banks[role.name] = []
 
-        gallery, next_spk_id = _load_gallery(gallery_npz, gallery_json)
+        gallery, next_spk_id = _load_gallery(gallery_npz, gallery_json) if diarize else ([], 1)
 
         # Resume previously stored records/summaries if resuming an interrupted batch.
         all_episode_results: list[common.PipelineResult] = []
@@ -925,9 +960,11 @@ class MultiSpeakerMethods:
 
         vad_tools = common.FunASRTools(self.device)
         try:
-            role_clips, neg_clips, raw_neg_clips = self._prepare_shared_reference_clips(
-                role_specs, negative_groups, shared_refs_root, vad_tools, progress
-            )
+            role_clips, neg_clips, raw_neg_clips = {}, [], []
+            if role_specs or negative_groups:
+                role_clips, neg_clips, raw_neg_clips = self._prepare_shared_reference_clips(
+                    role_specs, negative_groups, shared_refs_root, vad_tools, progress
+                )
             target_count = len(target_paths)
 
             for target_index, target in enumerate(target_paths, start=1):
@@ -987,7 +1024,7 @@ class MultiSpeakerMethods:
                 try:
                     source_sha = file_digest(target)
                     try:
-                        uvr_model_sha256 = file_digest(UVR_MODEL)
+                        uvr_model_sha256 = file_digest(common.UVR_MODEL)
                     except OSError:
                         uvr_model_sha256 = "missing_uvr_model"
                     cache_settings = {
@@ -998,11 +1035,11 @@ class MultiSpeakerMethods:
                     cache_args = (
                         source_sha,
                         self.options.singing_threshold,
-                        self.options.use_singing_detector,
-                        self.options.use_overlap_detector,
+                        use_singing,
+                        use_overlap,
                     )
                     cache_dir = common.media_cache_dir(*cache_args, **cache_settings)
-                    persist_cache = os.environ.get("VOICE_EXTRACT_PERSIST_CACHE") == "1"
+                    persist_cache = use_uvr and os.environ.get("VOICE_EXTRACT_PERSIST_CACHE") == "1"
                     cache_hit = common.media_cache_hit(*cache_args, **cache_settings) if persist_cache else None
                     cache_data = common.load_media_cache(cache_hit) if cache_hit is not None else {}
 
@@ -1023,43 +1060,46 @@ class MultiSpeakerMethods:
                                 target, paths["normalized_target"], sample_rate=44100, stereo=True,
                             )
                         target_duration = common.probe_duration(target_normalized)
-                        raw_original = common.normalize_audio(
-                            target_normalized, paths["root"] / "target_raw_16k.wav",
-                            sample_rate=16000, stereo=False,
-                        )
-                        target_for_separator = target_normalized
-                        if self.options.use_singing_detector:
-                            singing_detector = common.pooled_encoder(common.SingingDetector, self.device, common.PANNS_MODEL)
-                            _, pre_singing_spans = singing_detector.clean_spans(
-                                target_normalized,
-                                [common.TimeSpan(0.0, target_duration)],
-                                self.options.singing_threshold,
-                                progress=lambda v, m: report_ep(0.10 + 0.04 * v, m),
+                        if not use_uvr:
+                            stem = raw_original = target_normalized
+                        else:
+                            raw_original = common.normalize_audio(
+                                target_normalized, paths["root"] / "target_raw_16k.wav",
+                                sample_rate=16000, stereo=False,
                             )
-                            if pre_singing_spans and guide_for_tracks is not None:
-                                pre_singing_spans = protect_pre_uvr_dialogue(pre_singing_spans, guide_for_tracks)
-                            if pre_singing_spans:
-                                target_for_separator = common.mute_spans(
-                                    target_normalized, paths["singing_removed_target"], pre_singing_spans
+                            target_for_separator = target_normalized
+                            if use_singing:
+                                singing_detector = common.pooled_encoder(common.SingingDetector, self.device, common.PANNS_MODEL)
+                                _, pre_singing_spans = singing_detector.clean_spans(
+                                    target_normalized,
+                                    [common.TimeSpan(0.0, target_duration)],
+                                    self.options.singing_threshold,
+                                    progress=lambda v, m: report_ep(0.10 + 0.04 * v, m),
                                 )
-                        common.pad_for_separator(target_for_separator)
-                        try:
-                            from .s02_separation import SeparationInput, SeparationStage
-                            separated = SeparationStage().run(
-                                SeparationInput(
-                                    [(target_for_separator, paths["stems"] / "target_vocals.wav")],
-                                    self.device,
-                                    lambda v, m: report_ep(0.14 + 0.22 * v, m),
+                                if pre_singing_spans and guide_for_tracks is not None:
+                                    pre_singing_spans = protect_pre_uvr_dialogue(pre_singing_spans, guide_for_tracks)
+                                if pre_singing_spans:
+                                    target_for_separator = common.mute_spans(
+                                        target_normalized, paths["singing_removed_target"], pre_singing_spans
+                                    )
+                            common.pad_for_separator(target_for_separator)
+                            try:
+                                from .s02_separation import SeparationInput, SeparationStage
+                                separated = SeparationStage().run(
+                                    SeparationInput(
+                                        [(target_for_separator, paths["stems"] / "target_vocals.wav")],
+                                        self.device,
+                                        lambda v, m: report_ep(0.14 + 0.22 * v, m),
+                                    )
                                 )
-                            )
-                            stem = separated[0]
-                            common.trim_audio_in_place(stem, target_duration)
-                        except ValueError as exc:
-                            if "有效信号" not in str(exc):
-                                raise
-                            stem = target_normalized
+                                stem = separated[0]
+                                common.trim_audio_in_place(stem, target_duration)
+                            except ValueError as exc:
+                                if "有效信号" not in str(exc):
+                                    raise
+                                stem = target_normalized
 
-                    vad_inputs = [] if cache_data else [stem, raw_original]
+                    vad_inputs = [] if cache_data else list(dict.fromkeys((stem, raw_original)))
                     vad_map = vad_tools.vad_many(vad_inputs, progress=lambda v, m: report_ep(0.36 + 0.06 * v, m)) if vad_inputs else {}
                     if cache_data:
                         vad_map[stem] = [common.TimeSpan(*sp) for sp in cache_data["initial_vad"]]
@@ -1069,8 +1109,12 @@ class MultiSpeakerMethods:
                     initial_vad = list(vad_map.get(stem, []))
                     if guide_for_tracks is not None:
                         guide_for_tracks.calibrate(initial_vad)
-                    combined_vad, raw_recovered = common.recover_raw_vad(initial_vad, raw_target_vad, pre_singing_spans)
-                    vad_spans = list(combined_vad)
+                    if use_uvr:
+                        vad_spans, raw_recovered = common.recover_raw_vad(initial_vad, raw_target_vad, pre_singing_spans)
+                    else:
+                        vad_spans, raw_recovered = initial_vad, []
+                    if not use_uvr and 0 < target_duration <= 30 and not any(s.duration >= 0.25 for s in vad_spans):
+                        vad_spans = [common.TimeSpan(0.0, target_duration)]
                     subtitle_track_enabled = bool(guide_for_tracks is not None and guide_for_tracks.aligned)
                     if not vad_spans and not subtitle_track_enabled:
                         all_target_summaries.append({"target": target.name, "accepted_count": 0, "rejected_count": 0})
@@ -1080,40 +1124,41 @@ class MultiSpeakerMethods:
 
                     detector_spans = [[s.start, s.end] for s in vad_spans]
                     reuse_evidence = bool(cache_data) and cache_data["detector_spans"] == detector_spans
-                    if self.options.use_singing_detector and not reuse_evidence and singing_detector is None:
+                    if use_singing and not reuse_evidence and singing_detector is None:
                         singing_detector = common.pooled_encoder(common.SingingDetector, self.device, common.PANNS_MODEL)
                     overlap_detector = (
                         common.pooled_encoder(common.OverlapDetector, self.device, common.OVERLAP_MODEL)
-                        if self.options.use_overlap_detector and not reuse_evidence else None
+                        if use_overlap and not reuse_evidence else None
                     )
-                    verifier = common.DualSpeakerVerifier(
-                        self.device,
-                        status=lambda m: report_ep(0.45, m),
-                        cache_enabled=self.options.cluster_embedding_cache,
-                    )
+                    if diarize:
+                        verifier = common.DualSpeakerVerifier(
+                            self.device, status=lambda m: report_ep(0.45, m),
+                            cache_enabled=self.options.cluster_embedding_cache,
+                        )
 
                     target_waveform = common.load_mono(stem, 16000)
-                    raw_target_waveform = common.load_mono(raw_original, 16000)
-                    if abs(raw_target_waveform.numel() - target_waveform.numel()) <= 1600:
-                        if raw_target_waveform.numel() < target_waveform.numel():
-                            raw_target_waveform = common.torch.nn.functional.pad(
-                                raw_target_waveform, (0, target_waveform.numel() - raw_target_waveform.numel())
-                            )
-                        elif raw_target_waveform.numel() > target_waveform.numel():
-                            raw_target_waveform = raw_target_waveform[: target_waveform.numel()]
-                    self._raw_target_waveform = raw_target_waveform
                     self._episode_waveform = target_waveform
+                    if diarize:
+                        raw_target_waveform = common.load_mono(raw_original, 16000)
+                        if abs(raw_target_waveform.numel() - target_waveform.numel()) <= 1600:
+                            if raw_target_waveform.numel() < target_waveform.numel():
+                                raw_target_waveform = common.torch.nn.functional.pad(
+                                    raw_target_waveform, (0, target_waveform.numel() - raw_target_waveform.numel())
+                                )
+                            elif raw_target_waveform.numel() > target_waveform.numel():
+                                raw_target_waveform = raw_target_waveform[: target_waveform.numel()]
+                        self._raw_target_waveform = raw_target_waveform
 
-                    feature_buses = feature_context.enter_context(
-                        FrameFeatureStage().run((target_waveform, raw_target_waveform))
-                    )
+                        feature_buses = feature_context.enter_context(
+                            FrameFeatureStage().run((target_waveform, raw_target_waveform))
+                        )
                     clean_atomic_spans = list(vad_spans)
                     blocked_join_spans: list[common.TimeSpan] = []
                     residual_singing: list[common.TimeSpan] = []
                     singing_blocks: list[common.TimeSpan] = []
                     base_rejected: list[common.CandidateSentence] = []
                     ran_track1_singing = False
-                    if self.options.use_singing_detector:
+                    if use_singing:
                         ran_track1_singing = True
                         if reuse_evidence:
                             residual_singing = [common.TimeSpan(*sp) for sp in cache_data["residual_singing"]]
@@ -1135,7 +1180,7 @@ class MultiSpeakerMethods:
                     overlap_evidence: list[common.TimeSpan] = []
                     overlap_blocks: list[common.TimeSpan] = []
                     ran_track1_overlap = False
-                    if clean_atomic_spans and self.options.use_overlap_detector:
+                    if clean_atomic_spans and use_overlap:
                         ran_track1_overlap = True
                         if reuse_evidence:
                             overlap_evidence = [common.TimeSpan(*sp) for sp in cache_data["overlap_evidence"]]
@@ -1183,7 +1228,7 @@ class MultiSpeakerMethods:
                     precomputed_cue_audit = None
                     track2_extra_singing = None
                     track2_extra_overlap = None
-                    if subtitle_track_enabled:
+                    if diarize and subtitle_track_enabled:
                         from .dual_track import _uncovered_spans, cue_units
                         precomputed_cue_audit = {}
                         precomputed_cue_spans = cue_units(
@@ -1192,47 +1237,48 @@ class MultiSpeakerMethods:
                         )
                         uncovered_cues = _uncovered_spans(precomputed_cue_spans, vad_spans)
                         if uncovered_cues:
-                            if self.options.use_singing_detector and not reuse_evidence and singing_detector is not None:
+                            if use_singing and not reuse_evidence and singing_detector is not None:
                                 _, track2_extra_singing = singing_detector.clean_spans(stem, uncovered_cues, self.options.singing_threshold)
-                            if self.options.use_overlap_detector and not reuse_evidence and overlap_detector is not None:
+                            if use_overlap and not reuse_evidence and overlap_detector is not None:
                                 _, track2_extra_overlap = overlap_detector.clean_spans(stem, uncovered_cues, self.options.overlap_threshold, padding=0.0, waveform=target_waveform)
                         elif not reuse_evidence:
-                            track2_extra_singing = [] if self.options.use_singing_detector else None
-                            track2_extra_overlap = [] if self.options.use_overlap_detector else None
+                            track2_extra_singing = [] if use_singing else None
+                            track2_extra_overlap = [] if use_overlap else None
 
                     common.MODEL_POOL.evict_all_gpu()
-                    shot_cuts: list[float] = []
-                    if self.options.use_shot_boundaries:
-                        from ..shot_boundaries import shot_cut_proposals
-                        try:
-                            shot_cuts = shot_cut_proposals(target, source_sha)
-                        except Exception:
-                            shot_cuts = []
+                    if diarize:
+                        shot_cuts: list[float] = []
+                        if self.options.use_shot_boundaries:
+                            from ..shot_boundaries import shot_cut_proposals
+                            try:
+                                shot_cuts = shot_cut_proposals(target, source_sha)
+                            except Exception:
+                                shot_cuts = []
 
-                    # Ensure primary/secondary + build global hard exclusion bank ONCE.
-                    first_clips = role_clips[role_specs[0].name][0] if role_specs else []
-                    first_raw_clips = role_clips[role_specs[0].name][1] if role_specs else []
-                    base_profile = (
-                        verifier.build_channel_profile(first_clips, first_raw_clips, self.options.speaker_threshold)
-                        if role_specs else None
-                    )
-                    exclusion_bank = self._build_global_exclusion_bank(verifier, neg_clips)
+                        # Ensure primary/secondary + build global hard exclusion bank ONCE.
+                        first_clips = role_clips[role_specs[0].name][0] if role_specs else []
+                        first_raw_clips = role_clips[role_specs[0].name][1] if role_specs else []
+                        base_profile = (
+                            verifier.build_channel_profile(first_clips, first_raw_clips, self.options.speaker_threshold)
+                            if role_specs else None
+                        )
+                        exclusion_bank = self._build_global_exclusion_bank(verifier, neg_clips)
 
-                    if not role_specs and subtitle_track_enabled:
-                        self._subtitle_guide = guide_for_tracks
-                    clean_joined = self._merge_short_silence_same_speaker(
-                        clean_atomic_spans, verifier, base_profile, target_waveform,
-                        progress=lambda v, m: report_ep(0.53 + 0.01 * v, m),
-                        maximum_silence_seconds=self.options.silence_split_seconds,
-                        forbidden_joins=base_raw_blocked,
-                    )
-                    self._candidate_cut_anchors = tuple(sorted(shot_cuts))
-                    single_speaker_parts = self._split_micro_window_changes(
-                        clean_joined, verifier, base_profile, target_waveform,
-                        progress=lambda v, m: report_ep(0.54 + 0.02 * v, m),
-                    )
-                    shared_change_points = tuple(self._speaker_change_points)
-                    base_cut_anchors = tuple(sorted(set(shot_cuts) | set(shared_change_points)))
+                        if not role_specs and subtitle_track_enabled:
+                            self._subtitle_guide = guide_for_tracks
+                        clean_joined = self._merge_short_silence_same_speaker(
+                            clean_atomic_spans, verifier, base_profile, target_waveform,
+                            progress=lambda v, m: report_ep(0.53 + 0.01 * v, m),
+                            maximum_silence_seconds=self.options.silence_split_seconds,
+                            forbidden_joins=base_raw_blocked,
+                        )
+                        self._candidate_cut_anchors = tuple(sorted(shot_cuts))
+                        single_speaker_parts = self._split_micro_window_changes(
+                            clean_joined, verifier, base_profile, target_waveform,
+                            progress=lambda v, m: report_ep(0.54 + 0.02 * v, m),
+                        )
+                        shared_change_points = tuple(self._speaker_change_points)
+                        base_cut_anchors = tuple(sorted(set(shot_cuts) | set(shared_change_points)))
 
                     # Episode-long shared cache dict preserved across all roles + discovery.
                     self._episode_shared_caches = {}
@@ -1430,12 +1476,30 @@ class MultiSpeakerMethods:
 
                     # Release frame buses before Whisper STT to bound RAM.
                     feature_context.close()
-                    del feature_buses
+                    if diarize:
+                        del feature_buses
                     common.MODEL_POOL.evict_all_gpu()
                     gc.collect()
 
                     # ── Pass 3: Single Batched Whisper STT on ALL Exported Clips ──
                     speaker_bundles: list[dict] = []
+                    if not diarize:
+                        excluded = [common.TimeSpan(*sp) for sp in self.options.user_excluded_spans]
+                        if guide_for_tracks is not None:
+                            if guide_for_tracks.aligned:
+                                excluded.extend(guide_for_tracks.lyrics_spans())
+                            else:
+                                speech = [common.TimeSpan(c.start, c.end) for c in guide_for_tracks.cues if c.kind == "speech"]
+                                lyrics = [common.TimeSpan(c.start, c.end) for c in guide_for_tracks.cues if c.kind == "lyrics"]
+                                pure, _ = common.carve_tainted_spans(lyrics, speech, minimum_seconds=0.001, padding=0.0)
+                                excluded.extend(pure)
+                        clean, _ = common.carve_tainted_spans(clean_atomic_spans, excluded, minimum_seconds=0.25, padding=0.0)
+                        speaker_bundles.append({
+                            "speaker_label": "", "kind": "preprocess",
+                            "root_rel": Path(ep_dir_name) if target_count > 1 else Path("."),
+                            "accepted": self._preprocess_sentences(clean, [*base_raw_blocked, *excluded], target_duration),
+                            "rejected": base_rejected, "role_refs": (), "seed_affinities": {},
+                        })
                     for role in role_specs:
                         acc, rej = named_outputs[role.name]
                         for c in acc:
@@ -1491,7 +1555,10 @@ class MultiSpeakerMethods:
                         )
 
                     all_stt_candidates = [c for bundle in speaker_bundles for c in bundle["accepted"]]
-                    if all_stt_candidates:
+                    if not self.options.use_stt:
+                        for candidate in all_stt_candidates:
+                            candidate.text = candidate.whisper_text = ""
+                    elif all_stt_candidates:
                         report_ep(0.78, f"批量 Whisper 转写：共 {len(all_stt_candidates)} 句（全部人物一次完成）")
                         fragments = common.WhisperSegmenter(self.device).transcribe_spans(
                             stem,
@@ -1504,12 +1571,14 @@ class MultiSpeakerMethods:
                     # ── Pass 4: Shared-Master In-Memory Parallel Export ──
                     from ..audio_mastering import prepare_masters
                     ep_master_dir = shared_masters_root / ep_dir_name
+                    if not diarize:
+                        ep_master_dir = batch_dir / ep_dir_name if target_count > 1 else batch_dir
                     shared_master_paths = prepare_masters(
                         stem,
                         target,
                         ep_master_dir,
                         self.options.export_sample_rate,
-                        preserve_stem=bool(self.options.cleanup_work or self.options.export_sample_rate > 16000 or effective_export_all or len(role_specs) > 1),
+                        preserve_stem=bool(not diarize or self.options.cleanup_work or self.options.export_sample_rate > 16000 or effective_export_all or len(role_specs) > 1),
                     )
                     preloaded_stem = None
                     if len(all_stt_candidates) >= 4 and Path(shared_master_paths[0]).is_file():
@@ -1552,9 +1621,8 @@ class MultiSpeakerMethods:
                             audio_stream_index=audio_stream_index,
                             preloaded_stem=preloaded_stem,
                             shared_master_paths=shared_master_paths,
-                            export_video_override=(spk_kind == "target" and self.options.export_video_clips),
+                            export_video_override=(spk_kind in {"target", "preprocess"} and self.options.export_video_clips),
                         )
-                        rel_prefix = dest_rel.as_posix().lstrip("./")
                         stat = speaker_stats.setdefault(
                             spk_label,
                             {
@@ -1565,22 +1633,21 @@ class MultiSpeakerMethods:
                                 "total_duration": 0.0,
                                 "top_seeds": [],
                             },
-                        )
+                        ) if diarize else None
                         for sent in acc:
                             sent.diagnostics["target_name"] = target.name
-                            if sent.audio_file:
-                                sent.audio_file = f"{rel_prefix}/{sent.audio_file}".replace("\\", "/")
-                            if sent.text_file:
-                                sent.text_file = f"{rel_prefix}/{sent.text_file}".replace("\\", "/")
-                            if sent.video_file:
-                                sent.video_file = f"{rel_prefix}/{sent.video_file}".replace("\\", "/")
+                            for field in ("audio_file", "text_file", "video_file"):
+                                relative = getattr(sent, field)
+                                if relative:
+                                    setattr(sent, field, (dest_rel / relative).as_posix())
                             rec = common._manifest_record(sent)
                             rec.update(episode_media)
                             rec["speaker_label"] = spk_label
                             rec["speaker_kind"] = spk_kind
                             all_manifest_records.append(rec)
-                            stat["accepted_count"] += 1
-                            stat["total_duration"] = round(float(stat["total_duration"]) + sent.duration, 3)
+                            if stat is not None:
+                                stat["accepted_count"] += 1
+                                stat["total_duration"] = round(float(stat["total_duration"]) + sent.duration, 3)
                             if id(sent) in bundle["seed_affinities"]:
                                 stat["top_seeds"].append(
                                     {
@@ -1705,7 +1772,7 @@ class MultiSpeakerMethods:
                     ),
                 )
             )
-            progress(1.0, f"多人物批次完成：{len(speakers_sorted)} 个角色目录")
+            progress(1.0, f"多人物批次完成：{len(speakers_sorted)} 个角色目录" if diarize else "音频分段处理完成")
             return common.BatchPipelineResult(
                 batch_id=batch_id,
                 output_dir=batch_dir,

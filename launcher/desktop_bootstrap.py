@@ -313,6 +313,40 @@ COMPONENTS = (
 )
 
 
+@dataclass(frozen=True)
+class FeatureGroup:
+    key: str
+    label: str
+    description: str
+    depends_on: tuple[str, ...]
+    component_keys: tuple[str, ...]
+
+
+FEATURE_GROUPS = (
+    FeatureGroup("diarize", "声纹切人", "按说话人自动切分多人物对白（含人声分离与切句底座）", (),
+                 ("uvr_model", "vad_model", "panns_model", "overlap_model", "sv_model",
+                  "camplus_model", "anime_char_model", "anime_va_model")),
+    FeatureGroup("target_extract", "提取人物", "按参考音频定向提取目标角色（需开启声纹切人）", ("diarize",),
+                 ("wavlm_model", "wespeaker_model", "classifier_v2")),
+    FeatureGroup("stt", "STT 台词识别", "自动识别多语种台词文本（独立可选，体积较大）", (),
+                 ("whisper_cache", "paraformer_model", "punc_model", "vad_model")),
+)
+
+
+def expand_selected_components(selected_groups: Iterable[str] | None = None,
+                               component_keys: Iterable[str] | None = None) -> tuple[str, ...] | None:
+    if selected_groups is None and component_keys is None:
+        return None
+    selected = set(selected_groups or ())
+    if "target_extract" in selected:
+        selected.add("diarize")
+    keys = set(component_keys or ())
+    for group in FEATURE_GROUPS:
+        if group.key in selected:
+            keys.update(group.component_keys)
+    return tuple(spec.key for spec in COMPONENTS if spec.key in keys)
+
+
 @dataclass
 class InstallLayout:
     root: Path
@@ -386,7 +420,7 @@ class InstallLayout:
 class BootstrapContext:
     source_root: Path
     layout: InstallLayout
-    python: Path
+    python: Path | None
     assets: dict[str, Path]
     uvr_code: Path
     sv_code: Path
@@ -419,38 +453,22 @@ class BootstrapContext:
         env["VOICE_EXTRACT_FFMPEG"] = str(self.ffmpeg)
         env["VOICE_EXTRACT_FFPROBE"] = str(self.ffprobe)
         env["VOICE_EXTRACT_UVR_ROOT"] = str(self.uvr_code)
-        env["VOICE_EXTRACT_UVR_MODEL"] = str(
-            self.assets["uvr_model"] / "HP2_all_vocals.pth"
-        )
         env["VOICE_EXTRACT_SV_CODE"] = str(self.sv_code)
-        env["VOICE_EXTRACT_SV_MODEL"] = str(
-            self.assets["sv_model"] / "pretrained_eres2netv2w24s4ep4.ckpt"
-        )
-        env["VOICE_EXTRACT_CAMPLUS_MODEL"] = str(
-            self.assets["camplus_model"] / "campplus_voxceleb.bin"
-        )
-        env["VOICE_EXTRACT_WAVLM_MODEL"] = str(self.assets["wavlm_model"])
-        env["VOICE_EXTRACT_CLASSIFIER_V2_MODEL"] = str(
-            self.assets["classifier_v2"] / "classifier_v2.pt")
         env["VOICE_EXTRACT_SOURCE_ROOT"] = str(self.source_root)
-        env["VOICE_EXTRACT_WESPEAKER_MODEL"] = str(
-            self.assets["wespeaker_model"] / "model.onnx"
-        )
-        env["VOICE_EXTRACT_OVERLAP_MODEL"] = str(
-            self.assets["overlap_model"] / "model.onnx"
-        )
-        env["VOICE_EXTRACT_PANNS_MODEL"] = str(
-            self.assets["panns_model"] / "Cnn10_mAP=0.380.pth"
-        )
-        env["VOICE_EXTRACT_PANNS_LABELS"] = str(
-            self.assets["panns_model"] / "class_labels_indices.csv"
-        )
-        env["VOICE_EXTRACT_PARAFORMER_MODEL"] = str(
-            self.assets["paraformer_model"]
-        )
-        env["VOICE_EXTRACT_VAD_MODEL"] = str(self.assets["vad_model"])
-        env["VOICE_EXTRACT_PUNC_MODEL"] = str(self.assets["punc_model"])
-        env["VOICE_EXTRACT_WHISPER_CACHE"] = str(self.assets["whisper_cache"])
+        filenames = {
+            "uvr_model": "HP2_all_vocals.pth", "sv_model": "pretrained_eres2netv2w24s4ep4.ckpt",
+            "camplus_model": "campplus_voxceleb.bin", "classifier_v2": "classifier_v2.pt",
+            "wespeaker_model": "model.onnx", "overlap_model": "model.onnx",
+            "panns_model": "Cnn10_mAP=0.380.pth",
+        }
+        for key, names in COMPONENT_ENVIRONMENT_PATHS.items():
+            for name in names:
+                env.pop(name, None)
+            if key in self.assets:
+                env[names[0]] = str(self.assets[key] / filenames.get(key, ""))
+        if "panns_model" in self.assets:
+            env["VOICE_EXTRACT_PANNS_LABELS"] = str(self.assets["panns_model"] / "class_labels_indices.csv")
+        env["VOICE_EXTRACT_ASR_MODELS"] = str(self.layout.model / "stt")
         return env
 
 
@@ -483,9 +501,10 @@ def _is_within_root(path: Path, root: Path) -> bool:
 
 def save_settings(
     layout: InstallLayout,
-    python: Path,
+    python: Path | None,
     assets: dict[str, Path],
     *,
+    partial_install: bool = False,
     gpt_root: Path | None = None,
     ffmpeg: Path | None = None,
     ffprobe: Path | None = None,
@@ -499,7 +518,8 @@ def save_settings(
         "cache_schema": CACHE_SCHEMA_VERSION,
         "complete": True,
         "install_root": str(layout.root),
-        "python": str(python),
+        "python": str(python) if python else "",
+        "partial_install": bool(partial_install),
         "assets": {key: str(path) for key, path in assets.items()},
         "gpt_root": "",
         "ffmpeg": str(ffmpeg) if ffmpeg else "",
@@ -999,6 +1019,53 @@ def missing_download_size_mb(missing: Iterable[ComponentSpec]) -> int:
     return sum(spec.estimate_mb for spec in missing)
 
 
+def quick_component_snapshot(install_root: Path, python: Path | None = None) -> dict[str, object]:
+    layout = InstallLayout(install_root.expanduser().resolve())
+    assets, missing_specs = scan_assets(layout, None)
+    asset_paths = {key: str(path) for key, path in assets.items()}
+    component_rows = [
+        {
+            "key": spec.key,
+            "label": spec.label,
+            "ready": spec.key in assets,
+            "path": asset_paths.get(spec.key),
+            "download_mb": 0 if spec.key in assets else spec.estimate_mb,
+        }
+        for spec in COMPONENTS
+    ]
+    sizes = {spec.key: spec.estimate_mb for spec in missing_specs}
+    feature_groups = []
+    for group in FEATURE_GROUPS:
+        missing_keys = [key for key in group.component_keys if key not in assets]
+        feature_groups.append({
+            "key": group.key, "label": group.label, "description": group.description,
+            "depends_on": list(group.depends_on), "component_keys": list(group.component_keys),
+            "ready": not missing_keys, "missing_keys": missing_keys,
+            "own_missing_mb": sum(sizes[key] for key in missing_keys),
+        })
+
+    model_missing_mb = missing_download_size_mb(missing_specs)
+    has_py = bool(
+        (python and python.is_file()) or layout.python.is_file()
+        or (layout.root / "python" / "python.exe").is_file()
+        or (layout.resource / "runtime" / "python.exe").is_file()
+    )
+    py_est_mb = PYTHON_PORTABLE_TORCH_MB if getattr(sys, "frozen", False) else PYTHON_DOWNLOAD_MB
+    runtime_missing_mb = 0 if has_py else py_est_mb
+    return {
+        "assets": asset_paths,
+        "missing": [spec.key for spec in missing_specs],
+        "component_rows": component_rows,
+        "feature_groups": feature_groups,
+        "model_missing_mb": model_missing_mb,
+        "has_py": has_py,
+        "py_est_mb": py_est_mb,
+        "runtime_missing_mb": runtime_missing_mb,
+        "missing_mb": model_missing_mb + runtime_missing_mb,
+        "scan_complete": False,
+    }
+
+
 def _download_file(
     source: DirectFile,
     destination: Path,
@@ -1182,10 +1249,18 @@ def ensure_assets(
     source_root: Path,
     gpt_root: Path | None,
     reporter: Reporter,
+    *,
+    required_keys: Iterable[str] | None = None,
 ) -> dict[str, Path]:
+    requested = None if required_keys is None else set(required_keys)
     assets, missing = scan_assets(layout, gpt_root)
+    if requested is not None:
+        unknown = requested.difference(spec.key for spec in COMPONENTS)
+        if unknown:
+            raise ValueError("未知模型组件：" + "、".join(sorted(unknown)))
+        missing = [spec for spec in missing if spec.key in requested]
     if not missing:
-        reporter(0.92, "本地模型检查完成，全部可用")
+        reporter(0.92, "所需模型已就绪")
         return assets
     total = len(missing)
     for index, spec in enumerate(missing):
@@ -1230,6 +1305,8 @@ def ensure_assets(
         if not _component_ready(spec, destination):
             raise RuntimeError(f"{spec.label} 安装后仍不完整")
     assets, missing = scan_assets(layout, gpt_root)
+    if requested is not None:
+        missing = [spec for spec in missing if spec.key in requested]
     if missing:
         raise RuntimeError("仍缺少模型：" + "、".join(spec.label for spec in missing))
     return assets
@@ -1358,14 +1435,17 @@ def load_cached_context(
         (cand.resolve() for cand in python_candidates if cand.is_file() and _is_within_root(cand, root)),
         None,
     )
-    if python is None:
+    partial = settings.get("partial_install") is True and settings.get("complete") is True
+    if partial and python is None:
+        python = next(iter(_python_candidates(install_root=root)), None)
+    if python is None and not partial:
         return None
 
     stored_assets = settings.get("assets") if settings else {}
     if not isinstance(stored_assets, dict):
         return None
     assets: dict[str, Path] = {}
-    resave_needed = str(python) != python_text
+    resave_needed = str(python or "") != python_text
     for spec in COMPONENTS:
         value = str(stored_assets.get(spec.key) or "").strip()
         candidate_paths: list[Path] = []
@@ -1384,12 +1464,15 @@ def load_cached_context(
                 matched = cand.resolve()
                 break
         if matched is None:
+            if partial:
+                resave_needed |= bool(value)
+                continue
             return None
         if str(matched) != value:
             resave_needed = True
         assets[spec.key] = matched
 
-    source_root = bundle_source_root()
+    source_root = layout.resource if partial and getattr(sys, "frozen", False) else bundle_source_root()
     if getattr(sys, "frozen", False) and not portable_bundle_ready(layout.resource):
         return None
     if not (source_root / "desktop_worker.py").is_file():
@@ -1441,6 +1524,7 @@ def load_cached_context(
                 layout,
                 python,
                 assets,
+                partial_install=partial and (python is None or len(assets) < len(COMPONENTS)),
                 ffmpeg=ffmpeg,
                 ffprobe=ffprobe,
                 uvr_code=uvr_code,
@@ -1587,96 +1671,58 @@ def inspect_nvidia_environment() -> dict[str, object]:
 
 
 def prepare_context(
-    install_root: Path,
-    preferred_python: Path | None,
-    reporter: Reporter,
+    install_root: Path, preferred_python: Path | None, reporter: Reporter, *,
+    selected_groups: Iterable[str] | None = None, component_keys: Iterable[str] | None = None,
 ) -> BootstrapContext:
-    layout = InstallLayout(install_root.expanduser().resolve())
-    source_root = ensure_program_files(layout.root, reporter)
-    if not (source_root / "desktop_worker.py").is_file():
-        raise RuntimeError("运行文件内缺少 desktop_worker.py")
-    layout.prepare()
-    install_executable(layout)
-
-    reporter(0.01, "正在复核当前程序目录内的 CUDA/PyTorch 运行环境")
-    installed_python = layout.python
-    python = discover_python(preferred_python or installed_python, install_root=layout.root)
-    if python is None:
-        raise RuntimeError(
-            "在程序的 resource/python 目录中找不到包含 PyTorch 与 torchaudio 的 Python 环境。"
-            "请点击自动安装或使用 PyTorch/CUDA 官方链接。"
-        )
-    runtime = probe_python_runtime(python)
-    if not runtime.get("cuda_available"):
-        raise RuntimeError(
-            "已找到 PyTorch，但 CUDA 当前不可用；"
-            "请使用安装页提供的 PyTorch/CUDA 官方链接。"
-        )
-    ffmpeg, ffprobe, uvr_code, sv_code = ensure_local_tools(
-        layout,
-        source_root,
-        None,
-        reporter,
-    )
-    ensure_python_modules(python, layout, source_root, reporter)
-    assets = ensure_assets(
-        python,
-        layout,
-        source_root,
-        None,
-        reporter,
-    )
-    save_settings(
-        layout,
-        python,
-        assets,
-        ffmpeg=ffmpeg,
-        ffprobe=ffprobe,
-        uvr_code=uvr_code,
-        sv_code=sv_code,
-    )
-    reporter(1.0, "安装与资源检查完成")
-    return BootstrapContext(
-        source_root=source_root,
-        layout=layout,
-        python=python,
-        assets=assets,
-        uvr_code=uvr_code,
-        sv_code=sv_code,
-        ffmpeg=ffmpeg,
-        ffprobe=ffprobe,
-        extra_python_paths=[layout.packages],
-    )
+    return _prepare_context(install_root, preferred_python, reporter, portable=False,
+                            selected_groups=selected_groups, component_keys=component_keys)
 
 
-def prepare_portable_context(install_root: Path, reporter: Reporter) -> BootstrapContext:
+def prepare_portable_context(
+    install_root: Path, reporter: Reporter, *, selected_groups: Iterable[str] | None = None,
+    component_keys: Iterable[str] | None = None,
+) -> BootstrapContext:
+    return _prepare_context(install_root, None, reporter, portable=True,
+                            selected_groups=selected_groups, component_keys=component_keys)
+
+
+def _prepare_context(install_root, preferred_python, reporter, *, portable, selected_groups, component_keys):
+    groups = tuple(selected_groups) if selected_groups is not None else None
+    target_keys = expand_selected_components(groups, component_keys)
+    zero_entry = groups == () and component_keys is None
     layout = InstallLayout(install_root.expanduser().resolve())
     layout.prepare()
-    if portable_bundle_ready(layout.resource):
+    if (zero_entry or portable) and portable_bundle_ready(layout.resource):
         source_root = layout.resource
     else:
         source_root = ensure_program_files(layout.root, reporter)
-    python = layout.python
-    state = probe_python_runtime(python) if python.is_file() else {}
-    if not (state.get("torch") and state.get("torchaudio")):
-        discovered = discover_python(None, install_root=layout.root)
-        if discovered is not None:
-            python = discovered
+    if not portable and not zero_entry:
+        if not (source_root / "desktop_worker.py").is_file():
+            raise RuntimeError("运行文件内缺少 desktop_worker.py")
+        install_executable(layout)
+
+    if zero_entry:
+        python = discover_any_python(preferred_python, install_root=layout.root)
+    else:
+        reporter(0.01, "正在复核当前程序目录内的 PyTorch 运行环境")
+        state = probe_python_runtime(layout.python) if portable and layout.python.is_file() else {}
+        if state.get("torch") and state.get("torchaudio"):
+            python = layout.python
         else:
+            python = discover_python(preferred_python or layout.python, install_root=layout.root)
+        if python is None:
             python = install_embedded_python(layout.root, reporter)
-    ensure_python_modules(python, layout, source_root, reporter)
+        if not portable and target_keys is None and not probe_python_runtime(python).get("cuda_available"):
+            raise RuntimeError("已找到 PyTorch，但 CUDA 当前不可用；请使用安装页提供的 PyTorch/CUDA 官方链接。")
+        ensure_python_modules(python, layout, source_root, reporter)
     ffmpeg, ffprobe, uvr_code, sv_code = ensure_local_tools(layout, source_root, None, reporter)
-    assets = ensure_assets(python, layout, source_root, None, reporter)
-    save_settings(
-        layout,
-        python,
-        assets,
-        ffmpeg=ffmpeg,
-        ffprobe=ffprobe,
-        uvr_code=uvr_code,
-        sv_code=sv_code,
-    )
-    reporter(1.0, "一键安装完成，正在进入主界面")
+    if zero_entry:
+        assets, _ = scan_assets(layout, None)
+    else:
+        assets = ensure_assets(python, layout, source_root, None, reporter, required_keys=target_keys)
+    save_settings(layout, python, assets, partial_install=python is None or len(assets) < len(COMPONENTS),
+                  ffmpeg=ffmpeg, ffprobe=ffprobe, uvr_code=uvr_code, sv_code=sv_code)
+    reporter(1.0, "安装与资源检查完成")
     return BootstrapContext(source_root, layout, python, assets, uvr_code, sv_code,
                             ffmpeg, ffprobe, [layout.packages])
 
@@ -1749,6 +1795,17 @@ def inspect_installation(
         name for name in missing_modules if name not in {"torch", "torchaudio"}
     ]
     py_est_mb = PYTHON_PORTABLE_TORCH_MB if getattr(sys, "frozen", False) else PYTHON_DOWNLOAD_MB
+    runtime_missing_mb = py_est_mb if selected_state is None else (120 if supplementary_missing else 0)
+    sizes = {spec.key: spec.estimate_mb for spec in COMPONENTS}
+    feature_groups = []
+    for group in FEATURE_GROUPS:
+        missing_keys = [key for key in group.component_keys if key not in assets]
+        feature_groups.append({
+            "key": group.key, "label": group.label, "description": group.description,
+            "depends_on": list(group.depends_on), "component_keys": list(group.component_keys),
+            "ready": not missing_keys, "missing_keys": missing_keys,
+            "own_missing_mb": sum(sizes[key] for key in missing_keys),
+        })
     total_download_mb = model_mb + (py_est_mb if python_install_required else 0)
     ready = (
         runtime_ready
@@ -1776,6 +1833,8 @@ def inspect_installation(
         "tools": tools,
         "missing_mb": total_download_mb,
         "model_missing_mb": model_mb,
+        "runtime_missing_mb": runtime_missing_mb,
+        "feature_groups": feature_groups,
         "python_download_mb": PYTHON_DOWNLOAD_MB if python_install_required else 0,
         "python_installed_mb": PYTHON_INSTALLED_MB if python_install_required else 0,
         "ready": ready,

@@ -1,4 +1,4 @@
-"""Generate verified update_manifest.json and SHA256SUMS.txt after building resources & EXE."""
+"""Generate verified update_manifest.json after building resources & EXE."""
 from __future__ import annotations
 
 import argparse
@@ -18,8 +18,10 @@ if str(ROOT) not in sys.path:
 from launcher.app_updater import APP_BUILD, APP_VERSION, GITHUB_REPO, SKIP_MANIFEST_SYNC_FILES
 
 DEFAULT_CHANGELOG = [
-    "修复多角色提取在 80% 句间缝隙修补阶段因极端静音残片触发 ONNX CUDA 数值非有限而报 Invalid batched anime embeddings 中断任务的问题",
-    "收紧句间缝隙动漫声纹预取过滤条件，跳过屏蔽区与无声空白缝隙，并为动漫声纹批量与单条推理新增自动 CPU 逐条重算与退化片段安全跳过兜底",
+    "声纹切人、提取人物与台词识别支持独立开关与按需部署模型，缺件时可一键补装",
+    "支持无模型直接进入审听工作台并导入本地音频目录，可按需为单句或缺失片段补跑台词识别",
+    "审听工作台支持波形选区收录新句、邻句角色归并，以及音频剪辑、人物调整、标注与选种的多步 Ctrl+Z 撤销",
+    "视频预览切片新增多编码器自动回退与 Windows 长路径兼容",
 ]
 
 
@@ -55,7 +57,6 @@ def generate(
     exe_file: Path,
     output_manifest: Path,
     dist_manifest: Path,
-    sha256sums_file: Path,
 ) -> dict:
     if not resources_zip.is_file():
         raise FileNotFoundError(resources_zip)
@@ -140,21 +141,12 @@ def generate(
     output_manifest.write_bytes(encoded)
     dist_manifest.parent.mkdir(parents=True, exist_ok=True)
     dist_manifest.write_bytes(encoded)
-
-    manifest_sha = hashlib.sha256(encoded).hexdigest()
-    sums_lines = [
-        f"{exe_sha}  VoiceExtractor.exe",
-        f"{patch_sha}  VoiceExtractor_patch.zip",
-        f"{res_sha}  VoiceExtractor_resources.zip",
-        f"{manifest_sha}  update_manifest.json",
-    ]
-    sha256sums_file.write_bytes(("\n".join(sums_lines) + "\n").encode("utf-8"))
     return manifest
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", default="v1.2.5", help="GitHub Release tag for asset URLs")
+    parser.add_argument("--tag", default="v1.3.0", help="GitHub Release tag for asset URLs")
     parser.add_argument("--dist", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
     dist_dir = args.dist.resolve()
@@ -165,7 +157,6 @@ if __name__ == "__main__":
         exe_file=dist_dir / "VoiceExtractor.exe",
         output_manifest=ROOT / "launcher" / "update_manifest.json",
         dist_manifest=dist_dir / "update_manifest.json",
-        sha256sums_file=dist_dir / "SHA256SUMS.txt",
     )
     print(
         f"Generated update_manifest.json (v{result['version']} build {result['build']}): "

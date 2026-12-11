@@ -662,7 +662,7 @@ class RunnerMethods:
                 # Release frame feature caches before Whisper STT to keep peak RAM bounded.
                 feature_context.close()
 
-            if not self.options.branch_validation:
+            if not self.options.branch_validation or not self.options.use_stt:
                 from .export_timeline import attach_transcripts
                 accepted = list(accepted_turns)
                 if self.options.user_excluded_spans:
@@ -676,7 +676,10 @@ class RunnerMethods:
                         else:
                             kept_direct.append(candidate)
                     accepted = kept_direct
-                if accepted:
+                if not self.options.use_stt:
+                    for candidate in accepted:
+                        candidate.text = candidate.whisper_text = ""
+                elif accepted:
                     progress(.80, f"直接合流：对 {len(accepted)} 个通过区间转写并保留完整音频")
                     fragments = common.WhisperSegmenter(self.device).transcribe_spans(
                         stem, [common.TimeSpan(c.start,c.end) for c in accepted],
@@ -751,7 +754,7 @@ class RunnerMethods:
                         'review_only':True, 'export_group':'remaining',
                         'speaker_gate_bypassed':True,
                         'branch_validation':self.options.branch_validation}) for s in extra_spans]
-                if remaining:
+                if remaining and self.options.use_stt:
                     progress(.94, f'导出全部：转写目标结果之外的 {len(remaining)} 个单句')
                     fragments = common.WhisperSegmenter(self.device).transcribe_spans(
                         stem, extra_spans, progress=lambda value,message: progress(.94+.01*value,message),
@@ -763,6 +766,7 @@ class RunnerMethods:
                         by_span.setdefault(fragment.diagnostics.get('transcription_span_index',-1),[]).append(fragment)
                     remaining = split_overlong_sentences(remaining,target_waveform.cpu().numpy(),
                         {(c.start,c.end):by_span[i] for i,c in enumerate(remaining)})
+                if remaining:
                     annotate_navigation(remaining,target_waveform,verifier,profile)
                 rejected.extend(remaining)
                 self._trace_spans('remaining_single_speech',remaining)

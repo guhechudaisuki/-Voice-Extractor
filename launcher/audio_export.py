@@ -1,11 +1,18 @@
 """Keep desktop audio operations in the installed Python worker."""
 from __future__ import annotations
 
+from array import array
 import json
+import math
+import os
+import tempfile
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import wave
+
+from launcher.media_probe import win_cli_path
 
 
 def _fast_pcm_write_sequence(source: Path, destination: Path, intervals: list) -> float | None:
@@ -50,15 +57,118 @@ def _fast_pcm_write_sequence(source: Path, destination: Path, intervals: list) -
         return None
 
 
+def _resolve_ffmpeg(ffmpeg_path: Path | str | None = None) -> Path:
+    for value in (ffmpeg_path, os.environ.get("VOICE_EXTRACT_FFMPEG")):
+        if value and (candidate := Path(value)).is_file():
+            return candidate
+    if getattr(sys, "frozen", False):
+        from launcher.portable_resources import resolve_frozen_python
+
+        candidate = Path(resolve_frozen_python()[2]["VOICE_EXTRACT_FFMPEG"])
+        if candidate.is_file():
+            return candidate
+
+    from extractor.config import FFMPEG
+
+    root = Path(__file__).resolve().parents[1]
+    for candidate in (FFMPEG, root / "resource" / "tools" / "ffmpeg.exe", root / "tools" / "ffmpeg.exe"):
+        if candidate.is_file():
+            return candidate
+    found = shutil.which("ffmpeg")
+    if found and Path(found).is_file():
+        return Path(found)
+    return FFMPEG
+
+
+def _decode_pcm(source, destination, *, start=0.0, end=None, rate=None):
+    args = [str(_resolve_ffmpeg()), "-nostdin", "-v", "error", "-y", "-ss", str(start), "-i", win_cli_path(source),
+            "-map", "0:a:0", "-c:a", "pcm_s16le"]
+    if end is not None:
+        if not math.isfinite(end - start) or end <= start:
+            raise ValueError("无效的音频裁切范围")
+        args.extend(("-t", str(end - start)))
+    if rate:
+        args.extend(("-ar", str(rate)))
+    result = subprocess.run([*args, win_cli_path(destination)], capture_output=True,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if result.returncode:
+        raise RuntimeError("音频解码失败：" + result.stderr.decode("utf-8", "replace")[-1000:])
+
+
+def _native_clip(source, destination, start, end, options):
+    s0 = max(0.0, float(start))
+    s1 = float(end)
+    if not (math.isfinite(s0) and math.isfinite(s1)) or s1 <= s0:
+        raise ValueError("无效的音频裁切范围")
+
+    sample_rate = options.get("sample_rate")
+    samples = None
+    if Path(source).suffix.lower() == ".wav":
+        try:
+            with wave.open(str(source), "rb") as wav:
+                rate = wav.getframerate()
+                n_channels = wav.getnchannels()
+                if (wav.getcomptype() == "NONE" and wav.getsampwidth() == 2 and rate > 0 and n_channels > 0
+                        and (not sample_rate or int(sample_rate) == rate)):
+                    n_frames = wav.getnframes()
+                    f0 = max(0, min(n_frames, round(s0 * rate)))
+                    f1 = max(f0, min(n_frames, round(s1 * rate)))
+                    if f1 <= f0:
+                        raise ValueError("裁切范围内没有音频")
+                    wav.setpos(f0)
+                    samples = array("h", wav.readframes(f1 - f0))
+        except (wave.Error, EOFError):
+            pass
+    if samples is None:
+        with tempfile.TemporaryDirectory(prefix="voice_clip_") as temp:
+            pcm = Path(temp) / "clip.wav"
+            _decode_pcm(source, pcm, start=s0, end=s1, rate=sample_rate)
+            with wave.open(str(pcm), "rb") as wav:
+                n_channels = wav.getnchannels()
+                rate = wav.getframerate()
+                samples = array("h", wav.readframes(wav.getnframes()))
+    if not samples:
+        raise ValueError("裁切范围内没有音频")
+    if options.get("normalize_level"):
+        if sys.byteorder != "little":
+            samples.byteswap()
+        peak = max(map(abs, samples))
+        if peak:
+            ceiling = min(32767, math.floor(32768 * 10 ** (float(options.get("peak_db", -1.0)) / 20)))
+            rms = math.sqrt(sum(sample * sample for sample in samples) / len(samples)) / 32768
+            gain_db = min(float(options.get("max_gain_db", 18.0)),
+                          max(0.0, float(options.get("target_rms_db", -20.0)) - 20 * math.log10(rms)))
+            gain = min(ceiling / peak, 10 ** (gain_db / 20))
+            samples = array("h", (round(sample * gain) for sample in samples))
+        if sys.byteorder != "little":
+            samples.byteswap()
+    Path(destination).parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(destination), "wb") as wav:
+        wav.setnchannels(n_channels)
+        wav.setsampwidth(2)
+        wav.setframerate(rate)
+        wav.writeframes(samples.tobytes())
+    return Path(destination)
+
+
 def write_sequence(source, destination, intervals):
     """Audition all clean pieces, slicing PCM WAVs in-process and falling back only for non-PCM."""
-    fast_dur = _fast_pcm_write_sequence(Path(source), Path(destination), list(intervals))
+    intervals = list(intervals)
+    fast_dur = _fast_pcm_write_sequence(Path(source), Path(destination), intervals)
     if fast_dur is not None:
         return fast_dur
     if getattr(sys, "frozen", False):
         from launcher.portable_resources import resolve_frozen_python
 
         python, resource, env, preamble = resolve_frozen_python()
+        if not python.is_file():
+            with tempfile.TemporaryDirectory(prefix="voice_audition_") as temp:
+                decoded = Path(temp) / "decoded.wav"
+                _decode_pcm(source, decoded)
+                duration = _fast_pcm_write_sequence(decoded, Path(destination), intervals)
+                if duration is None:
+                    raise ValueError("解码后的音频不是可裁切的 PCM WAV")
+                return duration
         script = (
             preamble
             + "import json,sys; from launcher.audio_export import write_sequence; "
@@ -92,12 +202,17 @@ def write_sequence(source, destination, intervals):
 
 def write_clip(source, destination, start, end, **options):
     if not getattr(sys, "frozen", False):
-        from extractor.audio import write_clip as render
+        try:
+            from extractor.audio import write_clip as render
 
-        return render(source, destination, start, end, **options)
+            return render(source, destination, start, end, **options)
+        except ImportError:
+            return _native_clip(source, destination, start, end, options)
     from launcher.portable_resources import resolve_frozen_python
 
     python, resource, env, preamble = resolve_frozen_python()
+    if not python.is_file():
+        return _native_clip(source, destination, start, end, options)
     script = (
         preamble
         + "import json,sys; from pathlib import Path; from extractor.audio import write_clip; "
@@ -130,7 +245,6 @@ def prepare_playback_wav(
     ffmpeg_path: Path | str | None = None,
 ) -> float:
     """Prepare a bounded, optionally speed-scaled PCM WAV for stdlib winsound playback."""
-    import os
     src_path = Path(source)
     dst_path = Path(destination)
     spd = max(0.5, min(2.0, float(speed or 1.0)))
@@ -151,17 +265,8 @@ def prepare_playback_wav(
             return dur
 
     # Pitch-preserving speed adjustment via bundled FFmpeg atempo
-    ff_bin: Path | None = None
-    for cand in (
-        Path(ffmpeg_path) if ffmpeg_path else None,
-        Path(os.environ["VOICE_EXTRACT_FFMPEG"]) if os.environ.get("VOICE_EXTRACT_FFMPEG") else None,
-        Path(__file__).resolve().parents[1] / "resource" / "tools" / "ffmpeg.exe",
-        Path(__file__).resolve().parents[1] / "tools" / "ffmpeg.exe",
-    ):
-        if cand is not None and cand.is_file():
-            ff_bin = cand
-            break
-    if ff_bin is not None:
+    ff_bin = _resolve_ffmpeg(ffmpeg_path)
+    if ff_bin.is_file():
         cmd = [
             str(ff_bin),
             "-hide_banner",
@@ -173,12 +278,12 @@ def prepare_playback_wav(
             "-t",
             f"{clip_dur:.4f}",
             "-i",
-            str(src_path),
+            win_cli_path(src_path),
             "-af",
             f"atempo={spd:.3f}",
             "-c:a",
             "pcm_s16le",
-            str(dst_path),
+            win_cli_path(dst_path),
         ]
         res = subprocess.run(
             cmd,

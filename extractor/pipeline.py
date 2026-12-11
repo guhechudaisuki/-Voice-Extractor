@@ -19,8 +19,8 @@ class ExtractionPipeline(S01MediaMethods, S03GuardsMethods, IdentitySupportMetho
     """Reference-conditioned, stem-authoritative extraction. State lasts one task."""
 
     def __init__(self, options: common.PipelineOptions | None = None, device: str = "cuda") -> None:
-        common.ensure_local_assets()
         self.options = options or common.PipelineOptions()
+        common.ensure_local_assets(self.options)
         self.device = device if device == "cuda" and common.torch.cuda.is_available() else "cpu"
         self._raw_target_waveform: common.torch.Tensor | None = None
         self._raw_blocked_spans: tuple[common.TimeSpan, ...] = ()

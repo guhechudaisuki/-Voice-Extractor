@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 import uuid
+from typing import Sequence
 import wave
 
 try:
@@ -38,12 +39,14 @@ from launcher.app_updater import (
 )
 from launcher.corpus_worker import execute, invoke, load_batch_manifest, manifest_path
 from launcher.desktop_bootstrap import (
-    APP_VERSION, BootstrapContext, CUDA_OFFICIAL_URL, PYTORCH_OFFICIAL_URL,
+    APP_VERSION, BootstrapContext, COMPONENTS, FEATURE_GROUPS, InstallLayout, MODULE_PACKAGES,
+    CUDA_OFFICIAL_URL, PYTORCH_OFFICIAL_URL, PYTHON_DOWNLOAD_MB, PYTHON_PORTABLE_TORCH_MB,
+    discover_python, expand_selected_components, probe_modules, scan_assets,
     finalize_inspected_context, inspect_installation, install_python_runtime,
-    load_cached_context, prepare_context, prepare_portable_context, suggested_install_root,
+    load_cached_context, prepare_context, prepare_portable_context, quick_component_snapshot, suggested_install_root,
 )
 from launcher.desktop_settings import DEFAULT_SETTINGS, _clamp_float, load_settings, sanitize_settings, save_settings, settings_path
-from launcher.media_probe import probe_media_streams, resolve_ffprobe, select_best_embedded_subtitle, select_default_audio_stream
+from launcher.media_probe import probe_media_streams, resolve_ffprobe, select_best_embedded_subtitle, select_default_audio_stream, win_cli_path
 from launcher.portable_resources import resolve_frozen_python
 from launcher.review_store import existing_review_path, read_review, review_path, write_review
 from launcher.training_material import (
@@ -468,7 +471,8 @@ def _manifest_root(batch_dir):
     return root, _relative(root, manifest_path(root).name)
 
 
-def apply_speaker_rename_manifest(batch_dir: Path, manifest: dict, old_label: str, new_label: str) -> dict:
+def apply_speaker_rename_manifest(batch_dir: Path, manifest: dict, old_label: str, new_label: str,
+                                  *, out_moves: list[tuple[Path, Path]] | None = None) -> dict:
     root, output = _manifest_root(batch_dir)
     label = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", str(new_label or "").strip()).strip(" .")
     labels = _speaker_labels(manifest)
@@ -519,28 +523,47 @@ def apply_speaker_rename_manifest(batch_dir: Path, manifest: dict, old_label: st
         for src, dst in reversed(moves):
             dst.rename(src)
         raise
+    if out_moves is not None:
+        out_moves.extend(moves)
     return updated
 
 
 def _clean_episode_metadata(root, source, remove_metadata):
     stale = {"manifest.json", "manifest.csv", "transcript.srt", "stage_audit.json"}
+    trash = root / "_edit_trash"
+    trashed_meta: list[tuple[Path, Path]] = []
+    if source.is_relative_to(trash):
+        return trashed_meta
     # Prune junctions before descending (followlinks=False alone misses older Windows junctions).
     dirs = []
     for parent, children, files in os.walk(source):
         directory = Path(parent)
-        children[:] = [name for name in children if not _linked(directory / name)]
+        children[:] = [name for name in children if directory / name != trash and not _linked(directory / name)]
         dirs.append(directory)
         if remove_metadata:
             for name in stale.intersection(files):
                 file = directory / name
-                if not _linked(file) and file.is_file():
-                    file.unlink(missing_ok=True)
+                try:
+                    if not _linked(file) and file.is_file():
+                        target = _relative(root, trash.relative_to(root) / file.relative_to(root))
+                        if target.exists():
+                            target = _edit_destination(target, "meta")
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        os.replace(file, target)
+                        trashed_meta.append((file, target))
+                except (OSError, ValueError):
+                    continue
     for directory in reversed(dirs):
-        if root in directory.parents and not any(directory.iterdir()):
-            directory.rmdir()
+        if root in directory.parents:
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
+    return trashed_meta
 
 
-def apply_speaker_merge_manifest(batch_dir: Path, manifest: dict, source_label: str, target_label: str) -> dict:
+def apply_speaker_merge_manifest(batch_dir: Path, manifest: dict, source_label: str, target_label: str,
+                                 *, out_moves: list[tuple[Path, Path]] | None = None) -> dict:
     root, output = _manifest_root(batch_dir)
     labels = _speaker_labels(manifest)
     if not source_label or not target_label or source_label == target_label or not {source_label, target_label} <= labels:
@@ -604,12 +627,16 @@ def apply_speaker_merge_manifest(batch_dir: Path, manifest: dict, source_label: 
         for old, new in reversed(list(moved.items())):
             new.rename(old)
         raise
+    if out_moves is not None:
+        out_moves.extend(moved.items())
     if move and src.is_dir():
         prefix = src.relative_to(root).as_posix() + "/"
         referenced = any(str(row.get(k) or "").replace("\\", "/").removeprefix("./").startswith(prefix)
                          for row in updated.get("sentences") or () if isinstance(row, dict) for k in _FILE_FIELDS)
         try:
-            _clean_episode_metadata(root, src, bool(moved) and not referenced)
+            trashed_meta = _clean_episode_metadata(root, src, bool(moved) and not referenced)
+            if out_moves is not None:
+                out_moves.extend(trashed_meta)
         except OSError:
             pass  # File operations and the manifest have already committed.
     return updated
@@ -847,6 +874,21 @@ def _edit_seconds(value):
     return float(value)
 
 
+def _snapshot_batch_metadata(batch: Path) -> list[tuple[Path, bytes | None]]:
+    paths = (_relative(batch, "batch_manifest.json"), _relative(batch, manifest_path(batch).name),
+             _relative(batch, "review_v2.json"), review_path(batch))
+    unique = {path.resolve(): path for path in paths}
+    return [(path, path.read_bytes() if path.is_file() else None) for path in unique.values()]
+
+
+@dataclass
+class _BatchUndoEntry:
+    action: str
+    metadata_snapshots: list[tuple[Path, bytes | None]]
+    created_files: list[Path]
+    moved_paths: list[tuple[Path, Path]]
+
+
 @dataclass
 class _EditSource:
     ordinal: int
@@ -934,6 +976,7 @@ def _fade_edit_edges(pcm, rate, channels, fade_in, fade_out):
 
 
 def _trash_edit_sources(batch, sources, sentences):
+    trashed: list[tuple[Path, Path]] = []
     remaining = {Path(src.context["stem_path"]) for src in sources if src.context["available"]}
     for row in sentences:
         if isinstance(row, dict) and isinstance(row.get("audio_file"), str) and row["audio_file"]:
@@ -951,8 +994,10 @@ def _trash_edit_sources(batch, sources, sentences):
             if target.exists():
                 target = _edit_destination(target, "old")
             os.replace(src.clip, target)
+            trashed.append((src.clip, target))
         except (OSError, ValueError):
             pass
+    return trashed
 
 
 def _audio_track(path, ffprobe):
@@ -969,7 +1014,7 @@ def _audio_track(path, ffprobe):
 def _decoded_envelope(path, bins, ffmpeg, ffprobe):
     stream_index, rate, channels = _audio_track(path, ffprobe)
     # Stream native-rate PCM. Folding adjacent bins bounds memory even on feature-length video.
-    command = [str(ffmpeg), "-nostdin", "-v", "error", "-i", str(path), "-map", f"0:{stream_index}",
+    command = [str(ffmpeg), "-nostdin", "-v", "error", "-i", win_cli_path(path), "-map", f"0:{stream_index}",
                "-acodec", "pcm_s16le", "-f", "s16le", "pipe:1"]
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW) as process:
         frame_size = channels * 2
@@ -1090,6 +1135,7 @@ class StudioBackend:
         self.lock = threading.RLock()
         self._bg_seq = 0
         self.batch_lock = threading.RLock()
+        self._batch_undo_stacks: dict[str, deque[_BatchUndoEntry]] = {}
         self._batch_cache: dict[str, tuple[tuple, dict]] = {}
         self._batch_cache_root = None
         self._batch_changes = None
@@ -1099,6 +1145,7 @@ class StudioBackend:
         self.context: BootstrapContext | None = load_cached_context(self.install_root)
         self.output_root = self.context.layout.output if self.context else self.install_root / "output"
         self.inspection = {}
+        self._verified_python: Path | None = None
         self._activity = None
         self._background = None
         self._task_state = {}
@@ -1387,13 +1434,20 @@ class StudioBackend:
     def bootstrap_state(self):
         with self.lock:
             root, ctx, scan = self.install_root, self.context, self.inspection
+            if "component_rows" not in scan:
+                quick = quick_component_snapshot(root, ctx.python if ctx else None)
+                if not scan:
+                    self.inspection = dict(quick)
+                scan = {**quick, **scan}
             runtime = scan.get("runtime") or {}
             gpu = scan.get("nvidia") or {}
             version = local_version_info(root)
             return {
                 "version": version.get("version", APP_VERSION), "build": version.get("build", APP_BUILD),
                 "status": "ready" if ctx else "needs_setup", "install_root": str(root),
-                "python": str(ctx.python if ctx else scan.get("python") or scan.get("any_python") or ""),
+                "python": str((ctx.python if ctx else scan.get("python") or scan.get("any_python")) or ""),
+                "installed_assets": sorted(ctx.assets if ctx else scan.get("assets") or {}),
+                "partial_install": bool(ctx and (ctx.python is None or len(ctx.assets) < len(COMPONENTS))),
                 "runtime": runtime, "gpu": gpu, "cuda": runtime.get("cuda_build") or gpu.get("cuda_toolkit"),
                 "cuda_url": CUDA_OFFICIAL_URL, "pytorch_url": PYTORCH_OFFICIAL_URL,
                 "directories": {"output": str(self.output_root), "work": str(root / "work"),
@@ -1404,16 +1458,30 @@ class StudioBackend:
     def bootstrap(self, action, data):
         root = _path(data.get("install_root") or self.install_root).resolve()
         mode = data.get("mode", "portable")
+        selection = {key: _list(data[key], key) for key in ("selected_groups", "component_keys")
+                     if action == "install" and key in data}
+        zero_entry = selection.get("selected_groups") == [] and "component_keys" not in selection
         def run(report):
             if action == "scan":
                 inspection = inspect_installation(root, reporter=report)
-                context = finalize_inspected_context(root, inspection, report) if inspection["ready"] else None
+                if inspection["ready"]:
+                    context = finalize_inspected_context(root, inspection, report)
+                else:
+                    layout = InstallLayout(root)
+                    context = None
+                    cached = load_cached_context(root)
+                    if cached and (cached.python is None or len(cached.assets) < len(COMPONENTS)
+                                   or (layout.settings_path.is_file()
+                                       and _read_dict(layout.settings_path).get("partial_install") is True)):
+                        cached.python = inspection.get("python") or inspection.get("any_python") or cached.python
+                        cached.assets = dict(inspection["assets"])
+                        context = cached
             else:
                 if mode == "portable":
-                    context = prepare_portable_context(root, report)
+                    context = prepare_portable_context(root, report, **selection)
                 elif mode in ("python", "resources"):
-                    python = install_python_runtime(root, report) if mode == "python" else None
-                    context = prepare_context(root, python, report)
+                    python = install_python_runtime(root, report) if mode == "python" and not zero_entry else None
+                    context = prepare_context(root, python, report, **selection)
                 else:
                     raise ValueError("未知安装方式")
                 inspection = inspect_installation(root, preferred_python=context.python, reporter=report)
@@ -1424,7 +1492,11 @@ class StudioBackend:
                 if self.install_root != root:
                     self.output_root = root / "output"
                 self.context, self.install_root, self.inspection = context, root, scan
-            return {"status": "ready" if context else "needs_setup"}
+                self._verified_python = None
+            result = {"status": "ready" if context else "needs_setup"}
+            if zero_entry:
+                result["zero_model_entry"] = True
+            return result
         return self._background_task(action, "bootstrap_progress", run)
 
     def probe(self, paths):
@@ -1482,11 +1554,27 @@ class StudioBackend:
             items.append(item)
         return {"items": items, "seeds_root": str((self.install_root / "seeds").resolve())}
 
+    def _installed_audio_tool(self, filename):
+        for directory in (self.install_root / "resource" / "tools", self.install_root / "tools"):
+            candidate = directory / filename
+            if candidate.is_file():
+                return candidate
+        return None
+
     def _audio_tools(self):
         with self.lock:
             context = self.context
-        probe = context.ffprobe if context else resolve_ffprobe()
-        ffmpeg = context.ffmpeg if context else os.environ.get("VOICE_EXTRACT_FFMPEG")
+        if context:
+            ffmpeg, probe = context.ffmpeg, context.ffprobe
+        else:
+            ffmpeg = os.environ.get("VOICE_EXTRACT_FFMPEG")
+            if not ffmpeg or not Path(ffmpeg).is_file():
+                ffmpeg = self._installed_audio_tool("ffmpeg.exe")
+            probe = os.environ.get("VOICE_EXTRACT_FFPROBE")
+            if not probe or not Path(probe).is_file():
+                probe = self._installed_audio_tool("ffprobe.exe") or resolve_ffprobe()
+                if not probe.is_file():
+                    probe = shutil.which("ffprobe") or probe
         if not ffmpeg:
             sibling = Path(probe).with_name("ffmpeg" + Path(probe).suffix)
             ffmpeg = sibling if sibling.is_file() else shutil.which("ffmpeg")
@@ -1514,7 +1602,7 @@ class StudioBackend:
                 pass
         ffmpeg, probe = self._audio_tools()
         stream_index, rate, channels = _audio_track(path, probe)
-        command = [str(ffmpeg), "-nostdin", "-v", "error", "-ss", str(start), "-i", str(path),
+        command = [str(ffmpeg), "-nostdin", "-v", "error", "-ss", str(start), "-i", win_cli_path(path),
                    "-map", f"0:{stream_index}", "-t", str(end - start), "-acodec", "pcm_s16le",
                    "-f", "s16le", "pipe:1"]
         decoded = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_NO_WINDOW)
@@ -1532,7 +1620,7 @@ class StudioBackend:
             if not convert:
                 return self._read_pcm_slice(path, start, end)[:4]
             ffmpeg, _ = self._audio_tools()
-            command = [str(ffmpeg), "-nostdin", "-v", "error", "-ss", str(start), "-i", str(path),
+            command = [str(ffmpeg), "-nostdin", "-v", "error", "-ss", str(start), "-i", win_cli_path(path),
                        "-t", str(end - start), "-map", "0:a:0", "-ar", "48000", "-ac", "2",
                        "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1"]
             result = subprocess.run(command, capture_output=True, creationflags=_NO_WINDOW)
@@ -1610,8 +1698,8 @@ class StudioBackend:
             for encoder, mime, suffix, options in candidates:
                 output = Path(directory) / (encoder + suffix)
                 command = [str(ffmpeg), "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{start:.4f}",
-                           "-i", str(src), "-t", f"{end - start:.4f}", "-map", "0:v:0", "-an", "-sn", "-dn",
-                           "-vf", "scale=w='min(854,max(2,trunc(iw/2)*2))':h=-2", *options, str(output)]
+                           "-i", win_cli_path(src), "-t", f"{end - start:.4f}", "-map", "0:v:0", "-an", "-sn", "-dn",
+                           "-vf", "scale=w='min(854,max(2,trunc(iw/2)*2))':h=-2", *options, win_cli_path(output)]
                 try:
                     result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True,
                                             timeout=30, creationflags=_NO_WINDOW)
@@ -1730,13 +1818,22 @@ class StudioBackend:
         targets = [str(media_path(p)) for p in _list(data.get("targets"), "targets")]
         if not targets:
             raise ValueError("请至少添加一个待提取文件")
-        roles = []
-        raw_roles = data.get("target_roles") or [{"references": data.get("references") or []}]
-        for i, role in enumerate(_list(raw_roles, "target_roles"), 1):
-            refs = [str(media_path(p)) for p in _list(_object(role, "role").get("references", []), "references")]
-            if refs:
-                roles.append({"name": str(role.get("name") or f"角色 {i}"), "references": refs})
-        groups = [[str(media_path(p)) for p in _list(g, "排除参考")] for g in _list(data.get("negative_groups", []), "negative_groups") if g]
+        prefs = self.get_settings()
+        excluded = ("blind_mode", "auto_next_on_rate", "check_updates_on_startup", "export_fade_ms", "export_pad_ms")
+        options = {k: prefs[k] for k in DEFAULT_SETTINGS if k not in excluded}
+        options["cluster_identity_mode"] = "enforce"
+        options.update((k, v) for k, v in _object(data.get("options", {}), "options").items() if k not in excluded)
+        for key in ("use_diarization", "use_target_extract", "use_stt"):
+            options[key] = bool(options.get(key, True))
+        options["use_target_extract"] = options["use_diarization"] and options["use_target_extract"]
+        roles, groups = [], []
+        if options["use_target_extract"]:
+            raw_roles = data.get("target_roles") or [{"references": data.get("references") or []}]
+            for i, role in enumerate(_list(raw_roles, "target_roles"), 1):
+                refs = [str(media_path(p)) for p in _list(_object(role, "role").get("references", []), "references")]
+                if refs:
+                    roles.append({"name": str(role.get("name") or f"角色 {i}"), "references": refs})
+            groups = [[str(media_path(p)) for p in _list(g, "排除参考")] for g in _list(data.get("negative_groups", []), "negative_groups") if g]
         subtitles = {}
         for target, name in _object(data.get("subtitles", {}), "subtitles").items():
             path = _path(name).resolve(strict=True)
@@ -1756,11 +1853,6 @@ class StudioBackend:
             sub_tracks.pop(target, None)
         for target in subtitles:
             sub_tracks.pop(target, None)
-        prefs = self.get_settings()
-        excluded = ("blind_mode", "auto_next_on_rate", "check_updates_on_startup", "export_fade_ms", "export_pad_ms")
-        options = {k: prefs[k] for k in DEFAULT_SETTINGS if k not in excluded}
-        options["cluster_identity_mode"] = "enforce"
-        options.update((k, v) for k, v in _object(data.get("options", {}), "options").items() if k not in excluded)
         if not 0.50 <= float(options["speaker_threshold"]) <= 0.90:
             raise ValueError("声纹阈值应在 0.50 到 0.90 之间")
         if options.get("cluster_bootstrap") and options.get("export_all_sentences"):
@@ -1768,22 +1860,100 @@ class StudioBackend:
         request = {"targets": targets, "target_roles": roles, "references": roles[0]["references"] if roles else [],
                    "subtitles": subtitles, "subtitle_tracks": sub_tracks, "disabled_subtitles": disabled_subs,
                    "audio_tracks": tracks, "negative_groups": groups,
-                   "export_all_speakers": bool(data.get("export_all_speakers") or not roles),
+                   "export_all_speakers": options["use_diarization"] and bool(data.get("export_all_speakers") or not roles),
                    "options": options, "output_root": str(output)}
         if resume:
             request["resume_batch_dir"] = str(batch)
         return request
 
+    def _check_runtime_and_components(self, required_component_keys: Sequence[str], *,
+                                      suggested_install_keys: Sequence[str] | None = None,
+                                      reason: str = "") -> dict | None:
+        layout = InstallLayout(self.install_root)
+        ready_assets, _ = scan_assets(layout, None)
+        ctx = self.context
+        if ctx:
+            with self.lock:
+                ctx.assets = ready_assets
+        python = ctx.python if ctx and ctx.python and ctx.python.is_file() else None
+        if python is None:
+            python = discover_python(None, install_root=self.install_root)
+        runtime_mb = 0
+        if python is None or self._verified_python != python:
+            modules = probe_modules(python, [layout.packages, (ctx.source_root if ctx else layout.resource) / "vendor"]) if python else {}
+            if not (modules.get("torch") and modules.get("torchaudio")):
+                runtime_mb = PYTHON_PORTABLE_TORCH_MB if getattr(sys, "frozen", False) else PYTHON_DOWNLOAD_MB
+            elif not all(modules.get(name) for name in MODULE_PACKAGES):
+                runtime_mb = 120
+            self._verified_python = None if runtime_mb else python
+        if ctx and python:
+            ctx.python = python
+        if not runtime_mb and all(k in ready_assets for k in required_component_keys):
+            return None
+        requested = set(suggested_install_keys or required_component_keys)
+        missing_specs = [s for s in COMPONENTS if s.key in requested and s.key not in ready_assets]
+        missing_keys = [s.key for s in missing_specs]
+        groups = [g for g in FEATURE_GROUPS if requested.issuperset(g.component_keys)]
+        if not groups:
+            groups = [g for g in FEATURE_GROUPS if requested.intersection(g.component_keys) - {"vad_model"}]
+        missing_groups = [g.label for g in groups if any(k in missing_keys for k in g.component_keys)]
+        return {"started": False, "needs_install": True, "missing_runtime": bool(runtime_mb),
+                "runtime_download_mb": runtime_mb, "missing_groups": missing_groups,
+                "missing_components": [{"key": s.key, "label": s.label, "download_mb": s.estimate_mb}
+                                       for s in missing_specs],
+                "component_keys": missing_keys or list(dict.fromkeys(required_component_keys)),
+                "total_download_mb": runtime_mb + sum(s.estimate_mb for s in missing_specs), "reason": reason}
+
+    def _job_components(self, request):
+        options = request["options"]
+        if not options["use_diarization"] and options["use_stt"]:
+            return ["vad_model", "whisper_cache"], expand_selected_components(["stt"])
+        required = ["uvr_model", "vad_model"]
+        if options.get("use_singing_detector", True):
+            required.append("panns_model")
+        if options.get("use_overlap_detector", True):
+            required.append("overlap_model")
+        if not options["use_diarization"]:
+            return required, required
+        groups = ["diarize"]
+        required.extend(("sv_model", "camplus_model", "anime_char_model", "anime_va_model"))
+        if options["use_target_extract"] and request["target_roles"]:
+            groups.append("target_extract")
+            required.extend(("wavlm_model", "wespeaker_model", "classifier_v2"))
+        if options["use_stt"]:
+            groups.append("stt")
+            required.append("whisper_cache")
+            if options.get("branch_validation"):
+                required.extend(("paraformer_model", "punc_model"))
+        return required, expand_selected_components(groups)
+
     def start_job(self, data):
         with self.lock:
             self._claim("extraction")
             ctx = self.context
+        try:
+            output = _path(data.get("output_root") or self.output_root).resolve()
+            request = self._job_request(data, output)
+            required, suggested = self._job_components(request)
+            check = self._check_runtime_and_components(required, suggested_install_keys=suggested,
+                                                      reason="本次提取需要先安装缺失的运行环境或模型")
+            if check is not None:
+                with self._stt_ready:
+                    self._activity = None
+                    self._stt_ready.notify_all()
+                return check
+            if not ctx:
+                raise ValueError("请先完成安装或环境扫描")
+        except Exception:
+            with self._stt_ready:
+                self._activity = None
+                self._stt_ready.notify_all()
+            raise
+        with self.lock:
             process = job = request_path = log = None
             try:
-                if not ctx:
-                    raise ValueError("请先完成安装或环境扫描")
-                output = _path(data.get("output_root") or self.output_root).resolve()
-                request = self._job_request(data, output)
+                if self.shutdown_requested.is_set():
+                    raise BusyError("工作室已关闭")
                 self._stop_stt_worker()
                 output.mkdir(parents=True, exist_ok=True)
                 ctx.layout.requests.mkdir(parents=True, exist_ok=True)
@@ -1963,6 +2133,161 @@ class StudioBackend:
             return sorted((row.copy() for _, row in self._batch_cache.values()),
                           key=lambda row: row["mtime"], reverse=True)
 
+    def import_audio_folder(self, folder):
+        src = _plain_path(_path(folder)).resolve(strict=True)
+        if not src.is_dir() or _linked(src):
+            raise ValueError("请选择本地音频文件夹")
+        root = _plain_path(self.output_root).resolve()
+        if src == root:
+            raise ValueError("请选择一个批次或音频目录")
+        root.mkdir(parents=True, exist_ok=True)
+        with self.batch_lock:
+            in_place = src.parent == root
+            has_manifest = _relative(src, manifest_path(src).name).is_file()
+            if not has_manifest:
+                files = []
+                for entry in sorted(src.iterdir()):
+                    if _linked(entry):
+                        continue
+                    if entry.is_dir():
+                        files.extend(p for p in sorted(entry.iterdir()) if not _linked(p)
+                                     and p.is_file() and p.suffix.lower() in AUDIO_EXTENSIONS)
+                    elif entry.is_file() and entry.suffix.lower() in AUDIO_EXTENSIONS:
+                        files.append(entry)
+                if not files:
+                    raise ValueError("所选文件夹中未找到可导入的音频文件")
+            dest = src
+            if not in_place:
+                safe_stem = re.sub(r'[^\w.-]+', "_", src.name).strip(" .") or "audio"
+                name = time.strftime("%Y%m%d_%H%M%S") + "_import_" + safe_stem
+                dest = root / name
+                index = 1
+                while dest.exists():
+                    index += 1
+                    dest = root / f"{name}_{index}"
+                dest.mkdir()
+            added = []
+            try:
+                if has_manifest and not in_place:
+                    self._copy_imported_batch(src, dest)
+                elif not has_manifest and not (in_place and all(
+                        p.parent == src and p.suffix.lower() == ".wav" and _pcm_format(p)
+                        for p in files)):
+                    self._import_audio_files(src, dest, files, added)
+                if has_manifest and not in_place:
+                    for row in self._manifest(dest).get("sentences") or ():
+                        if isinstance(row, dict):
+                            for key in _FILE_FIELDS:
+                                if row.get(key):
+                                    _relative(dest, row[key])
+                count = len(self.batch_detail(dest.name)["segments"])
+                if self._batch_changes is not None:
+                    self._batch_changes.close()
+                    self._batch_changes = None
+                self._batch_cache.pop(dest.name, None)
+                batches = self.batches()
+                self._batch_undo_stacks.pop(str(dest.resolve()), None)
+                return {"name": dest.name, "imported_count": count, "batches": batches}
+            except Exception:
+                if in_place:
+                    for path in reversed(added):
+                        path.unlink(missing_ok=True)
+                else:
+                    shutil.rmtree(dest)
+                raise
+
+    def _copy_imported_batch(self, src, dest):
+        # Preserve episode directories, masters and annotation filenames. Never follow links.
+        json_files = []
+        for directory, subdirs, names in os.walk(src):
+            base = Path(directory)
+            subdirs[:] = [n for n in subdirs if not _linked(base / n)
+                          and base / n not in {dest, self.output_root}]
+            for name in names:
+                path = base / name
+                if _linked(path) or not path.is_file():
+                    continue
+                rel = path.relative_to(src)
+                out = _relative(dest, rel)
+                if path.suffix.lower() == ".json":
+                    json_files.append((path, out))
+                elif path.suffix.lower() in AUDIO_EXTENSIONS | VIDEO_EXTENSIONS | {".txt", ".lab", ".srt"}:
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(path, out)
+
+        def relocate(value, key="", directory=dest):
+            if isinstance(value, dict):
+                return {k: relocate(v, k, directory) for k, v in value.items()}
+            if isinstance(value, list):
+                return [relocate(v, key, directory) for v in value]
+            if not isinstance(value, str) or not Path(value).is_absolute():
+                return value
+            path = Path(value)
+            if path.is_relative_to(src):
+                relative = path.relative_to(src)
+            else:
+                # A copied batch may still refer to its original installation.
+                relative = next((Path(*path.parts[i:]) for i in range(1, len(path.parts))
+                                 if (dest / Path(*path.parts[i:])).is_file()), None)
+                if relative is None:
+                    return value
+            absolute = dest / relative
+            if key in _FILE_FIELDS and absolute.is_relative_to(directory):
+                return absolute.relative_to(directory).as_posix()
+            return str(absolute)
+
+        for path, out in json_files:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            with path.open(encoding="utf-8-sig") as stream:
+                _atomic_json(out, relocate(json.load(stream), directory=out.parent))
+        annotation = existing_review_path(src)
+        if annotation.is_file() and annotation.parent != src:
+            _atomic_json(_relative(dest, "review_v2.json"), relocate(_read_dict(_plain_path(annotation))))
+
+    def _import_audio_files(self, src, dest, files, added):
+        sentences, speakers = [], {}
+        for source in files:
+            relative = source.relative_to(src)
+            label = "" if source.parent == src else source.parent.name
+            target = _relative(dest, relative.with_suffix(".wav"))
+            pcm = source.suffix.lower() == ".wav" and _pcm_format(source)
+            if not (pcm and source == target):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                index = 1
+                while target.exists():
+                    index += 1
+                    target = target.with_name(f"{source.stem}_{index}.wav")
+                added.append(target)
+                if pcm:
+                    shutil.copy2(source, target)
+                else:
+                    ffmpeg, _ = self._audio_tools()
+                    proc = subprocess.run([str(ffmpeg), "-nostdin", "-v", "error", "-i", win_cli_path(source),
+                                           "-map", "0:a:0", "-c:a", "pcm_s16le", win_cli_path(target)],
+                                          capture_output=True, creationflags=_NO_WINDOW)
+                    if proc.returncode:
+                        raise ValueError(f"无法导入音频 {source.name}：" + proc.stderr.decode("utf-8", "replace")[-500:])
+            with wave.open(str(target), "rb") as wav:
+                duration = wav.getnframes() / wav.getframerate()
+            text = ""
+            for suffix in (".txt", ".lab"):
+                sidecar = source.with_suffix(suffix)
+                if not _linked(sidecar) and sidecar.is_file():
+                    lines = sidecar.read_text(encoding="utf-8-sig").strip().splitlines()
+                    text = next((line.strip() for line in lines if line.strip()), "")
+                    break
+            sentences.append({"audio_file": target.relative_to(dest).as_posix(), "speaker_label": label,
+                              "accepted": True, "start": 0.0, "end": duration, "text": text})
+            if label:
+                speaker = speakers.setdefault(label, {"speaker_label": label, "accepted_count": 0,
+                                                      "total_duration": 0.0})
+                speaker["accepted_count"] += 1
+                speaker["total_duration"] += duration
+        manifest = _relative(dest, "batch_manifest.json")
+        _atomic_json(manifest, {"mode": "imported", "accepted_count": len(sentences), "rejected_count": 0,
+                                "speakers": list(speakers.values()), "sentences": sentences})
+        added.append(manifest)
+
     def prewarm_batches(self):
         self.batches()
 
@@ -1991,12 +2316,36 @@ class StudioBackend:
         _relative(batch, manifest_path(batch).name)
         return load_batch_manifest(batch)
 
+    def _stt_available(self) -> bool:
+        ctx = self.context
+        if not (ctx and "whisper_cache" in ctx.assets):
+            available, _ = scan_assets(InstallLayout(self.install_root), None)
+            if ctx:
+                ctx.assets.update(available)
+            if "whisper_cache" not in available:
+                return False
+
+        python = ctx.python if ctx and ctx.python and ctx.python.is_file() else None
+        if python is None:
+            runtime = resolve_frozen_python(self.install_root)[0]
+            if runtime.is_file():
+                python = runtime
+            elif not getattr(sys, "frozen", False):
+                executable = Path(sys.executable)
+                if executable.is_file():
+                    python = executable
+            if ctx and python is not None:
+                ctx.python = python
+        return python is not None
+
     def _start_stt_worker(self):
         python, resource, environment, preamble = resolve_frozen_python(self.install_root)
+        if self.context and self.context.python:
+            python = self.context.python
         if not getattr(sys, "frozen", False):
             source = Path(__file__).resolve().parent.parent
             if not python.is_file():
-                python = self.context.python if self.context else Path(sys.executable)
+                python = Path(sys.executable)
             preamble += f"sys.path.insert(0, {str(source)!r}); "
             resource = source
         if self.context:
@@ -2137,11 +2486,68 @@ class StudioBackend:
 
     def _enqueue_stt(self, batch, rows):
         # Segment edits and close() serialize queue producers under batch_lock.
+        if not rows:
+            return
+        if not self._stt_available():
+            pending = {row["audio_file"] for row in rows if row.get("stt_pending")}
+            if pending:
+                manifest = self._manifest(batch)
+                for row in manifest["sentences"]:
+                    if isinstance(row, dict) and row.get("audio_file") in pending:
+                        row.pop("stt_pending", None)
+                for row in rows:
+                    row.pop("stt_pending", None)
+                _atomic_json(_relative(batch, "batch_manifest.json"), manifest)
+            return
         if self._stt_thread is None:
             self._stt_thread = threading.Thread(target=self._consume_stt, name="studio-stt", daemon=True)
             self._stt_thread.start()
         for row in rows:
             self._stt_queue.put((batch, row["audio_file"]))
+
+    def transcribe_batch_segments(self, identifier, data):
+        check = self._check_runtime_and_components(
+            ["whisper_cache"], suggested_install_keys=expand_selected_components(["stt"]),
+            reason="台词识别需要先安装 STT 语音识别组件")
+        if check is not None:
+            return check
+        scope = str(data.get("scope") or "missing_target")
+        if scope not in {"current", "missing_target", "all_missing"}:
+            raise ValueError("未知台词识别范围")
+        current = None
+        if scope == "current":
+            try:
+                current = int(data.get("ordinal"))
+            except (TypeError, ValueError):
+                raise ValueError("请选择当前句") from None
+        with self.batch_lock:
+            batch = self._batch_dir(identifier)
+            manifest = self._manifest(batch)
+            reviews = read_review(batch).get("reviews") or {}
+            queued, ordinals = [], []
+            for ordinal, row in enumerate(manifest["sentences"], 1):
+                if not isinstance(row, dict) or not row.get("audio_file"):
+                    continue
+                if current is not None:
+                    if current != ordinal:
+                        continue
+                else:
+                    review = reviews.get(str(ordinal), {})
+                    if scope == "missing_target" and review.get("label") in {"wrong", "singing", "overlap", "skip"}:
+                        continue
+                    if row.get("stt_pending") or any(str(text or "").strip() for text in (
+                            review.get("revised_text"), row.get("text"), row.get("whisper_text"))):
+                        continue
+                if _relative(batch, row["audio_file"]).is_file():
+                    row["stt_pending"] = True
+                    queued.append(row)
+                    ordinals.append(ordinal)
+            if current is not None and not queued:
+                raise ValueError("当前句不存在或缺少音频")
+            if queued:
+                _atomic_json(_relative(batch, "batch_manifest.json"), manifest)
+                self._enqueue_stt(batch, queued)
+            return {"started": True, "queued": len(queued), "ordinals": ordinals}
 
     def _resolve_segment_context(self, batch: Path, row: dict, audio_path: Path) -> dict:
         diag = row.get("diagnostics") or {}
@@ -2224,6 +2630,8 @@ class StudioBackend:
                 if speaker.get("total_duration") is None:
                     speaker["total_duration"] = round(speaker.get("reviewable_duration") or 0.0, 3)
             return {"name": batch.name, "path": str(batch), "manifest": manifest, "reviews": reviews,
+                    "seed_overrides": dict(seed_overrides),
+                    "undo_depth": len(self._batch_undo_stacks.get(str(batch.resolve()), ())),
                     "default_speaker_name": str(manifest.get("speaker") or manifest.get("target_name") or "target"),
                     "seeds_root": str((self.install_root / "seeds").resolve()),
                     "batch_has_video": any(segment["has_video_source"] for segment in segments),
@@ -2368,14 +2776,68 @@ class StudioBackend:
                 saved.unlink(missing_ok=True)  # Restore legacy annotation lookup, if applicable.
             raise
 
+        self._invalidate_batch_cache(batch)
+
+    def _invalidate_batch_cache(self, batch):
         self._batch_cache.pop(batch.name, None)
         if self._batch_changes is not None:
             self._batch_changes.close()
             self._batch_changes = None
 
-    def _replace_segments(self, batch, manifest, annotation, sources, edits, *, concat=False):
+    def _record_batch_edit(self, batch, entry: _BatchUndoEntry):
+        stack = self._batch_undo_stacks.setdefault(str(batch.resolve()), deque(maxlen=30))
+        stack.append(entry)
+
+    def undo_batch_edit(self, identifier):
+        with self.batch_lock:
+            batch = self._batch_dir(identifier)
+            stack = self._batch_undo_stacks.get(str(batch.resolve()))
+            if not stack:
+                raise ValueError("当前没有可撤销的片段修改")
+            entry = stack[-1]
+            for before, after in reversed(entry.moved_paths):
+                if after.exists():
+                    before.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(after, before)
+            for created in reversed(entry.created_files):
+                try:
+                    created.unlink(missing_ok=True)
+                except PermissionError:
+                    target = _relative(batch, Path("_edit_trash") / f"undo_{uuid.uuid4().hex[:8]}_{created.name}")
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(created, target)
+
+            directories = {after.parent for _, after in entry.moved_paths}
+            directories.update(created.parent for created in entry.created_files)
+            for directory in directories:
+                while batch in directory.parents:
+                    try:
+                        directory.rmdir()
+                    except OSError:
+                        break
+                    directory = directory.parent
+
+            for meta_path, raw_bytes in entry.metadata_snapshots:
+                if raw_bytes is None:
+                    meta_path.unlink(missing_ok=True)
+                    continue
+                meta_path.parent.mkdir(parents=True, exist_ok=True)
+                descriptor, name = tempfile.mkstemp(dir=meta_path.parent, suffix=".tmp")
+                try:
+                    with os.fdopen(descriptor, "wb") as stream:
+                        stream.write(raw_bytes)
+                    os.replace(name, meta_path)
+                finally:
+                    Path(name).unlink(missing_ok=True)
+
+            stack.pop()
+            self._invalidate_batch_cache(batch)
+            return {"detail": self.batch_detail(identifier), "undone_action": entry.action, "undo_depth": len(stack)}
+
+    def _replace_segments(self, batch, manifest, annotation, sources, edits, *, action, concat=False):
         first = sources[0]
         created, new_rows = [], []
+        meta_snap = _snapshot_batch_metadata(batch)
         try:
             for suffix, start, end, intervals in edits:
                 path = _edit_destination(first.clip, suffix)
@@ -2394,8 +2856,10 @@ class StudioBackend:
             for path in created:
                 path.unlink(missing_ok=True)
             raise
+        trashed = _trash_edit_sources(batch, sources, sentences)
+        self._record_batch_edit(batch, _BatchUndoEntry(action, meta_snap, created, trashed))
         self._enqueue_stt(batch, new_rows)
-        _trash_edit_sources(batch, sources, sentences)
+        return sum(1 for r in new_rows if r.get("stt_pending"))
 
     def split_segment(self, identifier, data):
         ordinal = data.get("ordinal")
@@ -2414,9 +2878,9 @@ class StudioBackend:
             split_at = src.start + split
             edits = [("p1", src.start + (start - origin), split_at, [(path, start, cut)]),
                      ("p2", split_at, src.start + (end - origin), [(path, cut, end)])]
-            self._replace_segments(batch, manifest, annotation, sources, edits)
+            queued = self._replace_segments(batch, manifest, annotation, sources, edits, action="split")
             return {"detail": self.batch_detail(identifier), "created_ordinals": [ordinal, ordinal + 1],
-                    "stt_queued": 2}
+                    "stt_queued": queued}
 
     def merge_segments(self, identifier, data):
         raw = _list(data.get("ordinals"), "ordinals")
@@ -2460,9 +2924,9 @@ class StudioBackend:
             if concat:
                 start = end = 0.
             edits = [(f"m{len(sources)}", start, end, intervals)]
-            self._replace_segments(batch, manifest, annotation, sources, edits, concat=concat)
+            queued = self._replace_segments(batch, manifest, annotation, sources, edits, action="merge", concat=concat)
             return {"detail": self.batch_detail(identifier), "merged_ordinal": ordinals[0],
-                    "actual_mode": "concat" if concat else "timeline", "fallback_reason": reason, "stt_queued": 1}
+                    "actual_mode": "concat" if concat else "timeline", "fallback_reason": reason, "stt_queued": queued}
 
     def reassign_segments(self, identifier, data):
         raw = _list(data.get("ordinals", [data.get("ordinal")]), "ordinals")
@@ -2514,6 +2978,7 @@ class StudioBackend:
             reviews = dict(annotation.get("reviews") or {})
             moved, copied, pending = [], [], []
             empty_dirs = []
+            meta_snap = _snapshot_batch_metadata(batch)
             try:
                 for old, (candidate, fields) in transfers.items():
                     new = _relative(batch, candidate.relative_to(batch))
@@ -2579,14 +3044,16 @@ class StudioBackend:
                     new.unlink(missing_ok=True)
                 raise
             remaining_dirs = [batch / s["rel_dir"] for s in kept_speakers if s.get("rel_dir")]
+            trashed_meta = []
             for src in empty_dirs:
                 if any(src == directory or src in directory.parents or directory in src.parents for directory in remaining_dirs):
                     continue
                 try:
                     if src.is_dir():
-                        _clean_episode_metadata(batch, src, not any(src in path.parents for path in still_used))
+                        trashed_meta.extend(_clean_episode_metadata(batch, src, not any(src in path.parents for path in still_used)))
                 except OSError:
                     pass
+            self._record_batch_edit(batch, _BatchUndoEntry("reassign", meta_snap, copied, [*moved, *trashed_meta]))
             if pending:
                 self._enqueue_stt(batch, pending)
             return {"detail": self.batch_detail(identifier), "moved_ordinals": ordinals, "target_speaker": label}
@@ -2598,16 +3065,36 @@ class StudioBackend:
         with self.batch_lock:
             batch, manifest, annotation, sources = self._edit_sources(identifier, [ordinal])
             anchor = sources[0]
-            if not anchor.context["available"]:
-                raise ValueError("当前片段缺少可供补录的母轨")
-            stem_path = Path(anchor.context["stem_path"])
-            if not stem_path.is_file():
-                raise ValueError("当前片段的母轨文件不存在")
-            start = max(0.0, anchor.start + _edit_seconds(data.get("rel_start")))
-            end = min(float(anchor.context["stem_duration"]), anchor.start + _edit_seconds(data.get("rel_end")))
+            use_stem = bool(anchor.context.get("available"))
+            if use_stem:
+                stem_path = Path(anchor.context["stem_path"])
+                if not stem_path.is_file():
+                    if not anchor.clip.is_file():
+                        raise ValueError("当前片段的母轨文件不存在")
+                    use_stem = False
+            if use_stem:
+                source_audio = stem_path
+                start = max(0.0, anchor.start + _edit_seconds(data.get("rel_start")))
+                end = min(float(anchor.context["stem_duration"]), anchor.start + _edit_seconds(data.get("rel_end")))
+            else:
+                if not anchor.clip.is_file():
+                    raise ValueError("当前片段缺少可供补录的音频文件")
+                clip_duration = max(0.0, float(anchor.end - anchor.start))
+                if clip_duration <= 0:
+                    clip_duration = _stem_duration(anchor.clip, anchor.clip.stat().st_mtime_ns)
+                source_audio = anchor.clip
+                start = max(0.0, _edit_seconds(data.get("rel_start")))
+                end = min(clip_duration, _edit_seconds(data.get("rel_end")))
             if not 0.20 - 1e-6 <= end - start <= 60.0:
                 raise ValueError("圈选补录区间时长须在 0.20 秒到 60 秒之间")
-            label = _edit_target_speaker(manifest, data.get("target_speaker")) if manifest.get("speakers") else ""
+            label = ""
+            if manifest.get("speakers"):
+                raw_target = str(data.get("target_speaker") or "").strip()
+                if not raw_target or raw_target == "_minor_speakers":
+                    anchor_spk = _speaker(anchor.row)
+                    if anchor_spk and anchor_spk != "_minor_speakers":
+                        raw_target = anchor_spk
+                label = _edit_target_speaker(manifest, raw_target)
 
             target = anchor.row.get("target")
             media = _edit_source_media(anchor.row, manifest)
@@ -2619,16 +3106,19 @@ class StudioBackend:
                 if not (i == ordinal or (target and row.get("target") == target)
                         or (media and _edit_source_media(row, manifest) == media)):
                     continue
-                if first_in_episode is None:
-                    first_in_episode = i
-                row_start = _finite_number(row.get("start"))
-                if row_start is not None and row_start <= start:
-                    last_before = i
+                if use_stem:
+                    if first_in_episode is None:
+                        first_in_episode = i
+                    row_start = _finite_number(row.get("start"))
+                    if row_start is not None and row_start <= start:
+                        last_before = i
                 if directory is None and _speaker(row) == label and row.get("audio_file"):
                     clip = _relative(batch, row["audio_file"])
                     if clip.is_file():
                         directory = clip.parent
-            created_ordinal = last_before + 1 if last_before is not None else (first_in_episode or ordinal)
+            created_ordinal = ordinal + 1
+            if use_stem:
+                created_ordinal = last_before + 1 if last_before is not None else (first_in_episode or ordinal)
             if label:
                 entries = {_speaker(s): s for s in manifest["speakers"] if isinstance(s, dict)}
                 if label not in entries:
@@ -2648,18 +3138,23 @@ class StudioBackend:
                 dest = _relative(batch, (directory / filename).relative_to(batch))
                 if not os.path.lexists(dest):
                     break
+            meta_snap = _snapshot_batch_metadata(batch)
             dest.parent.mkdir(parents=True, exist_ok=True)
             try:
-                duration = self._write_edit_audio(dest, [(stem_path, start, end)], minimum=0.20)
-                new_row = _edited_row(anchor.row, dest.relative_to(batch).as_posix(),
-                                      round(start, 4), round(start + duration, 4))
+                duration = self._write_edit_audio(dest, [(source_audio, start, end)], minimum=0.20)
+                relative = dest.relative_to(batch).as_posix()
+                if use_stem:
+                    new_row = _edited_row(anchor.row, relative, round(start, 4), round(start + duration, 4), concat=False)
+                    new_row["diagnostics"].pop("is_merged_clip", None)
+                    if dest.parent != anchor.clip.parent:
+                        new_row["diagnostics"]["aligned_vocal_audio"] = str(stem_path)
+                else:
+                    new_row = _edited_row(anchor.row, relative, 0.0, round(duration, 4), concat=True)
+                    new_row["diagnostics"].pop("aligned_vocal_audio", None)
                 new_row["accepted"] = True
                 diag = new_row["diagnostics"]
-                diag.pop("is_merged_clip", None)
                 diag.pop("speaker_kind", None)
                 diag["manual_context_extract"] = True
-                if dest.parent != anchor.clip.parent:
-                    diag["aligned_vocal_audio"] = str(stem_path)
                 _keep_edit_source_info(new_row, manifest)
                 if label:
                     _set_speaker(new_row, label)
@@ -2669,25 +3164,16 @@ class StudioBackend:
                 for metadata in (new_row, diag):
                     for key in ("acoustic_qc", "quality_grade", "snr_db"):
                         metadata.pop(key, None)
-                try:
-                    from extractor.acoustic_qc import evaluate_clip_quality
-                    qc = evaluate_clip_quality(dest)
-                    if isinstance(qc, dict):
-                        diag["acoustic_qc"] = qc
-                        for key in ("quality_grade", "snr_db"):
-                            if key in qc:
-                                diag[key] = qc[key]
-                                new_row[key] = qc[key]
-                except Exception:
-                    pass  # Quality scoring is optional for manually selected audio.
                 self._commit_edit(batch, manifest, annotation, [], [new_row], insert_ordinal=created_ordinal,
                                   edited_review={"label": "correct"})
             except Exception:
                 dest.unlink(missing_ok=True)
                 raise
+            self._record_batch_edit(batch, _BatchUndoEntry("create", meta_snap, [dest], []))
             self._enqueue_stt(batch, [new_row])
             return {"detail": self.batch_detail(identifier), "created_ordinal": created_ordinal,
-                    "anchor_ordinal": ordinal + int(ordinal >= created_ordinal), "stt_queued": 1}
+                    "anchor_ordinal": ordinal + int(ordinal >= created_ordinal),
+                    "stt_queued": int(bool(new_row.get("stt_pending")))}
 
     def excise_segment_intervals(self, identifier, data):
         ordinal = data.get("ordinal")
@@ -2728,6 +3214,7 @@ class StudioBackend:
                 raise ValueError("剪除后剩余有效语音不足 0.20 秒；若整句无需保留请选「非目标」")
 
             dest = _edit_destination(src.clip, "cut")
+            meta_snap = _snapshot_batch_metadata(batch)
             try:
                 if len(kept) == 1:
                     duration = self._write_edit_audio(dest, kept, minimum=0.20)
@@ -2754,21 +3241,26 @@ class StudioBackend:
             except Exception:
                 dest.unlink(missing_ok=True)
                 raise
+            trashed = _trash_edit_sources(batch, sources, sentences)
+            self._record_batch_edit(batch, _BatchUndoEntry("excise", meta_snap, [dest], trashed))
             if not kept_text:
                 self._enqueue_stt(batch, [new_row])
-            _trash_edit_sources(batch, sources, sentences)
             return {"detail": self.batch_detail(identifier), "ordinal": ordinal,
-                    "duration": round(duration, 4), "stt_queued": int(not kept_text)}
+                    "duration": round(duration, 4), "stt_queued": int(bool(new_row.get("stt_pending")))}
 
     def change_speaker(self, identifier, action, data):
         with self.batch_lock:
             batch = self._batch_dir(identifier)
             manifest = self._manifest(batch)
+            meta_snap = _snapshot_batch_metadata(batch)
+            out_moves = []
             if action == "rename":
-                apply_speaker_rename_manifest(batch, manifest, data.get("old_label"), data.get("new_label"))
+                updated = apply_speaker_rename_manifest(batch, manifest, data.get("old_label"), data.get("new_label"),
+                                                        out_moves=out_moves)
             else:
                 annotation = read_review(batch)
-                updated = apply_speaker_merge_manifest(batch, manifest, data.get("source_label"), data.get("target_label"))
+                updated = apply_speaker_merge_manifest(batch, manifest, data.get("source_label"), data.get("target_label"),
+                                                       out_moves=out_moves)
                 changed = False
                 for index, (old, new) in enumerate(zip(manifest["sentences"], updated["sentences"]), 1):
                     review = annotation.get("reviews", {}).get(str(index))
@@ -2779,6 +3271,9 @@ class StudioBackend:
                             changed = True
                 if changed:
                     write_review(batch, annotation)
+            if updated is not manifest:
+                self._record_batch_edit(batch, _BatchUndoEntry(f"speaker_{action}", meta_snap, [], out_moves))
+                self._invalidate_batch_cache(batch)
             return self.batch_detail(identifier)
 
     def discover_speakers(self, identifier):
@@ -2816,7 +3311,41 @@ class StudioBackend:
         self._write_edit_audio(cropped, intervals, gap_seconds=0.0)
         return cropped
 
+    def _has_portable_python(self) -> bool:
+        if not getattr(sys, "frozen", False):
+            return True
+        if self.context and self.context.python and self.context.python.is_file():
+            return True
+        return resolve_frozen_python(self.install_root)[0].is_file()
+
+    def _export_runner(self, needs_python=False):
+        if self._has_portable_python():
+            return invoke if getattr(sys, "frozen", False) else execute
+        if needs_python:
+            raise ValueError("3-10s 智能切拼与多批次响度母带合并需要先安装 Python 运行环境")
+        tool_vars = ("VOICE_EXTRACT_FFMPEG", "VOICE_EXTRACT_FFPROBE")
+        missing = []
+        for key, filename in zip(tool_vars, ("ffmpeg.exe", "ffprobe.exe")):
+            current = os.environ.get(key)
+            if current and Path(current).is_file():
+                continue
+            candidate = self._installed_audio_tool(filename)
+            if candidate is not None:
+                os.environ[key] = str(candidate)
+            else:
+                missing.append(key)
+        if missing:
+            try:
+                resolved = self._audio_tools()
+            except FileNotFoundError:
+                return execute
+            for key, candidate in zip(tool_vars, resolved):
+                if key in missing and candidate and Path(candidate).is_file():
+                    os.environ[key] = str(candidate)
+        return execute
+
     def export_seeds(self, identifier, data):
+        runner = self._export_runner(data.get("condition_duration"))
         label = str(data.get("speaker_label") or "").strip()
         safe_name = _sanitize_seed_folder_name(str(data.get("speaker_name") or label or "target"), 1)
         seeds_root = _plain_path(_path(data.get("destination") or self.install_root / "seeds")).resolve()
@@ -2863,7 +3392,6 @@ class StudioBackend:
                 staged_dir.mkdir()
                 staged = [staged_dir / f"{safe_name}_{n:02d}.wav" for n in range(1, len(inputs) + 1)]
                 if inputs:
-                    runner = invoke if getattr(sys, "frozen", False) else execute
                     runner("prepare_seeds", {"files": [(str(src), str(dest)) for src, dest in zip(inputs, staged)]})
 
                 role_dir = _relative(seeds_root, safe_name)
@@ -2904,6 +3432,7 @@ class StudioBackend:
     def export(self, identifier, data):
         batch = self._batch_dir(identifier)
         dest = _path(data.get("destination")).resolve()
+        runner = self._export_runner(data.get("condition_duration"))
         edges = self._export_edges(data)
         def run(report):
             with self.batch_lock:
@@ -2920,12 +3449,12 @@ class StudioBackend:
                            "export_video_clips": bool(data.get("export_video_clips", False)),
                            "condition_duration": bool(data.get("condition_duration")), "gpt_sovits_list": bool(data.get("gpt_list", True))}
                 report(0.05, "正在导出复核数据集")
-                runner = invoke if getattr(sys, "frozen", False) else execute
                 return runner("export_review", {"batch": str(batch), "manifest": manifest, "reviews": reviews,
                                                 "options": options, "destination": str(dest)})
         return self._background_task("export", "export_progress", run)
 
     def merge_corpus(self, data):
+        runner = self._export_runner(needs_python=True)
         batches = [str(self._batch_dir(p)) for p in _list(data.get("batches"), "batches")]
         if not batches:
             raise ValueError("请选择批次")
@@ -2935,7 +3464,6 @@ class StudioBackend:
         def run(report):
             with self.batch_lock:
                 report(0.05, "正在合并复核语料")
-                runner = invoke if getattr(sys, "frozen", False) else execute
                 return runner("merge", {"batches": batches, "destination": str(dest), "options": options})
         return self._background_task("merge", "export_progress", run)
 
@@ -2961,6 +3489,8 @@ class StudioBackend:
                         path.unlink()
                     removed += 1
             (work / "desktop_requests").mkdir(parents=True, exist_ok=True)
+            with self.batch_lock:
+                self._batch_undo_stacks.clear()
             return {"removed": removed, "path": str(work)}
         finally:
             with self.lock:

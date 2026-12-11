@@ -25,6 +25,19 @@ _ZH_LANGS = {"chi", "zho", "zh", "chs", "cht"}
 _SIGN_SUB_MARKERS = ("signs", "songs", "sign", "karaoke", "特效", "歌词", "screen")
 
 
+def win_cli_path(path: str | Path) -> str:
+    """Format a filesystem path for non-longPathAware Windows CLI tools (ffmpeg/ffprobe)."""
+    raw = str(path)
+    if os.name != "nt" or not raw or raw.startswith(("\\\\?\\", "\\\\.\\")):
+        return raw
+    resolved = os.path.abspath(raw)
+    if len(resolved) < 240:
+        return raw
+    if resolved.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + resolved[2:]
+    return "\\\\?\\" + resolved
+
+
 def resolve_ffprobe(ffprobe_path: str | Path | None = None) -> Path:
     """Locate ffprobe.exe from explicit path, environment, or sibling of ffmpeg."""
     candidates: list[Path] = []
@@ -145,7 +158,7 @@ def probe_media_streams(path: Path, *, ffprobe_path: str | Path | None = None, t
                 "stream=index,codec_type,codec_name,channels,sample_rate:stream_tags=language,title:stream_disposition=default",
                 "-of",
                 "json",
-                str(path),
+                win_cli_path(path),
             ],
             check=False,
             capture_output=True,

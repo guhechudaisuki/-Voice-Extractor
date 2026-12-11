@@ -7,7 +7,7 @@ from .types import TimeSpan
 
 
 def shot_cut_proposals(path, source_sha256):
-    from .audio import _run, has_video_stream
+    from .audio import _run, has_video_stream, win_cli_path
     from .config import FFMPEG
     from .media_cache import CACHE_ROOT
     from .stages.base import ArtifactCache, ArtifactKey
@@ -22,7 +22,7 @@ def shot_cut_proposals(path, source_sha256):
         return json.loads(stored)
     if not has_video_stream(Path(path)):
         return []
-    result = _run([str(FFMPEG),'-hide_banner','-nostdin','-i',str(path),'-an',
+    result = _run([str(FFMPEG),'-hide_banner','-nostdin','-i',win_cli_path(path),'-an',
         '-vf',"scale=160:-2,fps=6,select='gt(scene,0.35)',showinfo",'-f','null','-'])
     points = sorted({float(v) for v in re.findall(r'pts_time:([0-9.]+)',result.stderr)})
     cache.write(key,json.dumps(points).encode())

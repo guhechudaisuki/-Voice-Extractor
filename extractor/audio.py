@@ -3,6 +3,7 @@ from __future__ import annotations
 import gc
 import json
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -22,9 +23,21 @@ try:
         probe_media_streams as _probe_media_streams_fn,
         select_default_audio_stream,
         select_best_embedded_subtitle,
+        win_cli_path as _win_cli_path,
     )
 except ImportError:
     _probe_media_streams_fn = None
+
+    def _win_cli_path(path: str | Path) -> str:
+        raw = str(path)
+        if os.name != "nt" or not raw or raw.startswith(("\\\\?\\", "\\\\.\\")):
+            return raw
+        resolved = os.path.abspath(raw)
+        if len(resolved) < 240:
+            return raw
+        if resolved.startswith("\\\\"):
+            return "\\\\?\\UNC\\" + resolved[2:]
+        return "\\\\?\\" + resolved
 
     def select_default_audio_stream(audio_streams):
         return audio_streams[0] if audio_streams else None
@@ -32,6 +45,9 @@ except ImportError:
     def select_best_embedded_subtitle(sub_streams):
         text = [s for s in sub_streams if s.get("is_text")]
         return text[0] if text else None
+
+
+win_cli_path = _win_cli_path
 
 
 def probe_media_streams(path: Path) -> dict[str, list[dict]]:
@@ -67,12 +83,12 @@ def extract_embedded_subtitle(source: Path, destination_dir: Path, stream_index:
                 "error",
                 "-y",
                 "-i",
-                str(source),
+                win_cli_path(source),
                 "-map",
                 f"0:{int(chosen['stream_index'])}",
                 "-c:s",
                 "copy",
-                str(out_path),
+                win_cli_path(out_path),
             ]
         )
         from .subtitles import read_subtitles
@@ -116,7 +132,7 @@ def probe_duration(path: Path) -> float:
             "format=duration",
             "-of",
             "json",
-            str(path),
+            win_cli_path(path),
         ]
     )
     data = json.loads(result.stdout)
@@ -137,7 +153,7 @@ def has_video_stream(path: Path) -> bool:
             "stream=index",
             "-of",
             "csv=p=0",
-            str(path),
+            win_cli_path(path),
         ]
     )
     return bool(result.stdout.strip())
@@ -160,7 +176,7 @@ def normalize_audio(
         "error",
         "-y",
         "-i",
-        str(source),
+        win_cli_path(source),
     ]
     if audio_stream_index is not None:
         cmd.extend(["-map", f"0:{int(audio_stream_index)}"])
@@ -172,7 +188,7 @@ def normalize_audio(
         str(sample_rate),
         "-c:a",
         "pcm_s16le",
-        str(destination),
+        win_cli_path(destination),
     ])
     _run(cmd)
     return destination
@@ -220,7 +236,7 @@ def extract_audio_range(
         "-ss",
         f"{max(0.0, start):.3f}",
         "-i",
-        str(source),
+        win_cli_path(source),
         "-t",
         f"{max(0.01, end - start):.3f}",
     ]
@@ -234,7 +250,7 @@ def extract_audio_range(
         "44100",
         "-c:a",
         "pcm_s16le",
-        str(destination),
+        win_cli_path(destination),
     ])
     _run(cmd)
     return destination
@@ -538,7 +554,7 @@ def write_video_clip(
             "-ss",
             f"{max(0.0, start):.3f}",
             "-i",
-            str(source),
+            win_cli_path(source),
             "-t",
             f"{duration:.3f}",
             "-map",
@@ -556,7 +572,7 @@ def write_video_clip(
             "-b:a",
             "128k",
             "-shortest",
-            str(destination),
+            win_cli_path(destination),
         ]
     )
     return destination

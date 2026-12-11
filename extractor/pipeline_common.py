@@ -39,7 +39,7 @@ from .candidate_lattice import propose_raw_vad_subturns, reserves_audio
 from .config import ASSET_ROOT, OUTPUT_ROOT, WORK_ROOT, WAVLM_SV_MODEL, ensure_local_assets
 from .filters import OverlapDetector, SingingDetector
 from .model_pool import MODEL_POOL, pooled_encoder
-from .config import PANNS_MODEL, OVERLAP_MODEL
+from .config import PANNS_MODEL, OVERLAP_MODEL, UVR_MODEL
 from .extraction_guards import (
     VocalTractGeometryGuard,
     PitchRegisterGuard, SubtitleJoinGuard, carve_tainted_spans, subtitle_atomic_spans,
@@ -140,6 +140,9 @@ class PipelineOptions:
     user_excluded_spans: tuple[tuple[float, float], ...] = ()
 
     use_shot_boundaries: bool = True
+    use_diarization: bool = True
+    use_target_extract: bool = True
+    use_stt: bool = True
 
     def __post_init__(self) -> None:
         if self.export_sample_rate not in {16000, 24000, 32000, 44100, 48000}:

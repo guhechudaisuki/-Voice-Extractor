@@ -64,6 +64,9 @@ def main() -> int:
         export_all_speakers = bool(request.get("export_all_speakers", False))
         options_data = request.get("options", {})
         options = PipelineOptions(
+            use_diarization=bool(options_data.get("use_diarization", True)),
+            use_target_extract=bool(options_data.get("use_diarization", True) and options_data.get("use_target_extract", True)),
+            use_stt=bool(options_data.get("use_stt", True)),
             cluster_identity_mode=str(options_data.get("cluster_identity_mode",
                 "enforce")),
             cluster_bootstrap=bool(options_data.get("cluster_bootstrap", False)),
@@ -101,8 +104,11 @@ def main() -> int:
         def on_episode_complete(payload: dict) -> None:
             emit("episode_complete", **payload)
 
+        if not options.use_diarization or not options.use_target_extract:
+            active_roles, references, negative_groups = [], [], []
+            export_all_speakers = options.use_diarization
         pipeline = ExtractionPipeline(options=options)
-        if len(active_roles) == 1 and not export_all_speakers:
+        if options.use_diarization and len(active_roles) == 1 and not export_all_speakers:
             batch = pipeline.run_many(
                 active_roles[0]["references"],
                 targets,

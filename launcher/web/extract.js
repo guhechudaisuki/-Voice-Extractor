@@ -8,10 +8,30 @@ const ICON_STOP_SVG =
   '<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><rect x="2" y="2" width="6" height="6" rx="1" fill="currentColor"/></svg>';
 
 export function initExtractView(container, ctx) {
-  const { api, bus, store, toast, modal, escapeHtml, basename, dirname, formatDuration, formatClock, parsePastedPaths, mediaUrl } = ctx;
+  const {
+    api,
+    bus,
+    store,
+    toast,
+    modal,
+    escapeHtml,
+    basename,
+    dirname,
+    formatDuration,
+    formatClock,
+    parsePastedPaths,
+    mediaUrl,
+    updateSettings,
+    openInstallModal,
+  } = ctx;
 
   let roleSeq = 1;
   let negSeq = 1;
+  let startingJob = false;
+
+  const initDiarize = store.settings.use_diarization ?? true;
+  const initTarget = initDiarize ? (store.settings.use_target_extract ?? true) : false;
+  const initStt = store.settings.use_stt ?? true;
 
   const state = {
     roles: [{ id: `role_${roleSeq++}`, name: "角色 1", references: [] }],
@@ -23,6 +43,9 @@ export function initExtractView(container, ctx) {
     selectedNegGroupId: "",
     negDrawerOpen: false,
     options: {
+      use_diarization: initDiarize,
+      use_target_extract: initTarget,
+      use_stt: initStt,
       speaker_threshold: store.settings.speaker_threshold ?? 0.68,
       export_sample_rate: store.settings.export_sample_rate ?? 16000,
       use_overlap_detector: store.settings.use_overlap_detector ?? true,
@@ -184,7 +207,24 @@ export function initExtractView(container, ctx) {
           <!-- Section 4: Compact 2-Column Extraction Parameters -->
           <section class="console-section" id="sec-params">
             <div class="section-head">
-              <div class="section-title"><span>提取参数</span></div>
+              <div class="section-title">
+                <span>提取参数</span>
+                <span class="pill is-hidden" id="ext-pipeline-hint"></span>
+              </div>
+            </div>
+            <div class="pipeline-switches" id="ext-pipeline-switches">
+              <label class="check-label pipeline-switch" title="按说话人自动聚类切分对白（含人声分离与切句）">
+                <input type="checkbox" id="opt-diarize" />
+                <span>声纹切人</span>
+              </label>
+              <label class="check-label pipeline-switch" title="按参考音频定向提取目标角色（需开启声纹切人）">
+                <input type="checkbox" id="opt-target-extract" />
+                <span>提取人物</span>
+              </label>
+              <label class="check-label pipeline-switch" title="自动识别多语种台词文本">
+                <input type="checkbox" id="opt-stt" />
+                <span>STT 台词识别</span>
+              </label>
             </div>
             <div class="param-grid" style="margin-bottom:12px;">
               <label class="check-label"><input type="checkbox" id="opt-overlap" /><span>过滤多人重叠</span></label>
@@ -194,7 +234,7 @@ export function initExtractView(container, ctx) {
               <label class="check-label"><input type="checkbox" id="opt-cleanup" /><span>完成后清理中间缓存</span></label>
             </div>
             <div class="param-grid">
-              <div class="param-control">
+              <div class="param-control" id="opt-thresh-wrap">
                 <div class="param-control-head">
                   <span>声纹相似度阈值</span>
                   <span class="mono" id="opt-thresh-val" style="color:var(--accent);font-weight:600;">0.68</span>
@@ -491,15 +531,74 @@ export function initExtractView(container, ctx) {
   }
 
   function renderParams() {
+    const useDiarize = Boolean(state.options.use_diarization);
+    const useTarget = Boolean(useDiarize && state.options.use_target_extract);
+    const useStt = Boolean(state.options.use_stt);
+    state.options.use_diarization = useDiarize;
+    state.options.use_target_extract = useTarget;
+    state.options.use_stt = useStt;
+
+    const diarizeEl = container.querySelector("#opt-diarize");
+    const targetEl = container.querySelector("#opt-target-extract");
+    const sttEl = container.querySelector("#opt-stt");
+    if (diarizeEl) {
+      diarizeEl.checked = useDiarize;
+      diarizeEl.closest(".pipeline-switch")?.classList.toggle("is-on", useDiarize);
+    }
+    if (targetEl) {
+      targetEl.checked = useTarget;
+      targetEl.closest(".pipeline-switch")?.classList.toggle("is-on", useTarget);
+    }
+    if (sttEl) {
+      sttEl.checked = useStt;
+      sttEl.closest(".pipeline-switch")?.classList.toggle("is-on", useStt);
+    }
+
+    // Adaptive decluttering: hide role/exclusion sections without clearing in-memory lists
+    container.querySelector("#sec-roles")?.classList.toggle("is-hidden", !useTarget);
+    container.querySelector("#sec-neg")?.classList.toggle("is-hidden", !useTarget);
+
     container.querySelector("#opt-overlap").checked = Boolean(state.options.use_overlap_detector);
     container.querySelector("#opt-singing").checked = Boolean(state.options.use_singing_detector);
-    container.querySelector("#opt-branch").checked = Boolean(state.options.branch_validation);
-    container.querySelector("#opt-all-sent").checked = Boolean(state.options.export_all_sentences);
+
+    const branchEl = container.querySelector("#opt-branch");
+    const allSentEl = container.querySelector("#opt-all-sent");
+    branchEl.checked = Boolean(state.options.branch_validation);
+    branchEl.disabled = !useTarget;
+    branchEl.closest(".check-label")?.classList.toggle("is-disabled", !useTarget);
+
+    allSentEl.checked = Boolean(state.options.export_all_sentences);
+    allSentEl.disabled = !useTarget;
+    allSentEl.closest(".check-label")?.classList.toggle("is-disabled", !useTarget);
+
     container.querySelector("#opt-cleanup").checked = Boolean(state.options.cleanup_work);
     const thr = Number(state.options.speaker_threshold || 0.68);
-    container.querySelector("#opt-thresh").value = thr.toFixed(2);
+    const threshEl = container.querySelector("#opt-thresh");
+    threshEl.value = thr.toFixed(2);
+    threshEl.disabled = !useDiarize;
+    container.querySelector("#opt-thresh-wrap")?.classList.toggle("is-disabled", !useDiarize);
     container.querySelector("#opt-thresh-val").textContent = thr.toFixed(2);
     container.querySelector("#opt-sr").value = String(state.options.export_sample_rate || 16000);
+
+    const hintEl = container.querySelector("#ext-pipeline-hint");
+    if (hintEl) {
+      if (!useDiarize && !useStt) {
+        hintEl.textContent = "仅人声分离与切句";
+        hintEl.className = "pill";
+      } else if (!useDiarize && useStt) {
+        hintEl.textContent = "切句与台词识别";
+        hintEl.className = "pill pill-info";
+      } else if (useDiarize && !useTarget) {
+        hintEl.textContent = useStt ? "全人物声纹切分" : "全人物声纹切分（无台词）";
+        hintEl.className = "pill pill-amber";
+      } else if (!useStt) {
+        hintEl.textContent = "定向提取（无台词）";
+        hintEl.className = "pill";
+      } else {
+        hintEl.textContent = "";
+        hintEl.className = "pill is-hidden";
+      }
+    }
   }
 
   function renderJobMonitor() {
@@ -1202,7 +1301,7 @@ export function initExtractView(container, ctx) {
   // ============================================================================
 
   async function startJob(resumeBatchName = null) {
-    if (state.job.running) return;
+    if (state.job.running || startingJob) return;
     let payload = {};
     if (resumeBatchName) {
       payload = { resume_batch_dir: resumeBatchName };
@@ -1211,9 +1310,14 @@ export function initExtractView(container, ctx) {
         toast.warn("请至少添加一个待提取的音频或视频文件");
         return;
       }
-      const targetRoles = state.roles
-        .filter((r) => r.references.length > 0)
-        .map((r) => ({ name: r.name, references: r.references }));
+      const useDiarize = Boolean(state.options.use_diarization);
+      const useTarget = Boolean(useDiarize && state.options.use_target_extract);
+      const useStt = Boolean(state.options.use_stt);
+      const targetRoles = useTarget
+        ? state.roles
+            .filter((r) => r.references.length > 0)
+            .map((r) => ({ name: r.name, references: r.references }))
+        : [];
       const subtitles = {};
       const subtitleTracks = {};
       const disabledSubtitles = [];
@@ -1231,7 +1335,9 @@ export function initExtractView(container, ctx) {
           audioTracks[item.path] = Number(item.selectedTrack);
         }
       }
-      const negGroups = state.negativeGroups.map((g) => g.files).filter((arr) => arr.length > 0);
+      const negGroups = useTarget
+        ? state.negativeGroups.map((g) => g.files).filter((arr) => arr.length > 0)
+        : [];
       payload = {
         targets: state.targets.map((t) => t.path),
         target_roles: targetRoles,
@@ -1243,6 +1349,9 @@ export function initExtractView(container, ctx) {
         export_all_speakers: Boolean(state.exportAllSpeakers || targetRoles.length === 0),
         options: {
           ...state.options,
+          use_diarization: useDiarize,
+          use_target_extract: useTarget,
+          use_stt: useStt,
           export_video_clips: false,
           speaker_threshold: Number(state.options.speaker_threshold),
           export_sample_rate: Number(state.options.export_sample_rate),
@@ -1250,8 +1359,15 @@ export function initExtractView(container, ctx) {
       };
     }
 
+    startingJob = true;
     try {
-      await api.post("/api/jobs/start", payload);
+      const res = await api.post("/api/jobs/start", payload);
+      if (res && res.needs_install) {
+        openInstallModal?.(res, {
+          onInstalled: () => startJob(resumeBatchName),
+        });
+        return;
+      }
       state.job.running = true;
       state.job.progress = 0;
       state.job.message = resumeBatchName ? `正在续跑批次 ${resumeBatchName}…` : "提取任务已启动…";
@@ -1268,6 +1384,8 @@ export function initExtractView(container, ctx) {
       toast.info(resumeBatchName ? `已续跑批次 ${resumeBatchName}` : "提取任务已开始");
     } catch (err) {
       toast.error(`启动提取失败：${err.message}`);
+    } finally {
+      startingJob = false;
     }
   }
 
@@ -1645,6 +1763,41 @@ export function initExtractView(container, ctx) {
     }
   });
 
+  // Core 3 pipeline switches (with cascade & silent preference persistence)
+  container.querySelector("#opt-diarize").addEventListener("change", (ev) => {
+    const on = Boolean(ev.target.checked);
+    state.options.use_diarization = on;
+    if (!on) state.options.use_target_extract = false;
+    renderParams();
+    updateSettings?.(
+      {
+        use_diarization: state.options.use_diarization,
+        use_target_extract: state.options.use_target_extract,
+      },
+      { silent: true }
+    ).catch(() => {});
+  });
+
+  container.querySelector("#opt-target-extract").addEventListener("change", (ev) => {
+    const on = Boolean(ev.target.checked);
+    state.options.use_target_extract = on;
+    if (on) state.options.use_diarization = true;
+    renderParams();
+    updateSettings?.(
+      {
+        use_diarization: state.options.use_diarization,
+        use_target_extract: state.options.use_target_extract,
+      },
+      { silent: true }
+    ).catch(() => {});
+  });
+
+  container.querySelector("#opt-stt").addEventListener("change", (ev) => {
+    state.options.use_stt = Boolean(ev.target.checked);
+    renderParams();
+    updateSettings?.({ use_stt: state.options.use_stt }, { silent: true }).catch(() => {});
+  });
+
   // Parameter bindings
   const bindOptCheck = (sel, key) => {
     container.querySelector(sel).addEventListener("change", (ev) => {
@@ -1791,6 +1944,19 @@ export function initExtractView(container, ctx) {
 
   bus.on("settings:change", (prefs) => {
     if (!state.job.running) {
+      if (prefs.use_diarization !== undefined) {
+        state.options.use_diarization = Boolean(prefs.use_diarization);
+      }
+      if (prefs.use_target_extract !== undefined) {
+        state.options.use_target_extract = state.options.use_diarization
+          ? Boolean(prefs.use_target_extract)
+          : false;
+      } else if (!state.options.use_diarization) {
+        state.options.use_target_extract = false;
+      }
+      if (prefs.use_stt !== undefined) {
+        state.options.use_stt = Boolean(prefs.use_stt);
+      }
       state.options.speaker_threshold = prefs.speaker_threshold ?? state.options.speaker_threshold;
       state.options.export_sample_rate = prefs.export_sample_rate ?? state.options.export_sample_rate;
       state.options.use_overlap_detector = prefs.use_overlap_detector ?? state.options.use_overlap_detector;

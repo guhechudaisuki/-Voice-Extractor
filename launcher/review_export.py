@@ -481,12 +481,24 @@ def _write_review_video(sink, batch, manifest, row, audio_name, window, whole_cl
     if video["video_is_clip"] and source.suffix.lower() == ".mp4":
         sink.write(source, name)
     else:
-        from extractor.audio import write_video_clip
         diag = row.get("diagnostics") or {}
         track = None if video["video_is_clip"] else row.get("audio_stream_index", diag.get("audio_stream_index"))
         base = video["video_start"]
         output = workspace / "review_video.mp4"
-        write_video_clip(source, output, base + start, base + end, audio_stream_index=track)
+        try:
+            from extractor.audio import write_video_clip
+        except ImportError:
+            import subprocess
+            from launcher.audio_export import _resolve_ffmpeg
+            from launcher.media_probe import win_cli_path
+            ffmpeg = str(_resolve_ffmpeg())
+            audio_map = f"0:{int(track)}?" if track is not None else "0:a:0?"
+            subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-y", "-ss", str(max(0., base + start)),
+                            "-i", win_cli_path(source), "-t", str(end - start), "-map", "0:v:0", "-map", audio_map,
+                            "-c:v", "mpeg4", "-q:v", "3", "-c:a", "aac", "-shortest", win_cli_path(output)],
+                           check=True, capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        else:
+            write_video_clip(source, output, base + start, base + end, audio_stream_index=track)
         sink.write(output, name)
         output.unlink()
     return True
@@ -657,8 +669,11 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
 
             def _emit_to_sink(sink) -> dict:
                 nonlocal exported_video_count
-                from launcher.corpus_curation import acoustic_dimensions, write_curation
-                from launcher.golden_prompts import provenance
+                try:
+                    from launcher.corpus_curation import acoustic_dimensions, write_curation
+                    from launcher.golden_prompts import provenance
+                except ImportError:
+                    acoustic_dimensions = write_curation = provenance = None
                 used_stems = set()
                 for item in cand_items:
                     prepared = temporary / f"prepared_{item['ordinal']:06d}_{item['piece_index']:02d}_{len(records)}.wav"
@@ -698,9 +713,9 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                     if export_format == 'cleaned_srt':
                         rec['source_start'] = _finite(row.get('start'))
                         rec['source_end'] = _finite(row.get('end'))
-                    rec['curation_features'] = acoustic_dimensions(prepared, text, language_code)
+                    rec['curation_features'] = acoustic_dimensions(prepared, text, language_code) if acoustic_dimensions else None
                     scope = f"{batch.name}/{source_relative.split('/')[0]}"
-                    rec.update(provenance(row, item['keep'], scope, source_relative))
+                    rec.update(provenance(row, item['keep'], scope, source_relative) if provenance else {})
                     records.append(rec)
                     sink.write(prepared, relative)
                     text_entry = str(Path(relative).with_suffix('.txt')).replace('\\', '/')
@@ -714,7 +729,8 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                 if conditioning_report is not None:
                     report['conditioning'] = conditioning_report
                 report.update(export_format=export_format, fade_ms=float(fade_ms), pad_ms=float(pad_ms))
-                report['curation'] = write_curation(sink, records, speaker)
+                report['curation'] = (write_curation(sink, records, speaker) if write_curation else
+                                      {'available': False, 'reason': 'numpy_unavailable'})
                 sink.writestr('dataset_report.json', json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
                 sink.writestr('dataset_report.md', _report_markdown(report))
                 return ex_stats

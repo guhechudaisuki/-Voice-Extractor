@@ -54,17 +54,69 @@ def _pad_silence(samples, rate, pad_ms):
     return samples
 
 
+def _prepare_pcm_audio(source, destination, fade_ms, pad_ms):
+    from array import array
+    import tempfile
+    import wave
+
+    def read_pcm(path):
+        with wave.open(str(path), "rb") as wav:
+            if wav.getsampwidth() != 2 or wav.getcomptype() != "NONE":
+                raise wave.Error("需要 16-bit PCM")
+            return wav.getframerate(), wav.getnchannels(), array("h", wav.readframes(wav.getnframes()))
+
+    try:
+        rate, channels, pcm = read_pcm(source)
+    except (wave.Error, EOFError):
+        from launcher.audio_export import _decode_pcm
+        with tempfile.TemporaryDirectory(prefix="voice_pcm_") as temp:
+            decoded = Path(temp) / "decoded.wav"
+            _decode_pcm(source, decoded)
+            rate, channels, pcm = read_pcm(decoded)
+    if not pcm:
+        raise ValueError("训练音频为空或包含非有限采样值")
+    if sys.byteorder != "little":
+        pcm.byteswap()
+    frames = len(pcm) // channels
+    fade = min(round(rate * fade_ms / 1000), frames // 2)
+    linear = abs(fade_ms - 20.0) < 1e-6 and pad_ms == 0
+    for frame in range(fade):
+        fraction = frame / max(1, fade - 1)
+        gain = fraction if linear else (1 - math.cos(math.pi * fraction)) / 2
+        for index in (frame, frames - 1 - frame):
+            for channel in range(channels):
+                pos = index * channels + channel
+                pcm[pos] = round(pcm[pos] * gain)
+    ceiling = math.floor(32768 * 10 ** (-1 / 20))
+    peak = max(map(abs, pcm))
+    if peak > ceiling:
+        pcm = array("h", (round(value * ceiling / peak) for value in pcm))
+    if sys.byteorder != "little":
+        pcm.byteswap()
+    pad = round(rate * pad_ms / 1000)
+    silence = bytes(pad * channels * 2)
+    with wave.open(str(destination), "wb") as wav:
+        wav.setparams((channels, 2, rate, frames + 2 * pad, "NONE", "not compressed"))
+        wav.writeframesraw(silence)
+        wav.writeframesraw(pcm)
+        wav.writeframes(silence)
+    return (frames + 2 * pad) / rate
+
+
 def prepare_training_audio(source: Path, destination: Path, *, fade_ms: float = 20.0,
                            pad_ms: float = 0.0) -> float:
     """Fade speech edges, preserve 1 dB of peak headroom and add digital silence."""
-    import numpy as np
-    import soundfile as sf
+    fade_ms = max(0.0, min(200.0, float(fade_ms)))
+    pad_ms = max(0.0, min(500.0, float(pad_ms)))
+    try:
+        import numpy as np
+        import soundfile as sf
+    except ImportError:
+        return _prepare_pcm_audio(source, destination, fade_ms, pad_ms)
 
     samples, rate = sf.read(str(source), dtype='float64', always_2d=True)
     if not len(samples) or not np.isfinite(samples).all():
         raise ValueError('训练音频为空或包含非有限采样值')
-    fade_ms = max(0.0, min(200.0, float(fade_ms)))
-    pad_ms = max(0.0, min(500.0, float(pad_ms)))
     _fade_edges(samples, rate, fade_ms, linear=abs(fade_ms - 20.0) < 1e-6 and pad_ms == 0.0)
     ceiling = np.floor(10 ** (-1.0 / 20) * 32768) / 32768
     peak = float(np.max(np.abs(samples)))

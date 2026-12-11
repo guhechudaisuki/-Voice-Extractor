@@ -707,6 +707,9 @@ export const store = {
     speaker_threshold: 0.68,
     silence_min_seconds: 0.2,
     silence_max_seconds: 0.85,
+    use_diarization: true,
+    use_target_extract: true,
+    use_stt: true,
     use_overlap_detector: true,
     use_singing_detector: true,
     branch_validation: false,
@@ -968,11 +971,481 @@ export function switchView(viewName, options = {}) {
   }
 }
 
-export async function refreshBootstrap() {
+export const DEFAULT_FEATURE_GROUPS = [
+  {
+    key: "diarize",
+    label: "声纹切人",
+    description: "按说话人自动聚类切分对白（含人声分离与切句底座）",
+    depends_on: [],
+    component_keys: [],
+    ready: false,
+    missing_keys: [],
+    own_missing_mb: 0,
+  },
+  {
+    key: "target_extract",
+    label: "提取人物",
+    description: "按参考音频定向提取目标角色（需开启声纹切人）",
+    depends_on: ["diarize"],
+    component_keys: [],
+    ready: false,
+    missing_keys: [],
+    own_missing_mb: 0,
+  },
+  {
+    key: "stt",
+    label: "STT 台词识别",
+    description: "自动识别多语种台词文本（独立可选）",
+    depends_on: [],
+    component_keys: [],
+    ready: false,
+    missing_keys: [],
+    own_missing_mb: 0,
+  },
+];
+
+export function getFeatureGroups(boot = store.bootstrap) {
+  const scan = boot?.inspection || {};
+  const raw = Array.isArray(scan.feature_groups) && scan.feature_groups.length ? scan.feature_groups : null;
+  if (!raw) return DEFAULT_FEATURE_GROUPS.map((g) => ({ ...g }));
+  const fallbackByKey = new Map(DEFAULT_FEATURE_GROUPS.map((g) => [g.key, g]));
+  return raw.map((g) => {
+    const fb = fallbackByKey.get(g.key) || {};
+    return {
+      key: g.key,
+      label: g.label || fb.label || g.key,
+      description: g.description || fb.description || "",
+      depends_on: Array.isArray(g.depends_on) ? g.depends_on : fb.depends_on || [],
+      component_keys: Array.isArray(g.component_keys) ? g.component_keys : [],
+      ready: Boolean(g.ready),
+      missing_keys: Array.isArray(g.missing_keys) ? g.missing_keys : [],
+      own_missing_mb: Number(g.own_missing_mb || 0),
+    };
+  });
+}
+
+export function calcGroupsDownloadStats(boot, selectedKeys) {
+  const scan = boot?.inspection || {};
+  const groups = getFeatureGroups(boot);
+  const compRows = Array.isArray(scan.component_rows) ? scan.component_rows : [];
+  const compMap = new Map(compRows.map((r) => [r.key, r]));
+  const selectedSet = new Set(selectedKeys || []);
+  const chosenGroups = groups.filter((g) => selectedSet.has(g.key));
+
+  if (chosenGroups.length === 0) {
+    return {
+      totalMb: 0,
+      compMb: 0,
+      runtimeMb: 0,
+      missingCompKeys: [],
+      allReady: false,
+      hasSelection: false,
+    };
+  }
+
+  const uniqueCompKeys = new Set();
+  for (const g of chosenGroups) {
+    for (const ck of g.component_keys) uniqueCompKeys.add(ck);
+    for (const mk of g.missing_keys) uniqueCompKeys.add(mk);
+  }
+
+  let compMb = 0;
+  const missingCompKeys = [];
+  if (compRows.length > 0 && uniqueCompKeys.size > 0) {
+    for (const ck of uniqueCompKeys) {
+      const row = compMap.get(ck);
+      if (row && !row.ready) {
+        compMb += Number(row.download_mb || 0);
+        missingCompKeys.push(ck);
+      }
+    }
+  } else {
+    for (const g of chosenGroups) {
+      if (!g.ready) compMb += Number(g.own_missing_mb || 0);
+    }
+  }
+
+  const runtimeMissingMb = Number(scan.runtime_missing_mb || 0);
+  const runtimeMb = runtimeMissingMb > 0 ? runtimeMissingMb : 0;
+  const totalMb = Math.round(compMb + runtimeMb);
+  const allReady = chosenGroups.every((g) => g.ready) && missingCompKeys.length === 0 && runtimeMb === 0;
+
+  return {
+    totalMb,
+    compMb: Math.round(compMb),
+    runtimeMb: Math.round(runtimeMb),
+    missingCompKeys,
+    allReady,
+    hasSelection: true,
+  };
+}
+
+export function openInstallModal(installSpec = null, { onInstalled } = {}) {
+  const isDemandMode = Boolean(installSpec && installSpec.needs_install);
+  let unsub = null;
+  let closed = false;
+  let installing = false;
+
+  const cleanupSub = () => {
+    if (unsub) {
+      unsub();
+      unsub = null;
+    }
+  };
+
+  if (isDemandMode) {
+    const reasonText = installSpec.reason || "当前功能需要以下本地组件";
+    const missingRuntime = Boolean(installSpec.missing_runtime);
+    const runtimeMb = Math.round(Number(installSpec.runtime_download_mb || 0));
+    const missingComps = Array.isArray(installSpec.missing_components) ? installSpec.missing_components : [];
+    const totalMb = Math.round(Number(installSpec.total_download_mb || 0));
+    const compKeys = Array.isArray(installSpec.component_keys) ? installSpec.component_keys : [];
+
+    const rowsHtml = [
+      missingRuntime
+        ? `<div class="install-comp-row"><span>Python / PyTorch 运行环境</span><span class="mono muted">${runtimeMb} MB</span></div>`
+        : "",
+      ...missingComps.map(
+        (c) =>
+          `<div class="install-comp-row"><span>${escapeHtml(c.label || c.key)}</span><span class="mono muted">${Math.round(Number(c.download_mb || 0))} MB</span></div>`
+      ),
+    ]
+      .filter(Boolean)
+      .join("");
+
+    const handle = modal.open({
+      title: "安装所需 AI 组件",
+      bodyHtml: `
+        <p class="install-modal-reason">${escapeHtml(reasonText)}</p>
+        ${
+          rowsHtml
+            ? `<div class="install-comp-list">${rowsHtml}</div>`
+            : ""
+        }
+        <div class="install-comp-summary">
+          <span>预计下载体积</span>
+          <span class="pill pill-amber mono">预计下载约 ${totalMb} MB</span>
+        </div>
+        <div class="install-modal-progress is-hidden" id="im-prog-wrap">
+          <div class="install-modal-prog-head">
+            <span class="truncate" id="im-prog-msg">正在准备安装…</span>
+            <span class="mono" id="im-prog-pct" style="color:var(--accent);">0%</span>
+          </div>
+          <div class="progress-track"><div class="progress-fill" id="im-prog-fill"></div></div>
+        </div>
+      `,
+      footerButtons: [
+        { id: "im-cancel-btn", label: "取消", className: "btn-ghost" },
+        {
+          id: "im-install-btn",
+          label: "立即安装并继续",
+          className: "btn-primary",
+          onClick: async ({ body, footer, close, button }) => {
+            if (installing) return;
+            installing = true;
+            const cancelBtn = footer?.querySelector("#im-cancel-btn");
+            button.disabled = true;
+            if (cancelBtn) cancelBtn.disabled = true;
+
+            const progWrap = body.querySelector("#im-prog-wrap");
+            const msgEl = body.querySelector("#im-prog-msg");
+            const pctEl = body.querySelector("#im-prog-pct");
+            const fillEl = body.querySelector("#im-prog-fill");
+            progWrap?.classList.remove("is-hidden");
+            if (msgEl) msgEl.textContent = "正在启动组件安装…";
+            if (pctEl) pctEl.textContent = "0%";
+            if (fillEl) fillEl.style.width = "0%";
+
+            const restore = () => {
+              installing = false;
+              button.disabled = false;
+              if (cancelBtn) cancelBtn.disabled = false;
+            };
+
+            cleanupSub();
+            unsub = bus.on("bootstrap_progress", async (ev) => {
+              if (closed) return;
+              const pct = Math.max(0, Math.min(100, Math.round((Number(ev.progress) || 0) * 100)));
+              if (msgEl && ev.message) msgEl.textContent = ev.message;
+              if (pctEl) pctEl.textContent = `${pct}%`;
+              if (fillEl) fillEl.style.width = `${pct}%`;
+
+              if (ev.status === "complete") {
+                cleanupSub();
+                try {
+                  await refreshBootstrap();
+                } catch {
+                  // ignore refresh error before continuing
+                }
+                if (closed) return;
+                close();
+                toast.success("所需组件已安装就绪，正在继续…");
+                if (typeof onInstalled === "function") {
+                  onInstalled(ev.result);
+                }
+              } else if (ev.status === "error") {
+                cleanupSub();
+                restore();
+                const errMsg = ev.error || ev.message || "未知错误";
+                if (msgEl) msgEl.textContent = `安装失败：${errMsg}`;
+                toast.error(`组件安装失败：${errMsg}`, 6500);
+              }
+            });
+
+            try {
+              const installPayload = {
+                install_root: store.bootstrap?.install_root || "",
+                mode: "portable",
+                component_keys: compKeys,
+              };
+              if (
+                compKeys.length === 0 &&
+                missingRuntime &&
+                Array.isArray(installSpec.missing_groups) &&
+                installSpec.missing_groups.length > 0
+              ) {
+                installPayload.selected_groups = installSpec.missing_groups;
+              }
+              await api.post("/api/bootstrap/install", installPayload);
+            } catch (err) {
+              if (closed) return;
+              cleanupSub();
+              restore();
+              if (msgEl) msgEl.textContent = `启动安装失败：${err.message}`;
+              toast.error(`启动安装失败：${err.message}`);
+            }
+          },
+        },
+      ],
+      onClose: () => {
+        closed = true;
+        cleanupSub();
+      },
+    });
+    return handle;
+  }
+
+  // Manual component management mode (opened from Settings)
+  const boot = store.bootstrap || {};
+  const groups = getFeatureGroups(boot);
+  const allGroupsReady = groups.length > 0 && groups.every((g) => g.ready) && Number(boot.inspection?.runtime_missing_mb || 0) <= 0;
+  const selectedNew = new Set();
+
+  const handle = modal.open({
+    title: "管理 AI 模型组件",
+    bodyHtml: `
+      <p class="install-modal-reason">${
+        allGroupsReady
+          ? "所有本地 AI 模型组件均已就绪。"
+          : "勾选需要补充安装的功能模块，已就绪模块无需重复下载。"
+      }</p>
+      <div class="feature-group-list" id="im-group-list">
+        ${groups
+          .map((g) => {
+            const ownMb = Math.round(Number(g.own_missing_mb || 0));
+            const statusPill = g.ready
+              ? `<span class="pill pill-success">已就绪</span>`
+              : `<span class="pill pill-amber mono">${ownMb > 0 ? `待下载 ${ownMb} MB` : "待安装"}</span>`;
+            return `
+              <label class="feature-group-item ${g.ready ? "is-ready" : ""}" data-group-row="${escapeHtml(g.key)}">
+                <div class="feature-group-main">
+                  <input type="checkbox" class="im-group-chk" data-group-key="${escapeHtml(g.key)}" ${g.ready ? "checked disabled" : ""} />
+                  <div class="feature-group-info">
+                    <span class="feature-group-title">${escapeHtml(g.label)}</span>
+                    <span class="feature-group-desc">${escapeHtml(g.description)}</span>
+                  </div>
+                </div>
+                ${statusPill}
+              </label>
+            `;
+          })
+          .join("")}
+      </div>
+      <div class="install-comp-summary">
+        <span id="im-manual-note"></span>
+        <span class="pill mono" id="im-manual-mb">0 MB</span>
+      </div>
+      <div class="install-modal-progress is-hidden" id="im-prog-wrap">
+        <div class="install-modal-prog-head">
+          <span class="truncate" id="im-prog-msg">正在准备安装…</span>
+          <span class="mono" id="im-prog-pct" style="color:var(--accent);">0%</span>
+        </div>
+        <div class="progress-track"><div class="progress-fill" id="im-prog-fill"></div></div>
+      </div>
+    `,
+    footerButtons: [
+      { id: "im-cancel-btn", label: "关闭", className: "btn-ghost" },
+      {
+        id: "im-install-btn",
+        label: "安装所选组件",
+        className: "btn-primary",
+        disabled: true,
+        onClick: async ({ body, footer, close, button }) => {
+          if (installing || selectedNew.size === 0) return;
+          const chosen = groups.map((g) => g.key).filter((k) => selectedNew.has(k));
+          if (!chosen.length) return;
+          installing = true;
+          const cancelBtn = footer?.querySelector("#im-cancel-btn");
+          button.disabled = true;
+          if (cancelBtn) cancelBtn.disabled = true;
+          body.querySelectorAll(".im-group-chk").forEach((el) => {
+            el.disabled = true;
+          });
+
+          const progWrap = body.querySelector("#im-prog-wrap");
+          const msgEl = body.querySelector("#im-prog-msg");
+          const pctEl = body.querySelector("#im-prog-pct");
+          const fillEl = body.querySelector("#im-prog-fill");
+          progWrap?.classList.remove("is-hidden");
+          if (msgEl) msgEl.textContent = "正在启动所选组件安装…";
+          if (pctEl) pctEl.textContent = "0%";
+          if (fillEl) fillEl.style.width = "0%";
+
+          const restore = () => {
+            installing = false;
+            if (cancelBtn) cancelBtn.disabled = false;
+            body.querySelectorAll(".im-group-chk").forEach((el) => {
+              const g = groups.find((item) => item.key === el.dataset.groupKey);
+              if (g && !g.ready) el.disabled = false;
+            });
+            syncManualSummary();
+          };
+
+          cleanupSub();
+          unsub = bus.on("bootstrap_progress", async (ev) => {
+            if (closed) return;
+            const pct = Math.max(0, Math.min(100, Math.round((Number(ev.progress) || 0) * 100)));
+            if (msgEl && ev.message) msgEl.textContent = ev.message;
+            if (pctEl) pctEl.textContent = `${pct}%`;
+            if (fillEl) fillEl.style.width = `${pct}%`;
+
+            if (ev.status === "complete") {
+              cleanupSub();
+              try {
+                await refreshBootstrap();
+              } catch {
+                // ignore
+              }
+              if (closed) return;
+              close();
+              toast.success("所选 AI 模型组件已安装完成");
+              if (typeof onInstalled === "function") {
+                onInstalled(ev.result);
+              }
+            } else if (ev.status === "error") {
+              cleanupSub();
+              restore();
+              const errMsg = ev.error || ev.message || "未知错误";
+              if (msgEl) msgEl.textContent = `安装失败：${errMsg}`;
+              toast.error(`组件安装失败：${errMsg}`, 6500);
+            }
+          });
+
+          try {
+            await api.post("/api/bootstrap/install", {
+              install_root: store.bootstrap?.install_root || "",
+              mode: "portable",
+              selected_groups: chosen,
+            });
+          } catch (err) {
+            if (closed) return;
+            cleanupSub();
+            restore();
+            if (msgEl) msgEl.textContent = `启动安装失败：${err.message}`;
+            toast.error(`启动安装失败：${err.message}`);
+          }
+        },
+      },
+    ],
+    onMount: ({ body, footer }) => {
+      const noteEl = body.querySelector("#im-manual-note");
+      const mbEl = body.querySelector("#im-manual-mb");
+      const installBtn = footer?.querySelector("#im-install-btn");
+      const readyMap = new Map(groups.map((g) => [g.key, g.ready]));
+
+      const syncManualSummary = () => {
+        const chosen = groups.map((g) => g.key).filter((k) => selectedNew.has(k));
+        body.querySelectorAll(".im-group-chk").forEach((el) => {
+          const k = el.dataset.groupKey;
+          if (!readyMap.get(k)) {
+            el.checked = selectedNew.has(k);
+          }
+          const row = el.closest("[data-group-row]");
+          if (row) row.classList.toggle("is-selected", !readyMap.get(k) && selectedNew.has(k));
+        });
+
+        const stats = calcGroupsDownloadStats(boot, chosen);
+        if (allGroupsReady) {
+          if (noteEl) noteEl.textContent = `已就绪 ${groups.length} / ${groups.length} 组`;
+          if (mbEl) {
+            mbEl.textContent = "无需下载";
+            mbEl.className = "pill pill-success mono";
+          }
+          if (installBtn) installBtn.disabled = true;
+          return;
+        }
+        if (chosen.length === 0) {
+          if (noteEl) noteEl.textContent = "请选择需要安装的未就绪组件";
+          if (mbEl) {
+            mbEl.textContent = "0 MB";
+            mbEl.className = "pill mono";
+          }
+          if (installBtn) installBtn.disabled = true;
+          return;
+        }
+        const rtNote = stats.runtimeMb > 0 ? `（含运行环境约 ${stats.runtimeMb} MB）` : "";
+        if (noteEl) noteEl.textContent = `已选 ${chosen.length} 组待安装${rtNote}`;
+        if (mbEl) {
+          mbEl.textContent = `预计下载约 ${stats.totalMb} MB`;
+          mbEl.className = "pill pill-amber mono";
+        }
+        if (installBtn && !installing) installBtn.disabled = false;
+      };
+
+      // Expose to click handler closure via DOM reference
+      body._syncManualSummary = syncManualSummary;
+
+      body.querySelector("#im-group-list")?.addEventListener("change", (ev) => {
+        const chk = ev.target.closest(".im-group-chk");
+        if (!chk || chk.disabled) return;
+        const key = chk.dataset.groupKey;
+        if (chk.checked) {
+          selectedNew.add(key);
+          if (key === "target_extract" && !readyMap.get("diarize")) {
+            selectedNew.add("diarize");
+          }
+        } else {
+          selectedNew.delete(key);
+          if (key === "diarize" && !readyMap.get("target_extract")) {
+            selectedNew.delete("target_extract");
+          }
+        }
+        syncManualSummary();
+      });
+
+      syncManualSummary();
+    },
+    onClose: () => {
+      closed = true;
+      cleanupSub();
+    },
+  });
+
+  function syncManualSummary() {
+    handle?.body?._syncManualSummary?.();
+  }
+
+  return handle;
+}
+
+export async function refreshBootstrap(opts = {}) {
   const data = await api.get("/api/bootstrap/state");
   store.bootstrap = data;
   if (data.settings) {
     store.settings = { ...store.settings, ...data.settings };
+    if (store.settings.use_diarization === false) {
+      store.settings.use_target_extract = false;
+    }
     applyAppearance(store.settings);
   }
 
@@ -991,14 +1464,21 @@ export async function refreshBootstrap() {
     return data;
   }
 
+  const zeroModel = Boolean(
+    opts?.zeroModelEntry ||
+      data.zero_model_entry ||
+      (Array.isArray(data.installed_assets) && data.installed_assets.length === 0)
+  );
+  const initialView = zeroModel ? "review" : "extract";
+
   if (!store.viewsReady) {
     store.viewsReady = true;
     store.controllers.extract = initExtractView(document.getElementById("view-extract"), _ctx);
     store.controllers.review = initReviewView(document.getElementById("view-review"), _ctx);
     store.controllers.settings = initSettingsView(document.getElementById("view-settings"), _ctx);
-    switchView("extract");
-  } else if (store.activeView === "setup") {
-    switchView("extract");
+    switchView(initialView);
+  } else if (store.activeView === "setup" || opts?.fromSetup) {
+    switchView(initialView);
   }
   return data;
 }
@@ -1037,6 +1517,9 @@ const _ctx = {
   updateSettings,
   switchView,
   refreshBootstrap,
+  getFeatureGroups,
+  calcGroupsDownloadStats,
+  openInstallModal,
   setUpdateIndicator,
   openUpdater: () => openUpdaterModal(_ctx),
 };
@@ -1224,6 +1707,11 @@ function _wireNativeFileDrop() {
 
       const hint = store.controllers.extract?.getDropHint?.(dropCtx) || "松开鼠标以添加到待提取音视频";
       if (pillEl) pillEl.textContent = hint;
+    } else if (store.activeView === "review") {
+      overlay.classList.add("is-full-mode");
+      overlay.classList.remove("is-extract-mode");
+      if (titleEl) titleEl.textContent = "松开以导入本地音频目录";
+      if (subEl) subEl.textContent = "支持拖入包含音频文件的文件夹，直接进入试听与标注";
     } else {
       overlay.classList.add("is-full-mode");
       overlay.classList.remove("is-extract-mode");
@@ -1315,6 +1803,11 @@ function _wireNativeFileDrop() {
           }
         : { zone: null, negGroupIdx: null, targetIdx: null };
     lastDropContext = { zone: null, negGroupIdx: null, targetIdx: null, timestamp: 0 };
+
+    if (store.activeView === "review") {
+      store.controllers.review?.handleNativeDrop?.(paths);
+      return;
+    }
 
     const wasOnExtract = store.activeView === "extract";
     if (!wasOnExtract) {

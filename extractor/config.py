@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .pipeline_common import PipelineOptions
 
 
 TOOL_ROOT = Path(__file__).resolve().parents[1]
@@ -113,27 +117,22 @@ def whisper_snapshot() -> Path:
     return candidates[-1]
 
 
-def ensure_local_assets() -> None:
-    required = {
-        "GPT-SoVITS runtime": GPT_RUNTIME / "python.exe",
-        "FFmpeg": FFMPEG,
-        "UVR5 model": UVR_MODEL,
-        "Paraformer": PARAFORMER_MODEL / "model.pt",
-        "FSMN-VAD": VAD_MODEL / "model.pt",
-        "CT-Punc": PUNC_MODEL / "model.pt",
-        "ERes2NetV2": SV_MODEL,
-        "CAM++ speaker verifier": CAMPLUS_MODEL,
-        "WavLM speaker verifier": WAVLM_SV_MODEL / "pytorch_model.bin",
-        "WavLM config": WAVLM_SV_MODEL / "config.json",
-        "WavLM preprocessor": WAVLM_SV_MODEL / "preprocessor_config.json",
-        "WeSpeaker verifier": WESPEAKER_MODEL,
-        "overlap detector": OVERLAP_MODEL,
-        "singing detector": PANNS_MODEL,
-        "PANNs labels": PANNS_LABELS,
-    }
-    missing = [f"{name}: {path}" for name, path in required.items() if not path.exists()]
+def ensure_local_assets(options: PipelineOptions | None = None) -> None:
+    required = {"FFmpeg": FFMPEG}
+    if options is not None:
+        required["FSMN-VAD"] = VAD_MODEL / "model.pt"
+        if options.use_diarization:
+            required.update({"ERes2NetV2": SV_MODEL, "CAM++ speaker verifier": CAMPLUS_MODEL})
+        if options.use_diarization or not options.use_stt:
+            required["UVR5 model"] = UVR_MODEL
+            if options.use_overlap_detector:
+                required["overlap detector"] = OVERLAP_MODEL
+            if options.use_singing_detector:
+                required.update({"singing detector": PANNS_MODEL, "PANNs labels": PANNS_LABELS})
+    missing = [f"{name}: {path}" for name, path in required.items() if not path.is_file()]
     if missing:
         raise FileNotFoundError("缺少本地资源：\n" + "\n".join(missing))
-    whisper_snapshot()
+    if options is not None and options.use_stt:
+        whisper_snapshot()
     WORK_ROOT.mkdir(parents=True, exist_ok=True)
     OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)

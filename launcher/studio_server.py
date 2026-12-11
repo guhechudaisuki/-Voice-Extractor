@@ -327,9 +327,15 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             return backend.apply_updates(data)
         if path == "/api/corpus/merge":
             return backend.merge_corpus(data)
-        match = re.fullmatch(r"/api/batches/([^/]+)/(review|seeds|export|segments/(?:split|merge|reassign|create|excise)|speakers/(rename|merge|export-seeds))", path)
+        if path == "/api/batches/import-folder":
+            return backend.import_audio_folder(data.get("folder"))
+        match = re.fullmatch(r"/api/batches/([^/]+)/(review|stt|seeds|export|undo-edit|segments/(?:split|merge|reassign|create|excise)|speakers/(rename|merge|export-seeds))", path)
         if match:
             name, action, speaker_action = match.groups()
+            if action == "undo-edit":
+                return backend.undo_batch_edit(name)
+            if action == "stt":
+                return backend.transcribe_batch_segments(name, data)
             if action == "review":
                 return backend.save_review(name, data)
             if action == "seeds":

@@ -13,6 +13,9 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "speaker_threshold": 0.68,
     "silence_min_seconds": 0.20,
     "silence_max_seconds": 0.85,
+    "use_diarization": True,
+    "use_target_extract": True,
+    "use_stt": True,
     "use_overlap_detector": True,
     "use_singing_detector": True,
     "branch_validation": False,
@@ -60,7 +63,11 @@ def sanitize_settings(raw: dict | None) -> dict[str, object]:
         rate = 16000
     if rate not in {16000, 24000, 32000, 44100, 48000}:
         rate = 16000
+    use_diarization = bool(merged.get("use_diarization", True))
     return {
+        "use_diarization": use_diarization,
+        "use_target_extract": use_diarization and bool(merged.get("use_target_extract", True)),
+        "use_stt": bool(merged.get("use_stt", True)),
         "auto_next_on_rate": bool(merged.get("auto_next_on_rate", True)),
         "blind_mode": bool(merged.get("blind_mode", True)),
         "check_updates_on_startup": bool(merged.get("check_updates_on_startup", True)),
