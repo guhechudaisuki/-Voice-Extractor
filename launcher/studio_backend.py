@@ -3010,7 +3010,7 @@ class StudioBackend:
                         if metadata.get("speaker_kind") == "minor":
                             metadata.pop("speaker_kind")
                     review = dict(reviews.get(str(i)) or {})
-                    if not review.get("label") or review["label"] in {"wrong_speaker", "singing", "overlap", "rejected", "skip"}:
+                    if not review.get("label") or review["label"] in {"wrong", "wrong_speaker", "singing", "overlap", "rejected", "skip"}:
                         review["label"] = "correct"
                     reviews[str(i)] = {**review, "ordinal": i, "filename": Path(row["audio_file"]).name}
 

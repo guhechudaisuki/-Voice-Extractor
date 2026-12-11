@@ -11,4 +11,4 @@ $legacySums = Join-Path $taskRoot 'dist\SHA256SUMS.txt'
 if (Test-Path -LiteralPath $legacySums) {
     Remove-Item -LiteralPath $legacySums -Force
 }
-Write-Host 'Release v1.3.0 artifacts are ready in dist.'
+Write-Host 'Release v1.3.1 artifacts are ready in dist.'

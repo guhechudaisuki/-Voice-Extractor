@@ -25,6 +25,8 @@ const DECISIONS = [
 
 const DECISION_MAP = Object.fromEntries(DECISIONS.map((d) => [d.label, d]));
 const REJECT_LABELS = new Set(["wrong", "singing", "overlap", "skip"]);
+const ALL_SPEAKERS_DEFECT_LABELS = new Set(["singing", "overlap", "skip"]);
+const ALL_SPEAKERS_DEFECT_DECISIONS = DECISIONS.filter((d) => d.label !== "correct" && d.label !== "wrong");
 const BATCH_MODE_LABELS = Object.assign(Object.create(null), {
   zero_ref: "无参考",
   multi_target: "多角色",
@@ -493,6 +495,29 @@ export function initReviewView(container, ctx) {
   function _rev(seg) {
     if (!seg) return null;
     return state.reviews[String(seg.ordinal)] || null;
+  }
+
+  function _batchSpeakers() {
+    return (state.detail?.speakers || []).filter((s) => s && s.speaker_label);
+  }
+
+  function _isMinorSpeakerLabel(label, kind = "") {
+    return !label || label === "_minor_speakers" || kind === "minor";
+  }
+
+  function _concreteSpeakers() {
+    return _batchSpeakers().filter((s) => !_isMinorSpeakerLabel(s.speaker_label, s.kind));
+  }
+
+  function _isAllSpeakersView() {
+    return _batchSpeakers().length > 0 && state.activeSpeaker === "";
+  }
+
+  function _confirmedSpeakerInAllView(seg, rev = _rev(seg)) {
+    if (seg && rev?.label === "correct" && !_isMinorSpeakerLabel(seg.speaker_label, seg.speaker_kind)) {
+      return String(seg.speaker_label).trim();
+    }
+    return "";
   }
 
   function _hasDraftPayload(entry) {
@@ -1468,6 +1493,15 @@ export function initReviewView(container, ctx) {
         <button class="filter-chip ${state.filter === "all" ? "is-active" : ""}" data-filter="all" type="button">全部候选 <span class="filter-chip-count mono" data-fc="all">${fc.all ?? 0}</span></button>
         <button class="filter-chip ${state.filter === "seeds" ? "is-active" : ""}" data-filter="seeds" type="button">已选种子 <span class="filter-chip-count mono" data-fc="seeds">${fc.seeds ?? 0}</span></button>
       `;
+    } else if (_isAllSpeakersView()) {
+      chipsEl.innerHTML = `
+        <button class="filter-chip ${state.filter === "all" ? "is-active" : ""}" data-filter="all" type="button">全部 <span class="filter-chip-count mono" data-fc="all">${fc.all ?? 0}</span></button>
+        <button class="filter-chip ${state.filter === "unreviewed" ? "is-active" : ""}" data-filter="unreviewed" type="button">未标记 <span class="filter-chip-count mono" data-fc="unreviewed">${fc.unreviewed ?? 0}</span></button>
+        <button class="filter-chip ${state.filter === "correct" ? "is-active" : ""}" data-filter="correct" type="button">已确认人物 <span class="filter-chip-count mono" data-fc="correct">${fc.correct ?? 0}</span></button>
+        <button class="filter-chip ${state.filter === "rejected" ? "is-active" : ""}" data-filter="rejected" type="button">重叠/剔除 <span class="filter-chip-count mono" data-fc="rejected">${fc.rejected ?? 0}</span></button>
+        <button class="filter-chip ${state.filter === "partial" ? "is-active" : ""}" data-filter="partial" type="button">部分 <span class="filter-chip-count mono" data-fc="partial">${fc.partial ?? 0}</span></button>
+        <button class="filter-chip ${state.filter === "borderline" ? "is-active" : ""}" data-filter="borderline" type="button">边界抽检 <span class="filter-chip-count mono" data-fc="borderline">${fc.borderline ?? 0}</span></button>
+      `;
     } else {
       chipsEl.innerHTML = `
         <button class="filter-chip ${state.filter === "all" ? "is-active" : ""}" data-filter="all" type="button">全部 <span class="filter-chip-count mono" data-fc="all">${fc.all ?? 0}</span></button>
@@ -1483,7 +1517,9 @@ export function initReviewView(container, ctx) {
   function _renderDecisionGrid() {
     const grid = container.querySelector("#rev-decision-grid");
     if (!grid) return;
+    const allSpkMode = !state.seedMode && _isAllSpeakersView();
     grid.classList.toggle("is-seed-grid", state.seedMode);
+    grid.classList.toggle("is-all-speakers-grid", allSpkMode);
     if (state.seedMode) {
       const seg = _seg();
       grid.innerHTML = `
@@ -1502,6 +1538,33 @@ export function initReviewView(container, ctx) {
           <div class="decision-pad-label">移出种子</div>
         </button>
       `;
+    } else if (allSpkMode) {
+      const seg = _seg();
+      const rev = _rev(seg) || {};
+      const confirmedSpk = _confirmedSpeakerInAllView(seg, rev);
+      const speakers = _concreteSpeakers();
+      const assignHtml = speakers.length
+        ? `<div class="all-spk-assign-grid">${speakers
+            .map(
+              (s) => `
+          <button class="decision-pad decision-pad-speaker ${confirmedSpk === s.speaker_label ? "is-active" : ""}" data-assign-speaker="${escapeHtml(s.speaker_label)}" type="button" title="确认为 ${escapeHtml(s.speaker_label)}（再次点击可取消标记）">
+            <span class="decision-pad-dot" aria-hidden="true"></span>
+            <span class="decision-pad-label truncate">${escapeHtml(s.speaker_label)}</span>
+          </button>`
+            )
+            .join("")}</div>`
+        : "";
+      const defectHtml = `<div class="all-spk-defect-grid">${ALL_SPEAKERS_DEFECT_DECISIONS.map(
+        (d) => `
+          <button class="decision-pad ${Boolean(rev.label) && rev.label === d.label ? "is-active" : ""}" data-label="${d.label}" type="button">
+            <div class="decision-pad-top">
+              <span class="kbd">${d.key}</span>
+              <span class="decision-pad-dot" aria-hidden="true"></span>
+            </div>
+            <div class="decision-pad-label">${d.text}</div>
+          </button>`
+      ).join("")}</div>`;
+      grid.innerHTML = assignHtml + defectHtml;
     } else {
       const seg = _seg();
       const rev = _rev(seg) || {};
@@ -1623,6 +1686,23 @@ export function initReviewView(container, ctx) {
     }
     const rev = _rev(seg);
     const lbl = rev?.label || "";
+    if (_isAllSpeakersView()) {
+      const confirmed = Boolean(_confirmedSpeakerInAllView(seg, rev));
+      switch (filterKey) {
+        case "unreviewed":
+          return !confirmed && lbl !== "partial" && !ALL_SPEAKERS_DEFECT_LABELS.has(lbl);
+        case "correct":
+          return confirmed;
+        case "rejected":
+          return ALL_SPEAKERS_DEFECT_LABELS.has(lbl);
+        case "partial":
+          return lbl === "partial";
+        case "borderline":
+          return Boolean(seg.high_confidence_borderline || seg.view === "B");
+        default:
+          return true;
+      }
+    }
     switch (filterKey) {
       case "unreviewed":
         return !lbl;
@@ -1728,6 +1808,7 @@ export function initReviewView(container, ctx) {
     const startPos = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
     const endPos = Math.min(indices.length - 1, Math.ceil((scrollTop + viewH) / ROW_HEIGHT) + OVERSCAN);
     const blind = Boolean(store.settings.blind_mode);
+    const allSpkView = _isAllSpeakersView();
     const segs = state.detail.segments;
 
     let html = "";
@@ -1745,7 +1826,10 @@ export function initReviewView(container, ctx) {
       const gradeCls = grade === "Gold" ? "grade-gold" : grade === "Silver" ? "grade-silver" : grade === "Review" ? "grade-review" : "";
       const scoreHtml = !blind && seg.score != null ? `<span class="seg-score mono">${Number(seg.score).toFixed(2)}</span>` : "";
       const gradeHtml = !blind && grade ? `<span class="seg-grade ${gradeCls}">${escapeHtml(grade)}</span>` : "";
-      const spkHtml = seg.speaker_label ? `<span class="seg-spk-tag truncate">${escapeHtml(seg.speaker_label)}</span>` : "";
+      const spkHtml =
+        seg.speaker_label && !(allSpkView && rev?.label === "wrong")
+          ? `<span class="seg-spk-tag truncate">${escapeHtml(seg.speaker_label)}</span>`
+          : "";
       const multiCheckHtml = isMultiSel ? `<span class="seg-multi-check" aria-hidden="true"></span>` : "";
       const textPreviewHtml = seg.stt_pending
         ? `<span class="seg-stt-pending"><span class="stt-pulse-dot" aria-hidden="true"></span>STT 识别中…</span>`
@@ -1759,13 +1843,21 @@ export function initReviewView(container, ctx) {
         .filter(Boolean)
         .join(" ");
 
-      const badgeHtml = state.seedMode
-        ? seg.is_seed
-          ? `<span class="dec-badge dec-seed">种子</span>`
-          : ""
-        : dec
-        ? `<span class="dec-badge dec-${dec.label}">${dec.short}</span>`
-        : "";
+      let badgeHtml = "";
+      if (state.seedMode) {
+        badgeHtml = seg.is_seed ? `<span class="dec-badge dec-seed">种子</span>` : "";
+      } else if (allSpkView) {
+        const confirmedSpk = _confirmedSpeakerInAllView(seg, rev);
+        if (confirmedSpk) {
+          badgeHtml = `<span class="dec-badge dec-correct truncate" style="max-width:120px;" title="${escapeHtml(confirmedSpk)}">${escapeHtml(confirmedSpk)}</span>`;
+        } else if (!rev?.label || rev.label === "wrong" || rev.label === "correct") {
+          badgeHtml = "";
+        } else if (dec) {
+          badgeHtml = `<span class="dec-badge dec-${dec.label}">${dec.short}</span>`;
+        }
+      } else if (dec) {
+        badgeHtml = `<span class="dec-badge dec-${dec.label}">${dec.short}</span>`;
+      }
 
       const coreDur = _getSegmentCoreDuration(seg);
       const effDur = _getEffectiveSegmentDuration(seg);
@@ -2105,7 +2197,7 @@ export function initReviewView(container, ctx) {
     container.querySelector("#deck-filename").textContent = seg.filename || basename(seg.path);
 
     const spkPill = container.querySelector("#deck-spk-pill");
-    if (seg.speaker_label) {
+    if (seg.speaker_label && !(_isAllSpeakersView() && rev.label === "wrong")) {
       spkPill.textContent = seg.speaker_label;
       spkPill.classList.remove("is-hidden");
     } else {
@@ -2181,6 +2273,10 @@ export function initReviewView(container, ctx) {
         btn.classList.toggle("is-selected", Boolean(seg.is_seed) === want);
       });
     } else {
+      const confirmedSpk = _isAllSpeakersView() ? _confirmedSpeakerInAllView(seg, rev) : "";
+      container.querySelectorAll("#rev-decision-grid [data-assign-speaker]").forEach((btn) => {
+        btn.classList.toggle("is-active", Boolean(confirmedSpk) && btn.dataset.assignSpeaker === confirmedSpk);
+      });
       container.querySelectorAll("#rev-decision-grid [data-label]").forEach((btn) => {
         btn.classList.toggle("is-active", Boolean(rev.label) && btn.dataset.label === rev.label);
       });
@@ -2303,7 +2399,11 @@ export function initReviewView(container, ctx) {
     const dur = deck.duration || seg.duration || 0;
     const merged = mergeIntervals(intervals, dur);
     if (!merged.length || !hasValidKeepSegment(dur, merged)) {
-      toast.warn("保留段不足 0.35 秒或污染区间覆盖了整句，请改选 [2] 非目标");
+      toast.warn(
+        _isAllSpeakersView()
+          ? "保留段不足 0.35 秒或污染区间覆盖了整句，请改标重叠或跳过"
+          : "保留段不足 0.35 秒或污染区间覆盖了整句，请改选 [2] 非目标"
+      );
       deck.setIntervals(_getIntervals(state.reviews[ordStr]));
       return;
     }
@@ -2393,6 +2493,89 @@ export function initReviewView(container, ctx) {
     }
   }
 
+  function clearCurrentDecisionLabel() {
+    const seg = _seg();
+    if (!seg) return;
+    const ordStr = String(seg.ordinal);
+    const prev = state.reviews[ordStr];
+    if (!prev?.label) return;
+
+    _pushUndo([ordStr]);
+    const next = { ...prev };
+    delete next.label;
+    delete next.partial_intervals;
+    delete next.partial_start;
+    delete next.partial_end;
+    delete next.partial_text;
+    if (!_hasDraftPayload(next)) {
+      delete state.reviews[ordStr];
+    } else {
+      state.reviews[ordStr] = next;
+    }
+
+    deck.setIntervals([]);
+    _rebuildFiltered(true);
+    _renderDeck();
+    scheduleSaveReviews(200);
+  }
+
+  async function assignOrConfirmSpeakerInAllView(targetSpeaker) {
+    const seg = _seg();
+    if (!state.currentBatch || state.segmentOpBusy || !seg || !targetSpeaker) return;
+    const rev = _rev(seg);
+    if (_confirmedSpeakerInAllView(seg, rev) === targetSpeaker) {
+      clearCurrentDecisionLabel();
+      return;
+    }
+    if (seg.speaker_label === targetSpeaker) {
+      await applyDecision("correct");
+      return;
+    }
+
+    if (state.saveTimer) {
+      await saveReviewsNow(true);
+    }
+
+    const posBefore = state.filteredIndices.indexOf(state.currentSegIndex);
+    const nextSegIdx =
+      posBefore >= 0 && posBefore + 1 < state.filteredIndices.length
+        ? state.filteredIndices[posBefore + 1]
+        : -1;
+    const nextKeepOrd =
+      store.settings.auto_next_on_rate && nextSegIdx >= 0 && state.detail?.segments?.[nextSegIdx]
+        ? state.detail.segments[nextSegIdx].ordinal
+        : seg.ordinal;
+
+    state.segmentOpBusy = true;
+    _syncSegmentOpButtons();
+    try {
+      const res = await api.post(`/api/batches/${encodeURIComponent(state.currentBatch)}/segments/reassign`, {
+        ordinals: [seg.ordinal],
+        target_speaker: targetSpeaker,
+      });
+      const updated = res?.detail || res;
+      _pushBatchEditUndo({
+        label: `归入 ${targetSpeaker}`,
+        prevOrdinal: seg.ordinal,
+        affectedPaths: [seg.path || seg.file || seg.audio_file || ""].filter(Boolean),
+      });
+      if (updated) {
+        _applyBatchDetail(updated, {
+          keepSpeaker: true,
+          keepOrdinal: store.settings.auto_next_on_rate ? nextKeepOrd : seg.ordinal,
+          preserveUndo: true,
+          autoPlay: Boolean(store.settings.auto_next_on_rate && nextKeepOrd !== seg.ordinal),
+        });
+      }
+      toast.success(`已确认为「${targetSpeaker}」`, 1800);
+    } catch (err) {
+      toast.error(`确认人物失败：${err.message}`);
+    } finally {
+      state.segmentOpBusy = false;
+      _syncSegmentOpButtons();
+    }
+  }
+
   async function _openPartialModal(seg, prev) {
     const existing = _getIntervals(prev);
     const defaultVal = existing.map(([a, b]) => `${Number(a).toFixed(2)}-${Number(b).toFixed(2)}`).join("; ");
@@ -2444,7 +2627,11 @@ export function initReviewView(container, ctx) {
             }
             const merged = mergeIntervals(parsed, dur);
             if (!hasValidKeepSegment(dur, merged)) {
-              toast.error("保留段不足 0.35 秒或覆盖了整句，请改选 [2] 非目标");
+              toast.error(
+                _isAllSpeakersView()
+                  ? "保留段不足 0.35 秒或覆盖了整句，请改标重叠或跳过"
+                  : "保留段不足 0.35 秒或覆盖了整句，请改选 [2] 非目标"
+              );
               return;
             }
             const ordStr = String(seg.ordinal);
@@ -2493,10 +2680,12 @@ export function initReviewView(container, ctx) {
 
   async function trustMainOutput() {
     if (!state.detail) return;
+    const allSpkView = _isAllSpeakersView();
     const pending = state.detail.segments.filter(
       (seg) =>
         seg.view === "A" &&
         (!state.activeSpeaker || seg.speaker_label === state.activeSpeaker) &&
+        (!allSpkView || !_isMinorSpeakerLabel(seg.speaker_label, seg.speaker_kind)) &&
         !state.reviews[String(seg.ordinal)]?.label
     );
     if (!pending.length) {
@@ -2506,8 +2695,10 @@ export function initReviewView(container, ctx) {
     const scopeLabel = state.activeSpeaker ? `「${state.activeSpeaker}」的 ` : "";
     const ok = await modal.confirm({
       title: "一键信任主输出",
-      message: `将把 ${scopeLabel}${pending.length} 段未标注的主输出全部标为「目标」，随时可 Ctrl+Z 撤销。继续？`,
-      confirmText: `标为目标 (${pending.length})`,
+      message: allSpkView
+        ? `将把 ${pending.length} 段未标记的主输出按各自人物确认归属，随时可 Ctrl+Z 撤销。继续？`
+        : `将把 ${scopeLabel}${pending.length} 段未标注的主输出全部标为「目标」，随时可 Ctrl+Z 撤销。继续？`,
+      confirmText: allSpkView ? `按各自人物确认归属 (${pending.length})` : `标为目标 (${pending.length})`,
     });
     if (!ok) return;
 
@@ -2524,7 +2715,11 @@ export function initReviewView(container, ctx) {
     _rebuildFiltered(true);
     _renderDeck();
     await saveReviewsNow(true);
-    toast.success(`已将 ${pending.length} 段主输出标为「目标」`);
+    toast.success(
+      allSpkView
+        ? `已将 ${pending.length} 段主输出按各自人物确认归属`
+        : `已将 ${pending.length} 段主输出标为「目标」`
+    );
   }
 
   async function renameActiveSpeaker() {
@@ -3765,17 +3960,23 @@ export function initReviewView(container, ctx) {
     const nextSpk = cap.dataset.spk || "";
     if (nextSpk === state.activeSpeaker) return;
     state.activeSpeaker = nextSpk;
+    if (state.seedMode && (!nextSpk || nextSpk === "_minor_speakers")) {
+      state.seedMode = false;
+      if (state.filter === "seeds") state.filter = "all";
+    }
     _closeWaveCtxMenu();
     _clearMultiSelection({ render: false });
     _syncExportSpeakerState();
     if (state.seedMode) _syncSeedExportName();
     _renderSpeakerStrip();
+    _renderFilterChips();
+    _renderDecisionGrid();
+    _renderExportFooter();
     _rebuildFiltered(false);
     if (state.filteredIndices.length && !state.filteredIndices.includes(state.currentSegIndex)) {
       selectSegment(state.filteredIndices[0], false);
-    } else if (state.seedMode) {
-      _renderDeck();
     } else {
+      _renderDeck();
       _renderSpanBar();
     }
   });
@@ -4064,6 +4265,10 @@ export function initReviewView(container, ctx) {
     _renderVirtualRows();
     _syncSttButton();
     if (!state.seedMode) {
+      const confirmedSpk = _isAllSpeakersView() ? _confirmedSpeakerInAllView(seg, rev) : "";
+      container.querySelectorAll("#rev-decision-grid [data-assign-speaker]").forEach((btn) => {
+        btn.classList.toggle("is-active", Boolean(confirmedSpk) && btn.dataset.assignSpeaker === confirmedSpk);
+      });
       container.querySelectorAll("#rev-decision-grid [data-label]").forEach((btn) => {
         btn.classList.toggle("is-active", Boolean(rev.label) && btn.dataset.label === rev.label);
       });
@@ -4084,8 +4289,17 @@ export function initReviewView(container, ctx) {
       setCurrentSeed(seedPad.dataset.seedAction === "keep");
       return;
     }
+    const assignBtn = ev.target.closest("[data-assign-speaker]");
+    if (assignBtn) {
+      assignOrConfirmSpeakerInAllView(assignBtn.dataset.assignSpeaker);
+      return;
+    }
     const pad = ev.target.closest("[data-label]");
     if (!pad) return;
+    if (_isAllSpeakersView() && pad.dataset.label !== "partial" && _rev(_seg())?.label === pad.dataset.label) {
+      clearCurrentDecisionLabel();
+      return;
+    }
     applyDecision(pad.dataset.label);
   });
 
@@ -4192,6 +4406,26 @@ export function initReviewView(container, ctx) {
         if (key === "1") setCurrentSeed(true);
         else if (key === "2") setCurrentSeed(false);
         return;
+      }
+      if (_isAllSpeakersView()) {
+        if (key === "1") {
+          const seg = _seg();
+          if (seg && !_isMinorSpeakerLabel(seg.speaker_label, seg.speaker_kind) && _rev(seg)?.label !== "wrong") {
+            applyDecision("correct");
+          } else {
+            toast.info("请在右侧点击具体人物以确认归属", 1800);
+          }
+          return;
+        }
+        if (key === "2") {
+          const curLabel = _rev(_seg())?.label || "";
+          if (curLabel && curLabel !== "wrong") {
+            clearCurrentDecisionLabel();
+          } else if (store.settings.auto_next_on_rate) {
+            stepSegment(1);
+          }
+          return;
+        }
       }
       applyDecision(numMap[key]);
       return;

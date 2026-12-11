@@ -2214,6 +2214,10 @@ html.has-custom-bg .setup-container {
   line-height: 1.3;
 }
 
+.dec-badge.truncate {
+  display: inline-block;
+}
+
 .dec-correct { background: var(--sem-correct-soft); color: var(--sem-correct); }
 .dec-wrong { background: var(--sem-wrong-soft); color: var(--sem-wrong); }
 .dec-partial { background: var(--sem-partial-soft); color: var(--sem-partial); }
@@ -3061,6 +3065,50 @@ html.has-custom-bg .setup-container {
 
 .decision-grid.is-seed-grid {
   grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.decision-grid.is-all-speakers-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.all-spk-assign-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+  gap: 6px;
+  max-height: 136px;
+  overflow-y: auto;
+}
+
+.decision-pad.decision-pad-speaker {
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 7px;
+  min-height: 38px;
+  padding: 7px 10px;
+}
+
+.decision-pad.decision-pad-speaker .decision-pad-dot {
+  background: var(--sem-correct);
+}
+
+.decision-pad.decision-pad-speaker .decision-pad-label {
+  min-width: 0;
+  flex: 1;
+}
+
+.decision-pad.decision-pad-speaker.is-active {
+  background: var(--sem-correct-soft);
+  border-color: var(--sem-correct);
+  color: var(--sem-correct);
+}
+
+.all-spk-defect-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
 }
 
 .decision-pad[data-seed-action="keep"] .decision-pad-dot {

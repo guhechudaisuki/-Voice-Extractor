@@ -7,11 +7,17 @@ import hashlib
 import os
 from pathlib import Path
 import subprocess
+import sys
 import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-URL = 'https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.3.0/VoiceExtractor_resources.zip'
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from launcher.app_updater import APP_VERSION, GITHUB_REPO
+
+URL = f'https://github.com/{GITHUB_REPO}/releases/download/v{APP_VERSION}/VoiceExtractor_resources.zip'
 EXCLUDED_DIRECTORIES = {'__pycache__', 'bin', 'obj', 'tests', 'test', 'evaluation', 'docs', 'examples'}
 EXCLUDED_FILES = {'launcher/update_manifest.json'}
 RUNTIME_SUFFIXES = {'.py', '.json', '.yaml', '.yml', '.txt', '.csv', '.html', '.css', '.js',

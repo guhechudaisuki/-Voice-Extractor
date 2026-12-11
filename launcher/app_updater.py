@@ -21,8 +21,8 @@ from urllib.parse import urlsplit
 import urllib.request
 import zipfile
 
-APP_VERSION = "1.3.0"
-APP_BUILD = 2026121102
+APP_VERSION = "1.3.1"
+APP_BUILD = 2026121103
 GITHUB_REPO = "guhechudaisuki/-Voice-Extractor"
 DEFAULT_MANIFEST_URLS: tuple[str, ...] = (
     f"https://github.com/{GITHUB_REPO}/releases/latest/download/update_manifest.json",
