@@ -1,33 +1,31 @@
 {
   "schema": 1,
-  "version": "1.3.0",
-  "build": 2026121102,
-  "release_tag": "v1.3.0",
-  "published_at": "2026-12-11T17:08:41+08:00",
-  "commit": "ce80735cd773",
+  "version": "1.3.1",
+  "build": 2026121103,
+  "release_tag": "v1.3.1",
+  "published_at": "2026-12-11T18:14:27+08:00",
+  "commit": "61f60fc31cd7",
   "changelog": [
-    "声纹切人、提取人物与台词识别支持独立开关与按需部署模型，缺件时可一键补装",
-    "支持无模型直接进入审听工作台并导入本地音频目录，可按需为单句或缺失片段补跑台词识别",
-    "审听工作台支持波形选区收录新句、邻句角色归并，以及音频剪辑、人物调整、标注与选种的多步 Ctrl+Z 撤销",
-    "视频预览切片新增多编码器自动回退与 Windows 长路径兼容"
+    "审听工作台「全部人物」视图移除目标/非目标标签，改为直接展示与一键确认动态人物归属，仅保留全局异常标记",
+    "支持在「全部人物」视图下直接跨人物归入与再次点击撤销标记，并自动将旧非目标片段在改派角色后恢复为已确认状态"
   ],
   "raw_base_url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main",
   "exe": {
-    "version": "1.3.0",
-    "build": 2026121102,
-    "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.3.0/VoiceExtractor.exe",
-    "sha256": "b38b2f579184c262a81afbbd6f28ac96c878b091835b8c70adc577bd492d409c",
-    "size": 10833409
+    "version": "1.3.1",
+    "build": 2026121103,
+    "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.3.1/VoiceExtractor.exe",
+    "sha256": "3b74e13168c64f31f79f1452c71b1a20e0685937543013a9f5bc14a0bff920ae",
+    "size": 10835754
   },
   "patch_archive": {
-    "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.3.0/VoiceExtractor_patch.zip",
-    "sha256": "be72418f36e3aecc5d85032fcf1163d152a45865615388bbe8cca1e4c1e8b6f7",
-    "size": 3298269
+    "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.3.1/VoiceExtractor_patch.zip",
+    "sha256": "48a9a93424ee66e4a751bc3e9ebe473d4af8656ed774342b998c3e50645911d1",
+    "size": 3300209
   },
   "resource_archive": {
-    "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.3.0/VoiceExtractor_resources.zip",
-    "sha256": "ec5b32b1b13abb04e0ac56a958af3af27f03cee5b37ca63cac8868bf39df76f8",
-    "size": 228658308
+    "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.3.1/VoiceExtractor_resources.zip",
+    "sha256": "b062282d074fa16f7b94144cdb1c3458147013899c2120e8298d8a0b4728fc10",
+    "size": 228660248
   },
   "files": {
     "LICENSE": {
@@ -915,7 +913,7 @@
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/app_icon.ico"
     },
     "launcher/app_updater.py": {
-      "sha256": "6f3c31eecdae758206bcc097c11dc57f6da4e1dfd1fac2c436c26360d91ee433",
+      "sha256": "930c373e5c31374c9d824fdc0f22562d2d354ae3b645cbb844138fefe07c0bba",
       "size": 40731,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/app_updater.py"
@@ -993,8 +991,8 @@
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/stt_worker.py"
     },
     "launcher/studio_backend.py": {
-      "sha256": "12e38f6bce6c263841584712eec8c2dd745c99e73af20425d4f403bb71b96f44",
-      "size": 175173,
+      "sha256": "ec75028ca026c52ddec826e64929a3616ac448b36ed12b6778b07700651e0819",
+      "size": 175182,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/studio_backend.py"
     },
@@ -1053,8 +1051,8 @@
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/web/index.html"
     },
     "launcher/web/review.js": {
-      "sha256": "ac98084526d5662511fc87dc3f72591828b3cdb807ac1ed059d03e0301f7b335",
-      "size": 173472,
+      "sha256": "c846aa2e703589675681e0a650c59ae3360e92074ed1a0f2f226172051fa054e",
+      "size": 183926,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/web/review.js"
     },
@@ -1065,8 +1063,8 @@
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/web/settings.js"
     },
     "launcher/web/studio.css": {
-      "sha256": "ace00b2055594a7aeeef01520537e92d67e7bd8495a6b114007ed820b19d86f3",
-      "size": 81401,
+      "sha256": "811bd4b35c3b128343ef46107baf985c373b7d0505d7dbd46372eec74159b418",
+      "size": 82317,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/web/studio.css"
     },
