@@ -12,7 +12,7 @@ import { WaveformDeck, hasValidKeepSegment, mergeIntervals } from "./waveform.js
 
 const ROW_HEIGHT = 56;
 const OVERSCAN = 6;
-const MAX_UNDO = 30;
+const MAX_UNDO = 60;
 
 const DECISIONS = [
   { key: "1", label: "correct", text: "目标", short: "目标" },
@@ -842,6 +842,11 @@ export function initReviewView(container, ctx) {
     const undoBtn = container.querySelector("#rev-undo-btn");
     if (undoBtn) {
       undoBtn.disabled = state.undoStack.length === 0 || state.segmentOpBusy;
+      const top = state.undoStack[state.undoStack.length - 1];
+      undoBtn.title =
+        top?.kind === "jump_back"
+          ? "退回原句位置 (Ctrl+Z)"
+          : "撤销上一次修改 (Ctrl+Z)";
     }
   }
 
@@ -856,13 +861,52 @@ export function initReviewView(container, ctx) {
     _syncUndoButton();
   }
 
-  function _pushBatchEditUndo({ label, prevOrdinal = null, prevSpeaker = undefined, affectedPaths = [] } = {}) {
+  function _pushBatchEditUndo({
+    label,
+    prevOrdinal = null,
+    prevSpeaker = undefined,
+    prevFilter = undefined,
+    prevSearch = undefined,
+    prevSeedMode = undefined,
+    prevContextPad = undefined,
+    prevContextPadCustomized = undefined,
+    affectedPaths = [],
+  } = {}) {
     state.undoStack.push({
       kind: "batch_edit",
       label: label || "片段修改",
       prevOrdinal,
       prevSpeaker,
+      prevFilter,
+      prevSearch,
+      prevSeedMode,
+      prevContextPad,
+      prevContextPadCustomized,
       affectedPaths: Array.isArray(affectedPaths) ? affectedPaths.filter(Boolean) : [],
+    });
+    if (state.undoStack.length > MAX_UNDO) state.undoStack.shift();
+    _syncUndoButton();
+  }
+
+  function _pushJumpBackUndo({
+    targetOrdinal,
+    prevSpeaker,
+    prevFilter,
+    prevSearch,
+    prevSeedMode,
+    prevContextPad,
+    prevContextPadCustomized,
+  } = {}) {
+    state.undoStack.push({
+      kind: "jump_back",
+      label: "退回原句位置",
+      targetOrdinal,
+      prevSpeaker,
+      prevFilter,
+      prevSearch,
+      prevSeedMode,
+      prevContextPad,
+      prevContextPadCustomized,
     });
     if (state.undoStack.length > MAX_UNDO) state.undoStack.shift();
     _syncUndoButton();
@@ -870,7 +914,97 @@ export function initReviewView(container, ctx) {
 
   async function undoLast() {
     if (!state.undoStack.length || state.segmentOpBusy || !state.currentBatch) return;
+
+    while (state.undoStack.length > 0 && state.undoStack[state.undoStack.length - 1]?.kind === "jump_back") {
+      const jumpTop = state.undoStack[state.undoStack.length - 1];
+      const segs = state.detail?.segments || [];
+      const targetExists =
+        jumpTop.targetOrdinal != null &&
+        segs.some((s) => Number(s.ordinal) === Number(jumpTop.targetOrdinal));
+      const curOrd = _seg()?.ordinal ?? null;
+      const sameOrd =
+        curOrd !== null &&
+        jumpTop.targetOrdinal != null &&
+        Number(curOrd) === Number(jumpTop.targetOrdinal);
+      const sameSpeaker = jumpTop.prevSpeaker === undefined || state.activeSpeaker === jumpTop.prevSpeaker;
+      const sameFilter = jumpTop.prevFilter === undefined || state.filter === jumpTop.prevFilter;
+      const sameSearch = jumpTop.prevSearch === undefined || state.search === jumpTop.prevSearch;
+      const sameSeedMode =
+        jumpTop.prevSeedMode === undefined || Boolean(state.seedMode) === Boolean(jumpTop.prevSeedMode);
+      if (!targetExists || (sameOrd && sameSpeaker && sameFilter && sameSearch && sameSeedMode)) {
+        state.undoStack.pop();
+        _syncUndoButton();
+        continue;
+      }
+      break;
+    }
+    if (!state.undoStack.length) return;
+
     const top = state.undoStack[state.undoStack.length - 1];
+
+    if (top.kind === "jump_back") {
+      deck.pause();
+      if (state.saveTimer) {
+        await saveReviewsNow(true);
+      }
+      if (state.undoStack[state.undoStack.length - 1] !== top) return;
+      state.undoStack.pop();
+      _syncUndoButton();
+
+      const spkNames = new Set((state.detail?.speakers || []).map((s) => s.speaker_label).filter(Boolean));
+      if (top.prevSpeaker !== undefined) {
+        state.activeSpeaker = top.prevSpeaker && spkNames.has(top.prevSpeaker) ? top.prevSpeaker : "";
+      }
+      if (top.prevSeedMode !== undefined) {
+        state.seedMode = Boolean(
+          top.prevSeedMode && state.activeSpeaker && state.activeSpeaker !== "_minor_speakers"
+        );
+      }
+      if (top.prevFilter !== undefined) {
+        state.filter = top.prevFilter === "seeds" && !state.seedMode ? "all" : top.prevFilter;
+      }
+      if (top.prevSearch !== undefined) {
+        state.search = top.prevSearch;
+        const searchInput = container.querySelector("#rev-search-input");
+        if (searchInput) searchInput.value = top.prevSearch;
+      }
+
+      _clearMultiSelection({ render: false });
+      _syncExportSpeakerState();
+      if (state.seedMode) _syncSeedExportName();
+      _renderSpeakerStrip();
+      _renderFilterChips();
+      _renderDecisionGrid();
+      _renderExportFooter();
+      _rebuildFiltered(false);
+
+      const targetIdx = (state.detail?.segments || []).findIndex(
+        (s) => Number(s.ordinal) === Number(top.targetOrdinal)
+      );
+      if (top.prevContextPadCustomized !== undefined) {
+        state.contextPadCustomized = top.prevContextPadCustomized;
+      }
+      if (targetIdx >= 0) {
+        selectSegment(targetIdx, false, {
+          overridePad: top.prevContextPad !== undefined ? top.prevContextPad : null,
+        });
+        if (top.prevContextPadCustomized !== undefined) {
+          state.contextPadCustomized = top.prevContextPadCustomized;
+        }
+      }
+
+      const nextTop = state.undoStack[state.undoStack.length - 1];
+      if (nextTop?.kind === "batch_edit") {
+        toast.info(`已退回原句位置（再按 Ctrl+Z 撤销${nextTop.label || "上一次修改"}）`);
+      } else if (nextTop?.kind === "review") {
+        toast.info("已退回原句位置（再按 Ctrl+Z 撤销标注修改）");
+      } else if (nextTop?.kind === "seeds") {
+        toast.info("已退回原句位置（再按 Ctrl+Z 撤销选种修改）");
+      } else {
+        toast.info("已退回原句位置");
+      }
+      return;
+    }
 
     if (top.kind === "batch_edit") {
       if (state.saveTimer) {
@@ -912,16 +1046,43 @@ export function initReviewView(container, ctx) {
           deck.invalidateCache(p);
         }
 
+        const spkNames = res?.detail
+          ? new Set((res.detail.speakers || []).map((s) => s.speaker_label).filter(Boolean))
+          : null;
         if (top.prevSpeaker !== undefined) {
-          state.activeSpeaker = top.prevSpeaker;
+          state.activeSpeaker =
+            !spkNames || (top.prevSpeaker && spkNames.has(top.prevSpeaker)) ? top.prevSpeaker : "";
+        } else if (spkNames && state.activeSpeaker && !spkNames.has(state.activeSpeaker)) {
+          state.activeSpeaker = "";
+        }
+        if (top.prevSeedMode !== undefined) {
+          state.seedMode = Boolean(
+            top.prevSeedMode && state.activeSpeaker && state.activeSpeaker !== "_minor_speakers"
+          );
+        } else if (state.seedMode && (!state.activeSpeaker || state.activeSpeaker === "_minor_speakers")) {
+          state.seedMode = false;
+        }
+        if (top.prevFilter !== undefined) {
+          state.filter = top.prevFilter === "seeds" && !state.seedMode ? "all" : top.prevFilter;
+        } else if (state.filter === "seeds" && !state.seedMode) {
+          state.filter = "all";
+        }
+        if (top.prevSearch !== undefined) {
+          state.search = top.prevSearch;
+          const searchInput = container.querySelector("#rev-search-input");
+          if (searchInput) searchInput.value = top.prevSearch;
         }
         if (res?.detail) {
           _applyBatchDetail(res.detail, {
             keepSpeaker: true,
             keepOrdinal: keepOrd,
+            preserveContextPad: top.prevContextPad !== undefined ? top.prevContextPad : null,
             preserveUndo: true,
             autoPlay: false,
           });
+          if (top.prevContextPadCustomized !== undefined) {
+            state.contextPadCustomized = top.prevContextPadCustomized;
+          }
         }
         toast.info(`已撤销${top.label || "上一次片段修改"}`);
       } catch (err) {
@@ -1290,7 +1451,14 @@ export function initReviewView(container, ctx) {
 
   function _applyBatchDetail(
     detail,
-    { keepSpeaker = false, keepOrdinal = null, preserveContextPad = null, autoPlay = false, preserveUndo = false } = {}
+    {
+      keepSpeaker = false,
+      keepOrdinal = null,
+      preserveContextPad = null,
+      autoPlay = false,
+      preserveUndo = false,
+      ensureVisible = false,
+    } = {}
   ) {
     _closeWaveCtxMenu();
     const batchChanged = state.currentBatch !== detail.name;
@@ -1361,6 +1529,30 @@ export function initReviewView(container, ctx) {
     const spkNames = new Set((detail.speakers || []).map((s) => s.speaker_label).filter(Boolean));
     if (!keepSpeaker || !spkNames.has(state.activeSpeaker)) {
       state.activeSpeaker = "";
+    }
+    if (ensureVisible && keepOrdinal !== null && keepOrdinal !== undefined) {
+      const targetSeg = (detail.segments || []).find((s) => Number(s.ordinal) === Number(keepOrdinal));
+      if (targetSeg) {
+        if (state.activeSpeaker && targetSeg.speaker_label !== state.activeSpeaker) {
+          state.activeSpeaker = spkNames.has(targetSeg.speaker_label) ? targetSeg.speaker_label : "";
+        }
+        if (state.seedMode && (!state.activeSpeaker || state.activeSpeaker === "_minor_speakers" || !targetSeg.is_seed)) {
+          state.seedMode = false;
+          if (state.filter === "seeds") state.filter = "all";
+        }
+        if (state.filter !== "all" && !_matchesFilter(targetSeg, state.filter)) {
+          state.filter = "all";
+        }
+        const q = state.search.trim().toLowerCase();
+        if (q) {
+          const hay = `${targetSeg.ordinal} #${targetSeg.ordinal} ${targetSeg.speaker_label || ""} ${targetSeg.filename || ""} ${_displayText(targetSeg)}`.toLowerCase();
+          if (!hay.includes(q)) {
+            state.search = "";
+            const searchInput = container.querySelector("#rev-search-input");
+            if (searchInput) searchInput.value = "";
+          }
+        }
+      }
     }
 
     // Auto-select language hint from batch
@@ -2536,6 +2728,14 @@ export function initReviewView(container, ctx) {
       await saveReviewsNow(true);
     }
 
+    const prevOrd = seg.ordinal;
+    const prevSpeaker = state.activeSpeaker;
+    const prevFilter = state.filter;
+    const prevSearch = state.search;
+    const prevSeedMode = state.seedMode;
+    const savedPad = state.activeContextPad;
+    const savedCust = state.contextPadCustomized;
+
     const posBefore = state.filteredIndices.indexOf(state.currentSegIndex);
     const nextSegIdx =
       posBefore >= 0 && posBefore + 1 < state.filteredIndices.length
@@ -2556,7 +2756,13 @@ export function initReviewView(container, ctx) {
       const updated = res?.detail || res;
       _pushBatchEditUndo({
         label: `归入 ${targetSpeaker}`,
-        prevOrdinal: seg.ordinal,
+        prevOrdinal: prevOrd,
+        prevSpeaker,
+        prevFilter,
+        prevSearch,
+        prevSeedMode,
+        prevContextPad: savedPad,
+        prevContextPadCustomized: savedCust,
         affectedPaths: [seg.path || seg.file || seg.audio_file || ""].filter(Boolean),
       });
       if (updated) {
@@ -2983,6 +3189,7 @@ export function initReviewView(container, ctx) {
       .catch((err) => {
         toast.error(`恢复推荐种子失败：${err.message}`);
       });
+
     toast.info("已恢复推荐种子");
   }
 
@@ -3609,6 +3816,7 @@ export function initReviewView(container, ctx) {
       const effSpanDur = hasCtx ? spanDur : Math.max(0, Math.min(sB, clipDur) - Math.max(sA, 0));
       const hasAudioSource = Boolean(hasCtx || (seg && (seg.path || seg.file || seg.audio_file) && clipDur > 0));
       const longEnough = effSpanDur >= 0.20 - 1e-6;
+      const autoJumpOnCreate = Boolean(store.settings.auto_jump_on_create ?? true);
 
       if (hasMultiSpeakers) {
         if (targetSpeaker) {
@@ -3622,7 +3830,9 @@ export function initReviewView(container, ctx) {
           } else if (!longEnough) {
             createBtn.title = "选区时长需至少 0.20 秒才能收录为新句";
           } else {
-            createBtn.title = `将圈选区间收录到「${targetSpeaker}」并后台识别台词`;
+            createBtn.title = autoJumpOnCreate
+              ? `将圈选区间收录到「${targetSpeaker}」、自动跳至新句并后台识别台词`
+              : `将圈选区间收录到「${targetSpeaker}」并后台识别台词`;
           }
         } else {
           createBtn.textContent = "+ 收录到当前角色";
@@ -3640,7 +3850,9 @@ export function initReviewView(container, ctx) {
         } else if (!longEnough) {
           createBtn.title = "选区时长需至少 0.20 秒才能收录为新句";
         } else {
-          createBtn.title = "将圈选区间收录为新句并后台识别台词";
+          createBtn.title = autoJumpOnCreate
+            ? "将圈选区间收录为新句、自动跳至新句并后台识别台词"
+            : "将圈选区间收录为新句并后台识别台词";
         }
       }
     }
@@ -3690,6 +3902,9 @@ export function initReviewView(container, ctx) {
 
     const prevOrd = seg.ordinal;
     const prevSpeaker = state.activeSpeaker;
+    const prevFilter = state.filter;
+    const prevSearch = state.search;
+    const prevSeedMode = state.seedMode;
 
     deck.pause();
     if (state.saveTimer) {
@@ -3710,18 +3925,52 @@ export function initReviewView(container, ctx) {
       });
       deck.clearSpanSelect(false);
       _renderSpanBar();
-      const keepOrd = res?.anchor_ordinal != null ? res.anchor_ordinal : seg.ordinal;
+      const autoJump = Boolean(store.settings.auto_jump_on_create ?? true);
+      const shouldJump = autoJump && res?.created_ordinal != null;
+      const keepOrd = shouldJump
+        ? res.created_ordinal
+        : res?.anchor_ordinal != null
+        ? res.anchor_ordinal
+        : seg.ordinal;
+      const createdSeg =
+        res?.created_ordinal != null
+          ? (res?.detail?.segments || []).find((s) => Number(s.ordinal) === Number(res.created_ordinal))
+          : null;
+      const createdPath = createdSeg ? createdSeg.path || createdSeg.file || createdSeg.audio_file || "" : "";
       if (res?.detail) {
+        state.contextPadCustomized = savedCust;
         _applyBatchDetail(res.detail, {
           keepSpeaker: true,
           keepOrdinal: keepOrd,
-          preserveContextPad: savedPad,
-          autoPlay: false,
+          preserveContextPad: shouldJump ? null : savedPad,
+          autoPlay: shouldJump,
           preserveUndo: true,
+          ensureVisible: shouldJump,
         });
         state.contextPadCustomized = savedCust;
       }
-      _pushBatchEditUndo({ label: "收录新句", prevOrdinal: prevOrd, prevSpeaker });
+      _pushBatchEditUndo({
+        label: "收录新句",
+        prevOrdinal: prevOrd,
+        prevSpeaker,
+        prevFilter,
+        prevSearch,
+        prevSeedMode,
+        prevContextPad: savedPad,
+        prevContextPadCustomized: savedCust,
+        affectedPaths: createdPath ? [createdPath] : [],
+      });
+      if (shouldJump && res?.detail) {
+        _pushJumpBackUndo({
+          targetOrdinal: res?.anchor_ordinal != null ? res.anchor_ordinal : prevOrd,
+          prevSpeaker,
+          prevFilter,
+          prevSearch,
+          prevSeedMode,
+          prevContextPad: savedPad,
+          prevContextPadCustomized: savedCust,
+        });
+      }
       if (res?.created_ordinal != null) {
         const roleHint = hasMultiSpeakers && targetSpeaker ? `到「${targetSpeaker}」` : "";
         const sttHint = res?.stt_queued ? "，后台正在静默识别台词…" : "";
@@ -4470,6 +4719,7 @@ export function initReviewView(container, ctx) {
     _renderMultiSelectBar();
     _renderVirtualRows();
     _renderDeck();
+    _renderSpanBar();
   });
 
   bus.on("segment_stt", _handleSegmentSttEvent);

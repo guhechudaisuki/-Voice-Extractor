@@ -1819,7 +1819,7 @@ class StudioBackend:
         if not targets:
             raise ValueError("请至少添加一个待提取文件")
         prefs = self.get_settings()
-        excluded = ("blind_mode", "auto_next_on_rate", "check_updates_on_startup", "export_fade_ms", "export_pad_ms")
+        excluded = ("blind_mode", "auto_next_on_rate", "auto_jump_on_create", "check_updates_on_startup", "export_fade_ms", "export_pad_ms")
         options = {k: prefs[k] for k in DEFAULT_SETTINGS if k not in excluded}
         options["cluster_identity_mode"] = "enforce"
         options.update((k, v) for k, v in _object(data.get("options", {}), "options").items() if k not in excluded)

@@ -548,6 +548,12 @@ export function initSettingsView(container, ctx) {
           </div>
           <div class="settings-row">
             <div class="settings-row-info">
+              <span class="settings-row-label">收录新句后自动跳至新句</span>
+            </div>
+            <label class="check-label"><input type="checkbox" id="set-autojump-create" /><span>启用</span></label>
+          </div>
+          <div class="settings-row">
+            <div class="settings-row-info">
               <span class="settings-row-label">多段音频合并方式</span>
             </div>
             <div class="theme-switch-group" id="set-merge-mode-group">
@@ -775,6 +781,7 @@ export function initSettingsView(container, ctx) {
 
     container.querySelector("#set-blind").checked = Boolean(s.blind_mode);
     container.querySelector("#set-autonext").checked = Boolean(s.auto_next_on_rate);
+    container.querySelector("#set-autojump-create").checked = Boolean(s.auto_jump_on_create ?? true);
     const mergeMode = s.merge_audio_mode === "concat" ? "concat" : "timeline";
     container.querySelectorAll("[data-merge-mode]").forEach((btn) => {
       btn.classList.toggle("is-active", btn.dataset.mergeMode === mergeMode);
@@ -1283,6 +1290,7 @@ export function initSettingsView(container, ctx) {
   };
   bindCheck("#set-blind", "blind_mode");
   bindCheck("#set-autonext", "auto_next_on_rate");
+  bindCheck("#set-autojump-create", "auto_jump_on_create");
 
   container.querySelector("#set-merge-mode-group").addEventListener("click", (ev) => {
     const btn = ev.target.closest("[data-merge-mode]");

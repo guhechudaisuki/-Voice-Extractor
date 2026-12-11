@@ -702,6 +702,7 @@ export const store = {
     bg_brightness: APPEARANCE_DEFAULTS.bg_brightness,
     blind_mode: true,
     auto_next_on_rate: true,
+    auto_jump_on_create: true,
     merge_audio_mode: "timeline",
     check_updates_on_startup: true,
     speaker_threshold: 0.68,

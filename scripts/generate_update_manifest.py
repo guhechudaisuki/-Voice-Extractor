@@ -18,8 +18,8 @@ if str(ROOT) not in sys.path:
 from launcher.app_updater import APP_BUILD, APP_VERSION, GITHUB_REPO, SKIP_MANIFEST_SYNC_FILES
 
 DEFAULT_CHANGELOG = [
-    "审听工作台「全部人物」视图移除目标/非目标标签，改为直接展示与一键确认动态人物归属，仅保留全局异常标记",
-    "支持在「全部人物」视图下直接跨人物归入与再次点击撤销标记，并自动将旧非目标片段在改派角色后恢复为已确认状态",
+    "审听工作台新增「收录新句后自动跳至新句」及偏好设置开关（默认开启，并自动保障目标新句在当前筛选列表中可见）",
+    "收录新句自动跳转后支持两步 Ctrl+Z 撤回（首次先无损退回原句与原筛选视角，第二次撤销收录）",
 ]
 
 
