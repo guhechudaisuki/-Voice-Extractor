@@ -35,10 +35,13 @@ def resource_key(name, *paths):
 
 
 def is_memory_error(error):
+    if isinstance(error, MemoryError) or type(error).__name__ == 'OutOfMemoryError':
+        return True
     message = str(error).lower()
     return any(term in message for term in
                ('out of memory', 'cuda_error_out_of_memory', 'cublas_status_alloc_failed',
-                'failed to allocate memory', 'cuda failure 2',
+                'failed to allocate memory', 'cuda failure 2', 'cudnn_status_alloc_failed',
+                'cudaerrormemoryallocation',
                 'smaller than requested bytes', 'bfcarena::allocaterawinternal'))
 
 
@@ -162,7 +165,8 @@ class ModelPool:
     def lease(self, key, device):
         with self._lock:
             value = self._models[key]
-            effective_device = 'cpu' if key in self._cpu_pinned else device
+            pinned = key in self._cpu_pinned or getattr(value, '_force_cpu_fallback', False)
+            effective_device = 'cpu' if pinned else device
             if effective_device == 'cuda' and not self._on_gpu(value):
                 self._make_room(exclude=key)
                 try:
@@ -183,6 +187,12 @@ class ModelPool:
                         self._cpu_pinned.add(key)
                         self._release_cuda_cache()
                         LOGGER.warning('GPU memory exhausted; pinning %s to CPU', key[0])
+            elif effective_device == 'cpu' and self._on_gpu(value):
+                if hasattr(value, 'cpu_fallback'):
+                    value.cpu_fallback()
+                    self._release_cuda_cache()
+                else:
+                    self._move(value, 'cpu')
             elif effective_device == 'cpu' and getattr(value, 'device', None) == 'parked' and hasattr(value, 'cpu_fallback'):
                 value.cpu_fallback()
             self._models.move_to_end(key)

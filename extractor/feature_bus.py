@@ -12,6 +12,10 @@ import torch
 _BUSES = ContextVar('episode_feature_buses', default=())
 
 
+class _NonFiniteBlockError(Exception):
+    """A shared block is unsafe; compute only the requested interval."""
+
+
 class EpisodeFeatureBus:
     HOP = 160
     SUPPORT = 400
@@ -48,7 +52,12 @@ class EpisodeFeatureBus:
         available = min(self.BLOCK_FRAMES,
             1 + (len(self.waveform) - block_start - self.SUPPORT) // self.HOP)
         finish = block_start + (available - 1) * self.HOP + self.SUPPORT
-        values = compute(self.waveform[block_start:finish])
+        block_wave = self.waveform[block_start:finish]
+        if not bool(torch.isfinite(block_wave).all()):
+            raise _NonFiniteBlockError()
+        values = compute(block_wave)
+        if not bool(torch.isfinite(values).all()):
+            raise _NonFiniteBlockError()
         if len(values) != available:
             raise ValueError('Feature backend does not satisfy the 25/10 ms frame contract')
         store[key] = values
@@ -72,27 +81,55 @@ class EpisodeFeatureBus:
             index = first - block * self.BLOCK_FRAMES
             take = min(count, len(blk) - index)
             yield key, blk, index, take
-            self.reused_frames += take
             first += take
             count -= take
 
-    def frames(self, start, end, compute, version):
-        if not 0 <= start < end <= len(self.waveform) or end - start < self.SUPPORT:
-            raise ValueError('Frame query outside source or shorter than its support')
+    def _cached_frames(self, start, end, compute, version):
         pieces = [blk[index:index + take]
                   for _key, blk, index, take in self._pieces(start, end, compute, version)]
         return pieces[0] if len(pieces) == 1 else torch.cat(pieces)
 
+    def frames(self, start, end, compute, version):
+        try:
+            frames = self._cached_frames(start, end, compute, version)
+        except _NonFiniteBlockError:
+            return compute(self.waveform[start:end])
+        self.reused_frames += len(frames)
+        return frames
+
+    def centered_frames(self, start, end, compute, version):
+        try:
+            frames = self._cached_frames(start, end, compute, version)
+            moments, count = self._cached_pool(start, end, compute, version)
+        except _NonFiniteBlockError:
+            frames = compute(self.waveform[start:end])
+            return frames - frames.mean(dim=0, keepdim=True)
+        self.reused_frames += len(frames) + count
+        return frames - moments[:frames.shape[-1]]
+
     def pool(self, start, end, compute, version):
         """Multiscale first/second moments from block prefix sums in O(blocks)."""
+        try:
+            moments, count = self._cached_pool(start, end, compute, version)
+        except _NonFiniteBlockError:
+            values = compute(self.waveform[start:end]).double()
+            mean = values.mean(dim=0)
+            return torch.cat((mean, (values.square().mean(dim=0) - mean.square()).clamp_min(0).sqrt())).float()
+        self.reused_frames += count
+        return moments
+
+    def _cached_pool(self, start, end, compute, version):
         total, squared, count = None, None, 0
         for key, blk, index, take in self._pieces(start, end, compute, version):
             pstore = self._prefix if key[1] == 0 else self._phase_prefix
             if key not in pstore:
                 values = blk.double()
                 zero = values.new_zeros((1, values.shape[1]))
-                pstore[key] = (torch.cat((zero, values.cumsum(0))),
-                               torch.cat((zero, values.square().cumsum(0))))
+                sums = torch.cat((zero, values.cumsum(0)))
+                squares = torch.cat((zero, values.square().cumsum(0)))
+                if not bool(torch.isfinite(sums).all()) or not bool(torch.isfinite(squares).all()):
+                    raise _NonFiniteBlockError()
+                pstore[key] = (sums, squares)
                 if key[1] != 0 and len(pstore) > self.MAX_PHASE_BLOCKS:
                     pstore.popitem(last=False)
             elif key[1] != 0:
@@ -103,7 +140,7 @@ class EpisodeFeatureBus:
             squared = b if squared is None else squared + b
             count += take
         mean = total / count
-        return torch.cat((mean, (squared / count - mean.square()).clamp_min(0).sqrt())).float()
+        return torch.cat((mean, (squared / count - mean.square()).clamp_min(0).sqrt())).float(), count
 
     def clear(self):
         self._blocks.clear()
@@ -137,8 +174,6 @@ def shared_fbank_centered(wave, compute, version):
     for bus in _BUSES.get():
         bounds = bus.bounds(wave)
         if bounds is not None and len(wave) >= bus.SUPPORT:
-            frames = bus.frames(*bounds, compute, version)
-            moments = bus.pool(*bounds, compute, version)
-            return frames - moments[:frames.shape[-1]]
+            return bus.centered_frames(*bounds, compute, version)
     frames = compute(wave)
     return frames - frames.mean(dim=0, keepdim=True)

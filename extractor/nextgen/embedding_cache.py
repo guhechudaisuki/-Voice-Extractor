@@ -72,8 +72,33 @@ class EmbeddingCache:
 
     @staticmethod
     def _valid(vectors):
-        return len(vectors) == 2 and all(
-            v.ndim == 1 and np.isfinite(v).all() and np.linalg.norm(v) > 0 for v in vectors)
+        if len(vectors) != 2:
+            return False
+        for v in vectors:
+            if v.ndim != 1 or not np.isfinite(v).all():
+                return False
+            norm = float(np.linalg.norm(v))
+            if not np.isfinite(norm) or norm <= 0:
+                return False
+        return True
+
+    @staticmethod
+    def _describe_invalid(vectors) -> str:
+        details = [f"count={len(vectors)} (expected 2)"]
+        for index, vector in enumerate(vectors):
+            nan_count = np.isnan(vector).sum()
+            inf_count = np.isinf(vector).sum()
+            norm_f32 = float(np.linalg.norm(vector.ravel()))
+            detail = (
+                f"vector[{index}] shape={vector.shape}, ndim={vector.ndim}, "
+                f"nan_count={nan_count}, inf_count={inf_count}, norm={norm_f32:.6g}"
+            )
+            if not np.isfinite(norm_f32) and nan_count == 0 and inf_count == 0:
+                norm_f64 = float(np.linalg.norm(vector.astype(np.float64).ravel()))
+                if np.isfinite(norm_f64):
+                    detail += f", norm_f64={norm_f64:.6g}"
+            details.append(detail)
+        return "; ".join(details)
 
     def _remember(self, key, vectors, *, max_entries: int = 32768):
         self.memory[key] = vectors
@@ -107,7 +132,7 @@ class EmbeddingCache:
         for key, vectors in values:
             vectors = tuple(np.asarray(v, dtype=np.float32) for v in vectors)
             if not self._valid(vectors):
-                raise ValueError("Invalid embedding; refusing to cache")
+                raise ValueError(f"Invalid embedding; refusing to cache ({self._describe_invalid(vectors)})")
             self._remember(key, vectors)
             if self.enabled and self.persist and self.writable:
                 stream = io.BytesIO()

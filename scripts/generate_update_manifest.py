@@ -18,8 +18,9 @@ if str(ROOT) not in sys.path:
 from launcher.app_updater import APP_BUILD, APP_VERSION, GITHUB_REPO, SKIP_MANIFEST_SYNC_FILES
 
 DEFAULT_CHANGELOG = [
-    "审听工作台新增「收录新句后自动跳至新句」及偏好设置开关（默认开启，并自动保障目标新句在当前筛选列表中可见）",
-    "收录新句自动跳转后支持两步 Ctrl+Z 撤回（首次先无损退回原句与原筛选视角，第二次撤销收录）",
+    "加固四套声纹模型（ERes2NetV2 / CAM++ / WavLM / WeSpeaker）数值异常与 GPU 降级恢复机制，自动隔离 NaN/Inf、零范数与特定显卡/cuDNN 异常，修复写入声纹缓存崩溃",
+    "修复共享特征总线在源音频含非有限采样时的跨区间污染问题，以及 WeSpeaker 处理极短/空片段时的前处理与池化异常",
+    "补充任务启动日志运行环境摘要（Python / PyTorch / CUDA / cuDNN / GPU）与缓存异常范数诊断信息，方便跨机问题定位",
 ]
 
 
@@ -144,7 +145,7 @@ def generate(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", default="v1.3.0", help="GitHub Release tag for asset URLs")
+    parser.add_argument("--tag", default="v1.3.3", help="GitHub Release tag for asset URLs")
     parser.add_argument("--dist", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
     dist_dir = args.dist.resolve()

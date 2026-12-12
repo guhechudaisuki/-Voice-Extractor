@@ -1,21 +1,29 @@
 from __future__ import annotations
 
+import contextlib
+import copy
 import gc
+import logging
 import math
 import sys
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Callable, Iterable, Literal, Sequence
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 import torchaudio
 
 from .config import CAMPLUS_MODEL, SV_CODE, SV_MODEL, WAVLM_SV_MODEL, WESPEAKER_MODEL
 from .audio import load_mono
-from .model_pool import pooled_encoder
+from .model_pool import is_memory_error, pooled_encoder
 from .feature_bus import shared_fbank, shared_fbank_centered
 from .types import TimeSpan
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 SpeakerMatchTier = Literal[
@@ -199,16 +207,188 @@ class SpeakerSplitResult:
 from .embedding_reuse import cached_batch, configure_cache
 
 
-def _embed_fbank_batches(model, device, waveforms, fbank, batch_size, progress):
+def _sanitize_waveform_for_embedding(waveform: torch.Tensor) -> torch.Tensor:
+    wave = waveform.detach().float().cpu().flatten()
+    if wave.numel() == 0 or bool(torch.isfinite(wave).all()):
+        return wave
+    LOGGER.warning("声纹输入波形含 NaN/Inf，将异常采样点置零 (samples=%d)", wave.numel())
+    return torch.nan_to_num(wave, nan=0.0, posinf=0.0, neginf=0.0)
+
+
+def _validate_state_dict_tensors(state: object, model_label: str, path: Path, *,
+                                 sanitize_num_batches_tracked: bool = True):
+    if not isinstance(state, dict):
+        return state
+    checked = copy.copy(state)  # Keep OrderedDict state_dict version metadata.
+    damaged = []
+    for key, tensor in state.items():
+        if not isinstance(tensor, torch.Tensor):
+            continue
+        if sanitize_num_batches_tracked and (key == "num_batches_tracked"
+                                             or key.endswith(".num_batches_tracked")):
+            if tensor.is_floating_point() or not bool(torch.isfinite(tensor).all()):
+                checked[key] = torch.zeros((), dtype=torch.long)
+        elif not bool(torch.isfinite(tensor).all()):
+            damaged.append(key)
+            if len(damaged) == 5:
+                break
+    if damaged:
+        raise RuntimeError(f"{model_label} 权重含非有限值 ({', '.join(damaged)})：{path}。"
+                           "模型权重文件可能已损坏，请在设置页重新下载或修复。")
+    return checked
+
+
+def _autocast_off(device: torch.device):
+    if device.type == "cuda":
+        return torch.autocast("cuda", enabled=False)
+    return contextlib.nullcontext()
+
+
+def _valid_embedding_mask(raw: torch.Tensor) -> torch.Tensor:
+    norms = raw.float().norm(p=2, dim=1)
+    return torch.isfinite(raw).all(dim=1) & torch.isfinite(norms) & (norms > 1e-8)
+
+
+def _runtime_device_summary(device: torch.device | str) -> str:
+    gpu = "CPU-only"
+    if torch.cuda.is_available():
+        gpu = torch.cuda.get_device_name(device if str(device).startswith("cuda:") else None)
+    return (f"device={device}, torch={torch.__version__}, cuda={torch.version.cuda}, "
+            f"cudnn={torch.backends.cudnn.version()}, gpu={gpu}")
+
+
+def _embedding_failure_detail(raw: torch.Tensor, *, label: str, device: torch.device | str,
+                              input_shape: tuple[int, ...], extra: str = "") -> str:
+    values = raw.detach().float().cpu()
+    if values.ndim == 2 and values.shape[0] > 1:
+        norm = f"min_norm={values.norm(p=2, dim=1).min().item():.6g}"
+    else:
+        norm = f"norm={values.norm().item():.6g}"
+    detail = (f"{label}, {_runtime_device_summary(device)}, input_shape={tuple(input_shape)}, "
+              f"output_shape={tuple(values.shape)}, nan_count={values.isnan().sum().item()}, "
+              f"inf_count={values.isinf().sum().item()}, {norm}")
+    return f"{detail}, {extra}" if extra else detail
+
+
+def _pin_torch_encoder_cpu(owner, model: torch.nn.Module) -> torch.device:
+    device = torch.device("cpu")
+    model.to(device="cpu", dtype=torch.float32)
+    if owner is not None:
+        owner.device = device
+        owner._force_cpu_fallback = True
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return device
+
+
+def _torch_embedding_device(owner, model, device) -> torch.device:
+    run_device = torch.device("cpu" if getattr(owner, "_force_cpu_fallback", False) else device)
+    if run_device.type == "cpu" and isinstance(model, torch.nn.Module):
+        parameter = next(model.parameters(), None)
+        if parameter is not None and parameter.is_cuda:
+            model.to(device="cpu", dtype=torch.float32)
+    return run_device
+
+
+@torch.inference_mode()
+def _checked_torch_batch(model, owner, device, label, inputs, *, forward, single_input):
+    """Run CPU input tensors as one batch. Rebuild only failed rows for retries."""
+    def infer(cpu_inputs, *, without_cudnn=False):
+        cudnn = (torch.backends.cudnn.flags(enabled=False, allow_tf32=False)
+                 if without_cudnn else contextlib.nullcontext())
+        with _autocast_off(device), cudnn:
+            return forward(*(value.to(device) for value in cpu_inputs)).float()
+
+    batch_without_cudnn = device.type == "cuda" and getattr(owner, "_disable_cudnn", False)
+    batch_len = len(inputs[0])
+    try:
+        raw = infer(inputs, without_cudnn=batch_without_cudnn)
+    except RuntimeError as exc:
+        if device.type != "cuda" or is_memory_error(exc) or batch_len == 0:
+            raise
+        LOGGER.warning("%s CUDA 批量推理异常 (cuDNN disabled=%s)，进入逐条恢复：%s",
+                       label, batch_without_cudnn, exc)
+        batch_error = str(exc)
+        failed = range(batch_len)
+        failed_rows = None
+        embeddings = None
+    else:
+        valid = _valid_embedding_mask(raw)
+        embeddings = F.normalize(raw, p=2, dim=1).cpu()
+        if bool(valid.all()):
+            return embeddings, device
+        failed = (~valid).nonzero(as_tuple=True)[0].tolist()
+        failed_rows = raw[~valid].cpu()
+        del raw
+
+    for position, index in enumerate(failed):
+        single = single_input(index)
+        previous = failed_rows[position:position + 1] if failed_rows is not None else None
+        recovered = None
+        if device.type == "cuda" and not batch_without_cudnn:
+            retry_with_cudnn = failed_rows is not None and batch_len > 1 and not getattr(owner, "_disable_cudnn", False)
+            for without_cudnn in ((False, True) if retry_with_cudnn else (True,)):
+                try:
+                    candidate = infer(single, without_cudnn=without_cudnn)
+                    if bool(_valid_embedding_mask(candidate).all()):
+                        recovered = candidate.cpu()
+                    else:
+                        previous = candidate.cpu()
+                except RuntimeError as exc:
+                    if is_memory_error(exc):
+                        raise
+                    LOGGER.warning("%s 单条 CUDA 推理失败 (cuDNN disabled=%s): %s",
+                                   label, without_cudnn, exc)
+                if recovered is not None:
+                    if without_cudnn and not getattr(owner, "_disable_cudnn", False):
+                        owner._disable_cudnn = True
+                        LOGGER.warning("%s 禁用 cuDNN 后恢复有效声纹，后续 GPU 推理将禁用 cuDNN", label)
+                    break
+        if recovered is None:
+            if device.type == "cuda":
+                if previous is None:
+                    detail = (f"{label}, device={device}, input_shape={tuple(single[0].shape)}, "
+                              f"batch_row={index}, batch_error={batch_error}")
+                else:
+                    detail = _embedding_failure_detail(previous, label=label, device=device,
+                                                       input_shape=single[0].shape, extra=f"batch_row={index}")
+                LOGGER.warning("CUDA 声纹异常，将此编码器固定至 FP32 CPU：%s", detail)
+                device = _pin_torch_encoder_cpu(owner, model)
+            recovered = infer(single)
+            if not bool(_valid_embedding_mask(recovered).all()):
+                detail = _embedding_failure_detail(recovered, label=label, device=device,
+                                                   input_shape=single[0].shape, extra=f"batch_row={index}")
+                raise ValueError(f"FP32 CPU 声纹仍无效：{detail}")
+        if embeddings is None:
+            embeddings = recovered.new_empty((batch_len, recovered.shape[-1]))
+        embeddings[index] = F.normalize(recovered, p=2, dim=1)[0]
+    return embeddings, device
+
+
+def _embed_fbank_batches(model, device, waveforms, fbank, batch_size, progress, *,
+                         owner=None, model_name: str = ""):
     """Batch identical fbank shapes and return vectors in waveform order."""
     if not waveforms:
         return torch.empty((0, 0))
+    if owner is None:
+        owner = SimpleNamespace()
+    label = model_name or type(model).__name__
+    run_device = _torch_embedding_device(owner, model, device)
     groups: dict[int, list[tuple[int, torch.Tensor]]] = {}
     for index, waveform in enumerate(waveforms):
-        wave = waveform.detach().float().cpu().flatten()
+        wave = _sanitize_waveform_for_embedding(waveform)
         if wave.numel() < 8000:
             wave = F.pad(wave, (0, 8000 - wave.numel()))
         feature = fbank(wave)
+        if not bool(torch.isfinite(feature).all()):
+            feature = fbank(wave.clone())
+            if not bool(torch.isfinite(feature).all()):
+                raise ValueError(
+                    f"{label} fbank 独立重算后仍含 NaN/Inf (waveform={index}, samples={wave.numel()}, "
+                    f"nan_count={torch.isnan(feature).sum().item()}, inf_count={torch.isinf(feature).sum().item()})"
+                )
+            LOGGER.warning("%s fbank 含 NaN/Inf，绕过共享特征总线独立重算后已恢复 (waveform=%d, samples=%d)",
+                           label, index, wave.numel())
         groups.setdefault(feature.shape[0], []).append((index, feature))
 
     output = [None] * len(waveforms)
@@ -219,8 +399,11 @@ def _embed_fbank_batches(model, device, waveforms, fbank, batch_size, progress):
             group = groups[frames]
             for offset in range(0, len(group), batch_size):
                 batch = group[offset:offset + batch_size]
-                features = torch.stack([feature for _, feature in batch]).to(device)
-                embeddings = F.normalize(model(features), p=2, dim=1).cpu()
+                features_cpu = torch.stack([feature for _, feature in batch]).float().contiguous()
+                embeddings, run_device = _checked_torch_batch(
+                    model, owner, run_device, label, (features_cpu,), forward=model,
+                    single_input=lambda i: (features_cpu[i:i + 1].contiguous(),),
+                )
                 for (index, _), embedding in zip(batch, embeddings):
                     output[index] = embedding
                 completed += len(batch)
@@ -241,9 +424,10 @@ class SpeakerVerifier:
 
         self.kaldi = __import__("kaldi")
         state = torch.load(SV_MODEL, map_location="cpu", weights_only=False)
+        state = _validate_state_dict_tensors(state, "ERes2NetV2", SV_MODEL)
         model = ERes2NetV2(baseWidth=24, scale=4, expansion=4)
         model.load_state_dict(state)
-        self.model = model.eval().to(self.device)
+        self.model = model.float().eval().to(self.device)
         configure_cache(self, SV_MODEL)
 
     def close(self) -> None:
@@ -265,7 +449,8 @@ class SpeakerVerifier:
                 wave.unsqueeze(0), num_mel_bins=80, sample_frequency=16000, dither=0,
             ), 'eres-kaldi-80-v1')
 
-        return _embed_fbank_batches(self.model, self.device, waveforms, feature, batch_size, progress)
+        return _embed_fbank_batches(self.model, self.device, waveforms, feature, batch_size, progress,
+                                    owner=self, model_name=type(self).__name__)
 
     def _embedding_from_waveform(self, waveform: torch.Tensor) -> torch.Tensor:
         return self._embeddings_from_waveforms([waveform], batch_size=1)[0]
@@ -422,6 +607,7 @@ class CAMPlusVerifier:
             and "xvector.dense.linear.weight" not in state
         ):
             state = state["state_dict"]
+        state = _validate_state_dict_tensors(state, "CAM++", CAMPLUS_MODEL)
         dense_w = state.get("xvector.dense.linear.weight") if isinstance(state, dict) else None
         embedding_size = (
             int(dense_w.shape[0])
@@ -431,7 +617,7 @@ class CAMPlusVerifier:
         self.embedding_size = embedding_size
         model = CAMPPlus(feat_dim=80, embedding_size=embedding_size)
         model.load_state_dict(state)
-        self.model = model.eval().to(self.device)
+        self.model = model.float().eval().to(self.device)
         configure_cache(self, CAMPLUS_MODEL)
 
     def close(self) -> None:
@@ -453,7 +639,8 @@ class CAMPlusVerifier:
                 wave.unsqueeze(0), num_mel_bins=80, sample_frequency=16000,
             ), 'torchaudio-kaldi-80-v1')
 
-        return _embed_fbank_batches(self.model, self.device, waveforms, feature, batch_size, progress)
+        return _embed_fbank_batches(self.model, self.device, waveforms, feature, batch_size, progress,
+                                    owner=self, model_name=type(self).__name__)
 
     def _embedding_from_waveform(self, waveform: torch.Tensor) -> torch.Tensor:
         return self._embeddings_from_waveforms([waveform], batch_size=1)[0]
@@ -580,7 +767,7 @@ class WavLMSpeakerVerifier:
         self.model = WavLMForXVector.from_pretrained(
             str(WAVLM_SV_MODEL), local_files_only=True,
             use_safetensors=active_speaker_path(WAVLM_SV_MODEL).suffix == '.safetensors'
-        ).eval().to(self.device)
+        ).float().eval().to(self.device)
         configure_cache(self, active_speaker_path(WAVLM_SV_MODEL))
 
     def close(self) -> None:
@@ -601,15 +788,12 @@ class WavLMSpeakerVerifier:
             return torch.empty((0, 0))
         prepared: list[torch.Tensor] = []
         for waveform in waveforms:
-            value = waveform.detach().float().cpu().flatten()
+            value = _sanitize_waveform_for_embedding(waveform)
             if value.numel() < 8000:
                 value = F.pad(value, (0, 8000 - value.numel()))
             prepared.append(value)
 
-        output: list[torch.Tensor] = []
-        completed = 0
-        for offset in range(0, len(prepared), max(1, batch_size)):
-            batch = prepared[offset : offset + max(1, batch_size)]
+        def extract(batch):
             inputs = self.feature_extractor(
                 [value.numpy() for value in batch],
                 sampling_rate=16000,
@@ -617,16 +801,21 @@ class WavLMSpeakerVerifier:
                 return_tensors="pt",
             )
             attention_mask = inputs.get("attention_mask")
-            with torch.inference_mode():
-                embeddings = self.model(
-                    input_values=inputs["input_values"].to(self.device),
-                    attention_mask=(
-                        attention_mask.to(self.device)
-                        if attention_mask is not None
-                        else None
-                    ),
-                ).embeddings
-                embeddings = F.normalize(embeddings.float(), p=2, dim=1).cpu()
+            values = (inputs["input_values"].float(),)
+            return values if attention_mask is None else (*values, attention_mask)
+
+        def forward(input_values, attention_mask=None):
+            return self.model(input_values=input_values, attention_mask=attention_mask).embeddings
+
+        run_device = _torch_embedding_device(self, self.model, self.device)
+        output: list[torch.Tensor] = []
+        completed = 0
+        for offset in range(0, len(prepared), max(1, batch_size)):
+            batch = prepared[offset : offset + max(1, batch_size)]
+            embeddings, run_device = _checked_torch_batch(
+                self.model, self, run_device, type(self).__name__, extract(batch),
+                forward=forward, single_input=lambda i: extract([batch[i]]),
+            )
             output.extend(embeddings)
             completed += len(batch)
             if progress is not None:
@@ -713,6 +902,7 @@ class WeSpeakerVerifier:
     """ONNX verifier with CUDA acceleration and CPU fallback."""
 
     SAMPLE_RATE = 16000
+    MIN_FBANK_SAMPLES = 3200
     WINDOW_SECONDS = 3.0
     HOP_SECONDS = 1.5
 
@@ -722,6 +912,8 @@ class WeSpeakerVerifier:
         options.intra_op_num_threads = max(1, min(4, (torch.get_num_threads() or 1)))
         options.log_severity_level = 3
         options.enable_mem_pattern = False
+        self._options = options
+        self._cpu_session = None
         self._cuda_provider_options = {
             "cudnn_conv_algo_search": "HEURISTIC",
             "arena_extend_strategy": "kSameAsRequested",
@@ -732,24 +924,47 @@ class WeSpeakerVerifier:
         try:
             self.session = onnxruntime.InferenceSession(
                 str(WESPEAKER_MODEL), sess_options=options, providers=providers)
-        except Exception:
-            if len(providers) == 1:
+        except Exception as exc:
+            if len(providers) == 1 or is_memory_error(exc):
                 raise
             self.session = onnxruntime.InferenceSession(
                 str(WESPEAKER_MODEL), sess_options=options, providers=["CPUExecutionProvider"])
-        self.device = self.session.get_providers()[0]
+        self.device = self._primary_provider()
         configure_cache(self, WESPEAKER_MODEL)
         self.input_name = self.session.get_inputs()[0].name
         self.output_name = self.session.get_outputs()[0].name
 
+    def _primary_provider(self) -> str:
+        provider = self.session.get_providers()[0]
+        return provider[0] if isinstance(provider, tuple) else provider
+
+    def _get_cpu_session(self):
+        if self._primary_provider() == "CPUExecutionProvider":
+            return self.session
+        if self._cpu_session is None:
+            import onnxruntime
+            self._cpu_session = onnxruntime.InferenceSession(
+                str(WESPEAKER_MODEL), sess_options=self._options, providers=["CPUExecutionProvider"])
+        return self._cpu_session
+
+    def cpu_fallback(self) -> None:
+        self.session = self._get_cpu_session()
+        # The pool may later migrate this primary session after a transient OOM.
+        self._cpu_session = None
+        self.device = self._primary_provider()
+
+    def run_features_cpu(self, batch: np.ndarray) -> np.ndarray:
+        return self._get_cpu_session().run([self.output_name], {self.input_name: batch})[0]
+
     def close(self) -> None:
+        self._cpu_session = None
         if hasattr(self, "session"):
             del self.session
         gc.collect()
 
     @classmethod
     def _windows(cls, waveform: torch.Tensor) -> list[torch.Tensor]:
-        value = waveform.detach().float().cpu().flatten()
+        value = _sanitize_waveform_for_embedding(waveform)
         window = int(round(cls.WINDOW_SECONDS * cls.SAMPLE_RATE))
         hop = int(round(cls.HOP_SECONDS * cls.SAMPLE_RATE))
         if value.numel() <= window:
@@ -762,8 +977,11 @@ class WeSpeakerVerifier:
 
     @classmethod
     def _fbank(cls, waveform: torch.Tensor) -> torch.Tensor:
+        wave = _sanitize_waveform_for_embedding(waveform)
+        if wave.numel() < cls.MIN_FBANK_SAMPLES:
+            wave = F.pad(wave, (0, cls.MIN_FBANK_SAMPLES - wave.numel()))
         features = torchaudio.compliance.kaldi.fbank(
-            (waveform * 32768.0).unsqueeze(0),
+            (wave * 32768.0).unsqueeze(0),
             num_mel_bins=80,
             frame_length=25.0,
             frame_shift=10.0,
@@ -785,6 +1003,31 @@ class WeSpeakerVerifier:
     @cached_batch
     def _encode_windows(self, waveforms, batch_size=64, progress=None):
         return self._window_embeddings_uncached(waveforms, batch_size=batch_size, progress=progress)[0]
+
+    def _checked_window_batch(self, batch: np.ndarray) -> torch.Tensor:
+        def checked(embeddings, provider):
+            raw = torch.from_numpy(embeddings).float()
+            if raw.ndim == 2 and len(raw) == len(batch) and bool(_valid_embedding_mask(raw).all()):
+                return F.normalize(raw, p=2, dim=1)
+            detail = _embedding_failure_detail(raw, label=type(self).__name__, device=provider,
+                                               input_shape=batch.shape)
+            raise ValueError(f"WeSpeaker 声纹无效：{detail}")
+
+        provider = self._primary_provider()
+        if provider != "CPUExecutionProvider" and not getattr(self, "_force_cpu_fallback", False):
+            try:
+                embeddings = self.session.run([self.output_name], {self.input_name: batch})[0]
+                return checked(embeddings, provider)
+            except Exception as exc:
+                if is_memory_error(exc):
+                    raise
+                recovered = checked(self.run_features_cpu(batch), "CPUExecutionProvider")
+                LOGGER.warning("WeSpeaker CUDA 推理异常，CPU 重试成功，将此编码器固定至 CPU (input_shape=%s)：%s",
+                               batch.shape, exc)
+                self.cpu_fallback()
+                self._force_cpu_fallback = True
+                return recovered
+        return checked(self.run_features_cpu(batch), "CPUExecutionProvider")
 
     def _window_embeddings_uncached(
         self,
@@ -811,11 +1054,7 @@ class WeSpeakerVerifier:
             for offset in range(0, len(indexes), max(1, batch_size)):
                 batch_indexes = indexes[offset : offset + max(1, batch_size)]
                 batch = torch.stack([features[index] for index in batch_indexes]).numpy()
-                embeddings = self.session.run(
-                    [self.output_name],
-                    {self.input_name: batch},
-                )[0]
-                values = F.normalize(torch.from_numpy(embeddings).float(), p=2, dim=1)
+                values = self._checked_window_batch(batch)
                 for index, value in zip(batch_indexes, values):
                     output[index] = value
                 completed += len(values)

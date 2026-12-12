@@ -26,6 +26,17 @@ def emit(event_type: str, **payload: object) -> None:
     )
 
 
+def _log_runtime_environment() -> None:
+    try:
+        import torch
+        gpu = f"GPU: {torch.cuda.get_device_name()}" if torch.cuda.is_available() else "CPU-only"
+        print(f"[运行环境] Python {sys.version.split()[0]} | PyTorch {torch.__version__} | "
+              f"CUDA {torch.version.cuda} | cuDNN {torch.backends.cudnn.version()} | {gpu}",
+              file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         emit("error", message="缺少桌面任务配置文件")
@@ -38,6 +49,7 @@ def main() -> int:
         output_root.mkdir(parents=True, exist_ok=True)
         os.environ["VOICE_EXTRACT_OUTPUT_ROOT"] = str(output_root)
 
+        _log_runtime_environment()
         from extractor.pipeline import ExtractionPipeline, PipelineOptions
 
         references = [Path(value) for value in request.get("references", [])]
