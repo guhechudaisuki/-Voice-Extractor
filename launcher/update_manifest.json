@@ -1,32 +1,32 @@
 {
   "schema": 1,
-  "version": "1.3.3",
-  "build": 2026121202,
-  "release_tag": "v1.3.3",
-  "published_at": "2026-12-12T15:31:20+08:00",
-  "commit": "17dd8bdf745a",
+  "version": "1.3.4",
+  "build": 2026121601,
+  "release_tag": "v1.3.4",
+  "published_at": "2026-12-16T11:52:11+08:00",
+  "commit": "3458d40f6890",
   "changelog": [
-    "加固四套声纹模型（ERes2NetV2 / CAM++ / WavLM / WeSpeaker）数值异常与 GPU 降级恢复机制，自动隔离 NaN/Inf、零范数与特定显卡/cuDNN 异常，修复写入声纹缓存崩溃",
-    "修复共享特征总线在源音频含非有限采样时的跨区间污染问题，以及 WeSpeaker 处理极短/空片段时的前处理与池化异常",
-    "补充任务启动日志运行环境摘要（Python / PyTorch / CUDA / cuDNN / GPU）与缓存异常范数诊断信息，方便跨机问题定位"
+    "修复「试听与导出」窗口最大化后还原/缩小窗口时波形进度条被挤压截断及画布缩放失步问题，优化视频预览与波形区响应式高度",
+    "升级「合并多批次数据集」支持无参考/多角色批次按文件夹树展开精准选择说话人（未标注说话人合并时自动信任主输出，严禁整批混导），并将「一键信任主输出」改为相对于单个说话人生效",
+    "新增本地隐私脱敏反馈日志（logs/feedback/<批次编号>.json），自动记录运行环境、阶段耗时、异常分类与复核覆盖率，不包含音视频、台词与本地路径"
   ],
   "raw_base_url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main",
   "exe": {
-    "version": "1.3.3",
-    "build": 2026121202,
-    "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.3.3/VoiceExtractor.exe",
-    "sha256": "a219d09f9c8c7a3a3a31bcb8ca915ef75801c2ffa17ae158dbbaf0815ca5ace3",
-    "size": 10837132
+    "version": "1.3.4",
+    "build": 2026121601,
+    "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.3.4/VoiceExtractor.exe",
+    "sha256": "410bf97239c6cbea99202359efa21dac033a9bab9acae8be7c47890bef31f1ce",
+    "size": 10856864
   },
   "patch_archive": {
-    "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.3.3/VoiceExtractor_patch.zip",
-    "sha256": "0d9a13ffd441c80372c28bfe73abf39c24908bf35fb236f2e0308cabb935c5cb",
-    "size": 3305835
+    "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.3.4/VoiceExtractor_patch.zip",
+    "sha256": "707f3fe9f29f40bc2ddbf4ef637483e64a9b635fa184dad6c27966cd581c37f5",
+    "size": 3321790
   },
   "resource_archive": {
-    "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.3.3/VoiceExtractor_resources.zip",
-    "sha256": "330102db039c4ca702339fc6d67d80b724979f436a8809d070104e1fc8da9aa4",
-    "size": 228665874
+    "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.3.4/VoiceExtractor_resources.zip",
+    "sha256": "f7d16ef7997772f2df7398e719a63137e22d6122d7ba9c011b33c55f831c7332",
+    "size": 228681829
   },
   "files": {
     "LICENSE": {
@@ -36,8 +36,8 @@
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/LICENSE"
     },
     "README.md": {
-      "sha256": "e96170202b432fb4e41596308ef33b9bbb41298fa254dea8d75a5d6bc65e7a36",
-      "size": 5550,
+      "sha256": "cdf68b47189fff6fdcb73acfe2dc72ea2981337083135142f3193d3610c1a22b",
+      "size": 6615,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/README.md"
     },
@@ -332,14 +332,14 @@
       "in_patch": true
     },
     "desktop_worker.py": {
-      "sha256": "959220a2448fac405a27664a27294e0e13fa51ed89e3422353805a7952a9a058",
-      "size": 12957,
+      "sha256": "22d1cfb69b9d962ef52c500b3a2bbc4936f17a3e7bb4ae9ff27e4c3659511827",
+      "size": 13653,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/desktop_worker.py"
     },
     "extract_cli.py": {
-      "sha256": "ec5794a59caf13c82b56f27379278b0e776c7e65ade2c1c9872d9f0145bcdcf7",
-      "size": 4786,
+      "sha256": "5f3e67984d3e2a42e559cdd1521829bba274f27afeefbe4ea7c055a68b26b063",
+      "size": 5485,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/extract_cli.py"
     },
@@ -740,8 +740,8 @@
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/extractor/stages/local_islands.py"
     },
     "extractor/stages/multi_speaker.py": {
-      "sha256": "45b4aa6401309f05f977e49c0ffe1ef9d13d6f62bf5bf9c5d22f77be6468a37b",
-      "size": 98666,
+      "sha256": "f9edce3bfa237778d47a2e21a7fe965521b79eff77c405a698ba4a5f88bd9efa",
+      "size": 98709,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/extractor/stages/multi_speaker.py"
     },
@@ -800,8 +800,8 @@
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/extractor/stages/s06_transcription.py"
     },
     "extractor/stages/s07_export.py": {
-      "sha256": "c96f2fbd658d10a612323a7fcda5e878e14e3298be5280727194f9995e716261",
-      "size": 40578,
+      "sha256": "0808375db9756be9f0ab4f5ade861c7d8fe5b09a66d3a198702503c87d104fa6",
+      "size": 40621,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/extractor/stages/s07_export.py"
     },
@@ -866,8 +866,8 @@
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/extractor/transcription.py"
     },
     "extractor/types.py": {
-      "sha256": "232670f5ea72e0e46b9f2226b65a7be2b57c50c46c52a2c9b1eba76a2b1ee8e0",
-      "size": 1968,
+      "sha256": "cb808bea22a3e0c38a3b20ab5cea5d217c6845a628f54debe1094c9df30bb0d6",
+      "size": 2306,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/extractor/types.py"
     },
@@ -914,7 +914,7 @@
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/app_icon.ico"
     },
     "launcher/app_updater.py": {
-      "sha256": "4d0f7689a29c8410d73c95b30a4a678ed3d02ef052b222e9b94c0526ca338075",
+      "sha256": "76df97ac1a535c4e7c91c474170ed5b77de95660f46b0183edc23f4f52a9f101",
       "size": 40731,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/app_updater.py"
@@ -932,14 +932,14 @@
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/corpus_curation.py"
     },
     "launcher/corpus_worker.py": {
-      "sha256": "e2ebf16ffc83e1064b36adcca87a14551ea5819f43b277f5907b87aebdc9dbd8",
-      "size": 5345,
+      "sha256": "e8985ccac1235deeb342fad19a018a6bb06f1a4e7fe56f993e1c9aae991992b1",
+      "size": 12430,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/corpus_worker.py"
     },
     "launcher/dataset_merger.py": {
-      "sha256": "0a7858ab606b7c14acddd448237ad77a76482d3e9f6ff489d475346ca9637c0f",
-      "size": 12709,
+      "sha256": "a3ad0ea7b6228a378d99d31159ece785e5255a406cd01bd6470e1d9ee0b59a5f",
+      "size": 13632,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/dataset_merger.py"
     },
@@ -954,6 +954,12 @@
       "size": 4903,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/desktop_settings.py"
+    },
+    "launcher/feedback.py": {
+      "sha256": "a857983fa499dcf9c4bf39f98e49a4a2b8d5d67170be57a99a597996926342f9",
+      "size": 18536,
+      "in_patch": true,
+      "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/feedback.py"
     },
     "launcher/golden_prompts.py": {
       "sha256": "79f0681c59c4833deed12c1b11dfeb09c8744970165afac403af2d5114b041b4",
@@ -992,8 +998,8 @@
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/stt_worker.py"
     },
     "launcher/studio_backend.py": {
-      "sha256": "d418b3dde72cc8dd53c54499123485dd9d5ff31d962a359a4a311f4062985c7c",
-      "size": 175205,
+      "sha256": "a258e1fd483fc34f88bffe28bab6c0a7ed52b002d0342d43506eab6a9654fa8e",
+      "size": 177909,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/studio_backend.py"
     },
@@ -1010,14 +1016,14 @@
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/studio_window.py"
     },
     "launcher/training_material.py": {
-      "sha256": "a6c316bf8a74b4f18705eb6d1adb9718a7df1cdc780a89e5ae5ee281f4f4d45d",
-      "size": 57058,
+      "sha256": "45198210338c938dec2d890754a5df7d791a28c03da637c6a2227989370b5b7c",
+      "size": 57086,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/training_material.py"
     },
     "launcher/voice_extractor_desktop.py": {
-      "sha256": "b42adba3f90a829a52c5de5f7e8f975306c20c7589a8af77ee8eaf1277b08eab",
-      "size": 2930,
+      "sha256": "88af4eed1b02aa48f531d9eb4b1588f5ac57735bb03dbfaf2b5923526e150591",
+      "size": 3164,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/voice_extractor_desktop.py"
     },
@@ -1052,8 +1058,8 @@
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/web/index.html"
     },
     "launcher/web/review.js": {
-      "sha256": "a247a01fc3b57defb741c9b867a9f27b123bb54161cea41db036b12b77de5ece",
-      "size": 193529,
+      "sha256": "d6f99f3be780fc98195f3435f882a889ddd76d46050bf4e73321af5cf3bf7ea5",
+      "size": 209391,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/web/review.js"
     },
@@ -1064,14 +1070,14 @@
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/web/settings.js"
     },
     "launcher/web/studio.css": {
-      "sha256": "811bd4b35c3b128343ef46107baf985c373b7d0505d7dbd46372eec74159b418",
-      "size": 82317,
+      "sha256": "21d9586f53810b384366961801371bc13715618e25b15df30f5ab0f40b1b4dac",
+      "size": 88939,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/web/studio.css"
     },
     "launcher/web/waveform.js": {
-      "sha256": "74591df86d824359e3505325f31bf1af0a15cf01fb4278d927f25a3797cf2734",
-      "size": 59329,
+      "sha256": "c61d6984e690915401c975bed3c82d4df98a54f300f82b9ab31a8e228caea876",
+      "size": 62794,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/web/waveform.js"
     },
