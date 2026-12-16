@@ -3476,8 +3476,123 @@ export function initReviewView(container, ctx) {
     };
   }
 
+  function _buildBatchSearchHaystack(b) {
+    const batchName = String(b?.name || "");
+    const modeTag = BATCH_MODE_LABELS[b?.mode] || (b?.has_speaker_tree ? "多角色" : "单角色");
+    const parts = [batchName, modeTag];
+    const dateMatch = batchName.match(/^(\d{4})(\d{2})(\d{2})/);
+    if (dateMatch) {
+      const [, yyyy, mm, dd] = dateMatch;
+      parts.push(
+        `${yyyy}-${mm}-${dd}`,
+        `${yyyy}/${mm}/${dd}`,
+        `${yyyy}.${mm}.${dd}`,
+        `${mm}-${dd}`,
+        `${mm}/${dd}`,
+        `${mm}${dd}`
+      );
+    }
+    return parts.join(" ").toLowerCase();
+  }
+
+  function _buildSpeakerSearchHaystack(s) {
+    const spkLabel = String(s?.speaker_label || "");
+    const isMinor = _isMinorSpeakerLabel(spkLabel, s?.kind || "");
+    const parts = [spkLabel];
+    if (isMinor) {
+      parts.push("零散");
+      if (spkLabel !== "_minor_speakers") {
+        parts.push("_minor_speakers");
+      }
+    }
+    return parts.join(" ").toLowerCase();
+  }
+
+  function _parseMergeSearchTokens(rawQuery) {
+    const rawParts = String(rawQuery || "")
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+    return rawParts.map((raw) => {
+      let alias = "";
+      const zhFull = raw.match(/^(\d{4})年(\d{1,2})月(\d{1,2})[日号]?$/);
+      if (zhFull) {
+        alias = `${zhFull[1]}-${zhFull[2].padStart(2, "0")}-${zhFull[3].padStart(2, "0")}`;
+      } else {
+        const zhYm = raw.match(/^(\d{4})年(\d{1,2})月$/);
+        if (zhYm) {
+          alias = `${zhYm[1]}-${zhYm[2].padStart(2, "0")}`;
+        } else {
+          const zhMd = raw.match(/^(\d{1,2})月(\d{1,2})[日号]?$/);
+          if (zhMd) {
+            alias = `${zhMd[1].padStart(2, "0")}-${zhMd[2].padStart(2, "0")}`;
+          } else {
+            const ymd = raw.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
+            if (ymd) {
+              const mo = Number(ymd[2]);
+              const d = Number(ymd[3]);
+              if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+                const norm = `${ymd[1]}-${ymd[2].padStart(2, "0")}-${ymd[3].padStart(2, "0")}`;
+                if (norm !== raw) alias = norm;
+              }
+            } else {
+              const md = raw.match(/^(\d{1,2})[-/.](\d{1,2})$/);
+              if (md) {
+                const mo = Number(md[1]);
+                const d = Number(md[2]);
+                if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+                  const norm = `${md[1].padStart(2, "0")}-${md[2].padStart(2, "0")}`;
+                  if (norm !== raw) alias = norm;
+                }
+              }
+            }
+          }
+        }
+      }
+      return { raw, alias };
+    });
+  }
+
+  function _mergeTokenMatches(haystack, tok) {
+    if (!haystack) return false;
+    return haystack.includes(tok.raw) || (tok.alias !== "" && haystack.includes(tok.alias));
+  }
+
+  function _getMergeCheckMatchTargets(listEl, tokens, onlySelected) {
+    if (!listEl || !tokens.length || onlySelected) {
+      return { kind: "", checkboxes: [] };
+    }
+    const hitSpeakers = [];
+    for (const group of listEl.querySelectorAll(".merge-folder-group:not(.is-empty):not(.is-filter-hidden)")) {
+      if (!group.classList.contains("is-open")) continue;
+      for (const item of group.querySelectorAll(".merge-speaker-item.is-search-hit:not(.is-filter-hidden)")) {
+        const chk = item.querySelector('input[type="checkbox"][data-merge-kind="speaker"]');
+        if (chk && !chk.disabled && !chk.checked) {
+          hitSpeakers.push(chk);
+        }
+      }
+    }
+    if (hitSpeakers.length > 0) {
+      return { kind: "speaker", checkboxes: hitSpeakers };
+    }
+
+    const hitSingles = [];
+    for (const item of listEl.querySelectorAll(".merge-batch-item:not(.is-filter-hidden)")) {
+      const chk = item.querySelector('input[type="checkbox"][data-merge-kind="batch"]');
+      if (chk && !chk.disabled && !chk.checked) {
+        hitSingles.push(chk);
+      }
+    }
+    if (hitSingles.length > 0) {
+      return { kind: "batch", checkboxes: hitSingles };
+    }
+    return { kind: "", checkboxes: [] };
+  }
+
   function _renderMergeBatchNode(b) {
     const batchName = String(b.name || "");
+    const batchHay = _buildBatchSearchHaystack(b);
     const rawSpeakers = Array.isArray(b.speakers) ? b.speakers.filter((s) => s && s.speaker_label) : [];
     const chevronSvg = `<svg class="merge-folder-chevron" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M4.2 2.4L7.8 6L4.2 9.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
     const folderSvg = `<svg class="merge-folder-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M1.8 4.2C1.8 3.4 2.45 2.75 3.25 2.75H6.1L7.45 4.25H12.75C13.55 4.25 14.2 4.9 14.2 5.7V11.8C14.2 12.6 13.55 13.25 12.75 13.25H3.25C2.45 13.25 1.8 12.6 1.8 11.8V4.2Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>`;
@@ -3486,7 +3601,7 @@ export function initReviewView(container, ctx) {
       const modeTag = BATCH_MODE_LABELS[b.mode] || "多角色";
       if (!rawSpeakers.length) {
         return `
-          <div class="merge-folder-group is-empty" data-folder-batch="${escapeHtml(batchName)}">
+          <div class="merge-folder-group is-empty" data-folder-batch="${escapeHtml(batchName)}" data-search-batch="${escapeHtml(batchHay)}">
             <button class="merge-folder-toggle" type="button" aria-expanded="false" disabled>
               <span class="merge-folder-head-main">
                 ${chevronSvg}
@@ -3504,11 +3619,12 @@ export function initReviewView(container, ctx) {
       const childrenHtml = rawSpeakers
         .map((s) => {
           const spkLabel = String(s.speaker_label || "");
+          const spkHay = _buildSpeakerSearchHaystack(s);
           const meta = _resolveMergeSpeakerMeta(s);
           const isMinor = _isMinorSpeakerLabel(spkLabel, s.kind || "");
           const titleAttr = meta.statusTitle ? ` title="${escapeHtml(meta.statusTitle)}"` : "";
           return `
-            <label class="merge-speaker-item check-label ${meta.disabled ? "is-disabled" : ""}"${titleAttr}>
+            <label class="merge-speaker-item check-label ${meta.disabled ? "is-disabled" : ""}" data-search-speaker="${escapeHtml(spkHay)}"${titleAttr}>
               <span class="merge-item-main">
                 <input type="checkbox" data-merge-kind="speaker" data-batch="${escapeHtml(batchName)}" data-speaker="${escapeHtml(spkLabel)}" data-batch-mode="${escapeHtml(b.mode || "")}" data-est-count="${meta.estCount}" data-trust-fallback="${meta.trustFallback ? "1" : "0"}" ${meta.disabled ? "disabled" : ""} />
                 <span class="merge-speaker-name truncate" title="${escapeHtml(spkLabel)}">${escapeHtml(spkLabel)}</span>
@@ -3521,7 +3637,7 @@ export function initReviewView(container, ctx) {
         .join("");
 
       return `
-        <div class="merge-folder-group ${isOpen ? "is-open" : ""}" data-folder-batch="${escapeHtml(batchName)}">
+        <div class="merge-folder-group ${isOpen ? "is-open" : ""}" data-folder-batch="${escapeHtml(batchName)}" data-search-batch="${escapeHtml(batchHay)}" data-user-open="${isOpen ? "1" : "0"}">
           <button class="merge-folder-toggle" type="button" aria-expanded="${isOpen ? "true" : "false"}">
             <span class="merge-folder-head-main">
               ${chevronSvg}
@@ -3542,7 +3658,7 @@ export function initReviewView(container, ctx) {
     const meta = _resolveMergeBatchMeta(b);
     const titleAttr = meta.statusTitle ? ` title="${escapeHtml(meta.statusTitle)}"` : "";
     return `
-      <label class="merge-batch-item check-label ${meta.disabled ? "is-disabled" : ""}"${titleAttr}>
+      <label class="merge-batch-item check-label ${meta.disabled ? "is-disabled" : ""}" data-search-batch="${escapeHtml(batchHay)}"${titleAttr}>
         <span class="merge-item-main">
           <input type="checkbox" data-merge-kind="batch" data-batch="${escapeHtml(batchName)}" data-est-count="${meta.estCount}" data-trust-fallback="${meta.trustFallback ? "1" : "0"}" ${meta.checked ? "checked" : ""} ${meta.disabled ? "disabled" : ""} />
           <span class="mono truncate" title="${escapeHtml(batchName)}">${escapeHtml(batchName)}</span>
@@ -3627,9 +3743,165 @@ export function initReviewView(container, ctx) {
       return;
     }
 
+    let onlySelected = false;
+    let currentRawQuery = "";
+    let currentTokens = [];
+
+    const applyMergeFilter = (body, { preserveManualToggle = false } = {}) => {
+      const listEl = body.querySelector("#cm-batch-list");
+      const searchInput = body.querySelector("#cm-search-input");
+      const clearBtn = body.querySelector("#cm-search-clear");
+      const emptyEl = body.querySelector("#cm-search-empty");
+      if (!listEl) return;
+
+      currentRawQuery = searchInput ? String(searchInput.value || "") : "";
+      currentTokens = _parseMergeSearchTokens(currentRawQuery);
+      if (clearBtn) {
+        clearBtn.classList.toggle("is-hidden", currentRawQuery.length === 0);
+      }
+
+      let visibleBatches = 0;
+
+      for (const item of listEl.querySelectorAll(".merge-batch-item")) {
+        const batchHay = item.dataset.searchBatch || "";
+        const chk = item.querySelector('input[type="checkbox"][data-merge-kind="batch"]');
+        const isChecked = Boolean(chk && chk.checked && !chk.disabled);
+        const matchesTokens =
+          currentTokens.length === 0 || currentTokens.every((t) => _mergeTokenMatches(batchHay, t));
+        const visible = matchesTokens && (!onlySelected || isChecked);
+        item.classList.toggle("is-filter-hidden", !visible);
+        if (visible) visibleBatches++;
+      }
+
+      for (const group of listEl.querySelectorAll(".merge-folder-group")) {
+        const batchHay = group.dataset.searchBatch || "";
+        const toggleBtn = group.querySelector(".merge-folder-toggle");
+
+        if (group.classList.contains("is-empty")) {
+          const matchesTokens =
+            currentTokens.length === 0 || currentTokens.every((t) => _mergeTokenMatches(batchHay, t));
+          const visible = !onlySelected && matchesTokens;
+          group.classList.toggle("is-filter-hidden", !visible);
+          if (visible) visibleBatches++;
+          continue;
+        }
+
+        const speakerItems = Array.from(group.querySelectorAll(".merge-speaker-item"));
+        const speakerStates = speakerItems.map((item) => {
+          const chk = item.querySelector('input[type="checkbox"][data-merge-kind="speaker"]');
+          const isChecked = Boolean(chk && chk.checked && !chk.disabled);
+          const spkHay = item.dataset.searchSpeaker || "";
+          return { item, isChecked, spkHay };
+        });
+
+        if (currentTokens.length === 0) {
+          let checkedSpeakers = 0;
+          for (const st of speakerStates) {
+            st.item.classList.remove("is-search-hit");
+            if (st.isChecked) checkedSpeakers++;
+            const showSpk = !onlySelected || st.isChecked;
+            st.item.classList.toggle("is-filter-hidden", !showSpk);
+          }
+
+          if (onlySelected) {
+            const visible = checkedSpeakers > 0;
+            group.classList.toggle("is-filter-hidden", !visible);
+            if (visible) {
+              visibleBatches++;
+              if (!preserveManualToggle) {
+                group.classList.add("is-open");
+                toggleBtn?.setAttribute("aria-expanded", "true");
+              }
+            }
+          } else {
+            group.classList.remove("is-filter-hidden");
+            visibleBatches++;
+            if (!preserveManualToggle) {
+              const shouldOpen = group.dataset.userOpen === "1" || checkedSpeakers > 0;
+              group.classList.toggle("is-open", shouldOpen);
+              toggleBtn?.setAttribute("aria-expanded", shouldOpen ? "true" : "false");
+            }
+          }
+          continue;
+        }
+
+        const batchMatchesAll = currentTokens.every((t) => _mergeTokenMatches(batchHay, t));
+        let directHitCount = 0;
+        for (const st of speakerStates) {
+          st.matchesCombined = currentTokens.every(
+            (t) => _mergeTokenMatches(batchHay, t) || _mergeTokenMatches(st.spkHay, t)
+          );
+          st.matchedDirectly =
+            st.matchesCombined && currentTokens.some((t) => _mergeTokenMatches(st.spkHay, t));
+          if (st.matchedDirectly) directHitCount++;
+        }
+
+        if (directHitCount > 0) {
+          let visibleSpeakers = 0;
+          for (const st of speakerStates) {
+            const showSpk = st.matchedDirectly && (!onlySelected || st.isChecked);
+            st.item.classList.toggle("is-filter-hidden", !showSpk);
+            st.item.classList.toggle("is-search-hit", showSpk);
+            if (showSpk) visibleSpeakers++;
+          }
+          const visible = visibleSpeakers > 0;
+          group.classList.toggle("is-filter-hidden", !visible);
+          if (visible) {
+            visibleBatches++;
+            if (!preserveManualToggle) {
+              group.classList.add("is-open");
+              toggleBtn?.setAttribute("aria-expanded", "true");
+            }
+          }
+        } else if (batchMatchesAll) {
+          let visibleSpeakers = 0;
+          for (const st of speakerStates) {
+            st.item.classList.remove("is-search-hit");
+            const showSpk = !onlySelected || st.isChecked;
+            st.item.classList.toggle("is-filter-hidden", !showSpk);
+            if (showSpk) visibleSpeakers++;
+          }
+          const visible = visibleSpeakers > 0;
+          group.classList.toggle("is-filter-hidden", !visible);
+          if (visible) {
+            visibleBatches++;
+            if (!preserveManualToggle) {
+              const shouldOpen = onlySelected ? true : group.dataset.userOpen === "1";
+              group.classList.toggle("is-open", shouldOpen);
+              toggleBtn?.setAttribute("aria-expanded", shouldOpen ? "true" : "false");
+            }
+          }
+        } else {
+          group.classList.add("is-filter-hidden");
+          for (const st of speakerStates) {
+            st.item.classList.remove("is-search-hit");
+            st.item.classList.add("is-filter-hidden");
+          }
+        }
+      }
+
+      if (emptyEl) {
+        if (visibleBatches === 0) {
+          const trimmed = currentRawQuery.trim();
+          if (currentTokens.length > 0 && onlySelected) {
+            emptyEl.textContent = `已选项目中未找到匹配「${trimmed}」的批次或说话人`;
+          } else if (currentTokens.length > 0) {
+            emptyEl.textContent = `未找到匹配「${trimmed}」的批次或说话人`;
+          } else {
+            emptyEl.textContent = "当前尚未勾选任何批次或说话人";
+          }
+          emptyEl.classList.remove("is-hidden");
+        } else {
+          emptyEl.classList.add("is-hidden");
+          emptyEl.textContent = "";
+        }
+      }
+    };
+
     const syncSelectionUI = (body) => {
       const listEl = body.querySelector("#cm-batch-list");
       const summaryEl = body.querySelector("#cm-selection-summary");
+      const checkMatchesBtn = body.querySelector("#cm-check-matches-btn");
       if (!listEl || !summaryEl) return;
 
       for (const group of listEl.querySelectorAll(".merge-folder-group")) {
@@ -3640,26 +3912,81 @@ export function initReviewView(container, ctx) {
         const selectableSpeakers = group.querySelectorAll(
           'input[type="checkbox"][data-merge-kind="speaker"]:not(:disabled)'
         ).length;
+        const hitVisibleSpeakers = group.querySelectorAll(
+          ".merge-speaker-item.is-search-hit:not(.is-filter-hidden)"
+        ).length;
         const hasSel = checkedSpeakers > 0;
         const isOpen = group.classList.contains("is-open");
         group.classList.toggle("has-selection", hasSel);
         const countEl = group.querySelector("[data-folder-count]");
         if (countEl) {
           countEl.classList.toggle("has-selection", hasSel);
+          countEl.classList.toggle("has-search-hit", !hasSel && selectableSpeakers > 0 && hitVisibleSpeakers > 0);
           if (hasSel) {
             countEl.textContent = `已选 ${checkedSpeakers} 人`;
           } else if (selectableSpeakers === 0) {
             countEl.textContent = "无可用片段";
+          } else if (hitVisibleSpeakers > 0) {
+            countEl.textContent = `命中 ${hitVisibleSpeakers} 人`;
           } else {
             countEl.textContent = isOpen ? "请选择人物" : "点击展开选人物";
           }
         }
       }
 
+      if (checkMatchesBtn) {
+        const targets = _getMergeCheckMatchTargets(listEl, currentTokens, onlySelected);
+        if (targets.kind === "speaker") {
+          checkMatchesBtn.textContent = `勾选匹配说话人 (${targets.checkboxes.length})`;
+          checkMatchesBtn.title = "仅勾选当前搜索直接命中的说话人（不影响其他说话人）";
+          checkMatchesBtn.classList.remove("is-hidden");
+        } else if (targets.kind === "batch") {
+          checkMatchesBtn.textContent = `勾选匹配批次 (${targets.checkboxes.length})`;
+          checkMatchesBtn.title = "仅勾选当前搜索命中的单角色批次（不触碰多角色文件夹中的说话人）";
+          checkMatchesBtn.classList.remove("is-hidden");
+        } else {
+          checkMatchesBtn.classList.add("is-hidden");
+          checkMatchesBtn.textContent = "";
+          checkMatchesBtn.title = "";
+        }
+      }
+
       const sel = _collectMergeSelections(listEl);
+      const isFiltering = currentTokens.length > 0 || onlySelected;
+      let filterHintHtml = "";
+      if (isFiltering) {
+        const allBatchNodes = listEl.querySelectorAll(".merge-batch-item, .merge-folder-group");
+        const totalBatches = allBatchNodes.length;
+        let visibleBatches = 0;
+        for (const node of allBatchNodes) {
+          if (!node.classList.contains("is-filter-hidden")) visibleBatches++;
+        }
+        let hiddenSelectedCount = 0;
+        for (const chk of listEl.querySelectorAll('input[type="checkbox"]:checked:not(:disabled)')) {
+          const singleItem = chk.closest(".merge-batch-item");
+          if (singleItem) {
+            if (singleItem.classList.contains("is-filter-hidden")) hiddenSelectedCount++;
+            continue;
+          }
+          const spkItem = chk.closest(".merge-speaker-item");
+          const folderGroup = chk.closest(".merge-folder-group");
+          if (
+            (spkItem && spkItem.classList.contains("is-filter-hidden")) ||
+            (folderGroup && folderGroup.classList.contains("is-filter-hidden"))
+          ) {
+            hiddenSelectedCount++;
+          }
+        }
+        const hintText =
+          hiddenSelectedCount > 0
+            ? `筛选显示 ${visibleBatches}/${totalBatches} 个批次 · 含 ${hiddenSelectedCount} 项已选在筛选外`
+            : `当前筛选显示 ${visibleBatches}/${totalBatches} 个批次`;
+        filterHintHtml = `<span class="merge-summary-filter mono">${escapeHtml(hintText)}</span>`;
+      }
+
       summaryEl.classList.toggle("has-selection", sel.totalSources > 0);
       if (sel.totalSources === 0) {
-        summaryEl.innerHTML = `<span class="merge-summary-main">请勾选单角色批次，或展开无参考/多角色文件夹选择具体说话人</span>`;
+        summaryEl.innerHTML = `<span class="merge-summary-main">请勾选单角色批次，或展开无参考/多角色文件夹选择具体说话人</span>${filterHintHtml}`;
         return;
       }
 
@@ -3679,7 +4006,7 @@ export function initReviewView(container, ctx) {
         sel.fallbackCount > 0
           ? `<span class="merge-summary-warn">· 其中 ${sel.fallbackCount} 项未标注将自动按主输出导出</span>`
           : "";
-      summaryEl.innerHTML = `<span class="merge-summary-main">已选 <strong class="mono">${sel.totalSources}</strong> 项来源（${escapeHtml(parts.join(" · "))}），预计约 <strong class="mono">${sel.estClips}</strong> 句</span>${warnHtml}`;
+      summaryEl.innerHTML = `<span class="merge-summary-main">已选 <strong class="mono">${sel.totalSources}</strong> 项来源（${escapeHtml(parts.join(" · "))}），预计约 <strong class="mono">${sel.estClips}</strong> 句</span>${warnHtml}${filterHintHtml}`;
     };
 
     modal.open({
@@ -3687,8 +4014,20 @@ export function initReviewView(container, ctx) {
       size: "lg",
       bodyHtml: `
         <div class="merge-picker-block">
+          <div class="merge-search-bar">
+            <div class="search-box merge-search-box">
+              <svg class="search-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="7" cy="7" r="4.8" stroke="currentColor" stroke-width="1.4"/><path d="M10.8 10.8L14 14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+              <input class="input input-sm merge-search-input" id="cm-search-input" type="search" autocomplete="off" spellcheck="false" placeholder="搜索批次、日期（如 20261216 / 12-16）或说话人名…" />
+              <button class="merge-search-clear is-hidden" id="cm-search-clear" type="button" title="清空搜索" aria-label="清空搜索">×</button>
+            </div>
+            <div class="merge-search-actions">
+              <button class="btn btn-xs btn-ghost is-hidden" id="cm-check-matches-btn" type="button"></button>
+              <button class="btn btn-xs btn-ghost merge-filter-chip" id="cm-only-selected-btn" type="button" aria-pressed="false" title="仅显示当前已勾选的批次与说话人">仅看已选</button>
+            </div>
+          </div>
           <div class="merge-batch-list" id="cm-batch-list">
             ${batches.map((b) => _renderMergeBatchNode(b)).join("")}
+            <div class="merge-search-empty is-hidden" id="cm-search-empty" role="status" aria-live="polite"></div>
           </div>
           <div class="merge-selection-summary" id="cm-selection-summary"></div>
         </div>
@@ -3755,6 +4094,65 @@ export function initReviewView(container, ctx) {
       `,
       onMount: ({ body }) => {
         const listEl = body.querySelector("#cm-batch-list");
+        const searchInput = body.querySelector("#cm-search-input");
+        const clearBtn = body.querySelector("#cm-search-clear");
+        const onlySelectedBtn = body.querySelector("#cm-only-selected-btn");
+        const checkMatchesBtn = body.querySelector("#cm-check-matches-btn");
+
+        const applyFilterAndSync = (opts) => {
+          applyMergeFilter(body, opts);
+          syncSelectionUI(body);
+        };
+
+        if (searchInput) {
+          searchInput.addEventListener("input", () => applyFilterAndSync());
+          searchInput.addEventListener("search", () => applyFilterAndSync());
+          searchInput.addEventListener("keydown", (ev) => {
+            if (ev.key !== "Escape") return;
+            if (ev.isComposing || ev.keyCode === 229) {
+              ev.stopPropagation();
+              return;
+            }
+            if (searchInput.value !== "") {
+              ev.preventDefault();
+              ev.stopPropagation();
+              searchInput.value = "";
+              applyFilterAndSync();
+            }
+          });
+        }
+
+        if (clearBtn && searchInput) {
+          clearBtn.addEventListener("click", () => {
+            searchInput.value = "";
+            applyFilterAndSync();
+            searchInput.focus();
+          });
+        }
+
+        if (onlySelectedBtn) {
+          onlySelectedBtn.addEventListener("click", () => {
+            onlySelected = !onlySelected;
+            onlySelectedBtn.classList.toggle("is-active", onlySelected);
+            onlySelectedBtn.setAttribute("aria-pressed", onlySelected ? "true" : "false");
+            applyFilterAndSync();
+          });
+        }
+
+        if (checkMatchesBtn && listEl) {
+          checkMatchesBtn.addEventListener("click", () => {
+            const targets = _getMergeCheckMatchTargets(listEl, currentTokens, onlySelected);
+            if (!targets.checkboxes.length) return;
+            for (const chk of targets.checkboxes) {
+              chk.checked = true;
+            }
+            syncSelectionUI(body);
+            if (checkMatchesBtn.classList.contains("is-hidden") && searchInput) {
+              searchInput.focus();
+            }
+          });
+        }
+
         if (listEl) {
           listEl.addEventListener("click", (ev) => {
             const toggleBtn = ev.target.closest(".merge-folder-toggle");
@@ -3763,11 +4161,15 @@ export function initReviewView(container, ctx) {
             if (!group || group.classList.contains("is-empty")) return;
             const nextOpen = !group.classList.contains("is-open");
             group.classList.toggle("is-open", nextOpen);
+            group.dataset.userOpen = nextOpen ? "1" : "0";
             toggleBtn.setAttribute("aria-expanded", nextOpen ? "true" : "false");
             syncSelectionUI(body);
           });
           listEl.addEventListener("change", (ev) => {
             if (ev.target && ev.target.matches('input[type="checkbox"]')) {
+              if (onlySelected) {
+                applyMergeFilter(body, { preserveManualToggle: true });
+              }
               syncSelectionUI(body);
             }
           });
