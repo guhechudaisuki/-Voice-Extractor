@@ -1,4 +1,6 @@
-"""Compile reviewed batches with global decoded-PCM deduplication and LUFS mastering."""
+"""Compile selected batches with global decoded-PCM deduplication and LUFS mastering."""
+from __future__ import annotations
+
 import json
 import math
 from pathlib import Path
@@ -6,8 +8,12 @@ import re
 import subprocess
 import tempfile
 import zipfile
-import numpy as np
-import soundfile as sf
+from launcher.corpus_worker import (
+    _row_speaker as _row_speaker,
+    parse_merge_entry as parse_merge_entry,
+    resolve_batch_merge_reviews as resolve_batch_merge_reviews,
+    summarize_batch_speakers as summarize_batch_speakers,
+)
 from launcher.review_export import (export_review_zip, _audio_identity, _dataset_report, _finite,
                                     _report_markdown, _quality, save_file,
                                     _FolderSink, _write_framework_manifests, VALID_EXPORT_FORMATS)
@@ -15,6 +21,8 @@ from launcher.training_material import _fade_edges, _pad_silence, write_training
 
 
 def _short_clip_rms_master(source, destination, target_lufs, true_peak):
+    import numpy as np
+    import soundfile as sf
     from scipy.signal import resample_poly
     samples, rate = sf.read(source, dtype='float64', always_2d=True)
     if not samples.size or not np.isfinite(samples).all():
@@ -50,6 +58,7 @@ def _short_clip_rms_master(source, destination, target_lufs, true_peak):
 
 
 def master_loudness(source, destination, *, target_lufs=-23., true_peak=-1.):
+    import soundfile as sf
     from extractor.config import FFMPEG
     if not (math.isfinite(target_lufs) and -36 <= target_lufs <= -12
             and math.isfinite(true_peak) and -6 <= true_peak <= -1):
@@ -87,10 +96,12 @@ def merge_datasets(batches, destination, *, speaker='target', language='JA', tar
                    true_peak=-1., min_quality_grade=None, restore_high_frequencies=False,
                    export_format='standard', output_mode='zip', progress=None,
                    fade_ms: float = 20.0, pad_ms: float = 0.0):
-    """batches contains (directory, manifest, reviews); never modifies source audio."""
+    """Each batch contains (directory, manifest, effective reviews[, selection metadata])."""
+    import numpy as np
+    import soundfile as sf
     import shutil
     if not batches:
-        raise ValueError('请选择至少一个已复核批次')
+        raise ValueError('请选择至少一个批次')
     if export_format not in VALID_EXPORT_FORMATS:
         raise ValueError(f'不支持的导出格式：{export_format}')
     if output_mode not in {'zip', 'folder'}:
@@ -106,19 +117,27 @@ def merge_datasets(batches, destination, *, speaker='target', language='JA', tar
         folder_stage = root / 'folder_out'
 
         def _run_merge(archive):
-            for index, (batch, manifest, reviews) in enumerate(batches):
+            for index, entry in enumerate(batches):
+                batch, manifest, reviews, meta = (*entry, {}) if len(entry) == 3 else entry
+                selection = {key: meta[key] for key in ('selected_speakers', 'trusted_main_speakers')
+                             if meta and meta.get(key)}
                 batch = Path(batch)
                 progress(f'总装 {index+1}/{len(batches)}：{batch.name}')
                 reviewed = root / f'batch_{index}.zip'
-                export_review_zip(batch, manifest, reviews, reviewed, speaker=speaker, language=language,
-                    min_quality_grade=min_quality_grade, restore_high_frequencies=restore_high_frequencies,
-                    export_format=export_format, fade_ms=fade_ms, pad_ms=0.0)
+                try:
+                    export_review_zip(batch, manifest, reviews, reviewed, speaker=speaker, language=language,
+                        min_quality_grade=min_quality_grade, restore_high_frequencies=restore_high_frequencies,
+                        export_format=export_format, fade_ms=fade_ms, pad_ms=0.0)
+                except ValueError as exc:
+                    labels = '、'.join(selection.get('selected_speakers', ()))
+                    scope = f'（说话人：{labels}）' if labels else ''
+                    raise ValueError(f'批次「{batch.name}」{scope}导出失败：{exc}') from exc
                 with zipfile.ZipFile(reviewed) as incoming:
                     report = json.loads(incoming.read('dataset_report.json'))
                     sources.append({'batch_id': batch.name, 'selected': report['total_sentences'],
                                     'skipped_quality': list(report['skipped_quality']),
                                     'skipped_partial': report['skipped_partial'],
-                                    'skipped_empty_text': report['skipped_empty_text']})
+                                    'skipped_empty_text': report['skipped_empty_text'], **selection})
                     skipped_quality.extend({'batch_id': batch.name, 'ordinal': ordinal}
                                            for ordinal in report['skipped_quality'])
                     for clip in report['clips']:
@@ -161,7 +180,7 @@ def merge_datasets(batches, destination, *, speaker='target', language='JA', tar
                         archive.write(mastered, name)
                         archive.writestr(str(Path(name).with_suffix('.txt')).replace('\\', '/'), clip['text'])
             if not records:
-                raise ValueError('没有可导出的已复核音频片段')
+                raise ValueError('没有可导出的音频片段')
             stats = write_training_manifests(archive, records, speaker)
             archive.writestr('train.list', ''.join(
                 f"{r['path']}|{speaker}|{r['language']}|{r['text']}\n"

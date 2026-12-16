@@ -1,12 +1,19 @@
 """Run audio corpus operations in the packaged Python, outside frozen Tk."""
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
 import sys
 import wave
+
+from launcher.training_material import LABELS, reviewable
+
+
+_EXPORTABLE_LABELS = {"correct", "partial"}
 
 
 def manifest_path(batch: Path) -> Path:
@@ -44,6 +51,140 @@ def load_batch_manifest(batch: Path, fallback: dict | None = None) -> dict:
             }
         )
     return {"sentences": sentences}
+
+
+def _row_speaker(row: dict) -> str:
+    return str(row.get("speaker_label") or (row.get("diagnostics") or {}).get("speaker_label") or "").strip()
+
+
+def _review_label(item) -> str:
+    return str(item.get("label") or "") if isinstance(item, dict) else ""
+
+
+def _finite_number(value) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and math.isfinite(value) else None
+
+
+def summarize_batch_speakers(batch: Path, manifest: dict, reviews: dict, *, rows=None) -> dict:
+    if rows is None:
+        rows = reviewable(batch, manifest)
+    metadata = {label: speaker for speaker in manifest.get("speakers") or ()
+                if isinstance(speaker, dict) and (label := _row_speaker(speaker))}
+    available, accepted, reviewed, exportable = Counter(), Counter(), Counter(), Counter()
+    durations = defaultdict(float)
+    for ordinal, row, _, _ in rows:
+        speaker = _row_speaker(row)
+        decision = _review_label(reviews.get(str(ordinal)))
+        available[speaker] += 1
+        accepted[speaker] += bool(row.get("accepted"))
+        reviewed[speaker] += decision in LABELS
+        exportable[speaker] += decision in _EXPORTABLE_LABELS
+        start = _finite_number(row.get("start")) or 0.0
+        end = _finite_number(row.get("end")) or 0.0
+        durations[speaker] += max(0.0, end - start)
+
+    row_labels = set(available) - {""}
+    has_tree = bool(row_labels) and not (len(row_labels) == 1 and not metadata)
+    speakers = []
+    if has_tree:
+        def speaker_order(label):
+            info = metadata.get(label, {})
+            kind = info.get("kind")
+            minor = label == "_minor_speakers" or kind == "minor"
+            rank = 2 if minor else 0 if kind == "target" else 1
+            duration = _finite_number(info.get("total_duration"))
+            return rank, -(duration if duration is not None else durations[label]), label
+
+        for label in sorted((row_labels | metadata.keys()) - {"_excluded"}, key=speaker_order):
+            has_review = reviewed[label] > 0
+            speakers.append({
+                "speaker_label": label, "kind": str(metadata.get(label, {}).get("kind") or ""),
+                "accepted_count": accepted[label], "reviewable_count": available[label],
+                "reviewed_count": reviewed[label], "exportable_reviewed_count": exportable[label],
+                "has_review": has_review, "trust_main_fallback": not has_review and accepted[label] > 0,
+                "exportable_count": exportable[label] if has_review else accepted[label],
+            })
+
+    reviewed_count = sum(reviewed.values())
+    accepted_count = sum(accepted.values())
+    exportable_reviewed_count = sum(exportable.values())
+    exportable_count = exportable_reviewed_count if reviewed_count else accepted_count
+    if has_tree:
+        exportable_count = sum(speaker["exportable_count"] for speaker in speakers)
+    return {
+        "has_speaker_tree": has_tree, "speakers": speakers,
+        "reviewed_count": reviewed_count, "exportable_reviewed_count": exportable_reviewed_count,
+        "accepted_reviewable_count": accepted_count, "has_review": reviewed_count > 0,
+        "trust_main_fallback": not has_tree and not reviewed_count and accepted_count > 0,
+        "exportable_count": exportable_count,
+    }
+
+
+def _normalize_speakers(value: list[str] | None) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, list) or any(not isinstance(label, str) for label in value):
+        raise ValueError("批次的 speakers 必须是说话人名称列表")
+    return list(dict.fromkeys(label.strip() for label in value if label.strip()))
+
+
+def parse_merge_entry(entry: str | dict) -> tuple[str, list[str]]:
+    if isinstance(entry, str):
+        entry = {"batch": entry}
+    if not isinstance(entry, dict) or not isinstance(entry.get("batch"), str) or not entry["batch"].strip():
+        raise ValueError("合并批次必须是非空路径或包含 batch 路径的对象")
+    if "speakers" in entry and "speaker_labels" in entry:
+        raise ValueError("同一批次不能同时指定 speakers 和 speaker_labels")
+    return entry["batch"], _normalize_speakers(entry.get("speakers", entry.get("speaker_labels")))
+
+
+def resolve_batch_merge_reviews(batch: Path, manifest: dict, raw_reviews: dict,
+                                selected_speakers: list[str] | None = None) -> tuple[dict, list[str], list[str]]:
+    rows = reviewable(batch, manifest)
+    summary = summarize_batch_speakers(batch, manifest, raw_reviews, rows=rows)
+    has_tree = summary["has_speaker_tree"]
+    resolved = _normalize_speakers(selected_speakers)
+    if has_tree and not resolved:
+        raise ValueError(f"批次「{batch.name}」为多人物/无参考批次，请展开后明确选择要合并的说话人")
+
+    if resolved:
+        valid = ({speaker["speaker_label"] for speaker in summary["speakers"]} if has_tree else
+                 {_row_speaker(row) for _, row, _, _ in rows})
+        for label in resolved:
+            if label not in valid:
+                raise ValueError(f"批次「{batch.name}」中不存在说话人「{label}」")
+        groups = {label: [] for label in resolved}
+        for entry in rows:
+            label = _row_speaker(entry[1])
+            if label in groups:
+                groups[label].append(entry)
+    else:
+        groups = {None: rows}
+
+    effective, trusted = {}, []
+    for label, members in groups.items():
+        subject = f"批次「{batch.name}」"
+        if has_tree:
+            subject += f"的说话人「{label}」"
+        has_review = any(_review_label(raw_reviews.get(str(ordinal))) in LABELS for ordinal, _, _, _ in members)
+        before = len(effective)
+        for ordinal, row, clip, _ in members:
+            key = str(ordinal)
+            item = raw_reviews.get(key)
+            if has_review:
+                if _review_label(item) in _EXPORTABLE_LABELS:
+                    effective[key] = dict(item)
+            elif row.get("accepted"):
+                draft = item if isinstance(item, dict) else {}
+                effective[key] = {**draft, "ordinal": ordinal, "filename": clip.name, "label": "correct"}
+        if len(effective) == before:
+            if has_review:
+                raise ValueError(f"{subject}已复核但没有标为目标或部分混入的可导出片段")
+            reason = "没有可信任的主输出片段" if has_tree else "没有可导出的主输出片段"
+            raise ValueError(f"{subject}{reason}")
+        if not has_review:
+            trusted.append(label if has_tree else "__batch__")
+    return effective, resolved, trusted
 
 
 def invoke(operation: str, payload: dict) -> dict:
@@ -123,18 +264,19 @@ def execute(operation: str, payload: dict) -> dict:
         return {"count": count, "stats": stats}
 
     if operation == "merge":
-        from launcher.review_store import read_review
         from launcher.dataset_merger import merge_datasets
+        from launcher.review_store import read_review
 
-        paths = [Path(path) for path in payload["batches"]]
-        batches = [
-            (
-                path,
-                load_batch_manifest(path),
-                read_review(path).get("reviews", {}),
-            )
-            for path in paths
-        ]
+        batches = []
+        for entry in payload["batches"]:
+            identifier, selected_speakers = parse_merge_entry(entry)
+            path = Path(identifier)
+            manifest = load_batch_manifest(path)
+            raw_reviews = read_review(path).get("reviews", {})
+            effective, resolved, trusted = resolve_batch_merge_reviews(path, manifest, raw_reviews, selected_speakers)
+            batches.append((path, manifest, effective, {
+                "selected_speakers": resolved, "trusted_main_speakers": trusted,
+            }))
         supported = {"speaker", "language", "target_lufs", "true_peak", "min_quality_grade",
                      "restore_high_frequencies", "export_format", "output_mode", "fade_ms", "pad_ms"}
         options = {key: value for key, value in (payload.get("options") or {}).items() if key in supported}

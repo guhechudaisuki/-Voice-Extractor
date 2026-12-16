@@ -1872,7 +1872,7 @@ html.has-custom-bg .setup-container {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 360px 1fr;
+  grid-template-columns: 360px minmax(0, 1fr);
   overflow: hidden;
 }
 
@@ -2234,6 +2234,7 @@ html.has-custom-bg .setup-container {
 .deck-pane {
   display: flex;
   flex-direction: column;
+  min-width: 0;
   min-height: 0;
   background: var(--bg-canvas);
   overflow: hidden;
@@ -2241,12 +2242,17 @@ html.has-custom-bg .setup-container {
 
 .deck-main {
   flex: 1;
+  min-width: 0;
   min-height: 0;
   overflow-y: auto;
   padding: 14px 18px 14px;
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.deck-main > * {
+  flex-shrink: 0;
 }
 
 .deck-empty {
@@ -2356,7 +2362,6 @@ html.has-custom-bg .setup-container {
   display: flex;
   align-items: center;
   justify-content: center;
-  max-height: 200px;
   padding: 6px 10px;
   background: var(--bg-inset);
   border: 1px solid var(--border-strong);
@@ -2364,10 +2369,10 @@ html.has-custom-bg .setup-container {
 }
 
 .deck-video-stage {
+  --video-stage-h: clamp(112px, 19vh, 186px);
   position: relative;
-  width: 100%;
-  max-width: 332px;
-  max-height: 186px;
+  width: min(100%, calc(var(--video-stage-h) * 16 / 9), 332px);
+  max-height: var(--video-stage-h);
   aspect-ratio: 16 / 9;
   border-radius: var(--radius-sm);
   overflow: hidden;
@@ -2381,15 +2386,18 @@ html.has-custom-bg .setup-container {
 }
 
 .deck-video-player {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
-  max-height: 186px;
   object-fit: contain;
   display: block;
 }
 
 /* Signature Recessed Mastering Waveform Well */
 .waveform-shell {
+  flex: none;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   background: var(--bg-inset);
@@ -2399,6 +2407,7 @@ html.has-custom-bg .setup-container {
 }
 
 .waveform-topbar {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2605,13 +2614,18 @@ html.has-custom-bg .setup-container {
 
 .waveform-stage {
   position: relative;
-  height: 168px;
+  flex: none;
+  height: clamp(140px, 18vh, 168px);
+  min-height: 140px;
   width: 100%;
+  overflow: hidden;
   user-select: none;
   touch-action: none;
 }
 
 .waveform-canvas {
+  position: absolute;
+  inset: 0;
   display: block;
   width: 100%;
   height: 100%;
@@ -2643,6 +2657,7 @@ html.has-custom-bg .setup-container {
 }
 
 .waveform-hintbar {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -3717,17 +3732,46 @@ html.has-custom-bg .setup-container {
   color: var(--text-primary);
 }
 
-/* Batch checklist inside corpus merge modal */
+/* Trust main output needs-speaker hint state */
+#rev-trust-main-btn.is-needs-speaker {
+  border-style: dashed;
+  border-color: var(--border-strong);
+  color: var(--text-muted);
+  opacity: 0.72;
+}
+
+#rev-trust-main-btn.is-needs-speaker:hover {
+  opacity: 0.94;
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
+  border-color: rgba(var(--accent-rgb), 0.45);
+}
+
+/* Batch checklist & speaker folder tree inside corpus merge modal */
+.merge-picker-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .merge-batch-list {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  max-height: 210px;
+  max-height: 268px;
   overflow-y: auto;
   padding: 6px;
   border-radius: var(--radius-md);
   background: var(--bg-inset);
   border: 1px solid var(--border);
+}
+
+.merge-item-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
 }
 
 .merge-batch-item {
@@ -3737,10 +3781,267 @@ html.has-custom-bg .setup-container {
   gap: 10px;
   padding: 6px 8px;
   border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  transition: background 0.12s ease, border-color 0.12s ease;
 }
 
-.merge-batch-item:hover {
+.merge-batch-item:hover:not(.is-disabled) {
   background: var(--bg-elevated);
+}
+
+.merge-batch-item:has(input[type="checkbox"]:checked) {
+  background: rgba(var(--accent-rgb), 0.07);
+  border-color: rgba(var(--accent-rgb), 0.24);
+}
+
+.merge-folder-group {
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.merge-folder-group.is-open {
+  background: rgba(var(--bg-elevated-rgb), 0.42);
+  border-color: var(--border);
+}
+
+.merge-folder-group.has-selection {
+  background: rgba(var(--accent-rgb), 0.055);
+  border-color: rgba(var(--accent-rgb), 0.34);
+}
+
+.merge-folder-group.is-empty {
+  opacity: 0.52;
+}
+
+.merge-folder-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 8px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  font-size: 12.5px;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.merge-folder-toggle:hover:not(:disabled) {
+  background: var(--bg-elevated);
+}
+
+.merge-folder-toggle:disabled {
+  cursor: not-allowed;
+}
+
+.merge-folder-group.is-open > .merge-folder-toggle {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.merge-folder-head-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.merge-folder-chevron {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  color: var(--text-muted);
+  transition: transform 0.16s ease, color 0.12s ease;
+}
+
+.merge-folder-group.is-open .merge-folder-chevron {
+  transform: rotate(90deg);
+  color: var(--text-secondary);
+}
+
+.merge-folder-group.has-selection .merge-folder-chevron {
+  color: var(--accent);
+}
+
+.merge-folder-icon {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  color: var(--text-secondary);
+  opacity: 0.85;
+  transition: color 0.12s ease, opacity 0.12s ease;
+}
+
+.merge-folder-group.is-open .merge-folder-icon,
+.merge-folder-group.has-selection .merge-folder-icon {
+  color: var(--accent);
+  opacity: 1;
+}
+
+.merge-folder-name {
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.merge-mode-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 99px;
+  font-size: 10.5px;
+  line-height: 1.45;
+  font-weight: 500;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.merge-mode-badge.is-folder {
+  background: var(--accent-soft);
+  border-color: rgba(var(--accent-rgb), 0.28);
+  color: var(--accent);
+}
+
+.merge-folder-count {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 99px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  background: transparent;
+  border: 1px solid transparent;
+  white-space: nowrap;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.merge-folder-count.has-selection {
+  background: var(--accent-soft);
+  border-color: rgba(var(--accent-rgb), 0.44);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.merge-folder-children {
+  display: none;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0 6px 6px 15px;
+  padding: 3px 0 2px 10px;
+  border-left: 1.5px solid var(--border-strong);
+}
+
+.merge-folder-group.is-open > .merge-folder-children {
+  display: flex;
+}
+
+.merge-folder-group.has-selection > .merge-folder-children {
+  border-left-color: rgba(var(--accent-rgb), 0.45);
+}
+
+.merge-speaker-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid transparent;
+  font-size: 12px;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.merge-speaker-item:hover:not(.is-disabled) {
+  background: var(--bg-elevated);
+}
+
+.merge-speaker-item:has(input[type="checkbox"]:checked) {
+  background: var(--accent-soft);
+  border-color: rgba(var(--accent-rgb), 0.30);
+}
+
+.merge-speaker-name {
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.merge-minor-tag {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 99px;
+  font-size: 10px;
+  line-height: 1.5;
+  border: 1px dashed var(--border-strong);
+  color: var(--text-muted);
+}
+
+.merge-meta-badge {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: nowrap;
+  color: var(--text-muted);
+}
+
+.merge-meta-badge.is-reviewed {
+  color: var(--sem-correct);
+  background: var(--sem-correct-soft);
+}
+
+.merge-meta-badge.is-fallback {
+  color: var(--sem-partial);
+  background: var(--sem-partial-soft);
+}
+
+.merge-meta-badge.is-empty {
+  color: var(--text-muted);
+  background: transparent;
+  opacity: 0.85;
+}
+
+.merge-selection-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.merge-selection-summary.has-selection {
+  color: var(--text-secondary);
+  border-color: rgba(var(--accent-rgb), 0.34);
+  background: rgba(var(--accent-rgb), 0.06);
+}
+
+.merge-summary-main strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.merge-summary-warn {
+  color: var(--sem-partial);
 }
 
 /* Update diff list & updater modal loading / error states */
@@ -3998,13 +4299,23 @@ body.is-file-dragging .console-section[data-drop-zone].is-drop-active::after {
     grid-template-columns: minmax(380px, 48%) 1fr;
   }
   .review-workspace {
-    grid-template-columns: 300px 1fr;
+    grid-template-columns: 300px minmax(0, 1fr);
   }
   .decision-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
   .btn-label {
     display: none;
+  }
+}
+
+@media (max-height: 820px) {
+  .deck-main {
+    padding: 10px 18px 12px;
+    gap: 9px;
+  }
+  .deck-video-panel {
+    padding: 5px 10px;
   }
 }
 

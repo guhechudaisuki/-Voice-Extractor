@@ -18,9 +18,9 @@ if str(ROOT) not in sys.path:
 from launcher.app_updater import APP_BUILD, APP_VERSION, GITHUB_REPO, SKIP_MANIFEST_SYNC_FILES
 
 DEFAULT_CHANGELOG = [
-    "加固四套声纹模型（ERes2NetV2 / CAM++ / WavLM / WeSpeaker）数值异常与 GPU 降级恢复机制，自动隔离 NaN/Inf、零范数与特定显卡/cuDNN 异常，修复写入声纹缓存崩溃",
-    "修复共享特征总线在源音频含非有限采样时的跨区间污染问题，以及 WeSpeaker 处理极短/空片段时的前处理与池化异常",
-    "补充任务启动日志运行环境摘要（Python / PyTorch / CUDA / cuDNN / GPU）与缓存异常范数诊断信息，方便跨机问题定位",
+    "修复「试听与导出」窗口最大化后还原/缩小窗口时波形进度条被挤压截断及画布缩放失步问题，优化视频预览与波形区响应式高度",
+    "升级「合并多批次数据集」支持无参考/多角色批次按文件夹树展开精准选择说话人（未标注说话人合并时自动信任主输出，严禁整批混导），并将「一键信任主输出」改为相对于单个说话人生效",
+    "新增本地隐私脱敏反馈日志（logs/feedback/<批次编号>.json），自动记录运行环境、阶段耗时、异常分类与复核覆盖率，不包含音视频、台词与本地路径",
 ]
 
 
@@ -145,7 +145,7 @@ def generate(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", default="v1.3.3", help="GitHub Release tag for asset URLs")
+    parser.add_argument("--tag", default="v1.3.4", help="GitHub Release tag for asset URLs")
     parser.add_argument("--dist", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
     dist_dir = args.dist.resolve()

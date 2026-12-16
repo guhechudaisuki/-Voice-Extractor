@@ -27,6 +27,11 @@ def _record_crash(exc_text: str) -> Path | None:
         crash_path = log_dir / "desktop_crash.log"
         with crash_path.open("a", encoding="utf-8") as handle:
             handle.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}]\n{exc_text}\n")
+        try:
+            from launcher.feedback import startup_error
+            startup_error(log_dir, exc_text)
+        except Exception as exc:
+            print(f'启动反馈记录失败：{type(exc).__name__}', file=sys.stderr)
         return crash_path
     except OSError:
         return None

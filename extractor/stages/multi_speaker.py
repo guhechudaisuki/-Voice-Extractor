@@ -760,6 +760,7 @@ class MultiSpeakerMethods:
         subtitle_tracks: dict[str | Path, int] | None = None,
         disabled_subtitles: Iterable[str | Path] | None = None,
         on_episode_complete=None,
+        reserved_batch_id: str | None = None,
     ) -> common.BatchPipelineResult:
         """Unified 0 / 1 / N character single-pass extraction + optional remaining-speaker export."""
         import gc
@@ -822,7 +823,8 @@ class MultiSpeakerMethods:
                 except (OSError, ValueError):
                     completed_indexes = []
         else:
-            batch_id = common.time.strftime("%Y%m%d_%H%M%S") + "_batch_" + common.uuid.uuid4().hex[:6]
+            from ..types import new_batch_id
+            batch_id = new_batch_id(reserved_batch_id)
             batch_dir = common.OUTPUT_ROOT / batch_id
             batch_dir.mkdir(parents=True, exist_ok=False)
 

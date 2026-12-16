@@ -122,9 +122,17 @@ export class WaveformDeck {
     this._hoverHandle = null; // 'left' | 'right' | null
     this._intervalCloseBoxes = []; // [{ index, x, y, w, h }]
 
+    this._stageEl = this.canvas.parentElement || this.canvas;
     this._width = 640;
     this._height = 168;
     this._dpr = Math.max(1, window.devicePixelRatio || 1);
+    this._resizeObserver = null;
+    this._resizeRafId = 0;
+    this._pendingForceRender = false;
+    this._onWindowResize = null;
+    this._onVisibilityChange = null;
+    this._dprMediaQuery = null;
+    this._onDprChange = null;
     this._colors = null;
     this._onAppearanceChanged = () => {
       this._refreshColors();
@@ -136,7 +144,9 @@ export class WaveformDeck {
     this._bindAudio();
     this._bindPointer();
     this._bindResize();
-    this.render();
+    if (!this.syncSize({ forceRender: true })) {
+      this.render();
+    }
   }
 
   _refreshColors() {
@@ -237,21 +247,105 @@ export class WaveformDeck {
     });
   }
 
-  _bindResize() {
-    this._resizeObserver = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        const rect = entry.contentRect;
-        if (rect.width > 0 && rect.height > 0) {
-          this._width = Math.floor(rect.width);
-          this._height = Math.floor(rect.height);
-          this._dpr = Math.max(1, window.devicePixelRatio || 1);
-          this.canvas.width = Math.floor(this._width * this._dpr);
-          this.canvas.height = Math.floor(this._height * this._dpr);
-          this.render();
-        }
-      }
+  syncSize({ forceRender = false } = {}) {
+    const stageEl = this.canvas.parentElement || this._stageEl || this.canvas;
+    if (!stageEl) return false;
+    this._stageEl = stageEl;
+    const rect = stageEl.getBoundingClientRect();
+    if (
+      !rect ||
+      !Number.isFinite(rect.width) ||
+      !Number.isFinite(rect.height) ||
+      rect.width <= 0 ||
+      rect.height <= 0
+    ) {
+      return false;
+    }
+
+    const nextW = Math.max(1, Math.round(rect.width));
+    const nextH = Math.max(1, Math.round(rect.height));
+    const nextDpr = Math.max(1, window.devicePixelRatio || 1);
+    const pixelW = Math.max(1, Math.round(nextW * nextDpr));
+    const pixelH = Math.max(1, Math.round(nextH * nextDpr));
+
+    const geomChanged =
+      this._width !== nextW ||
+      this._height !== nextH ||
+      this._dpr !== nextDpr;
+    const bufferChanged =
+      this.canvas.width !== pixelW ||
+      this.canvas.height !== pixelH;
+
+    if (!geomChanged && !bufferChanged && !forceRender) {
+      return false;
+    }
+
+    this._width = nextW;
+    this._height = nextH;
+    this._dpr = nextDpr;
+    if (bufferChanged) {
+      this.canvas.width = pixelW;
+      this.canvas.height = pixelH;
+    }
+    this.render();
+    return true;
+  }
+
+  _scheduleSizeSync({ forceRender = false } = {}) {
+    if (forceRender) {
+      this._pendingForceRender = true;
+    }
+    if (this._resizeRafId) return;
+    this._resizeRafId = window.requestAnimationFrame(() => {
+      this._resizeRafId = 0;
+      const shouldForce = Boolean(this._pendingForceRender);
+      this._pendingForceRender = false;
+      this.syncSize({ forceRender: shouldForce });
     });
-    this._resizeObserver.observe(this.canvas);
+  }
+
+  _unbindDprWatcher() {
+    if (this._dprMediaQuery && this._onDprChange) {
+      this._dprMediaQuery.removeEventListener("change", this._onDprChange);
+    }
+    this._dprMediaQuery = null;
+    this._onDprChange = null;
+  }
+
+  _bindDprWatcher() {
+    this._unbindDprWatcher();
+    if (typeof window.matchMedia !== "function") return;
+    const dpr = Math.max(1, window.devicePixelRatio || 1);
+    const mq = window.matchMedia(`(resolution: ${dpr}dppx)`);
+    if (typeof mq.addEventListener !== "function") return;
+    const onDprChange = () => {
+      this._bindDprWatcher();
+      this._scheduleSizeSync();
+    };
+    mq.addEventListener("change", onDprChange, { once: true });
+    this._dprMediaQuery = mq;
+    this._onDprChange = onDprChange;
+  }
+
+  _bindResize() {
+    this._stageEl = this.canvas.parentElement || this.canvas;
+    if (typeof ResizeObserver === "function" && this._stageEl) {
+      this._resizeObserver = new ResizeObserver(() => {
+        this.syncSize();
+      });
+      this._resizeObserver.observe(this._stageEl);
+    }
+    this._onWindowResize = () => {
+      this._scheduleSizeSync();
+    };
+    this._onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        this._scheduleSizeSync({ forceRender: true });
+      }
+    };
+    window.addEventListener("resize", this._onWindowResize);
+    document.addEventListener("visibilitychange", this._onVisibilityChange);
+    this._bindDprWatcher();
   }
 
   _emitTimeUpdate() {
@@ -1160,8 +1254,9 @@ export class WaveformDeck {
     const midY = waveH / 2;
 
     ctx.save();
-    ctx.scale(this._dpr, this._dpr);
-    ctx.clearRect(0, 0, W, H);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+    ctx.setTransform(this._dpr, 0, 0, this._dpr, 0, 0);
 
     // Cached theme & dynamic appearance palette (refreshed immediately on ve:appearance-changed)
     const pal = this._colors || this._refreshColors();
@@ -1673,10 +1768,27 @@ export class WaveformDeck {
 
   destroy() {
     this.stop();
+    if (this._resizeRafId) {
+      window.cancelAnimationFrame(this._resizeRafId);
+      this._resizeRafId = 0;
+    }
+    this._pendingForceRender = false;
     if (this._onAppearanceChanged) {
       window.removeEventListener("ve:appearance-changed", this._onAppearanceChanged);
       this._onAppearanceChanged = null;
     }
-    if (this._resizeObserver) this._resizeObserver.disconnect();
+    if (this._onWindowResize) {
+      window.removeEventListener("resize", this._onWindowResize);
+      this._onWindowResize = null;
+    }
+    if (this._onVisibilityChange) {
+      document.removeEventListener("visibilitychange", this._onVisibilityChange);
+      this._onVisibilityChange = null;
+    }
+    this._unbindDprWatcher();
+    if (this._resizeObserver) {
+      this._resizeObserver.disconnect();
+      this._resizeObserver = null;
+    }
   }
 }

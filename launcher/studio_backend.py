@@ -33,11 +33,16 @@ except ImportError:  # Python 3.13+ no longer ships audioop.
     _signed_pcm_max = None
 
 from extractor.subtitles import SUBTITLE_SUFFIXES, discover_subtitle_for_target, discover_subtitles_for_target
+from extractor.types import new_batch_id
+from launcher.feedback import BatchFeedback, sync_reviews
 from launcher.app_updater import (
     APP_BUILD, apply_update_plan, compute_update_plan, fetch_remote_manifest,
     format_bytes, local_version_info, relaunch_application,
 )
-from launcher.corpus_worker import execute, invoke, load_batch_manifest, manifest_path
+from launcher.corpus_worker import (
+    _row_speaker as _speaker, execute, invoke, load_batch_manifest, manifest_path,
+    parse_merge_entry, resolve_batch_merge_reviews, summarize_batch_speakers,
+)
 from launcher.desktop_bootstrap import (
     APP_VERSION, BootstrapContext, COMPONENTS, FEATURE_GROUPS, InstallLayout, MODULE_PACKAGES,
     CUDA_OFFICIAL_URL, PYTORCH_OFFICIAL_URL, PYTHON_DOWNLOAD_MB, PYTHON_PORTABLE_TORCH_MB,
@@ -351,10 +356,6 @@ def _remove_background_files(root, keep=None):
     for path in root.glob("custom_background.*"):
         if path != keep and (path.is_symlink() or path.is_file()):
             path.unlink(missing_ok=True)
-
-
-def _speaker(row):
-    return str(row.get("speaker_label") or (row.get("diagnostics") or {}).get("speaker_label") or "").strip()
 
 
 def _speaker_labels(manifest):
@@ -1950,11 +1951,18 @@ class StudioBackend:
                 self._stt_ready.notify_all()
             raise
         with self.lock:
-            process = job = request_path = log = None
+            process = job = request_path = log = feedback = None
             try:
                 if self.shutdown_requested.is_set():
                     raise BusyError("工作室已关闭")
                 self._stop_stt_worker()
+                if request.get('resume_batch_dir'):
+                    batch = Path(request['resume_batch_dir'])
+                else:
+                    request['reserved_batch_id'] = new_batch_id()
+                    batch = output / request['reserved_batch_id']
+                feedback = BatchFeedback(ctx.layout.logs, batch, request)
+                request['report_runtime'] = True
                 output.mkdir(parents=True, exist_ok=True)
                 ctx.layout.requests.mkdir(parents=True, exist_ok=True)
                 ctx.layout.logs.mkdir(parents=True, exist_ok=True)
@@ -1977,11 +1985,13 @@ class StudioBackend:
                 self._logs.clear()
                 self._job = {"running": True, "status": "running", "progress": 0, "message": "提取任务已启动",
                              "rows": [], "id": job_id, "log_path": log.name, "started_at": time.time()}
-                self._reader = threading.Thread(target=self._read_worker, args=(process, job, request_path, log),
+                self._reader = threading.Thread(target=self._read_worker, args=(process, job, request_path, log, feedback),
                                                 name="studio-extraction")
                 self._reader.start()
                 return {"started": True, "id": job_id}
-            except Exception:
+            except Exception as exc:
+                if feedback is not None:
+                    feedback.finish('failed', f'{type(exc).__name__}: {exc}')
                 if job:
                     job.close()
                 if process:
@@ -1997,7 +2007,7 @@ class StudioBackend:
                 self._stt_ready.notify_all()
                 raise
 
-    def _read_worker(self, process, job, request_path, log):
+    def _read_worker(self, process, job, request_path, log, feedback):
         terminal = None
         try:
             with log, process.stdout as stream:
@@ -2011,6 +2021,15 @@ class StudioBackend:
                     except ValueError:
                         event = None
                     kind = event.get("type") if isinstance(event, dict) else None
+                    if kind == 'feedback_runtime':
+                        feedback.runtime(event)
+                        continue
+                    if kind == 'progress':
+                        feedback.progress(event.get('value', 0), event.get('message', ''))
+                    elif kind == 'episode_complete':
+                        feedback.episode(event)
+                    elif kind is None:
+                        feedback.worker_line(line)
                     with self.lock:
                         if kind == "progress":
                             self._job.update(progress=event.get("value", 0), message=event.get("message", ""))
@@ -2030,16 +2049,18 @@ class StudioBackend:
                 process.kill()
         finally:
             code = process.wait()
+            if self._cancelled:
+                terminal = {"type": "error", "message": "任务已取消", "cancelled": True}
+            elif terminal is None or (code and terminal.get("type") == "complete"):
+                terminal = {"type": "error", "message": f"提取进程未正常完成（退出码 {code}）"}
+            success = terminal['type'] == 'complete'
+            status = 'completed' if success else ('cancelled' if self._cancelled else 'failed')
+            feedback.finish(status, terminal.get('traceback') or terminal.get('message', ''), code)
             try:
                 request_path.unlink(missing_ok=True)
             finally:
                 with self.lock:
                     job.close()
-                    if self._cancelled:
-                        terminal = {"type": "error", "message": "任务已取消", "cancelled": True}
-                    elif terminal is None or (code and terminal.get("type") == "complete"):
-                        terminal = {"type": "error", "message": f"提取进程未正常完成（退出码 {code}）"}
-                    success = terminal["type"] == "complete"
                     if success:
                         self._job.update(progress=1, rows=terminal.get("rows") or [])
                     self._job.update(running=False, status="idle", message=terminal.get("message", "提取完成"),
@@ -2086,8 +2107,15 @@ class StudioBackend:
             return None
         rows = manifest.get("sentences") or []
         accepted = manifest.get("accepted_count")
+        try:
+            reviews = read_review(batch).get("reviews", {})
+        except (OSError, ValueError):
+            reviews = {}
+        summary = summarize_batch_speakers(batch, manifest, reviews)
         speakers = manifest.get("speakers")
-        if isinstance(speakers, list) and speakers:
+        if summary["speakers"]:
+            count = len(summary["speakers"])
+        elif isinstance(speakers, list) and speakers:
             count = sum(_speaker(s) not in ("", "_excluded") for s in speakers if isinstance(s, dict))
         else:
             count = len(_speaker_labels(manifest) - {"", "_excluded"})
@@ -2095,7 +2123,7 @@ class StudioBackend:
             "name": batch.name, "path": str(batch), "mtime": info.st_mtime,
             "mode": manifest.get("mode", "single"),
             "accepted_count": accepted if accepted is not None else sum(bool(r.get("accepted")) for r in rows),
-            "speaker_count": count, "has_review": review.is_file(), "incomplete": bool(incomplete),
+            "speaker_count": count, "incomplete": bool(incomplete), **summary,
         }
 
     def batches(self):
@@ -2642,15 +2670,19 @@ class StudioBackend:
         with self.batch_lock:
             batch = self._batch_dir(identifier)
             reviews = _object(data.get("reviews"), "reviews")
+            manifest = None
             if reviews:
-                rows = {str(i): (i, row, clip) for i, row, clip, _ in reviewable(batch, self._manifest(batch))}
+                manifest = self._manifest(batch)
+                rows = {str(i): (i, row, clip) for i, row, clip, _ in reviewable(batch, manifest)}
                 for key, item in reviews.items():
                     if key not in rows:
                         raise ValueError("标注中含有无法对应到片段的序号")
                     validate_review_item(*rows[key], item)
             payload = {**read_review(batch), "version": "2.0", "batch_id": batch.name, "reviewer": "desktop_user",
                        "updated_at": time.time(), "reviews": reviews}
-            return {"path": str(write_review(batch, payload)), "count": len(reviews)}
+            saved = write_review(batch, payload)
+            sync_reviews(self.install_root / 'logs', batch, manifest, reviews)
+            return {"path": str(saved), "count": len(reviews)}
 
     def save_seeds(self, identifier, data):
         updates = _object(data.get("seed_overrides"), "seed_overrides")
@@ -2779,6 +2811,7 @@ class StudioBackend:
         self._invalidate_batch_cache(batch)
 
     def _invalidate_batch_cache(self, batch):
+        sync_reviews(self.install_root / 'logs', batch)
         self._batch_cache.pop(batch.name, None)
         if self._batch_changes is not None:
             self._batch_changes.close()
@@ -3454,16 +3487,32 @@ class StudioBackend:
         return self._background_task("export", "export_progress", run)
 
     def merge_corpus(self, data):
+        selections = {}
+        batches = []
+        with self.batch_lock:
+            for entry in _list(data.get("batches"), "batches"):
+                identifier, speakers = parse_merge_entry(entry)
+                batch = self._batch_dir(identifier)
+                if batch in selections and bool(selections[batch]) != bool(speakers):
+                    raise ValueError(f"批次「{batch.name}」不能同时整批合并和按说话人合并")
+                selections.setdefault(batch, []).extend(speakers)
+            if not selections:
+                raise ValueError("请选择批次")
+            for batch, speakers in selections.items():
+                manifest = self._manifest(batch)
+                try:
+                    raw_reviews = read_review(batch).get("reviews", {})
+                except (OSError, ValueError) as exc:
+                    raise ValueError(f"批次「{batch.name}」标注读取失败：{exc}") from exc
+                _, resolved, _ = resolve_batch_merge_reviews(batch, manifest, raw_reviews, speakers)
+                batches.append({"batch": str(batch), "speakers": resolved or None})
         runner = self._export_runner(needs_python=True)
-        batches = [str(self._batch_dir(p)) for p in _list(data.get("batches"), "batches")]
-        if not batches:
-            raise ValueError("请选择批次")
         dest = _path(data.get("destination")).resolve()
         options = _object(data.get("options", {}), "options")
         options = {**options, **self._export_edges(options)}
         def run(report):
             with self.batch_lock:
-                report(0.05, "正在合并复核语料")
+                report(0.05, "正在合并所选语料")
                 return runner("merge", {"batches": batches, "destination": str(dest), "options": options})
         return self._background_task("merge", "export_progress", run)
 

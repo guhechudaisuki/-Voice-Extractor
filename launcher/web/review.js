@@ -60,7 +60,21 @@ export function initReviewView(container, ctx) {
 
   let seedSaveChain = Promise.resolve();
   let importingFolder = false;
+  let mergeModalOpening = false;
   let sttTriggerBusy = false;
+  let activateSyncRaf = 0;
+  let activateSyncTimer = null;
+
+  function _clearActivateSync() {
+    if (activateSyncRaf) {
+      window.cancelAnimationFrame(activateSyncRaf);
+      activateSyncRaf = 0;
+    }
+    if (activateSyncTimer !== null) {
+      window.clearTimeout(activateSyncTimer);
+      activateSyncTimer = null;
+    }
+  }
 
   const state = {
     batches: [],
@@ -111,7 +125,7 @@ export function initReviewView(container, ctx) {
         <div class="review-toolbar-left">
           <select class="select select-sm batch-select" id="rev-batch-sel" aria-label="选择批次"></select>
           <button class="btn btn-sm btn-ghost" id="rev-refresh-btn" type="button" title="刷新批次列表与当前批次">刷新</button>
-          <button class="btn btn-sm btn-ghost" id="rev-merge-corpus-btn" type="button" title="将多个已复核批次响度母带化并合并导出">合并多批次数据集</button>
+          <button class="btn btn-sm btn-ghost" id="rev-merge-corpus-btn" type="button" title="将多个批次或无参考/多角色说话人响度母带化并合并导出">合并多批次数据集</button>
         </div>
         <div class="review-toolbar-right">
           <span class="pill mono" id="rev-progress-pill">已复核 0 / 0</span>
@@ -1592,9 +1606,11 @@ export function initReviewView(container, ctx) {
 
   function _syncExportSpeakerState() {
     const onlyWrap = container.querySelector("#exp-only-spk-wrap");
+    const onlyChk = container.querySelector("#exp-only-spk");
     const spkInput = container.querySelector("#exp-speaker");
     if (state.activeSpeaker) {
       onlyWrap.classList.remove("is-hidden");
+      if (onlyChk) onlyChk.checked = true;
       if (state.activeSpeaker !== "_minor_speakers") {
         spkInput.value = state.activeSpeaker;
       }
@@ -1782,6 +1798,7 @@ export function initReviewView(container, ctx) {
   }
 
   function _renderSpeakerStrip() {
+    _syncTrustMainButton();
     const strip = container.querySelector("#rev-speaker-strip");
     const caps = container.querySelector("#rev-speaker-capsules");
     const acts = container.querySelector("#rev-speaker-actions");
@@ -1984,6 +2001,7 @@ export function initReviewView(container, ctx) {
     if (!keepScroll) viewport.scrollTop = 0;
     _renderVirtualRows();
     _syncSttButton();
+    _syncTrustMainButton();
   }
 
   function _renderVirtualRows() {
@@ -2493,6 +2511,7 @@ export function initReviewView(container, ctx) {
     _syncExportEdgeControls();
     _syncExportVideoState();
     _renderSpeakerStrip();
+    _syncTrustMainButton();
     _renderFilterChips();
     _renderDecisionGrid();
     _renderExportFooter();
@@ -2884,27 +2903,45 @@ export function initReviewView(container, ctx) {
   // Trust Main Output, Speaker Operations, Export & Multi-Batch Merge
   // ============================================================================
 
+  function _syncTrustMainButton() {
+    const btn = container.querySelector("#rev-trust-main-btn");
+    if (!btn) return;
+    const hasSpeakers = _batchSpeakers().length > 0;
+    const needsSpeaker = _isAllSpeakersView();
+    btn.classList.toggle("is-needs-speaker", needsSpeaker);
+    btn.textContent = "一键信任主输出";
+    if (needsSpeaker) {
+      btn.title = "无参考 / 多角色批次请先在上方选择单个说话人，再对该说话人一键信任主输出";
+    } else if (hasSpeakers && state.activeSpeaker) {
+      btn.title = `仅将「${state.activeSpeaker}」未标注的主输出片段一键标为目标（不影响其他人物）`;
+    } else {
+      btn.title = "将未标注的主输出片段一键标为目标";
+    }
+  }
+
   async function trustMainOutput() {
     if (!state.detail) return;
-    const allSpkView = _isAllSpeakersView();
+    if (_isAllSpeakersView()) {
+      toast.warn("无参考 / 多角色批次请先在上方人物栏点击选择单个说话人，再对该说话人执行「一键信任主输出」");
+      return;
+    }
+    const targetSpeaker = state.activeSpeaker;
     const pending = state.detail.segments.filter(
       (seg) =>
         seg.view === "A" &&
-        (!state.activeSpeaker || seg.speaker_label === state.activeSpeaker) &&
-        (!allSpkView || !_isMinorSpeakerLabel(seg.speaker_label, seg.speaker_kind)) &&
+        (!targetSpeaker || seg.speaker_label === targetSpeaker) &&
         !state.reviews[String(seg.ordinal)]?.label
     );
     if (!pending.length) {
-      toast.info("当前范围没有待标注的主输出片段");
+      toast.info(`${targetSpeaker ? `「${targetSpeaker}」` : "当前范围"}没有待标注的主输出片段`);
       return;
     }
-    const scopeLabel = state.activeSpeaker ? `「${state.activeSpeaker}」的 ` : "";
     const ok = await modal.confirm({
       title: "一键信任主输出",
-      message: allSpkView
-        ? `将把 ${pending.length} 段未标记的主输出按各自人物确认归属，随时可 Ctrl+Z 撤销。继续？`
-        : `将把 ${scopeLabel}${pending.length} 段未标注的主输出全部标为「目标」，随时可 Ctrl+Z 撤销。继续？`,
-      confirmText: allSpkView ? `按各自人物确认归属 (${pending.length})` : `标为目标 (${pending.length})`,
+      message: targetSpeaker
+        ? `将仅把「${targetSpeaker}」的 ${pending.length} 段未标注主输出全部标为「目标」（不影响其他人物），随时可 Ctrl+Z 撤销。继续？`
+        : `将把 ${pending.length} 段未标注的主输出全部标为「目标」，随时可 Ctrl+Z 撤销。继续？`,
+      confirmText: `标为目标 (${pending.length})`,
     });
     if (!ok) return;
 
@@ -2922,8 +2959,8 @@ export function initReviewView(container, ctx) {
     _renderDeck();
     await saveReviewsNow(true);
     toast.success(
-      allSpkView
-        ? `已将 ${pending.length} 段主输出按各自人物确认归属`
+      targetSpeaker
+        ? `已将「${targetSpeaker}」的 ${pending.length} 段主输出标为「目标」`
         : `已将 ${pending.length} 段主输出标为「目标」`
     );
   }
@@ -3243,6 +3280,12 @@ export function initReviewView(container, ctx) {
 
   async function runExportDataset() {
     if (!state.currentBatch || state.exportBusy) return;
+    if (_batchSpeakers().length >= 2 && !state.activeSpeaker) {
+      toast.warn(
+        "当前批次包含多个说话人，请先在上方人物栏选择单个说话人再导出；如需跨批次合并请使用「合并多批次数据集」"
+      );
+      return;
+    }
     const saved = await saveReviewsNow(true);
     if (!saved) return;
 
@@ -3315,37 +3358,339 @@ export function initReviewView(container, ctx) {
     }
   }
 
+  function _resolveMergeBatchMeta(b) {
+    const accepted = Math.max(0, Number(b.accepted_count ?? 0) || 0);
+    const hasReview = Boolean(b.has_review);
+    const expReviewed =
+      b.exportable_reviewed_count !== undefined && b.exportable_reviewed_count !== null
+        ? Math.max(0, Number(b.exportable_reviewed_count) || 0)
+        : hasReview
+        ? accepted
+        : 0;
+    const expCount =
+      b.exportable_count !== undefined && b.exportable_count !== null
+        ? Math.max(0, Number(b.exportable_count) || 0)
+        : hasReview
+        ? expReviewed
+        : accepted;
+
+    if (hasReview && expReviewed > 0) {
+      return {
+        checked: true,
+        disabled: false,
+        estCount: expReviewed,
+        trustFallback: false,
+        statusCls: "is-reviewed",
+        statusText: `已审 ${expReviewed}/${accepted}句`,
+        statusTitle: "",
+      };
+    }
+    if (hasReview && expReviewed === 0) {
+      return {
+        checked: false,
+        disabled: true,
+        estCount: 0,
+        trustFallback: false,
+        statusCls: "is-empty",
+        statusText: "已全排除 0句",
+        statusTitle: "该批次已标注片段均被排除，无可导出内容",
+      };
+    }
+    if (!hasReview && expCount > 0) {
+      return {
+        checked: false,
+        disabled: false,
+        estCount: expCount,
+        trustFallback: true,
+        statusCls: "is-fallback",
+        statusText: `未审 · 信任主输出 ${expCount}句`,
+        statusTitle: "该批次尚未标注，勾选后合并时将自动按主输出导出",
+      };
+    }
+    return {
+      checked: false,
+      disabled: true,
+      estCount: 0,
+      trustFallback: false,
+      statusCls: "is-empty",
+      statusText: "无可用片段",
+      statusTitle: "",
+    };
+  }
+
+  function _resolveMergeSpeakerMeta(s) {
+    const accepted = Math.max(0, Number(s.accepted_count ?? 0) || 0);
+    const reviewable = Math.max(0, Number(s.reviewable_count ?? 0) || 0);
+    const denom = accepted || reviewable || 0;
+    const hasReview = Boolean(s.has_review);
+    const expReviewed =
+      s.exportable_reviewed_count !== undefined && s.exportable_reviewed_count !== null
+        ? Math.max(0, Number(s.exportable_reviewed_count) || 0)
+        : hasReview
+        ? accepted
+        : 0;
+    const expCount =
+      s.exportable_count !== undefined && s.exportable_count !== null
+        ? Math.max(0, Number(s.exportable_count) || 0)
+        : hasReview
+        ? expReviewed
+        : accepted;
+
+    if (hasReview && expReviewed > 0) {
+      return {
+        disabled: false,
+        estCount: expReviewed,
+        trustFallback: false,
+        statusCls: "is-reviewed",
+        statusText: `已审 ${expReviewed}/${denom}句`,
+        statusTitle: "",
+      };
+    }
+    if (!hasReview && expCount > 0) {
+      return {
+        disabled: false,
+        estCount: expCount,
+        trustFallback: true,
+        statusCls: "is-fallback",
+        statusText: `未审 · 信任主输出 ${expCount}句`,
+        statusTitle: "该说话人尚未标注，勾选后合并时将自动按主输出导出",
+      };
+    }
+    if (hasReview && expReviewed === 0) {
+      return {
+        disabled: true,
+        estCount: 0,
+        trustFallback: false,
+        statusCls: "is-empty",
+        statusText: "已全排除 0句",
+        statusTitle: "该说话人已标注片段均被排除，无可导出内容",
+      };
+    }
+    return {
+      disabled: true,
+      estCount: 0,
+      trustFallback: false,
+      statusCls: "is-empty",
+      statusText: "无可用片段",
+      statusTitle: "",
+    };
+  }
+
+  function _renderMergeBatchNode(b) {
+    const batchName = String(b.name || "");
+    const rawSpeakers = Array.isArray(b.speakers) ? b.speakers.filter((s) => s && s.speaker_label) : [];
+    const chevronSvg = `<svg class="merge-folder-chevron" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M4.2 2.4L7.8 6L4.2 9.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+    const folderSvg = `<svg class="merge-folder-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M1.8 4.2C1.8 3.4 2.45 2.75 3.25 2.75H6.1L7.45 4.25H12.75C13.55 4.25 14.2 4.9 14.2 5.7V11.8C14.2 12.6 13.55 13.25 12.75 13.25H3.25C2.45 13.25 1.8 12.6 1.8 11.8V4.2Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>`;
+
+    if (b.has_speaker_tree) {
+      const modeTag = BATCH_MODE_LABELS[b.mode] || "多角色";
+      if (!rawSpeakers.length) {
+        return `
+          <div class="merge-folder-group is-empty" data-folder-batch="${escapeHtml(batchName)}">
+            <button class="merge-folder-toggle" type="button" aria-expanded="false" disabled>
+              <span class="merge-folder-head-main">
+                ${chevronSvg}
+                ${folderSvg}
+                <span class="merge-folder-name mono truncate" title="${escapeHtml(batchName)}">${escapeHtml(batchName)}</span>
+                <span class="merge-mode-badge is-folder">${escapeHtml(modeTag)} · 0人</span>
+              </span>
+              <span class="merge-meta-badge mono is-empty">无可用人物</span>
+            </button>
+          </div>
+        `;
+      }
+
+      const isOpen = batchName === state.currentBatch;
+      const childrenHtml = rawSpeakers
+        .map((s) => {
+          const spkLabel = String(s.speaker_label || "");
+          const meta = _resolveMergeSpeakerMeta(s);
+          const isMinor = _isMinorSpeakerLabel(spkLabel, s.kind || "");
+          const titleAttr = meta.statusTitle ? ` title="${escapeHtml(meta.statusTitle)}"` : "";
+          return `
+            <label class="merge-speaker-item check-label ${meta.disabled ? "is-disabled" : ""}"${titleAttr}>
+              <span class="merge-item-main">
+                <input type="checkbox" data-merge-kind="speaker" data-batch="${escapeHtml(batchName)}" data-speaker="${escapeHtml(spkLabel)}" data-batch-mode="${escapeHtml(b.mode || "")}" data-est-count="${meta.estCount}" data-trust-fallback="${meta.trustFallback ? "1" : "0"}" ${meta.disabled ? "disabled" : ""} />
+                <span class="merge-speaker-name truncate" title="${escapeHtml(spkLabel)}">${escapeHtml(spkLabel)}</span>
+                ${isMinor ? `<span class="merge-minor-tag">零散</span>` : ""}
+              </span>
+              <span class="merge-meta-badge mono ${meta.statusCls}"${titleAttr}>${escapeHtml(meta.statusText)}</span>
+            </label>
+          `;
+        })
+        .join("");
+
+      return `
+        <div class="merge-folder-group ${isOpen ? "is-open" : ""}" data-folder-batch="${escapeHtml(batchName)}">
+          <button class="merge-folder-toggle" type="button" aria-expanded="${isOpen ? "true" : "false"}">
+            <span class="merge-folder-head-main">
+              ${chevronSvg}
+              ${folderSvg}
+              <span class="merge-folder-name mono truncate" title="${escapeHtml(batchName)}">${escapeHtml(batchName)}</span>
+              <span class="merge-mode-badge is-folder">${escapeHtml(modeTag)} · ${rawSpeakers.length}人</span>
+            </span>
+            <span class="merge-folder-count" data-folder-count>${isOpen ? "请选择人物" : "点击展开选人物"}</span>
+          </button>
+          <div class="merge-folder-children" role="group" aria-label="${escapeHtml(batchName)} 说话人列表">
+            ${childrenHtml}
+          </div>
+        </div>
+      `;
+    }
+
+    const modeTag = BATCH_MODE_LABELS[b.mode] || "单角色";
+    const meta = _resolveMergeBatchMeta(b);
+    const titleAttr = meta.statusTitle ? ` title="${escapeHtml(meta.statusTitle)}"` : "";
+    return `
+      <label class="merge-batch-item check-label ${meta.disabled ? "is-disabled" : ""}"${titleAttr}>
+        <span class="merge-item-main">
+          <input type="checkbox" data-merge-kind="batch" data-batch="${escapeHtml(batchName)}" data-est-count="${meta.estCount}" data-trust-fallback="${meta.trustFallback ? "1" : "0"}" ${meta.checked ? "checked" : ""} ${meta.disabled ? "disabled" : ""} />
+          <span class="mono truncate" title="${escapeHtml(batchName)}">${escapeHtml(batchName)}</span>
+          <span class="merge-mode-badge">${escapeHtml(modeTag)}</span>
+        </span>
+        <span class="merge-meta-badge mono ${meta.statusCls}"${titleAttr}>${escapeHtml(meta.statusText)}</span>
+      </label>
+    `;
+  }
+
+  function _collectMergeSelections(listEl) {
+    const entries = [];
+    const folderMap = new Map();
+    let singleCount = 0;
+    let speakerCount = 0;
+    let estClips = 0;
+    let fallbackCount = 0;
+    const speakerModes = new Set();
+
+    if (!listEl) {
+      return { entries, singleCount, speakerCount, totalSources: 0, estClips, fallbackCount, speakerModes };
+    }
+
+    for (const chk of listEl.querySelectorAll('input[type="checkbox"]:checked')) {
+      if (chk.disabled) continue;
+      const kind = chk.dataset.mergeKind;
+      const batchName = chk.dataset.batch || "";
+      if (!batchName) continue;
+
+      if (kind === "batch") {
+        entries.push({ batch: batchName });
+        singleCount++;
+        estClips += Number(chk.dataset.estCount || 0) || 0;
+        if (chk.dataset.trustFallback === "1") fallbackCount++;
+      } else if (kind === "speaker") {
+        const spk = chk.dataset.speaker || "";
+        if (!spk) continue;
+        let folderEntry = folderMap.get(batchName);
+        if (!folderEntry) {
+          folderEntry = { batch: batchName, speakers: [] };
+          folderMap.set(batchName, folderEntry);
+          entries.push(folderEntry);
+        }
+        folderEntry.speakers.push(spk);
+        speakerCount++;
+        estClips += Number(chk.dataset.estCount || 0) || 0;
+        if (chk.dataset.trustFallback === "1") fallbackCount++;
+        if (chk.dataset.batchMode) speakerModes.add(chk.dataset.batchMode);
+      }
+    }
+
+    return {
+      entries,
+      singleCount,
+      speakerCount,
+      totalSources: singleCount + speakerCount,
+      estClips,
+      fallbackCount,
+      speakerModes,
+    };
+  }
+
   async function openCorpusMergeModal() {
+    if (mergeModalOpening) return;
+    mergeModalOpening = true;
     let batches = state.batches;
     try {
-      batches = await api.get("/api/batches");
-      state.batches = batches;
-    } catch {
-      // use cached
+      if (state.saveTimer) {
+        await saveReviewsNow(true);
+      }
+      try {
+        batches = await api.get("/api/batches");
+        state.batches = batches;
+      } catch {
+        // use cached
+      }
+    } finally {
+      mergeModalOpening = false;
     }
     if (!batches.length) {
       toast.info("当前没有可合并的批次");
       return;
     }
 
+    const syncSelectionUI = (body) => {
+      const listEl = body.querySelector("#cm-batch-list");
+      const summaryEl = body.querySelector("#cm-selection-summary");
+      if (!listEl || !summaryEl) return;
+
+      for (const group of listEl.querySelectorAll(".merge-folder-group")) {
+        if (group.classList.contains("is-empty")) continue;
+        const checkedSpeakers = group.querySelectorAll(
+          'input[type="checkbox"][data-merge-kind="speaker"]:checked:not(:disabled)'
+        ).length;
+        const selectableSpeakers = group.querySelectorAll(
+          'input[type="checkbox"][data-merge-kind="speaker"]:not(:disabled)'
+        ).length;
+        const hasSel = checkedSpeakers > 0;
+        const isOpen = group.classList.contains("is-open");
+        group.classList.toggle("has-selection", hasSel);
+        const countEl = group.querySelector("[data-folder-count]");
+        if (countEl) {
+          countEl.classList.toggle("has-selection", hasSel);
+          if (hasSel) {
+            countEl.textContent = `已选 ${checkedSpeakers} 人`;
+          } else if (selectableSpeakers === 0) {
+            countEl.textContent = "无可用片段";
+          } else {
+            countEl.textContent = isOpen ? "请选择人物" : "点击展开选人物";
+          }
+        }
+      }
+
+      const sel = _collectMergeSelections(listEl);
+      summaryEl.classList.toggle("has-selection", sel.totalSources > 0);
+      if (sel.totalSources === 0) {
+        summaryEl.innerHTML = `<span class="merge-summary-main">请勾选单角色批次，或展开无参考/多角色文件夹选择具体说话人</span>`;
+        return;
+      }
+
+      const parts = [];
+      if (sel.singleCount > 0) {
+        parts.push(`${sel.singleCount} 个单角色批次`);
+      }
+      if (sel.speakerCount > 0) {
+        const modes = [...sel.speakerModes];
+        const allZeroRef = modes.length > 0 && modes.every((m) => m === "zero_ref" || m === "discover");
+        const allMulti =
+          modes.length > 0 && modes.every((m) => m === "multi_target" || m === "multi" || m === "target_plus_all");
+        const spkUnit = allZeroRef ? "无参考人物" : allMulti ? "多角色人物" : "分角色人物";
+        parts.push(`${sel.speakerCount} 个${spkUnit}`);
+      }
+      const warnHtml =
+        sel.fallbackCount > 0
+          ? `<span class="merge-summary-warn">· 其中 ${sel.fallbackCount} 项未标注将自动按主输出导出</span>`
+          : "";
+      summaryEl.innerHTML = `<span class="merge-summary-main">已选 <strong class="mono">${sel.totalSources}</strong> 项来源（${escapeHtml(parts.join(" · "))}），预计约 <strong class="mono">${sel.estClips}</strong> 句</span>${warnHtml}`;
+    };
+
     modal.open({
       title: "合并多批次数据集",
       size: "lg",
       bodyHtml: `
-        <div class="merge-batch-list" id="cm-batch-list">
-          ${batches
-            .map(
-              (b) => `
-            <label class="merge-batch-item check-label">
-              <span style="display:inline-flex;align-items:center;gap:8px;min-width:0;">
-                <input type="checkbox" value="${escapeHtml(b.name)}" ${b.has_review ? "checked" : ""} />
-                <span class="mono truncate">${escapeHtml(b.name)}</span>
-              </span>
-              <span class="mono muted" style="font-size:11px;">${b.accepted_count || 0}句 ${b.has_review ? "· 已审" : "· 未审"}</span>
-            </label>
-          `
-            )
-            .join("")}
+        <div class="merge-picker-block">
+          <div class="merge-batch-list" id="cm-batch-list">
+            ${batches.map((b) => _renderMergeBatchNode(b)).join("")}
+          </div>
+          <div class="merge-selection-summary" id="cm-selection-summary"></div>
         </div>
         <div class="param-grid">
           <div class="param-control">
@@ -3408,15 +3753,41 @@ export function initReviewView(container, ctx) {
         </div>
         <label class="check-label"><input type="checkbox" id="cm-restore-hf" /><span>高频声学修复</span></label>
       `,
+      onMount: ({ body }) => {
+        const listEl = body.querySelector("#cm-batch-list");
+        if (listEl) {
+          listEl.addEventListener("click", (ev) => {
+            const toggleBtn = ev.target.closest(".merge-folder-toggle");
+            if (!toggleBtn || toggleBtn.disabled) return;
+            const group = toggleBtn.closest(".merge-folder-group");
+            if (!group || group.classList.contains("is-empty")) return;
+            const nextOpen = !group.classList.contains("is-open");
+            group.classList.toggle("is-open", nextOpen);
+            toggleBtn.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+            syncSelectionUI(body);
+          });
+          listEl.addEventListener("change", (ev) => {
+            if (ev.target && ev.target.matches('input[type="checkbox"]')) {
+              syncSelectionUI(body);
+            }
+          });
+        }
+        syncSelectionUI(body);
+      },
       footerButtons: [
         { label: "取消", className: "btn-ghost" },
         {
           label: "选择导出路径并合并",
           className: "btn-primary",
           onClick: async ({ body, close }) => {
-            const selected = [...body.querySelectorAll('#cm-batch-list input[type="checkbox"]:checked')].map((el) => el.value);
-            if (!selected.length) {
-              toast.warn("请至少勾选一个批次");
+            if (state.exportBusy) {
+              toast.warn("当前已有导出或合并任务正在进行中");
+              return;
+            }
+            const listEl = body.querySelector("#cm-batch-list");
+            const sel = _collectMergeSelections(listEl);
+            if (!sel.entries.length) {
+              toast.warn("请至少勾选一个单角色批次，或展开无参考/多角色批次选择具体说话人");
               return;
             }
             const outputMode = body.querySelector("#cm-mode").value;
@@ -3448,10 +3819,14 @@ export function initReviewView(container, ctx) {
             close();
 
             state.exportBusy = true;
-            _setExportProgress(true, 0.05, `正在合并 ${selected.length} 个批次…`);
+            const progressMsg =
+              sel.speakerCount === 0
+                ? `正在合并 ${sel.singleCount} 个批次…`
+                : `正在合并 ${sel.totalSources} 项来源…`;
+            _setExportProgress(true, 0.05, progressMsg);
             try {
               await api.post("/api/corpus/merge", {
-                batches: selected,
+                batches: sel.entries,
                 destination: dest,
                 options: {
                   speaker,
@@ -4742,15 +5117,25 @@ export function initReviewView(container, ctx) {
   });
 
   _syncExportEdgeControls();
+  _syncTrustMainButton();
 
   return {
     saveReview: () => saveReviewsNow(false),
     handleNativeDrop,
     onActivate: (options = {}) => {
       loadBatches(options.batchName || "");
-      window.setTimeout(() => deck.render(), 30);
+      _clearActivateSync();
+      activateSyncRaf = window.requestAnimationFrame(() => {
+        activateSyncRaf = 0;
+        deck.syncSize({ forceRender: true });
+      });
+      activateSyncTimer = window.setTimeout(() => {
+        activateSyncTimer = null;
+        deck.syncSize({ forceRender: true });
+      }, 30);
     },
     onDeactivate: () => {
+      _clearActivateSync();
       _closeWaveCtxMenu();
       deck.pause();
       const v = _getVideoEl();

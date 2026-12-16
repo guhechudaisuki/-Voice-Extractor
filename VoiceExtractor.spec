@@ -55,6 +55,7 @@ a = Analysis(
         "launcher.portable_resources",
         "launcher.release_manifest",
         "launcher.corpus_worker",
+        "launcher.feedback",
         "launcher.review_store",
         "launcher.training_material",
         "launcher.audio_export",

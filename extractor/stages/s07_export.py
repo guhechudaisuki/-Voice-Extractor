@@ -346,6 +346,7 @@ class S07ExportMethods:
         subtitle_tracks: dict[str | common.Path, int] | None = None,
         disabled_subtitles: common.Iterable[str | common.Path] | None = None,
         on_episode_complete=None,
+        reserved_batch_id: str | None = None,
     ) -> common.BatchPipelineResult:
         """Process target files sequentially with cross-episode memory and incremental checkpoints."""
         import os
@@ -401,7 +402,8 @@ class S07ExportMethods:
                 except (OSError, ValueError):
                     accumulated_cross = []
         else:
-            batch_id = common.time.strftime("%Y%m%d_%H%M%S") + "_batch_" + common.uuid.uuid4().hex[:6]
+            from ..types import new_batch_id
+            batch_id = new_batch_id(reserved_batch_id)
             batch_dir = common.OUTPUT_ROOT / batch_id
             batch_dir.mkdir(parents=True, exist_ok=False)
 

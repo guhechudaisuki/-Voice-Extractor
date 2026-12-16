@@ -826,6 +826,14 @@ def digest(path: Path) -> str:
     return sha.hexdigest()
 
 
+def review_candidate(row: dict) -> bool:
+    diagnostics = row.get('diagnostics')
+    if not isinstance(diagnostics, dict):
+        diagnostics = {}
+    return bool(row.get('audio_file') and (row.get('accepted') or diagnostics.get('cluster_removed')
+                or diagnostics.get('cluster_tier') == 'B' or diagnostics.get('remaining_sentence_export') is True))
+
+
 def reviewable(batch_dir: Path, manifest: dict) -> list[tuple[int, dict, Path, str]]:
     result = []
     root = batch_dir.resolve()
@@ -835,18 +843,11 @@ def reviewable(batch_dir: Path, manifest: dict) -> list[tuple[int, dict, Path, s
     for ordinal, row in enumerate(sentences, 1):
         if not isinstance(row, dict):
             continue
-        diagnostics = row.get("diagnostics") or {}
-        if not isinstance(diagnostics, dict):
-            diagnostics = {}
         # Saved remaining speech is available for manual review; review access
         # does not grant a positive training label. Retain old diagnostic clips.
-        if not (row.get("accepted") or diagnostics.get("cluster_removed")
-                or diagnostics.get("cluster_tier") == "B"
-                or diagnostics.get("remaining_sentence_export") is True):
+        if not review_candidate(row):
             continue
         relative = str(row.get("audio_file") or "").replace("\\", "/")
-        if not relative:
-            continue
         clip = (root / relative).resolve()
         if root not in clip.parents:
             raise ValueError(f"片段 {ordinal} 路径越界")

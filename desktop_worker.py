@@ -37,19 +37,31 @@ def _log_runtime_environment() -> None:
         pass
 
 
+def _report_runtime() -> None:
+    try:
+        from launcher.feedback import runtime_info
+        emit('feedback_runtime', **runtime_info())
+    except Exception as exc:
+        print(f'反馈运行环境采集失败：{type(exc).__name__}', file=sys.stderr, flush=True)
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         emit("error", message="缺少桌面任务配置文件")
         return 2
 
     request_path = Path(sys.argv[1]).resolve()
+    report_runtime = False
     try:
         request = json.loads(request_path.read_text(encoding="utf-8"))
+        report_runtime = bool(request.get('report_runtime'))
         output_root = Path(request["output_root"]).expanduser().resolve()
         output_root.mkdir(parents=True, exist_ok=True)
         os.environ["VOICE_EXTRACT_OUTPUT_ROOT"] = str(output_root)
 
         _log_runtime_environment()
+        if report_runtime:
+            _report_runtime()
         from extractor.pipeline import ExtractionPipeline, PipelineOptions
 
         references = [Path(value) for value in request.get("references", [])]
@@ -130,6 +142,7 @@ def main() -> int:
                 subtitle_tracks=request.get("subtitle_tracks"),
                 disabled_subtitles=request.get("disabled_subtitles"),
                 resume_batch_dir=request.get("resume_batch_dir"),
+                reserved_batch_id=request.get('reserved_batch_id'),
                 audio_tracks=request.get("audio_tracks"),
                 on_episode_complete=on_episode_complete,
             )
@@ -170,6 +183,7 @@ def main() -> int:
                 disabled_subtitles=request.get("disabled_subtitles"),
                 export_all_speakers=export_all_speakers,
                 resume_batch_dir=request.get("resume_batch_dir"),
+                reserved_batch_id=request.get('reserved_batch_id'),
                 audio_tracks=request.get("audio_tracks"),
                 on_episode_complete=on_episode_complete,
             )
@@ -235,6 +249,8 @@ def main() -> int:
             except (OSError, ValueError):
                 manifest_rejected_count = 0
 
+        if report_runtime:
+            _report_runtime()
         emit(
             "complete",
             batch_id=batch.batch_id,
@@ -252,6 +268,8 @@ def main() -> int:
         )
         return 0
     except Exception as exc:
+        if report_runtime and 'torch' in sys.modules:
+            _report_runtime()
         emit(
             "error",
             message=str(exc),

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
 import os
 import sys
 from pathlib import Path
@@ -15,7 +16,10 @@ for _extra in (
     if _extra and _extra not in sys.path and Path(_extra).exists():
         sys.path.insert(0, _extra)
 
+from extractor.config import OUTPUT_ROOT
 from extractor.pipeline import ExtractionPipeline, PipelineOptions
+from extractor.types import new_batch_id
+from launcher.feedback import BatchFeedback
 
 
 def main() -> int:
@@ -72,27 +76,36 @@ def main() -> int:
 
     def progress(value: float, message: str) -> None:
         print(f"[{value * 100:5.1f}%] {message}", flush=True)
+        feedback.progress(value, message)
 
-    batch = ExtractionPipeline(
-        PipelineOptions(
-            speaker_threshold=args.threshold,
-            silence_min_seconds=args.silence_min,
-            silence_split_seconds=args.silence_max,
-            silence_max_seconds=args.silence_max,
-            use_overlap_detector=not args.no_overlap,
-            use_singing_detector=not args.no_singing,
-            export_all_sentences=args.all_sentences,
-            branch_validation=args.branch_validation,
-            export_video_clips=args.video_segments,
-            export_sample_rate=args.export_sample_rate,
-        )
-    ).run_many(
-        [Path(item) for item in args.reference],
-        [Path(item) for item in args.target],
-        negative_references=[[Path(item) for item in group] for group in args.exclude_role],
-        progress=progress,
-        subtitles=dict(args.subtitle),
+    options = PipelineOptions(
+        speaker_threshold=args.threshold,
+        silence_min_seconds=args.silence_min,
+        silence_split_seconds=args.silence_max,
+        silence_max_seconds=args.silence_max,
+        use_overlap_detector=not args.no_overlap,
+        use_singing_detector=not args.no_singing,
+        export_all_sentences=args.all_sentences,
+        branch_validation=args.branch_validation,
+        export_video_clips=args.video_segments,
+        export_sample_rate=args.export_sample_rate,
     )
+    batch_id = new_batch_id()
+    install = Path(os.environ.get('VOICE_EXTRACT_INSTALL_ROOT') or (ROOT.parent if ROOT.name == 'resource' else ROOT))
+    feedback = BatchFeedback(install / 'logs', OUTPUT_ROOT / batch_id, {
+        'targets': args.target, 'target_roles': [{'references': args.reference}],
+        'negative_groups': args.exclude_role, 'options': asdict(options),
+    })
+    with feedback.cli_session():
+        batch = ExtractionPipeline(options).run_many(
+            [Path(item) for item in args.reference],
+            [Path(item) for item in args.target],
+            negative_references=[[Path(item) for item in group] for group in args.exclude_role],
+            progress=progress,
+            subtitles=dict(args.subtitle),
+            reserved_batch_id=batch_id,
+            on_episode_complete=feedback.episode,
+        )
     accepted_count = sum(len(result.accepted) for result in batch.results)
     rejected_count = sum(len(result.rejected) for result in batch.results)
     print(f"批次目录: {batch.output_dir}")

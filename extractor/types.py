@@ -2,7 +2,18 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+import re
+import time
 from typing import Any
+import uuid
+
+
+def new_batch_id(reserved: str | None = None) -> str:
+    if reserved is None:
+        return time.strftime("%Y%m%d_%H%M%S") + "_batch_" + uuid.uuid4().hex[:6]
+    if not re.fullmatch(r"[0-9]{8}_[0-9]{6}_batch_[0-9a-f]{6}", reserved):
+        raise ValueError("批次编号无效")
+    return reserved
 
 
 @dataclass(frozen=True)
