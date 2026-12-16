@@ -3,8 +3,8 @@
   "version": "1.3.4",
   "build": 2026121601,
   "release_tag": "v1.3.4",
-  "published_at": "2026-12-16T11:52:11+08:00",
-  "commit": "3458d40f6890",
+  "published_at": "2026-12-16T12:19:08+08:00",
+  "commit": "3afe1c31cb10",
   "changelog": [
     "修复「试听与导出」窗口最大化后还原/缩小窗口时波形进度条被挤压截断及画布缩放失步问题，优化视频预览与波形区响应式高度",
     "升级「合并多批次数据集」支持无参考/多角色批次按文件夹树展开精准选择说话人（未标注说话人合并时自动信任主输出，严禁整批混导），并将「一键信任主输出」改为相对于单个说话人生效",
@@ -15,18 +15,18 @@
     "version": "1.3.4",
     "build": 2026121601,
     "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.3.4/VoiceExtractor.exe",
-    "sha256": "410bf97239c6cbea99202359efa21dac033a9bab9acae8be7c47890bef31f1ce",
-    "size": 10856864
+    "sha256": "deecbb25d689e3e1d6230365241831d638b378f251f45af49d3015a0c4c2fe9f",
+    "size": 10860832
   },
   "patch_archive": {
     "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.3.4/VoiceExtractor_patch.zip",
-    "sha256": "707f3fe9f29f40bc2ddbf4ef637483e64a9b635fa184dad6c27966cd581c37f5",
-    "size": 3321790
+    "sha256": "1d870143d4625b90469cc34d6c4c8990583025d27d496af855bf2d3bdca0faf9",
+    "size": 3325797
   },
   "resource_archive": {
     "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.3.4/VoiceExtractor_resources.zip",
-    "sha256": "f7d16ef7997772f2df7398e719a63137e22d6122d7ba9c011b33c55f831c7332",
-    "size": 228681829
+    "sha256": "a580bf7929eea6a9380bf0574bfe69dd13e5d7016802eb530b4089ea0ca7c9cc",
+    "size": 228685836
   },
   "files": {
     "LICENSE": {
@@ -1058,8 +1058,8 @@
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/web/index.html"
     },
     "launcher/web/review.js": {
-      "sha256": "d6f99f3be780fc98195f3435f882a889ddd76d46050bf4e73321af5cf3bf7ea5",
-      "size": 209391,
+      "sha256": "b8e0bae3035d02938991546f38277bf4f23a73f54ba4f6efc30e29bb8df3fdb5",
+      "size": 226909,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/web/review.js"
     },
@@ -1070,8 +1070,8 @@
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/web/settings.js"
     },
     "launcher/web/studio.css": {
-      "sha256": "21d9586f53810b384366961801371bc13715618e25b15df30f5ab0f40b1b4dac",
-      "size": 88939,
+      "sha256": "94b1045c09c9b4fd4dd63cd4020186a2e8625e5c5529eef7cbb19945eb4c8e16",
+      "size": 92234,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/web/studio.css"
     },
