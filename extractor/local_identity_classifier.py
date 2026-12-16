@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import math
 
 import torch
 
+from .model_pool import ModelPool, cuda_with_fp32_retry, is_memory_error
 from .types import CandidateSentence
+
+LOGGER = logging.getLogger(__name__)
 
 
 def window_starts(sample_count: int, window: int = 8000, hop: int = 4000) -> list[int]:
@@ -33,16 +37,40 @@ def pooled_features_batch(
     waves: list[torch.Tensor],
     batch_size: int = 32,
 ) -> torch.Tensor:
-    from .model_pool import is_memory_error
-
+    cur_device = torch.device('cpu' if getattr(encoder, '_local_force_cpu_fallback', False) else device)
     if not waves:
-        return torch.empty((0, 0), device=device)
+        return torch.empty((0, 0), device=cur_device)
     groups: dict[int, list[tuple[int, torch.Tensor]]] = {}
     for idx, wave in enumerate(waves):
         flat = wave.detach().float().cpu().flatten()
         groups.setdefault(flat.numel(), []).append((idx, flat))
     outputs: list[torch.Tensor | None] = [None] * len(waves)
-    cur_device = device
+
+    def infer(fp32):
+        if fp32 and cur_device.type == 'cuda' and not getattr(encoder, '_local_disable_cudnn', False):
+            encoder.float()
+        output = encoder.wavlm(
+            data.input_values.to(cur_device, dtype=torch.float32),
+            output_hidden_states=encoder.config.use_weighted_layer_sum,
+            return_dict=True,
+        )
+        if encoder.config.use_weighted_layer_sum:
+            layers = torch.stack(output.hidden_states, dim=1)
+            weights = encoder.layer_weights.softmax(dim=0)[None, :, None, None]
+            frames = (layers * weights).sum(dim=1)
+        else:
+            frames = output.last_hidden_state
+        frames = encoder.projector(frames)
+        for layer in encoder.tdnn:
+            frames = layer(frames)
+        pooled = torch.cat(
+            [frames.mean(dim=1), frames.max(dim=1).values, frames.std(dim=1)],
+            dim=-1,
+        )
+        if not bool(torch.isfinite(pooled).all()):
+            raise RuntimeError(f'WavLM 局部身份特征在 {cur_device} 上含 NaN/Inf')
+        return pooled
+
     for group in groups.values():
         step = max(1, int(batch_size))
         offset = 0
@@ -53,41 +81,34 @@ def pooled_features_batch(
                 sampling_rate=16000,
                 return_tensors="pt",
             )
-            try:
-                output = encoder.wavlm(
-                    data.input_values.to(cur_device),
-                    output_hidden_states=encoder.config.use_weighted_layer_sum,
-                    return_dict=True,
-                )
-                if encoder.config.use_weighted_layer_sum:
-                    layers = torch.stack(output.hidden_states, dim=1)
-                    weights = encoder.layer_weights.softmax(dim=0)[None, :, None, None]
-                    frames = (layers * weights).sum(dim=1)
-                else:
-                    frames = output.last_hidden_state
-                frames = encoder.projector(frames)
-                for layer in encoder.tdnn:
-                    frames = layer(frames)
-                pooled = torch.cat(
-                    [frames.mean(dim=1), frames.max(dim=1).values, frames.std(dim=1)],
-                    dim=-1,
-                )
-            except Exception as err:
-                if not is_memory_error(err) or not str(cur_device).startswith("cuda"):
-                    raise
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-                if step > 1:
-                    step = max(1, step // 2)
-                    continue
-                encoder.to("cpu", dtype=torch.float32)
-                cur_device = torch.device("cpu")
-                continue
+            if cur_device.type == 'cuda':
+                try:
+                    pooled, encoder._local_disable_cudnn = cuda_with_fp32_retry(
+                        infer, disable_cudnn=getattr(encoder, '_local_disable_cudnn', False),
+                        label='WavLM 局部身份特征', logger=LOGGER)
+                except Exception as err:
+                    oom = is_memory_error(err)
+                    if not oom and not isinstance(err, RuntimeError):
+                        raise
+                    if not oom:
+                        LOGGER.warning('WavLM 局部身份特征禁用 cuDNN 后仍异常，永久切换至 FP32 CPU：%s', err)
+                    pooled = None
+                if pooled is None:
+                    if oom and step > 1:
+                        ModelPool._release_cuda_cache()
+                        step = max(1, step // 2)
+                        continue
+                    encoder.to("cpu", dtype=torch.float32)
+                    cur_device = torch.device("cpu")
+                    if not oom:
+                        encoder._local_force_cpu_fallback = True
+                    ModelPool._release_cuda_cache()
+            if cur_device.type == 'cpu':
+                pooled = infer(True)
             for (orig_idx, _), vec in zip(chunk, pooled):
                 outputs[orig_idx] = vec
             offset += len(chunk)
-    target_dev = outputs[0].device if outputs and outputs[0] is not None else cur_device
-    return torch.stack([v.to(target_dev) for v in outputs if v is not None], dim=0)
+    return torch.stack([vector.to(cur_device) for vector in outputs if vector is not None], dim=0)
 
 
 @torch.no_grad()

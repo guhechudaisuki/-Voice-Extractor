@@ -447,6 +447,7 @@ const SSE_EVENTS = [
   "job_error",
   "export_progress",
   "update_progress",
+  "runtime_progress",
   "segment_stt",
 ];
 
@@ -1025,8 +1026,9 @@ export function getFeatureGroups(boot = store.bootstrap) {
   });
 }
 
-export function calcGroupsDownloadStats(boot, selectedKeys) {
+export function calcGroupsDownloadStats(boot, selectedKeys, options = {}) {
   const scan = boot?.inspection || {};
+  const compat = boot?.runtime_compat || scan.runtime_compat || null;
   const groups = getFeatureGroups(boot);
   const compRows = Array.isArray(scan.component_rows) ? scan.component_rows : [];
   const compMap = new Map(compRows.map((r) => [r.key, r]));
@@ -1067,7 +1069,29 @@ export function calcGroupsDownloadStats(boot, selectedKeys) {
   }
 
   const runtimeMissingMb = Number(scan.runtime_missing_mb || 0);
-  const runtimeMb = runtimeMissingMb > 0 ? runtimeMissingMb : 0;
+  let runtimeMb = runtimeMissingMb > 0 ? runtimeMissingMb : 0;
+  const requestedProfile = typeof options?.runtimeProfile === "string" ? options.runtimeProfile : "";
+  if (runtimeMb > 0 && requestedProfile) {
+    const recommendedProfile = compat?.recommended_profile || "cu118";
+    const effectiveProfile = requestedProfile === "auto" ? recommendedProfile : requestedProfile;
+    const installedProfile = compat?.installed_profile || "none";
+    const availableProfiles = Array.isArray(compat?.available_profiles) ? compat.available_profiles : [];
+    const matchedProfile = availableProfiles.find((p) => p && p.id === effectiveProfile);
+    const fallbackProfileMb = effectiveProfile === "cu128" ? 3100 : effectiveProfile === "cu118" ? 2650 : 0;
+    const profileEstMb = Number(
+      matchedProfile?.estimated_download_mb ||
+        (effectiveProfile === recommendedProfile ? compat?.estimated_download_mb : 0) ||
+        fallbackProfileMb ||
+        0
+    );
+    const needsFullRuntime =
+      installedProfile === "none" ||
+      runtimeMissingMb >= 500 ||
+      Boolean(effectiveProfile && installedProfile !== "unknown" && installedProfile !== effectiveProfile);
+    if (needsFullRuntime && profileEstMb > 0) {
+      runtimeMb = profileEstMb;
+    }
+  }
   const totalMb = Math.round(compMb + runtimeMb);
   const allReady = chosenGroups.every((g) => g.ready) && missingCompKeys.length === 0 && runtimeMb === 0;
 
@@ -1584,9 +1608,22 @@ async function _silentUpdateCheck() {
   if (!store.settings.check_updates_on_startup) return;
   try {
     const info = await api.get("/api/updates/check");
-    setUpdateIndicator(Boolean(info.has_update), info);
-    if (info.has_update) {
+    const rtMig =
+      info && typeof info.runtime_migration === "object" && info.runtime_migration !== null
+        ? info.runtime_migration
+        : null;
+    const hasCodeUpdate =
+      typeof info?.has_code_update === "boolean"
+        ? info.has_code_update
+        : Boolean(info?.has_update && !rtMig);
+    const hasActionableRuntime = Boolean(rtMig && !rtMig.driver_warning);
+    setUpdateIndicator(Boolean(hasCodeUpdate || hasActionableRuntime), info);
+    if (hasCodeUpdate) {
       toast.info(`发现新版本 v${info.remote_version}，可点击右上角「检查更新」查看`, 5000);
+    } else if (hasActionableRuntime) {
+      const gpuName = rtMig.gpu_name || "当前显卡";
+      const targetLabel = rtMig.to_label || "新版运行库";
+      toast.info(`检测到 ${gpuName} 适用 ${targetLabel}，可点击右上角「检查更新」一键升级运行库`, 6500);
     }
   } catch {
     // Offline or GitHub unreachable — stay quiet on startup check

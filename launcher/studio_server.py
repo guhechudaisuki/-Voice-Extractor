@@ -325,6 +325,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             return backend.clear_background_image()
         if path == "/api/updates/apply":
             return backend.apply_updates(data)
+        if path == "/api/runtime/switch":
+            return backend.switch_runtime(data)
         if path == "/api/corpus/merge":
             return backend.merge_corpus(data)
         if path == "/api/batches/import-folder":

@@ -10,15 +10,34 @@ import re
 import shutil
 import sys
 import tempfile
-from typing import Iterable
+from typing import Callable, Iterable
 import urllib.error
+from urllib.parse import urlsplit
 import urllib.request
 import zipfile
 
 from launcher.release_manifest import REQUIRED_MODEL_FILES, RESOURCE_SHA256, RESOURCE_URL
+from launcher.runtime_profile import (PROFILE_CU128, PROFILES, PYPI_INDEX_URLS, RuntimeProfileSpec,
+    collect_cuda_dll_dirs, get_profile_spec, resolve_runtime_profile, write_runtime_profile_marker)
 
 
-def portable_environment(root: Path) -> dict[str, str]:
+def runtime_search_path(python: Path, current_path: str) -> str:
+    parts = current_path.split(os.pathsep) if current_path else []
+    if python.parent.name.startswith('python.staging_'):
+        resource = python.parent.parent
+        live = (resource / 'python', resource / 'python_packages')
+        parts = [part for part in parts if not any(Path(part.strip('"')).is_relative_to(base) for base in live)]
+    return os.pathsep.join(dict.fromkeys([*(str(path) for path in collect_cuda_dll_dirs(python)), *parts]))
+
+
+def isolate_staging_environment(environment: dict[str, str]) -> None:
+    for name in ('PYTHONPATH', 'PYTHONHOME', 'PIP_TARGET', 'PIP_PREFIX', 'PIP_USER'):
+        environment.pop(name, None)
+    environment['PIP_CONFIG_FILE'] = os.devnull
+    environment['PYTHONNOUSERSITE'] = '1'
+
+
+def portable_environment(root: Path, *, python_exe: Path | None = None) -> dict[str, str]:
     resource = root / 'resource'
     cache = resource / 'cache'
     temporary = resource / 'temp'
@@ -37,7 +56,7 @@ def portable_environment(root: Path) -> dict[str, str]:
         'VOICE_EXTRACT_OUTPUT_ROOT': str(root / 'output'),
         'VOICE_EXTRACT_FFMPEG': str(tools_dir / 'ffmpeg.exe'),
         'VOICE_EXTRACT_FFPROBE': str(tools_dir / 'ffprobe.exe'),
-        'PATH': os.pathsep.join(path_parts),
+        'PATH': runtime_search_path(python_exe or resource / 'python' / 'python.exe', os.pathsep.join(path_parts)),
         'HF_HOME': str(cache / 'huggingface'),
         'HF_HUB_CACHE': str(cache / 'huggingface' / 'hub'),
         'TORCH_HOME': str(cache / 'torch'),
@@ -135,12 +154,12 @@ def download(url: str | Iterable[str], destination: Path, reporter, expected_has
         return
 
 
-def extract_checked(archive: Path, destination: Path) -> None:
+def extract_checked(archive: Path, destination: Path, *, limit: int = 2 * 1024**3) -> None:
     destination.mkdir(parents=True, exist_ok=True)
     root = destination.resolve()
     with zipfile.ZipFile(archive) as package:
         members = package.infolist()
-        if sum(item.file_size for item in members) > 2 * 1024**3:
+        if sum(item.file_size for item in members) > limit:
             raise RuntimeError('运行文件解压大小超过限制')
         paths = []
         for item in members:
@@ -152,7 +171,6 @@ def extract_checked(archive: Path, destination: Path) -> None:
                 raise RuntimeError('运行文件压缩包包含非法路径')
             paths.append((item, target))
         written = 0
-        limit = 2 * 1024**3
         for item, target in paths:
             if item.is_dir():
                 target.mkdir(parents=True, exist_ok=True)
@@ -320,7 +338,6 @@ def resolve_frozen_python(root: Path | None = None) -> tuple[Path, Path, dict[st
     """Resolve the active Python interpreter, resource dir, env, and sys.path preamble strictly inside EXE folder."""
     install_root = Path(root).resolve() if root is not None else Path(sys.executable).resolve().parent
     resource = install_root / 'resource'
-    environment = {**os.environ, **portable_environment(install_root)}
     python_candidates: list[Path] = []
     settings: dict = {}
     for cfg in (resource / 'voice_extractor_installation.json', install_root / 'voice_extractor_installation.json'):
@@ -347,6 +364,7 @@ def resolve_frozen_python(root: Path | None = None) -> tuple[Path, Path, dict[st
         resource / 'python' / 'python.exe',
     )
 
+    environment = {**os.environ, **portable_environment(install_root, python_exe=python_exe)}
     sys_paths = [
         str(resource),
         str(resource / 'launcher'),
@@ -377,33 +395,73 @@ def resolve_frozen_python(root: Path | None = None) -> tuple[Path, Path, dict[st
         environment['VOICE_EXTRACT_FFPROBE'] = str(ffprobe_cfg)
     else:
         environment['VOICE_EXTRACT_FFPROBE'] = str(resource / 'tools/ffprobe.exe')
-    preamble = f"import sys; sys.path[:0] = {sys_paths!r}; "
+    dll_dirs = [str(path) for path in collect_cuda_dll_dirs(python_exe)]
+    preamble = (
+        f"import os, sys; sys.path[:0] = {sys_paths!r}\n"
+        "_voice_dll_handles = []\n"
+        "if os.name == 'nt':\n"
+        f"    for _dll_dir in {dll_dirs!r}:\n"
+        "        try:\n"
+        "            _voice_dll_handles.append(os.add_dll_directory(_dll_dir))\n"
+        "        except (OSError, AttributeError):\n"
+        "            pass\n"
+    )
     return python_exe, resource, environment, preamble
 
 
-def install_embedded_python(root: Path, reporter) -> Path:
+def configure_embedded_paths(destination: Path, spec: RuntimeProfileSpec, packages: str = 'python_packages') -> None:
+    (destination / spec.pth_filename).write_text(
+        f'python{spec.python_short_ver}.zip\n.\nLib/site-packages\n../{packages}\n..\n../vendor\nimport site\n',
+        encoding='utf-8',
+    )
+
+
+def install_with_mirrors(sources: tuple[tuple[str, str], ...], install: Callable[[str], None],
+                         reporter, progress: float, package: str) -> None:
+    if not sources:
+        raise ValueError(f'缺少 {package} 安装源')
+    for index, (name, url) in enumerate(sources):
+        if index:
+            reporter(progress, f'{sources[index - 1][0]}安装 {package} 失败，正在切换到{name}')
+        else:
+            reporter(progress, f'正在使用{name}安装 {package}')
+        try:
+            install(url)
+            return
+        except RuntimeError:
+            if index + 1 == len(sources):
+                raise
+
+
+def install_embedded_python(root: Path, reporter, *, profile: str | None = None,
+                            target_dir: Path | None = None) -> Path:
     """Use the embeddable distribution; no registry or PATH installation."""
     import subprocess
 
     resource = root / 'resource'
-    destination = resource / 'python'
+    resolved = resolve_runtime_profile(profile)
+    spec = get_profile_spec(resolved)
+    destination = target_dir or resource / 'python'
     python = destination / 'python.exe'
-    archive = resource / 'python-3.9.13-embed-amd64.zip'
+    if any((destination / f'python{other.python_short_ver}.dll').is_file()
+           for other in PROFILES.values() if other.profile_id != resolved):
+        raise RuntimeError('目标目录包含另一版本的 Python，请使用运行库切换功能，避免混装。')
+    archive = resource / spec.embed_filename
     marker = destination / '.python-ready'
     if not python.is_file() or not marker.is_file():
-        download(('https://repo.huaweicloud.com/python/3.9.13/python-3.9.13-embed-amd64.zip',
-                  'https://www.python.org/ftp/python/3.9.13/python-3.9.13-embed-amd64.zip'),
-                 archive, reporter, '938a1f3b80d580320836260612084d74ce094a261e36f9ff3ac7b9463df5f5e4')
+        download(spec.embed_urls, archive, reporter, spec.embed_sha256, label=f'Python {spec.python_version}')
         try:
             extract_checked(archive, destination)
             marker.touch()
         finally:
             archive.unlink(missing_ok=True)
-    (destination / 'python39._pth').write_text(
-        'python39.zip\n.\nLib/site-packages\n../python_packages\n..\n../vendor\nimport site\n', encoding='utf-8')
-    environment = {**os.environ, **portable_environment(root)}
-    packages = resource / 'python_packages'
-    packages.mkdir(parents=True, exist_ok=True)
+    staged = destination != resource / 'python'
+    if not staged:
+        (resource / 'python_packages').mkdir(parents=True, exist_ok=True)
+    configure_embedded_paths(destination, spec, f'python_packages.staging_{resolved}' if staged else 'python_packages')
+    environment = {**os.environ, **portable_environment(root, python_exe=python)}
+    if staged:
+        isolate_staging_environment(environment)
 
     def run(arguments):
         process = subprocess.Popen([str(python), *arguments], cwd=resource, env=environment,
@@ -415,28 +473,58 @@ def install_embedded_python(root: Path, reporter) -> Path:
         if process.wait():
             raise RuntimeError('便携 Python 依赖安装失败；重新点击安装可重试')
 
-    pip_script = resource / 'get-pip.py'
-    probe = subprocess.run([str(python), '-m', 'pip', '--version'], env=environment,
-        capture_output=True, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), timeout=30)
+    def probe_pip() -> subprocess.CompletedProcess:
+        return subprocess.run([str(python), '-m', 'pip', '--version'], cwd=resource, env=environment,
+            capture_output=True, text=True, encoding='utf-8', errors='replace',
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), timeout=30)
+
+    def pip_major_version(probe: subprocess.CompletedProcess) -> int:
+        version = re.search(r'^pip\s+(\d+)\.', probe.stdout, re.MULTILINE)
+        if probe.returncode or not version:
+            detail = (probe.stderr or probe.stdout).strip()[-500:]
+            raise RuntimeError(f'无法确定便携 Python 的 pip 版本：{detail}')
+        return int(version.group(1))
+
+    probe = probe_pip()
     if probe.returncode:
-        download('https://bootstrap.pypa.io/pip/3.9/get-pip.py', pip_script, reporter)
+        pip_script = destination / 'get-pip.py'
+        download(spec.get_pip_urls, pip_script, reporter, label='get-pip.py')
         try:
             pip_args = [str(pip_script), '--no-warn-script-location', '--timeout', '120']
-            try:
-                run([*pip_args, '-i', 'https://pypi.tuna.tsinghua.edu.cn/simple'])
-            except RuntimeError:
-                reporter(0.8, '清华镜像安装 pip 失败，正在重试官方 PyPI')
-                run([*pip_args, '-i', 'https://pypi.org/simple'])
+            install_with_mirrors(PYPI_INDEX_URLS, lambda url: run([*pip_args, '-i', url]),
+                                 reporter, 0.8, 'pip')
         finally:
             pip_script.unlink(missing_ok=True)
-    reporter(0.8, '正在安装便携 PyTorch 和 torchaudio（首次约需下载 2.5 GB）')
+        if resolved == PROFILE_CU128:
+            probe = probe_pip()
+
+    if resolved == PROFILE_CU128 and pip_major_version(probe) < 23:
+        def upgrade_pip(url: str) -> None:
+            run(['-m', 'pip', 'install', '--no-input', '--no-warn-script-location',
+                 '--upgrade', 'pip', 'setuptools', 'wheel', '-i', url])
+            if pip_major_version(probe_pip()) < 23:
+                raise RuntimeError('当前镜像未能将 pip 升级至 23 或更高版本')
+
+        install_with_mirrors(PYPI_INDEX_URLS, upgrade_pip, reporter, 0.8, 'pip、setuptools 和 wheel')
+
+    reporter(0.8, f'正在安装{spec.short_label} PyTorch 和 torchaudio（预计下载 {spec.estimated_download_mb} MB）')
     torch_args = ['-m', 'pip', 'install', '--no-input', '--no-warn-script-location',
-                  '--timeout', '180', '--retries', '5', 'torch==2.0.0+cu118', 'torchaudio==2.0.1+cu118']
-    try:
-        run([*torch_args, '--index-url', 'https://mirror.sjtu.edu.cn/pytorch-wheels/cu118',
-             '--find-links', 'https://mirrors.aliyun.com/pytorch-wheels/cu118/',
-             '--extra-index-url', 'https://pypi.tuna.tsinghua.edu.cn/simple'])
-    except RuntimeError:
-        reporter(0.8, '国内镜像安装 PyTorch 失败，正在重试 PyTorch 官方源')
-        run([*torch_args, '--index-url', 'https://download.pytorch.org/whl/cu118'])
+                  '--timeout', '180', '--retries', '5', spec.torch_spec, spec.torchaudio_spec]
+    links = [argument for url in spec.torch_find_links for argument in ('--find-links', url)]
+    torch_sources = tuple((urlsplit(url).hostname or url, url) for url in spec.torch_index_urls)
+
+    def install_torch(url: str) -> None:
+        arguments = [*torch_args, '--index-url', url]
+        if urlsplit(url).hostname == 'download.pytorch.org':
+            arguments.extend(('--extra-index-url', PYPI_INDEX_URLS[-1][1]))
+        else:
+            arguments.extend(links)
+            for _, extra_url in PYPI_INDEX_URLS[:-1]:
+                arguments.extend(('--extra-index-url', extra_url))
+        run(arguments)
+
+    install_with_mirrors(torch_sources, install_torch, reporter, 0.8, 'PyTorch 和 torchaudio')
+    if staged:
+        configure_embedded_paths(destination, spec)
+    write_runtime_profile_marker(destination, resolved)
     return python

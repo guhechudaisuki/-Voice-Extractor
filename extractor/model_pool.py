@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from pathlib import Path
 import logging
 import os
+import re
 import threading
 
 LOGGER = logging.getLogger(__name__)
@@ -38,11 +39,53 @@ def is_memory_error(error):
     if isinstance(error, MemoryError) or type(error).__name__ == 'OutOfMemoryError':
         return True
     message = str(error).lower()
+    if re.search(r'\b(?:cuda failure 2|oom)\b', message):
+        return True
     return any(term in message for term in
                ('out of memory', 'cuda_error_out_of_memory', 'cublas_status_alloc_failed',
-                'failed to allocate memory', 'cuda failure 2', 'cudnn_status_alloc_failed',
+                'failed to allocate memory', 'cudnn_status_alloc_failed',
                 'cudaerrormemoryallocation',
                 'smaller than requested bytes', 'bfcarena::allocaterawinternal'))
+
+
+def is_cuda_runtime_error(error) -> bool:
+    if is_memory_error(error):
+        return False
+    error_type = f'{type(error).__module__}.{type(error).__name__}'
+    message = f'{error_type}: {error}'.lower()
+    return any(term in message for term in (
+        'cudnn_status_', 'cudnn failure', 'cudnn error', 'cudnnconvolution',
+        'cublas_status_', 'cublas failed', 'cuda error', 'cuda failure', 'cuda failed',
+        'cuda_error_', 'cudaexecutionprovider', 'providers\\cuda', 'providers/cuda',
+        'no kernel image is available', 'not compatible with the current pytorch',
+        'invalid device function', 'illegal memory access', 'illegal instruction',
+        'nvrtc', 'curand', 'cusolver', 'cufft',
+    )) or any(term in error_type.lower() for term in ('cudaerror', 'cudnnerror', 'cudafailure', 'cudnnfailure'))
+
+
+def is_ort_fallback_error(error) -> bool:
+    return not is_memory_error(error) and (
+        isinstance(error, RuntimeError) or type(error).__module__.startswith('onnxruntime')
+        or is_cuda_runtime_error(error)
+    )
+
+
+def cuda_with_fp32_retry(infer, *, disable_cudnn, label, logger):
+    """Return the checked result and whether future GPU calls should bypass cuDNN."""
+    import torch
+
+    if not disable_cudnn:
+        try:
+            return infer(False), False
+        except RuntimeError as error:
+            if is_memory_error(error):
+                raise
+            reason = str(error)
+    with torch.autocast('cuda', enabled=False), torch.backends.cudnn.flags(enabled=False, allow_tf32=False):
+        result = infer(True)
+    if not disable_cudnn:
+        logger.warning('%s CUDA 推理异常，已改用 GPU FP32 并禁用 cuDNN：%s', label, reason)
+    return result, True
 
 
 class ModelPool:
@@ -68,6 +111,8 @@ class ModelPool:
                     self._make_room()
                 value = factory()
                 self._models[key] = value
+                if getattr(value, '_initialized_after_oom', False):
+                    self._cpu_pinned.add(key)
                 self.loads[key] = self.loads.get(key, 0) + 1
             return _PooledEngine(self, key, device)
 
@@ -126,10 +171,23 @@ class ModelPool:
                 actual = actual[0]
             value.device = (actual if 'ExecutionProvider' in str(getattr(value, 'device', ''))
                             else 'cuda' if actual == 'CUDAExecutionProvider' else 'cpu')
+            if device == 'cuda' and actual != 'CUDAExecutionProvider':
+                value._force_cpu_fallback = True
+                LOGGER.warning('%s 请求切换至 CUDA，但 ORT 实际使用 %s，永久切换至 CPU',
+                               type(value).__name__, actual)
             if device == 'cpu':
                 ModelPool._release_cuda_cache()
             return True
         return False
+
+    def _evict_to_cpu(self, key, value):
+        if not self._move(value, 'cpu'):
+            return False
+        if getattr(value, '_oom_during_evict', False):
+            value._oom_during_evict = False
+            if not getattr(value, '_force_cpu_fallback', False):
+                self._cpu_pinned.add(key)
+        return True
 
     def _make_room(self, exclude=None):
         resident = sum(self._on_gpu(v) for v in self._models.values())
@@ -138,7 +196,7 @@ class ModelPool:
             if resident < self.max_gpu_models:
                 break
             if key != exclude and key not in self._active and self._on_gpu(value):
-                if self._move(value, 'cpu'):
+                if self._evict_to_cpu(key, value):
                     resident -= 1
                     moved_any = True
         if moved_any:
@@ -147,19 +205,36 @@ class ModelPool:
     def evict_all_gpu(self, exclude=None):
         """Offload all inactive pooled models from GPU and release CUDA blocks."""
         with self._lock:
-            self._cpu_pinned.clear()
             moved_any = False
             for key, value in list(self._models.items()):
                 if key != exclude and key not in self._active and self._on_gpu(value):
                     try:
-                        if self._move(value, 'cpu'):
+                        if self._evict_to_cpu(key, value):
                             moved_any = True
-                    except Exception:
-                        pass
+                    except Exception as error:
+                        LOGGER.warning('%s GPU 驱逐失败：%s', type(value).__name__, error)
+                        if is_cuda_runtime_error(error):
+                            value._force_cpu_fallback = True
+                            if hasattr(value, 'cpu_fallback'):
+                                value.cpu_fallback()
+                                moved_any = True
             if moved_any:
                 import gc
                 gc.collect()
             self._release_cuda_cache()
+
+    def _fallback_to_cpu(self, key, value, *, permanent, reason):
+        if hasattr(value, 'cpu_fallback'):
+            value.cpu_fallback()
+        elif not self._move(value, 'cpu'):
+            raise RuntimeError(f'{type(value).__name__} does not support CPU fallback: {reason}')
+        if permanent:
+            value._force_cpu_fallback = True
+            LOGGER.warning('%s CUDA 运行时异常，永久切换至 CPU：%s', type(value).__name__, reason)
+        else:
+            self._cpu_pinned.add(key)
+            LOGGER.warning('%s GPU 显存不足，临时切换至 CPU：%s', type(value).__name__, reason)
+        self._release_cuda_cache()
 
     @contextmanager
     def lease(self, key, device):
@@ -169,37 +244,39 @@ class ModelPool:
             effective_device = 'cpu' if pinned else device
             if effective_device == 'cuda' and not self._on_gpu(value):
                 self._make_room(exclude=key)
-                try:
-                    self._move(value, effective_device)
-                except Exception as error:
-                    if not is_memory_error(error):
-                        raise
-                    self.evict_all_gpu(exclude=key)
+                for attempt in range(2):
+                    if attempt:
+                        self.evict_all_gpu(exclude=key)
                     try:
                         self._move(value, effective_device)
-                    except Exception as retry_error:
-                        if not is_memory_error(retry_error):
+                        break
+                    except Exception as error:
+                        permanent = is_cuda_runtime_error(error)
+                        if not permanent and not is_memory_error(error):
                             raise
-                        if hasattr(value, 'cpu_fallback'):
-                            value.cpu_fallback()
-                        else:
-                            self._move(value, 'cpu')
-                        self._cpu_pinned.add(key)
-                        self._release_cuda_cache()
-                        LOGGER.warning('GPU memory exhausted; pinning %s to CPU', key[0])
+                        if not permanent and not attempt:
+                            continue
+                        reason = str(error)
+                    self._fallback_to_cpu(key, value, permanent=permanent, reason=reason)
+                    break
             elif effective_device == 'cpu' and self._on_gpu(value):
                 if hasattr(value, 'cpu_fallback'):
                     value.cpu_fallback()
                     self._release_cuda_cache()
                 else:
                     self._move(value, 'cpu')
-            elif effective_device == 'cpu' and getattr(value, 'device', None) == 'parked' and hasattr(value, 'cpu_fallback'):
+            elif (effective_device == 'cpu' and getattr(value, 'device', None) in {'parked', 'unloaded'}
+                  and hasattr(value, 'cpu_fallback')):
                 value.cpu_fallback()
             self._models.move_to_end(key)
             self._active.add(key)
+            was_gpu = self._on_gpu(value)
             try:
                 yield value
             finally:
+                if (was_gpu and str(value.device).lower().startswith('cpu')
+                        and not getattr(value, '_force_cpu_fallback', False)):
+                    self._cpu_pinned.add(key)
                 self._active.discard(key)
 
     def clear_task_state(self):
@@ -238,15 +315,13 @@ class _PooledEngine:
                 try:
                     return getattr(engine, name)(*args, **kwargs)
                 except Exception as error:
-                    if not is_memory_error(error) or not self._pool._on_gpu(engine):
+                    if not self._pool._on_gpu(engine):
                         raise
-                if hasattr(engine, 'cpu_fallback'):
-                    engine.cpu_fallback()
-                elif not self._pool._move(engine, 'cpu'):
-                    raise RuntimeError('Engine does not support CPU memory fallback')
-                self._pool._cpu_pinned.add(self._key)
-                self._pool._release_cuda_cache()
-                LOGGER.warning('Retrying %s on CPU after GPU memory exhaustion', name)
+                    permanent = is_cuda_runtime_error(error)
+                    if not permanent and not is_memory_error(error):
+                        raise
+                    reason = f'{name}: {error}'
+                self._pool._fallback_to_cpu(self._key, engine, permanent=permanent, reason=reason)
                 return getattr(engine, name)(*args, **kwargs)
         return invoke
 
@@ -268,16 +343,24 @@ MODEL_POOL = ModelPool(int(os.environ.get('VOICE_EXTRACT_GPU_MODEL_LIMIT', '10')
 def pooled_encoder(factory, device, *weights, **kwargs):
     key = resource_key(getattr(factory, '__name__', type(factory).__qualname__), *weights)
     def create():
-        try:
-            return factory(device=device, **kwargs)
-        except Exception as error:
-            if device != 'cuda' or not is_memory_error(error):
-                raise
-        MODEL_POOL.evict_all_gpu()
-        try:
-            return factory(device=device, **kwargs)
-        except Exception as retry_error:
-            if not is_memory_error(retry_error):
-                raise
-        return factory(device='cpu', **kwargs)
+        for attempt in range(2):
+            if attempt:
+                MODEL_POOL.evict_all_gpu()
+            try:
+                return factory(device=device, **kwargs)
+            except Exception as error:
+                if device != 'cuda':
+                    raise
+                permanent = is_cuda_runtime_error(error)
+                if not permanent and not is_memory_error(error):
+                    raise
+                if permanent:
+                    LOGGER.warning('%s CUDA 初始化异常，永久切换至 CPU：%s', key[0], error)
+                    break
+        instance = factory(device='cpu', **kwargs)
+        if permanent:
+            instance._force_cpu_fallback = True
+        else:
+            instance._initialized_after_oom = True
+        return instance
     return MODEL_POOL.get((key, device, factory), create, device=device)

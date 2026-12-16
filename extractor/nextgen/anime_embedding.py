@@ -1,11 +1,15 @@
 """Local anime speaker encoders with checkpoint-compatible acoustic features."""
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import numpy as np
 import torch
 
+from ..model_pool import is_ort_fallback_error
+
+LOGGER = logging.getLogger(__name__)
 
 _MODEL_FILES = {
     "char": "anime-speaker-char/anime_speaker_char_ecapa.onnx",
@@ -72,20 +76,24 @@ class AnimeSpeakerOnnx:
         options.enable_mem_pattern = False
         self._options = options
         self._cpu_session = None
+        self._force_cpu_fallback = False
         self._cuda_provider_options = {
             "cudnn_conv_algo_search": "HEURISTIC",
             "arena_extend_strategy": "kSameAsRequested",
         }
         providers: list = ["CPUExecutionProvider"]
-        if str(device).startswith("cuda") and "CUDAExecutionProvider" in ort.get_available_providers():
+        cuda_requested = str(device).startswith("cuda")
+        if cuda_requested and "CUDAExecutionProvider" in ort.get_available_providers():
             # HEURISTIC + enable_mem_pattern=False avoids per-shape cuDNN search and multi-GB memory-pattern retention.
             providers.insert(0, ("CUDAExecutionProvider", self._cuda_provider_options))
         try:
             self.session = ort.InferenceSession(str(path), sess_options=options, providers=providers)
-        except Exception:
-            if providers == ["CPUExecutionProvider"]:
+        except Exception as error:
+            if len(providers) == 1 or not is_ort_fallback_error(error):
                 raise
             self.session = ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
+            self._force_cpu_fallback = True
+            LOGGER.warning("AnimeSpeakerOnnx(%s) CUDA 会话初始化异常，永久切换至 CPU：%s", variant, error)
         inputs, outputs = self.session.get_inputs(), self.session.get_outputs()
         if (len(inputs) != 1 or inputs[0].name != "features"
                 or inputs[0].shape[-1] != 80 or len(outputs) != 1
@@ -93,11 +101,23 @@ class AnimeSpeakerOnnx:
             raise ValueError("Unexpected anime speaker ONNX input/output contract")
         self.variant = variant
         self.path = path
-        self.device = self.session.get_providers()[0]
+        self.device = self._primary_provider()
+        if cuda_requested and self.device != "CUDAExecutionProvider" and not self._force_cpu_fallback:
+            self._force_cpu_fallback = True
+            LOGGER.warning("AnimeSpeakerOnnx(%s) 初始化时 ORT 未启用 CUDA，永久切换至 CPU", variant)
         from ..embedding_reuse import configure_cache
         configure_cache(self, path, implementation=__file__)
 
+    def _primary_provider(self) -> str:
+        provider = self.session.get_providers()[0]
+        return provider[0] if isinstance(provider, tuple) else provider
+
     def cpu_fallback(self) -> None:
+        if getattr(self, "_cpu_session", None) is not None:
+            self.session = self._cpu_session
+            self._cpu_session = None
+            self.device = "CPUExecutionProvider"
+            return
         session = getattr(self, "session", None)
         if session is not None and hasattr(session, "set_providers"):
             try:
@@ -113,7 +133,7 @@ class AnimeSpeakerOnnx:
         options = getattr(self, "_options", None)
         self.session = ort.InferenceSession(str(path), sess_options=options,
                                             providers=["CPUExecutionProvider"])
-        self.device = self.session.get_providers()[0]
+        self.device = self._primary_provider()
 
     def encode(self, waveform: torch.Tensor, *, sample_rate: int) -> np.ndarray:
         if sample_rate != 16000:
@@ -131,27 +151,51 @@ class AnimeSpeakerOnnx:
     def _encode(self, waveform):
         features = speechbrain_compatible_fbank(waveform)
         feat_batch = features.numpy()[None]
-        for run in (self.run_features, self.run_features_cpu):
-            vector = np.asarray(run(feat_batch), dtype=np.float32).reshape(-1)
+
+        def unit_vector(values):
+            vector = np.asarray(values, dtype=np.float32).reshape(-1)
             if vector.shape == (192,) and np.isfinite(vector).all():
                 norm = float(np.linalg.norm(vector))
-                if norm > 1e-8:
+                if np.isfinite(norm) and norm > 1e-8:
                     return vector / norm
+            return None
+
+        vector = unit_vector(self.run_features(feat_batch))
+        if vector is not None:
+            return vector
+        if not self._force_cpu_fallback and self._primary_provider() == "CUDAExecutionProvider":
+            recovered = unit_vector(self.run_features_cpu(feat_batch))
+            if recovered is not None:
+                LOGGER.warning("AnimeSpeakerOnnx(%s) CUDA 声纹无效，CPU 重试成功，永久切换至 CPU", self.variant)
+                self.cpu_fallback()
+                self._force_cpu_fallback = True
+                return recovered
         raise InsufficientSpeech("Anime speaker ONNX returned a degenerate embedding")
 
     def run_features(self, features: np.ndarray) -> np.ndarray:
         """Keep batched session calls inside the owning model-pool lease."""
-        return self.session.run(None, {"features": features})[0]
+        if self._force_cpu_fallback or self._primary_provider() != "CUDAExecutionProvider":
+            return self.run_features_cpu(features)
+        try:
+            result = self.session.run(None, {"features": features})[0]
+        except Exception as exc:
+            if not is_ort_fallback_error(exc):
+                raise
+            recovered = self.run_features_cpu(features)
+            LOGGER.warning("AnimeSpeakerOnnx(%s) CUDA/cuDNN 推理异常，永久切换至 CPU：%s", self.variant, exc)
+            self.cpu_fallback()
+            self._force_cpu_fallback = True
+            return recovered
+        actual_provider = self._primary_provider()
+        if actual_provider != "CUDAExecutionProvider":
+            self.device = actual_provider
+            self._force_cpu_fallback = True
+            LOGGER.warning("AnimeSpeakerOnnx(%s) 推理时 ORT 已自动回退，永久切换至 CPU", self.variant)
+        return result
 
     def run_features_cpu(self, features: np.ndarray) -> np.ndarray:
-        session = getattr(self, "session", None)
-        providers = session.get_providers() if hasattr(session, "get_providers") else []
-        if providers:
-            preferred = providers[0]
-            if isinstance(preferred, tuple):
-                preferred = preferred[0]
-            if preferred == "CPUExecutionProvider":
-                return session.run(None, {"features": features})[0]
+        if self._primary_provider() == "CPUExecutionProvider":
+            return self.session.run(None, {"features": features})[0]
 
         if getattr(self, "_cpu_session", None) is None:
             path = getattr(self, "path", None)

@@ -1,6 +1,19 @@
 """Resident universal WavLM engine; reference-conditioned heads stay task-local."""
+from __future__ import annotations
+
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 import torch
+
+
+def _module_device(module) -> torch.device | None:
+    for name in ('parameters', 'buffers'):
+        tensors = getattr(module, name, None)
+        if tensors is not None:
+            tensor = next(iter(tensors()), None)
+            if tensor is not None:
+                return tensor.device
+    return None
 
 
 class LocalIdentityEngine:
@@ -12,6 +25,7 @@ class LocalIdentityEngine:
         from .model_store import active_speaker_path
         target_device = torch.device(device if device == "cuda" and torch.cuda.is_available() else "cpu")
         self.device = target_device
+        self._force_cpu_fallback = False
         self._shared_verifier = None
         # Reuse the pooled WavLMSpeakerVerifier backbone when pointing at the
         # active global WavLM directory to avoid loading a duplicate 404 MB copy.
@@ -32,14 +46,31 @@ class LocalIdentityEngine:
         self.model.requires_grad_(False)
         self.processor = Wav2Vec2FeatureExtractor.from_pretrained(str(directory), local_files_only=True)
 
+    @contextmanager
+    def _backbone(self):
+        from .model_pool import MODEL_POOL
+        shared = self._shared_verifier
+        lease = MODEL_POOL.lease(shared._key, shared._device) if shared is not None else nullcontext(self)
+        with lease as owner:
+            self.model = owner.model
+            processor = owner.feature_extractor if shared is not None else self.processor
+            try:
+                yield owner, processor
+            finally:
+                if getattr(owner.model, '_local_force_cpu_fallback', False):
+                    owner.device = torch.device('cpu')
+                    owner._force_cpu_fallback = True
+                else:
+                    actual = _module_device(owner.model)
+                    if actual is not None:
+                        owner.device = actual
+
     def create_classifier(self, paths, **kwargs):
         from .local_identity_classifier import reference_conditioned_classifier
-        if self._shared_verifier is not None:
-            from .model_pool import MODEL_POOL
-            with MODEL_POOL.lease(self._shared_verifier._key, self._shared_verifier._device) as raw:
-                self.model = raw.model
-                return reference_conditioned_classifier(raw.model, raw.feature_extractor, raw.device, paths, **kwargs)
-        return reference_conditioned_classifier(self.model, self.processor, self.device, paths, **kwargs)
+        with self._backbone() as (owner, processor):
+            classifier = reference_conditioned_classifier(owner.model, processor, owner.device, paths, **kwargs)
+            owner.device = classifier.references.device
+            return classifier
 
     def score(self, classifier, wave):
         return self.score_batch(classifier, [wave], batch_size=1)[0]
@@ -48,26 +79,12 @@ class LocalIdentityEngine:
         if not waves:
             return []
         from .local_identity_classifier import pooled_features_batch
-        if self._shared_verifier is not None:
-            from .model_pool import MODEL_POOL
-            with MODEL_POOL.lease(self._shared_verifier._key, self._shared_verifier._device) as raw:
-                self.model = raw.model
-                pooled = pooled_features_batch(
-                    raw.model, raw.feature_extractor, raw.device, waves, batch_size=batch_size
-                )
-                if pooled.device.type == "cpu" and str(raw.device).startswith("cuda"):
-                    raw.device = torch.device("cpu")
-                    MODEL_POOL._cpu_pinned.add(self._shared_verifier._key)
-                classifier.to(pooled.device)
-                logits = classifier(pooled).detach().float().cpu().flatten()
-                return [float(v) for v in logits]
-        pooled = pooled_features_batch(
-            self.model, self.processor, self.device, waves, batch_size=batch_size
-        )
-        self.device = pooled.device
-        classifier.to(pooled.device)
-        logits = classifier(pooled).detach().float().cpu().flatten()
-        return [float(v) for v in logits]
+        with self._backbone() as (owner, processor):
+            pooled = pooled_features_batch(owner.model, processor, owner.device, waves, batch_size=batch_size)
+            owner.device = pooled.device
+            classifier.to(pooled.device)
+            logits = classifier(pooled).detach().float().cpu().flatten()
+            return [float(value) for value in logits]
 
     def to_device(self, device):
         if self._shared_verifier is not None:

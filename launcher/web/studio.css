@@ -4272,6 +4272,582 @@ html.has-custom-bg .setup-container {
   word-break: break-word;
 }
 
+/* ============================================================================
+   GPU Runtime Auto-Detection, Updater Runtime Card & Switch Runtime Modal
+   ============================================================================ */
+
+/* Shared runtime pills, compute-cap tag & driver warning banner */
+.runtime-env-pill {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+  color: var(--text-secondary);
+  font-weight: 550;
+}
+
+.runtime-gpu-pill {
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.runtime-cap-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--bg-inset);
+  border: 1px solid var(--border-strong);
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+.runtime-arrow {
+  color: var(--accent);
+  font-weight: 700;
+  font-size: 12.5px;
+  line-height: 1;
+  user-select: none;
+}
+
+.runtime-driver-alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--sem-partial-soft);
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid var(--sem-partial);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.runtime-alert-ico {
+  width: 15px;
+  height: 15px;
+  color: var(--sem-partial);
+  margin-top: 1px;
+  flex: none;
+}
+
+.runtime-driver-alert-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.runtime-driver-alert-title {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--sem-partial);
+}
+
+.runtime-driver-alert-msg {
+  font-size: 11.5px;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+/* Setup Gate: hardware match & compact runtime profile selector */
+.setup-runtime-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.setup-runtime-card.is-highlight {
+  border-color: rgba(var(--accent-rgb), 0.36);
+  border-left: 3px solid var(--accent);
+}
+
+.setup-runtime-card.is-warning {
+  border-color: var(--border-strong);
+  border-left: 3px solid var(--sem-partial);
+}
+
+.setup-runtime-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.setup-runtime-match {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 240px;
+  flex: 1 1 320px;
+}
+
+.setup-runtime-match-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.setup-runtime-gpu {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.setup-runtime-reason {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.setup-runtime-control {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  flex: 0 1 268px;
+  min-width: 220px;
+}
+
+.setup-runtime-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  letter-spacing: 0.02em;
+}
+
+.setup-runtime-select {
+  width: 100%;
+  background: var(--bg-inset);
+}
+
+.setup-runtime-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.setup-runtime-foot .is-caution {
+  color: var(--sem-partial);
+  font-weight: 550;
+}
+
+/* Updater Modal: header, up-to-date banner, runtime migration card & flow badges */
+.updater-uptodate-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--sem-correct-soft);
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid var(--sem-correct);
+}
+
+.updater-uptodate-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.updater-uptodate-title {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--sem-correct);
+}
+
+.updater-header-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.updater-header-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.updater-header-title {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--text-primary);
+  letter-spacing: -0.01em;
+}
+
+.updater-sub-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  margin-top: 3px;
+}
+
+.updater-runtime-card {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+  border: 1px solid rgba(var(--accent-rgb), 0.34);
+  border-left: 3px solid var(--accent);
+}
+
+.updater-runtime-card.is-warning {
+  background: var(--sem-partial-soft);
+  border-color: var(--border-strong);
+  border-left-color: var(--sem-partial);
+}
+
+.updater-runtime-card.is-warning .runtime-driver-alert {
+  background: var(--bg-panel);
+}
+
+.updater-runtime-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 10px;
+  flex-wrap: wrap;
+}
+
+.updater-runtime-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.updater-runtime-ico {
+  width: 15px;
+  height: 15px;
+  color: var(--accent);
+  flex: none;
+}
+
+.updater-runtime-card.is-warning .updater-runtime-ico {
+  color: var(--sem-partial);
+}
+
+.updater-runtime-title {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.updater-runtime-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.runtime-flow-badges {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+}
+
+.runtime-flow-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: var(--radius-xs);
+  font-size: 11.5px;
+  font-weight: 550;
+  border: 1px solid var(--border);
+  line-height: 1.45;
+}
+
+.runtime-flow-badge.is-from {
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+
+.runtime-flow-badge.is-to {
+  background: var(--accent-soft);
+  border-color: rgba(var(--accent-rgb), 0.42);
+  color: var(--accent);
+  font-weight: 650;
+}
+
+.updater-runtime-card.is-warning .runtime-flow-badge.is-to {
+  background: var(--sem-partial-soft);
+  border-color: var(--sem-partial);
+  color: var(--sem-partial);
+}
+
+.runtime-flow-arrow {
+  color: var(--accent);
+  font-weight: 700;
+  font-size: 13px;
+  line-height: 1;
+  user-select: none;
+}
+
+.updater-runtime-card.is-warning .runtime-flow-arrow {
+  color: var(--sem-partial);
+}
+
+.updater-runtime-reason {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.updater-runtime-opt {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.updater-runtime-opt-hint {
+  font-size: 11.5px;
+}
+
+.updater-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.updater-progress-wrap.is-error #upd-prog-msg,
+.runtime-switch-progress.is-error #rt-prog-msg {
+  color: var(--sem-wrong);
+}
+
+.updater-progress-wrap.is-error .progress-fill,
+.runtime-switch-progress.is-error .progress-fill {
+  background: var(--sem-wrong);
+}
+
+.updater-progress-wrap.is-complete .progress-fill,
+.runtime-switch-progress.is-complete .progress-fill {
+  background: var(--sem-correct);
+}
+
+/* Settings View: AI Runtime Environment row */
+.settings-runtime-row {
+  align-items: center;
+}
+
+.settings-runtime-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.settings-runtime-meta {
+  font-size: 12px;
+  margin-top: 1px;
+}
+
+.settings-runtime-gpu-note {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  margin-top: 2px;
+  line-height: 1.4;
+}
+
+.settings-runtime-gpu-note.is-warning {
+  color: var(--sem-partial);
+}
+
+/* Switch Runtime Modal */
+.runtime-switch-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+  font-size: 12px;
+}
+
+.runtime-switch-summary-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.runtime-switch-summary-val {
+  color: var(--text-primary);
+  font-weight: 550;
+  text-align: right;
+  word-break: break-word;
+}
+
+.runtime-profile-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.runtime-profile-option {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.runtime-profile-option:hover:not(.is-disabled) {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+}
+
+.runtime-profile-option.is-selected {
+  border-color: rgba(var(--accent-rgb), 0.52);
+  background: var(--accent-soft);
+}
+
+.runtime-profile-option.is-disabled {
+  opacity: 0.58;
+  cursor: not-allowed;
+}
+
+.runtime-profile-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.runtime-profile-main input[type="radio"] {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 15px;
+  height: 15px;
+  margin: 2px 0 0;
+  border-radius: 50%;
+  border: 1.5px solid var(--border-strong);
+  background: var(--bg-panel);
+  display: grid;
+  place-items: center;
+  flex: none;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.runtime-profile-main input[type="radio"]:checked {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.runtime-profile-main input[type="radio"]:checked::after {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent-ink);
+}
+
+.runtime-profile-main input[type="radio"]:disabled {
+  cursor: not-allowed;
+}
+
+.runtime-profile-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.runtime-profile-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.runtime-profile-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.runtime-profile-desc {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.runtime-profile-size {
+  flex: none;
+  font-size: 11.5px;
+  padding-top: 2px;
+  white-space: nowrap;
+}
+
+.runtime-switch-note {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.runtime-switch-note.is-warning {
+  background: var(--sem-partial-soft);
+  border-color: var(--border-strong);
+  border-left: 3px solid var(--sem-partial);
+  color: var(--text-primary);
+}
+
+.runtime-switch-relaunch {
+  font-size: 12px;
+}
+
 /* Toast notifications */
 .toast-root {
   position: fixed;
@@ -4456,6 +5032,36 @@ body.is-file-dragging .console-section[data-drop-zone].is-drop-active::after {
   }
   .btn-label {
     display: none;
+  }
+  .setup-runtime-control {
+    flex: 1 1 230px;
+  }
+}
+
+@media (max-width: 820px) {
+  .diag-grid {
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  }
+  .setup-runtime-control {
+    flex: 1 1 100%;
+    max-width: none;
+  }
+  .settings-runtime-row {
+    flex-wrap: wrap;
+    align-items: flex-start;
+  }
+  .runtime-gpu-pill {
+    max-width: 100%;
+  }
+}
+
+@media (max-width: 560px) {
+  .runtime-profile-option {
+    flex-direction: column;
+    gap: 6px;
+  }
+  .runtime-profile-size {
+    padding-left: 25px;
   }
 }
 

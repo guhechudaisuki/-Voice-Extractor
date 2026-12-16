@@ -53,6 +53,7 @@ a = Analysis(
         "launcher.desktop_bootstrap",
         "launcher.desktop_settings",
         "launcher.portable_resources",
+        "launcher.runtime_profile",
         "launcher.release_manifest",
         "launcher.corpus_worker",
         "launcher.feedback",

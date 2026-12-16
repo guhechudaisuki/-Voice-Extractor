@@ -18,7 +18,7 @@ import torchaudio
 
 from .config import CAMPLUS_MODEL, SV_CODE, SV_MODEL, WAVLM_SV_MODEL, WESPEAKER_MODEL
 from .audio import load_mono
-from .model_pool import is_memory_error, pooled_encoder
+from .model_pool import is_memory_error, is_ort_fallback_error, pooled_encoder
 from .feature_bus import shared_fbank, shared_fbank_centered
 from .types import TimeSpan
 
@@ -898,6 +898,10 @@ class WavLMSpeakerVerifier:
         )
 
 
+class _InvalidEmbeddingError(ValueError):
+    """WeSpeaker returned an invalid embedding batch."""
+
+
 class WeSpeakerVerifier:
     """ONNX verifier with CUDA acceleration and CPU fallback."""
 
@@ -914,12 +918,14 @@ class WeSpeakerVerifier:
         options.enable_mem_pattern = False
         self._options = options
         self._cpu_session = None
+        self._force_cpu_fallback = False
         self._cuda_provider_options = {
             "cudnn_conv_algo_search": "HEURISTIC",
             "arena_extend_strategy": "kSameAsRequested",
         }
         providers: list = ["CPUExecutionProvider"]
-        if str(device).startswith("cuda") and "CUDAExecutionProvider" in onnxruntime.get_available_providers():
+        cuda_requested = str(device).startswith("cuda")
+        if cuda_requested and "CUDAExecutionProvider" in onnxruntime.get_available_providers():
             providers.insert(0, ("CUDAExecutionProvider", self._cuda_provider_options))
         try:
             self.session = onnxruntime.InferenceSession(
@@ -929,7 +935,12 @@ class WeSpeakerVerifier:
                 raise
             self.session = onnxruntime.InferenceSession(
                 str(WESPEAKER_MODEL), sess_options=options, providers=["CPUExecutionProvider"])
+            self._force_cpu_fallback = True
+            LOGGER.warning("WeSpeaker CUDA 会话初始化异常，永久切换至 CPU：%s", exc)
         self.device = self._primary_provider()
+        if cuda_requested and self.device != "CUDAExecutionProvider" and not self._force_cpu_fallback:
+            self._force_cpu_fallback = True
+            LOGGER.warning("WeSpeaker 初始化时 ORT 未启用 CUDA，永久切换至 CPU")
         configure_cache(self, WESPEAKER_MODEL)
         self.input_name = self.session.get_inputs()[0].name
         self.output_name = self.session.get_outputs()[0].name
@@ -1011,15 +1022,22 @@ class WeSpeakerVerifier:
                 return F.normalize(raw, p=2, dim=1)
             detail = _embedding_failure_detail(raw, label=type(self).__name__, device=provider,
                                                input_shape=batch.shape)
-            raise ValueError(f"WeSpeaker 声纹无效：{detail}")
+            raise _InvalidEmbeddingError(f"WeSpeaker 声纹无效：{detail}")
 
         provider = self._primary_provider()
         if provider != "CPUExecutionProvider" and not getattr(self, "_force_cpu_fallback", False):
             try:
                 embeddings = self.session.run([self.output_name], {self.input_name: batch})[0]
-                return checked(embeddings, provider)
+                actual_provider = self._primary_provider()
+                if actual_provider != "CUDAExecutionProvider":
+                    self.device = actual_provider
+                    self._force_cpu_fallback = True
+                    LOGGER.warning("WeSpeaker 推理时 ORT 已自动回退，永久切换至 CPU")
+                return checked(embeddings, actual_provider)
             except Exception as exc:
-                if is_memory_error(exc):
+                if getattr(self, "_force_cpu_fallback", False) or is_memory_error(exc):
+                    raise
+                if not isinstance(exc, _InvalidEmbeddingError) and not is_ort_fallback_error(exc):
                     raise
                 recovered = checked(self.run_features_cpu(batch), "CPUExecutionProvider")
                 LOGGER.warning("WeSpeaker CUDA 推理异常，CPU 重试成功，将此编码器固定至 CPU (input_shape=%s)：%s",

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import gc
+import logging
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,7 +18,10 @@ from .audio import load_mono
 from .config import OVERLAP_MODEL, PANNS_LABELS, PANNS_MODEL, VENDOR_ROOT
 from .subtitles import SubtitleGuide
 from .types import TimeSpan
-from .model_pool import is_memory_error
+from .model_pool import (ModelPool, cuda_with_fp32_retry, is_cuda_runtime_error,
+                         is_memory_error, is_ort_fallback_error)
+
+LOGGER = logging.getLogger(__name__)
 
 
 def _merge_spans(spans: list[TimeSpan], gap: float = 0.08) -> list[TimeSpan]:
@@ -81,6 +85,7 @@ class OverlapDetector:
 
     def __init__(self, device: str = 'cuda', batch_size: int = 16) -> None:
         self.device = device
+        self._force_cpu_fallback = False
         self.batch_size = max(1, int(batch_size))
         options = ort.SessionOptions()
         options.intra_op_num_threads = max(1, min(4, (torch.get_num_threads() or 1)))
@@ -91,24 +96,37 @@ class OverlapDetector:
             'cudnn_conv_algo_search': 'HEURISTIC',
         }
         providers: list = ['CPUExecutionProvider']
-        if device == 'cuda' and 'CUDAExecutionProvider' in ort.get_available_providers():
+        cuda_requested = str(device).startswith('cuda')
+        if cuda_requested and 'CUDAExecutionProvider' in ort.get_available_providers():
             providers.insert(0, ('CUDAExecutionProvider', self._cuda_provider_options))
         try:
             self.session = ort.InferenceSession(str(OVERLAP_MODEL), sess_options=options, providers=providers)
-        except Exception:
-            if providers == ['CPUExecutionProvider']:
+        except Exception as error:
+            if len(providers) == 1 or not is_ort_fallback_error(error):
                 raise
             self._cpu_session()
-        self.device = ('cuda' if 'CUDAExecutionProvider' in self.session.get_providers() else 'cpu')
+            self._force_cpu_fallback = True
+            LOGGER.warning('OverlapDetector CUDA 会话初始化异常，永久切换至 CPU：%s', error)
+        self.device = 'cuda' if self._primary_provider() == 'CUDAExecutionProvider' else 'cpu'
+        if cuda_requested and self.device != 'cuda' and not self._force_cpu_fallback:
+            self._force_cpu_fallback = True
+            LOGGER.warning('OverlapDetector 初始化时 ORT 未启用 CUDA，永久切换至 CPU')
         # Some distributed pyannote graphs have a fixed batch dimension.
         shape = self.session.get_inputs()[0].shape
         if isinstance(shape[0], int):
             self.batch_size = 1
 
+    def _primary_provider(self) -> str:
+        provider = self.session.get_providers()[0]
+        return provider[0] if isinstance(provider, tuple) else provider
+
     def _cpu_session(self):
         self.session = ort.InferenceSession(str(OVERLAP_MODEL), sess_options=self.options,
                                            providers=['CPUExecutionProvider'])
         self.device = 'cpu'
+
+    def cpu_fallback(self) -> None:
+        self._cpu_session()
 
     def _infer_windows(self, waveform, plans):
         offset = 0
@@ -120,18 +138,36 @@ class OverlapDetector:
                 ratios.append(min(1., len(part) / self.WINDOW_SAMPLES))
                 waves.append(np.pad(part[:self.WINDOW_SAMPLES],
                                     (0, max(0, self.WINDOW_SAMPLES - len(part)))))
+            inputs = {'x': np.stack(waves)[:, None].astype(np.float32)}
             try:
-                values = self.session.run(None, {'x': np.stack(waves)[:, None].astype(np.float32)})[0]
+                values = self.session.run(None, inputs)[0]
             except Exception as error:
-                if self.device != 'cuda' or not is_memory_error(error):
+                if self.device != 'cuda':
                     raise
-                values = None
-            if values is None:
-                if self.batch_size > 1:
-                    self.batch_size = max(1, self.batch_size // 2)
-                else:
+                if is_memory_error(error):
+                    if self.batch_size > 1:
+                        self.batch_size = max(1, self.batch_size // 2)
+                        continue
                     self._cpu_session()
-                continue
+                elif is_ort_fallback_error(error):
+                    LOGGER.warning('OverlapDetector CUDA/cuDNN 推理异常，永久切换至 CPU：%s', error)
+                    self._cpu_session()
+                    self._force_cpu_fallback = True
+                else:
+                    raise
+                values = self.session.run(None, inputs)[0]
+            if self.device == 'cuda' and self._primary_provider() != 'CUDAExecutionProvider':
+                self.device = 'cpu'
+                self._force_cpu_fallback = True
+                LOGGER.warning('OverlapDetector 推理时 ORT 已自动回退，永久切换至 CPU')
+            if not np.isfinite(values).all():
+                if self.device == 'cuda':
+                    LOGGER.warning('OverlapDetector CUDA 输出含 NaN/Inf，永久切换至 CPU')
+                    self._cpu_session()
+                    self._force_cpu_fallback = True
+                    values = self.session.run(None, inputs)[0]
+                if not np.isfinite(values).all():
+                    raise ValueError('OverlapDetector CPU 推理输出含 NaN/Inf，无法判断重叠语音')
             for plan, output, ratio in zip(batch, values, ratios):
                 probabilities = self._softmax(output)
                 yield plan, probabilities[:max(1, round(len(probabilities) * ratio))]
@@ -342,6 +378,8 @@ class SingingDetector:
 
     def __init__(self, device: str = "cpu") -> None:
         self.device = torch.device("cuda" if device == "cuda" and torch.cuda.is_available() else "cpu")
+        self._disable_cudnn = False
+        self._force_cpu_fallback = False
         with PANNS_LABELS.open("r", encoding="utf-8") as handle:
             rows = list(csv.DictReader(handle))
         self.labels = [row["display_name"] for row in rows]
@@ -354,31 +392,56 @@ class SingingDetector:
         try:
             self.model.to(self.device)
         except RuntimeError as error:
-            if not is_memory_error(error):
+            if self.device.type != 'cuda':
                 raise
-            self.device = torch.device('cpu')
-            self.model.to(self.device)
+            if is_cuda_runtime_error(error):
+                self._force_cpu_fallback = True
+                LOGGER.warning('SingingDetector CUDA 初始化异常，永久切换至 FP32 CPU：%s', error)
+            elif is_memory_error(error):
+                self._initialized_after_oom = True
+            else:
+                raise
+            self.cpu_fallback()
 
-    def _scores(self, batch):
-        try:
-            with torch.inference_mode(), torch.autocast('cuda', enabled=self.device.type == 'cuda'):
-                scores = self.model(batch.to(self.device)).float().cpu()
-            if not bool(torch.isfinite(scores).all()):
-                with torch.inference_mode(), torch.autocast('cuda', enabled=False):
-                    scores = self.model(batch.float().to(self.device)).float().cpu()
-                if not bool(torch.isfinite(scores).all()):
-                    raise ValueError('Nonfinite singing evidence; refusing to classify audio')
-            return scores
-        except RuntimeError as error:
-            if self.device.type != 'cuda' or not is_memory_error(error):
-                raise
-        if len(batch) > 1:
-            middle = len(batch) // 2
-            return torch.cat((self._scores(batch[:middle]), self._scores(batch[middle:])))
+    def cpu_fallback(self) -> None:
         self.model.cpu().float()
         self.device = torch.device('cpu')
-        torch.cuda.empty_cache()
-        return self._scores(batch)
+        ModelPool._release_cuda_cache()
+
+    @torch.inference_mode()
+    def _scores(self, batch):
+        def infer(fp32):
+            inputs = batch.to(self.device, dtype=torch.float32)
+            if not fp32:
+                with torch.autocast('cuda', enabled=True):
+                    scores = self.model(inputs).float().cpu()
+                if bool(torch.isfinite(scores).all()):
+                    return scores
+            with torch.autocast('cuda', enabled=False):
+                scores = self.model(inputs).float().cpu()
+            if not bool(torch.isfinite(scores).all()):
+                if self.device.type == 'cpu':
+                    raise ValueError('SingingDetector CPU 推理输出含 NaN/Inf，无法判断歌声')
+                raise RuntimeError('SingingDetector GPU FP32 推理输出含 NaN/Inf')
+            return scores
+
+        if self.device.type != 'cuda':
+            return infer(True)
+        try:
+            scores, self._disable_cudnn = cuda_with_fp32_retry(
+                infer, disable_cudnn=self._disable_cudnn, label='SingingDetector', logger=LOGGER)
+            return scores
+        except RuntimeError as error:
+            permanent = not is_memory_error(error)
+            if permanent:
+                LOGGER.warning('SingingDetector 禁用 cuDNN 后仍推理异常，永久切换至 FP32 CPU：%s', error)
+        if not permanent and len(batch) > 1:
+            middle = len(batch) // 2
+            return torch.cat((self._scores(batch[:middle]), self._scores(batch[middle:])))
+        self.cpu_fallback()
+        if permanent:
+            self._force_cpu_fallback = True
+        return infer(True)
 
     def close(self) -> None:
         if hasattr(self, "model"):

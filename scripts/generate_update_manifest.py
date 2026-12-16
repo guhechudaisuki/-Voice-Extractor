@@ -18,9 +18,9 @@ if str(ROOT) not in sys.path:
 from launcher.app_updater import APP_BUILD, APP_VERSION, GITHUB_REPO, SKIP_MANIFEST_SYNC_FILES
 
 DEFAULT_CHANGELOG = [
-    "修复「试听与导出」窗口最大化后还原/缩小窗口时波形进度条被挤压截断及画布缩放失步问题，优化视频预览与波形区响应式高度",
-    "升级「合并多批次数据集」支持无参考/多角色批次按文件夹树展开精准选择说话人（未标注说话人合并时自动信任主输出，严禁整批混导），并将「一键信任主输出」改为相对于单个说话人生效",
-    "新增本地隐私脱敏反馈日志（logs/feedback/<批次编号>.json），自动记录运行环境、阶段耗时、异常分类与复核覆盖率，不包含音视频、台词与本地路径",
+    "新增 RTX 50 系（Blackwell sm_120）显卡自动识别与双运行库管理（标准版 CUDA 11.8 / 50 系专版 CUDA 12.8），安装器与在线更新器可按显卡自动匹配，并支持在更新弹窗与偏好设置中一键无损升级/切换运行库（内置华为云、NPMMirror、上海交大、南京大学、清华、中科大、阿里云国内多镜像级联与失败自动回滚）",
+    "全面加固全引擎（重叠检测、歌声扫描、Anime/WeSpeaker 声纹、Whisper、UVR5、WavLM 局部身份与模型池）非 OOM CUDA/cuDNN 异常恢复、ORT 静默降级状态同步及永久 CPU 兜底机制，彻底修复新架构显卡在旧运行库下中途崩溃问题",
+    "新增 CTranslate2 4.9+ 与 Transformers 4.43 的 Whisper 首次转换兼容层、Windows CUDA 12 / cuDNN 9 便携 DLL 路径自动注入，并修复更新进度条单调性与现代 pip 自动升级",
 ]
 
 
@@ -56,6 +56,8 @@ def generate(
     exe_file: Path,
     output_manifest: Path,
     dist_manifest: Path,
+    runtime_cu118_zip: Path | None = None,
+    runtime_cu128_zip: Path | None = None,
 ) -> dict:
     if not resources_zip.is_file():
         raise FileNotFoundError(resources_zip)
@@ -65,6 +67,19 @@ def generate(
         raise FileNotFoundError(exe_file)
 
     release_base = f"https://github.com/{GITHUB_REPO}/releases/download/{release_tag}"
+    runtime_archives = {}
+    for profile, zip_path in (("cu118", runtime_cu118_zip), ("cu128", runtime_cu128_zip)):
+        if zip_path is None:
+            continue
+        if not zip_path.is_file():
+            raise FileNotFoundError(zip_path)
+        if not zipfile.is_zipfile(zip_path):
+            raise ValueError(f"运行库压缩包无效：{zip_path}")
+        runtime_archives[profile] = {
+            "url": f"{release_base}/{zip_path.name}",
+            "sha256": sha256_file(zip_path),
+            "size": zip_path.stat().st_size,
+        }
     raw_base = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main"
     tracked = git_tracked_set()
 
@@ -135,6 +150,8 @@ def generate(
         "files": files_map,
     }
 
+    if runtime_archives:
+        manifest["runtime_archives"] = runtime_archives
     encoded = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     output_manifest.parent.mkdir(parents=True, exist_ok=True)
     output_manifest.write_bytes(encoded)
@@ -145,8 +162,10 @@ def generate(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", default="v1.3.4", help="GitHub Release tag for asset URLs")
+    parser.add_argument("--tag", default="v1.3.5", help="GitHub Release tag for asset URLs")
     parser.add_argument("--dist", type=Path, default=ROOT / "dist")
+    parser.add_argument("--runtime-cu118-zip", type=Path, help="标准版 CUDA 11.8 运行库 ZIP")
+    parser.add_argument("--runtime-cu128-zip", type=Path, help="RTX 50 系 CUDA 12.8 运行库 ZIP")
     args = parser.parse_args()
     dist_dir = args.dist.resolve()
     result = generate(
@@ -156,6 +175,8 @@ if __name__ == "__main__":
         exe_file=dist_dir / "VoiceExtractor.exe",
         output_manifest=ROOT / "launcher" / "update_manifest.json",
         dist_manifest=dist_dir / "update_manifest.json",
+        runtime_cu118_zip=args.runtime_cu118_zip,
+        runtime_cu128_zip=args.runtime_cu128_zip,
     )
     print(
         f"Generated update_manifest.json (v{result['version']} build {result['build']}): "

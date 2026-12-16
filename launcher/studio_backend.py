@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass
 from functools import lru_cache
 import io
 import json
+import logging
 import math
 import os
 from pathlib import Path, PureWindowsPath
@@ -37,7 +38,7 @@ from extractor.types import new_batch_id
 from launcher.feedback import BatchFeedback, sync_reviews
 from launcher.app_updater import (
     APP_BUILD, apply_update_plan, compute_update_plan, fetch_remote_manifest,
-    format_bytes, local_version_info, relaunch_application,
+    format_bytes, load_update_state, local_version_info, relaunch_application, runtime_archive_for, save_update_state,
 )
 from launcher.corpus_worker import (
     _row_speaker as _speaker, execute, invoke, load_batch_manifest, manifest_path,
@@ -54,6 +55,7 @@ from launcher.desktop_settings import DEFAULT_SETTINGS, _clamp_float, load_setti
 from launcher.media_probe import probe_media_streams, resolve_ffprobe, select_best_embedded_subtitle, select_default_audio_stream, win_cli_path
 from launcher.portable_resources import resolve_frozen_python
 from launcher.review_store import existing_review_path, read_review, review_path, write_review
+from launcher.runtime_profile import PROFILE_CU118, PROFILE_CU128, inspect_installed_runtime
 from launcher.training_material import (
     _resolve_stem_for_row, _sanitize_seed_folder_name, discover_batch_speakers, export_batch_seeds,
     high_confidence_borderline, information_rank,
@@ -1151,6 +1153,7 @@ class StudioBackend:
         self._background = None
         self._task_state = {}
         self._plans = {}
+        self._checking_updates = False
         self._peaks = OrderedDict()
         self._media_slices = OrderedDict()
         self._video_slices = OrderedDict()
@@ -1160,6 +1163,7 @@ class StudioBackend:
         self._process = self._process_job = self._reader = None
         self._stt_queue = queue.Queue()
         self._stt_ready = threading.Condition(self.lock)
+        self._runtime_switching = False
         self._stt_proc = self._stt_job = self._stt_replies = self._stt_thread = None
         self._cancelled = False
         self._last_heartbeat = None
@@ -1185,6 +1189,8 @@ class StudioBackend:
     def _claim(self, name):
         if self.shutdown_requested.is_set() or self._activity:
             raise BusyError(f"当前操作尚未结束：{self._activity or '关闭中'}")
+        if self._checking_updates and name in ("update", "runtime_switch", "install"):
+            raise BusyError("正在检查更新，请稍后再试")
         self._activity = name
 
     def _background_task(self, name, event, work):
@@ -1201,8 +1207,10 @@ class StudioBackend:
                 status, message, extra = "error", str(exc), {"error": str(exc)}
             else:
                 status, message, extra = "complete", "完成", {"result": result}
-            with self.lock:
+            with self._stt_ready:
                 self._activity = None
+                self._runtime_switching = False
+                self._stt_ready.notify_all()
                 publish(status, 1, message, **extra)
 
         with self.lock:
@@ -1437,13 +1445,11 @@ class StudioBackend:
             root, ctx, scan = self.install_root, self.context, self.inspection
             if "component_rows" not in scan:
                 quick = quick_component_snapshot(root, ctx.python if ctx else None)
-                if not scan:
-                    self.inspection = dict(quick)
-                scan = {**quick, **scan}
+                self.inspection = scan = {**quick, **scan}
             runtime = scan.get("runtime") or {}
             gpu = scan.get("nvidia") or {}
             version = local_version_info(root)
-            return {
+            state = {
                 "version": version.get("version", APP_VERSION), "build": version.get("build", APP_BUILD),
                 "status": "ready" if ctx else "needs_setup", "install_root": str(root),
                 "python": str((ctx.python if ctx else scan.get("python") or scan.get("any_python")) or ""),
@@ -1455,10 +1461,35 @@ class StudioBackend:
                                 "logs": str(root / "logs"), "seeds": str(root / "seeds")},
                 "inspection": scan, "settings": self.get_settings(), "tasks": dict(self._task_state),
             }
+        compat = scan.get("runtime_compat")
+        if not compat:
+            compat = self._inspect_runtime(root)
+            if compat:
+                with self.lock:
+                    if self.install_root == root and self.inspection is scan:
+                        self.inspection["runtime_compat"] = compat
+        state["runtime_compat"] = compat
+        return state
+
+    @staticmethod
+    def _inspect_runtime(root):
+        try:
+            return inspect_installed_runtime(root)
+        except Exception:
+            logging.getLogger(__name__).warning("无法读取运行库兼容性信息", exc_info=True)
+            return {}
+
+    @staticmethod
+    def _runtime_profile(value):
+        profile = str(value or "").strip() or None
+        if profile not in (None, "auto", PROFILE_CU118, PROFILE_CU128):
+            raise ValueError("运行库版本仅支持 auto、cu118 或 cu128")
+        return profile
 
     def bootstrap(self, action, data):
         root = _path(data.get("install_root") or self.install_root).resolve()
         mode = data.get("mode", "portable")
+        runtime_profile = self._runtime_profile(data.get("runtime_profile")) if action == "install" else None
         selection = {key: _list(data[key], key) for key in ("selected_groups", "component_keys")
                      if action == "install" and key in data}
         zero_entry = selection.get("selected_groups") == [] and "component_keys" not in selection
@@ -1478,11 +1509,14 @@ class StudioBackend:
                         cached.assets = dict(inspection["assets"])
                         context = cached
             else:
+                if mode in ("portable", "python", "resources") and not zero_entry:
+                    self._pause_runtime_worker()
                 if mode == "portable":
-                    context = prepare_portable_context(root, report, **selection)
+                    context = prepare_portable_context(root, report, runtime_profile=runtime_profile, **selection)
                 elif mode in ("python", "resources"):
-                    python = install_python_runtime(root, report) if mode == "python" and not zero_entry else None
-                    context = prepare_context(root, python, report, **selection)
+                    python = (install_python_runtime(root, report, runtime_profile=runtime_profile)
+                              if mode == "python" and not zero_entry else None)
+                    context = prepare_context(root, python, report, runtime_profile=runtime_profile, **selection)
                 else:
                     raise ValueError("未知安装方式")
                 inspection = inspect_installation(root, preferred_python=context.python, reporter=report)
@@ -1494,6 +1528,8 @@ class StudioBackend:
                     self.output_root = root / "output"
                 self.context, self.install_root, self.inspection = context, root, scan
                 self._verified_python = None
+                if action == "install":
+                    self._plans.pop(root, None)
             result = {"status": "ready" if context else "needs_setup"}
             if zero_entry:
                 result["zero_model_entry"] = True
@@ -2434,7 +2470,8 @@ class StudioBackend:
             proc = None
             try:
                 with self._stt_ready:
-                    self._stt_ready.wait_for(lambda: self._activity != "extraction" or self.shutdown_requested.is_set())
+                    self._stt_ready.wait_for(lambda: self.shutdown_requested.is_set() or (
+                        self._activity != "extraction" and not self._runtime_switching))
                     if self.shutdown_requested.is_set():
                         raise RuntimeError("工作室已关闭")
                     if self._stt_proc is None or self._stt_proc.poll() is not None:
@@ -3378,6 +3415,15 @@ class StudioBackend:
         return execute
 
     def export_seeds(self, identifier, data):
+        with self.lock:
+            self._claim("export_seeds")
+        try:
+            return self._export_seeds(identifier, data)
+        finally:
+            with self.lock:
+                self._activity = None
+
+    def _export_seeds(self, identifier, data):
         runner = self._export_runner(data.get("condition_duration"))
         label = str(data.get("speaker_label") or "").strip()
         safe_name = _sanitize_seed_folder_name(str(data.get("speaker_name") or label or "target"), 1)
@@ -3546,12 +3592,24 @@ class StudioBackend:
                 self._activity = None
 
     def check_updates(self):
+        manifest = fetch_remote_manifest()
         with self.lock:
+            if self._checking_updates or self._activity in ("update", "runtime_switch", "install"):
+                raise BusyError("正在检查更新、安装或切换运行库，请稍后再试")
             root = self.install_root
-        plan = compute_update_plan(root, fetch_remote_manifest())
-        with self.lock:
-            self._plans[root] = plan
+            self._checking_updates = True
+        try:
+            plan = compute_update_plan(root, manifest)
+            with self.lock:
+                self._plans[root] = plan
+        finally:
+            with self.lock:
+                self._checking_updates = False
         return {"has_update": plan.has_update, "is_newer_version": plan.is_newer_version,
+                "has_code_update": plan.has_code_update, "runtime_compat": plan.runtime_compat,
+                "runtime_migration": asdict(plan.runtime_migration) if plan.runtime_migration else None,
+                "runtime_download_bytes": plan.runtime_download_bytes,
+                "runtime_download_size": format_bytes(plan.runtime_download_bytes),
                 "current_version": plan.current_version, "current_build": plan.current_build,
                 "remote_version": plan.remote_version, "remote_build": plan.remote_build,
                 "changelog": plan.changelog, "published_at": plan.published_at,
@@ -3559,21 +3617,89 @@ class StudioBackend:
                 "changed_files": [asdict(f) for f in plan.changed_files], "removed_files": plan.removed_files,
                 "exe_update": asdict(plan.exe_update) if plan.exe_update else None}
 
+    def _require_runtime_idle(self):
+        if self._process is not None or self._activity in ("extraction", "export", "export_seeds", "merge"):
+            raise BusyError("当前有正在运行的提取或导出任务，请先等待完成或取消后再切换运行环境")
+
+    def _pause_runtime_worker(self):
+        with self._stt_ready:
+            self._runtime_switching = True
+            self._stop_stt_worker()
+
+    def _refresh_runtime(self, root):
+        with self.lock:
+            self._verified_python = None
+            self._plans.pop(root, None)
+            self.inspection = {}
+            previous = self.context
+        python = InstallLayout(root).python
+        context = load_cached_context(root) or previous
+        scan = quick_component_snapshot(root, python)
+        compat = scan.get("runtime_compat") or self._inspect_runtime(root)
+        scan["runtime_compat"] = compat
+        scan["python"] = str(python)
+        scan["runtime"] = {key: compat.get(key, "") for key in ("python_version", "torch_version", "cuda_build")}
+        scan["runtime"]["version"] = compat.get("python_version", "")
+        with self.lock:
+            if context is not None:
+                context.python = python
+            self.context, self.inspection = context, scan
+
     def apply_updates(self, data):
+        apply_runtime_migration = bool(data.get("apply_runtime_migration", False))
+
         def run(report):
             with self.lock:
                 root = self.install_root
                 plan = self._plans.pop(root, None)
             if plan is None:
                 plan = compute_update_plan(root, fetch_remote_manifest())
-            if not plan.has_update:
+            migrate = apply_runtime_migration and plan.runtime_migration is not None
+            if not plan.has_code_update and not migrate:
                 return {"updated_files": 0, "version": plan.current_version}
-            result = apply_update_plan(root, plan, reporter=report)
+            if migrate:
+                if plan.runtime_migration.driver_warning:
+                    raise RuntimeError(plan.runtime_migration.driver_warning)
+                self._pause_runtime_worker()
+            result = apply_update_plan(root, plan, reporter=report, apply_runtime_migration=apply_runtime_migration)
+            if result.get("runtime_migrated"):
+                self._refresh_runtime(root)
             if data.get("relaunch"):
                 relaunch_application(root)
                 self.shutdown_requested.set()
             return result
-        return self._background_task("update", "update_progress", run)
+        with self.lock:
+            if apply_runtime_migration:
+                self._require_runtime_idle()
+            return self._background_task("update", "update_progress", run)
+
+    def switch_runtime(self, data):
+        target = self._runtime_profile(data.get("target_profile")) or "auto"
+
+        def run(report):
+            from launcher.desktop_bootstrap import stage_and_switch_runtime
+
+            with self.lock:
+                root = self.install_root
+                plan = self._plans.get(root)
+            compat = inspect_installed_runtime(root)
+            resolved = compat["recommended_profile"] if target == "auto" else target
+            if resolved == compat["recommended_profile"] and compat.get("driver_warning"):
+                raise RuntimeError(compat["driver_warning"])
+            archive = runtime_archive_for(plan.manifest, resolved) if plan else {}
+            archive_meta = archive if archive.get("url") and archive.get("sha256") else None
+            self._pause_runtime_worker()
+            result = stage_and_switch_runtime(root, resolved, report, archive_meta=archive_meta)
+            self._refresh_runtime(root)
+            save_update_state(root, {**load_update_state(root), "runtime_profile": resolved})
+            if data.get("relaunch"):
+                relaunch_application(root)
+                self.shutdown_requested.set()
+            return {**result, "runtime_migrated": True, "runtime_profile": resolved,
+                    "runtime_method": result.get("method", "")}
+        with self.lock:
+            self._require_runtime_idle()
+            return self._background_task("runtime_switch", "runtime_progress", run)
 
     def close(self):
         self.shutdown()

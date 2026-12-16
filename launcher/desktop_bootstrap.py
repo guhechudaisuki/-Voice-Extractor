@@ -2,41 +2,39 @@ from __future__ import annotations
 
 import hashlib
 import glob
+import http.client
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable
+from urllib.parse import urlsplit
 
 from launcher.app_updater import APP_VERSION
-from launcher.portable_resources import (copy_if_missing, download, ensure_program_files,
-    ensure_source_dependencies, install_embedded_python, portable_bundle_ready,
-    portable_environment, program_ready)
+from launcher.portable_resources import (configure_embedded_paths, copy_if_missing, download,
+    ensure_program_files, ensure_source_dependencies, extract_checked, install_embedded_python,
+    install_with_mirrors, isolate_staging_environment, portable_bundle_ready, portable_environment, program_ready,
+    runtime_search_path)
+from launcher.runtime_profile import (PROFILE_CU118, PROFILE_CU128, PROFILES, PYPI_INDEX_URLS, RuntimeProfileSpec,
+    detect_installed_profile_fast, detect_nvidia_gpus, get_profile_spec, inspect_installed_runtime,
+    recommend_runtime_profile, resolve_runtime_profile, write_runtime_profile_marker)
 
 
 APP_NAME = "Voice Extractor"
 CACHE_SCHEMA_VERSION = 2
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-WINDOWS_DRIVE = Path(os.environ.get("SystemRoot", Path.home().anchor)).anchor
-
-PYTHON_INSTALLER_VERSION = "3.9.13"
-PYTHON_INSTALLER_URL = (
-    "https://www.python.org/ftp/python/3.9.13/"
-    "python-3.9.13-amd64.exe"
-)
-PYTHON_INSTALLER_FILENAME = f"python-{PYTHON_INSTALLER_VERSION}-amd64.exe"
-PYTHON_INSTALLER_MIRROR_URL = "https://repo.huaweicloud.com/python/3.9.13/python-3.9.13-amd64.exe"
-TSINGHUA_PYPI_URL = "https://pypi.tuna.tsinghua.edu.cn/simple"
-OFFICIAL_PYPI_URL = "https://pypi.org/simple"
 HF_MIRROR_ENDPOINT = "https://hf-mirror.com"
 PYTHON_DOWNLOAD_MB = 28
-PYTHON_PORTABLE_TORCH_MB = 2650
+PYTHON_PORTABLE_TORCH_MB = PROFILES[PROFILE_CU118].estimated_download_mb
 PYTHON_INSTALLED_MB = 120
 PYTORCH_OFFICIAL_URL = "https://pytorch.org/get-started/locally/"
 CUDA_OFFICIAL_URL = "https://developer.nvidia.com/cuda-downloads"
@@ -44,22 +42,7 @@ CUDA_OFFICIAL_URL = "https://developer.nvidia.com/cuda-downloads"
 Reporter = Callable[[float, str], None]
 
 
-MODULE_PACKAGES = {
-    "torch": None,
-    "torchaudio": None,
-    "funasr": "funasr==1.0.27",
-    "faster_whisper": "faster-whisper==1.1.1",
-    "onnxruntime": "onnxruntime-gpu>=1.16,<1.19",
-    "soundfile": "soundfile>=0.12",
-    "numpy": "numpy<2",
-    "scipy": "scipy",
-    "modelscope": "modelscope",
-    "huggingface_hub": "huggingface-hub",
-    "transformers": "transformers==4.43.0",
-    "librosa": "librosa>=0.9,<0.11",
-    "tqdm": "tqdm>=4.60",
-    "psutil": "psutil>=5.9",
-}
+MODULE_PACKAGES = PROFILES[PROFILE_CU118].module_packages
 
 
 COMPONENT_ENVIRONMENT_PATHS = {
@@ -511,14 +494,13 @@ def save_settings(
     uvr_code: Path | None = None,
     sv_code: Path | None = None,
 ) -> None:
-    import tempfile
-
     payload = {
         "version": APP_VERSION,
         "cache_schema": CACHE_SCHEMA_VERSION,
         "complete": True,
         "install_root": str(layout.root),
         "python": str(python) if python else "",
+        "runtime_profile": detect_installed_profile_fast(layout.root, python)["installed_profile"] if python else "none",
         "partial_install": bool(partial_install),
         "assets": {key: str(path) for key, path in assets.items()},
         "gpt_root": "",
@@ -527,7 +509,10 @@ def save_settings(
         "uvr_code": str(uvr_code) if uvr_code else "",
         "sv_code": str(sv_code) if sv_code else "",
     }
-    target = layout.settings_path
+    _write_installation(layout.settings_path, payload)
+
+
+def _write_installation(target: Path, payload: dict) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".install_", suffix=".tmp", dir=target.parent)
     tmp_path = Path(tmp_name)
@@ -551,8 +536,11 @@ def suggested_install_root() -> Path:
     return executable.parent.parent.resolve()
 
 
-def _python_probe_environment(extra_paths: Iterable[Path]) -> dict[str, str]:
+def _python_probe_environment(extra_paths: Iterable[Path], python: Path) -> dict[str, str]:
     env = os.environ.copy()
+    if python.parent.name.startswith("python.staging_"):
+        isolate_staging_environment(env)
+    env["PATH"] = runtime_search_path(python, env.get("PATH", ""))
     values = [str(path) for path in extra_paths if path]
     if env.get("PYTHONPATH"):
         values.append(env["PYTHONPATH"])
@@ -646,6 +634,8 @@ result = {
     "cuda_available": False,
     "cuda_build": None,
     "devices": [],
+    "arch_list": [],
+    "ort_providers": [],
 }
 try:
     import pip
@@ -657,6 +647,10 @@ try:
     result["torch"] = True
     result["torch_version"] = str(torch.__version__)
     result["cuda_build"] = torch.version.cuda
+    try:
+        result["arch_list"] = list(torch.cuda.get_arch_list())
+    except Exception as exc:
+        result["arch_error"] = repr(exc)
     result["cuda_available"] = bool(torch.cuda.is_available())
     if result["cuda_available"]:
         result["devices"] = [
@@ -671,11 +665,18 @@ try:
     result["torchaudio_version"] = str(torchaudio.__version__)
 except Exception as exc:
     result["torchaudio_error"] = repr(exc)
+try:
+    import onnxruntime
+    result["ort_providers"] = list(onnxruntime.get_available_providers())
+except Exception as exc:
+    result["ort_error"] = repr(exc)
 print(json.dumps(result, ensure_ascii=False))
 '''
+    failed = {"runnable": False, "executable": str(python), "arch_list": [], "ort_providers": []}
     try:
         completed = subprocess.run(
             [str(python), "-c", code],
+            env=_python_probe_environment([], python),
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -685,25 +686,13 @@ print(json.dumps(result, ensure_ascii=False))
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return {
-            "runnable": False,
-            "executable": str(python),
-            "error": str(exc),
-        }
+        return {**failed, "error": str(exc)}
     if completed.returncode:
-        return {
-            "runnable": False,
-            "executable": str(python),
-            "error": (completed.stderr or completed.stdout)[-800:],
-        }
+        return {**failed, "error": (completed.stderr or completed.stdout)[-800:]}
     try:
         result = json.loads(completed.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        return {
-            "runnable": False,
-            "executable": str(python),
-            "error": "Python 探测没有返回有效结果",
-        }
+        return {**failed, "error": "Python 探测没有返回有效结果"}
     result["candidate"] = str(python)
     return result
 
@@ -737,7 +726,10 @@ def inspect_python_runtimes(
     return output
 
 
-def probe_modules(python: Path, extra_paths: Iterable[Path]) -> dict[str, bool]:
+def probe_modules(python: Path, extra_paths: Iterable[Path], *, profile: str | None = None) -> dict[str, bool]:
+    if profile is None:
+        profile = detect_installed_profile_fast(python.parent.parent, python)["installed_profile"]
+    modules = PROFILES.get(profile, PROFILES[PROFILE_CU118]).module_packages
     code = r'''
 import importlib
 import json
@@ -753,24 +745,24 @@ print(json.dumps(result))
 '''
     try:
         result = subprocess.run(
-            [str(python), "-c", code, *MODULE_PACKAGES],
+            [str(python), "-c", code, *modules],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            env=_python_probe_environment(extra_paths),
+            env=_python_probe_environment(extra_paths, python),
             creationflags=CREATE_NO_WINDOW,
             timeout=240,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return {name: False for name in MODULE_PACKAGES}
+        return {name: False for name in modules}
     if result.returncode != 0:
-        return {name: False for name in MODULE_PACKAGES}
+        return {name: False for name in modules}
     try:
         return json.loads(result.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        return {name: False for name in MODULE_PACKAGES}
+        return {name: False for name in modules}
 
 
 def discover_python(
@@ -820,49 +812,94 @@ def _stream_process(
         raise RuntimeError(f"命令执行失败，退出代码 {return_code}")
 
 
+def _install_from_pypi(command: list[str], env: dict[str, str], reporter: Reporter) -> None:
+    install_with_mirrors(PYPI_INDEX_URLS, lambda url: _stream_process([*command, "-i", url], env, reporter, 0.10),
+                         reporter, 0.10, "Python 依赖")
+
+
+def _ort_gpu_ready(python: Path, env: dict[str, str]) -> bool:
+    code = r'''
+from importlib.metadata import distribution, PackageNotFoundError
+try:
+    distribution("onnxruntime")
+except PackageNotFoundError:
+    try:
+        import onnxruntime
+        ready = "CUDAExecutionProvider" in onnxruntime.get_available_providers()
+    except Exception:
+        ready = False
+else:
+    ready = False
+print(int(ready))
+'''
+    result = subprocess.run([str(python), "-c", code], env=env, capture_output=True, text=True,
+                            encoding="utf-8", errors="replace", timeout=60, creationflags=CREATE_NO_WINDOW)
+    if result.returncode or not result.stdout.strip():
+        raise RuntimeError(f"无法检查 ONNX Runtime：{result.stderr[-500:]}")
+    return result.stdout.strip().splitlines()[-1] == "1"
+
+
 def ensure_python_modules(
     python: Path,
     layout: InstallLayout,
     source_root: Path,
     reporter: Reporter,
+    *,
+    profile: str | None = None,
+    packages_dir: Path | None = None,
 ) -> None:
-    extra_paths = [layout.packages, source_root / "vendor"]
-    state = probe_modules(python, extra_paths)
+    installed = detect_installed_profile_fast(layout.root, python)
+    current = installed["installed_profile"]
+    if profile is None and current in PROFILES:
+        profile = current
+    resolved = resolve_runtime_profile(profile)
+    spec = get_profile_spec(resolved)
+    packages = packages_dir or layout.packages
+    packages.mkdir(parents=True, exist_ok=True)
+    extra_paths = [packages, source_root / "vendor"]
+    state = probe_modules(python, extra_paths, profile=resolved)
     critical = [name for name in ("torch", "torchaudio") if not state.get(name)]
     if critical:
         raise RuntimeError(
-            "所选 Python 缺少 " + "、".join(critical) + "；本工具不会下载 CUDA/PyTorch。"
+            "所选 Python 缺少或无法加载 " + "、".join(critical) + "，请重新安装对应的运行库。"
         )
     missing = [
         package
-        for name, package in MODULE_PACKAGES.items()
+        for name, package in spec.module_packages.items()
         if package and not state.get(name)
     ]
-    if not missing:
-        reporter(0.12, "Python 依赖检查完成，全部可用")
-        return
-    reporter(0.08, "正在把缺失 Python 依赖安装到工具自己的目录")
-    env = _python_probe_environment(extra_paths)
-    portable = getattr(sys, "frozen", False)
-    install_options = ["--target", str(layout.packages)]
-    if portable:
-        # Normal installation sees the embedded interpreter's existing torch;
-        # pip --target would ignore it and resolve a second incompatible build.
-        install_options = ["--no-warn-script-location"]
-        constraints = layout.resource / "runtime-constraints.txt"
-        constraints.write_text("torch==2.0.0+cu118\ntorchaudio==2.0.1+cu118\nnumpy<2\nrotary-embedding-torch==0.6.4\n", encoding="utf-8")
-        install_options.extend(("--constraint", str(constraints)))
-    command = [str(python), "-m", "pip", "install", "--disable-pip-version-check", "--no-input",
-               "--timeout", "120", "--retries", "5", *install_options, *missing]
-    try:
-        _stream_process([*command, "-i", TSINGHUA_PYPI_URL], env, reporter, 0.10)
-    except RuntimeError:
-        reporter(0.10, "清华镜像安装依赖失败，正在重试官方 PyPI")
-        _stream_process([*command, "-i", OFFICIAL_PYPI_URL], env, reporter, 0.10)
-    state = probe_modules(python, extra_paths)
-    still_missing = [name for name in MODULE_PACKAGES if not state.get(name)]
+    env = _python_probe_environment(extra_paths, python)
+    embedded = packages_dir is not None or getattr(sys, "frozen", False) or (python.parent / spec.pth_filename).is_file()
+    target = [] if embedded else ["--target", str(packages)]
+    pip = [str(python), "-m", "pip"]
+    if missing:
+        reporter(0.08, f"正在安装{spec.short_label}缺失的 Python 依赖")
+        constraints = (python.parent if embedded else packages) / "runtime-constraints.txt"
+        constraints.write_text("\n".join(spec.constraints_lines) + "\n", encoding="utf-8")
+        command = [*pip, "install", "--disable-pip-version-check", "--no-input", "--no-warn-script-location",
+                   "--timeout", "120", "--retries", "5", *target, "--constraint", str(constraints), *missing]
+        _install_from_pypi(command, env, reporter)
+        env = _python_probe_environment(extra_paths, python)
+    repaired = spec.post_install_gpu_ort_fix and not _ort_gpu_ready(python, env)
+    if repaired:
+        reporter(0.11, "正在移除冲突的 CPU 版 ONNX Runtime 并恢复 CUDAExecutionProvider")
+        _stream_process([*pip, "uninstall", "-y", "onnxruntime"], env, reporter, 0.11)
+        command = [*pip, "install", "--no-input", "--no-warn-script-location", "--no-deps",
+                   "--force-reinstall", spec.ort_gpu_package, *target]
+        if target:
+            command.append("--upgrade")
+        _install_from_pypi(command, env, reporter)
+        if not _ort_gpu_ready(python, _python_probe_environment(extra_paths, python)):
+            raise RuntimeError(f"修复 {spec.ort_gpu_package} 后仍有 CPU 版冲突或缺少 CUDAExecutionProvider")
+    if missing or repaired:
+        state = probe_modules(python, extra_paths, profile=resolved)
+    still_missing = [name for name in spec.module_packages if not state.get(name)]
     if still_missing:
         raise RuntimeError("仍缺少 Python 模块：" + "、".join(still_missing))
+    if current != "cpu":
+        extra = {key: installed[key] for key in ("python_version", "torch_version", "cuda_build") if installed[key]}
+        write_runtime_profile_marker(python.parent, resolved, extra)
+    reporter(0.12, "Python 依赖检查完成，全部可用")
 
 
 def _sha256(path: Path) -> str:
@@ -1019,7 +1056,8 @@ def missing_download_size_mb(missing: Iterable[ComponentSpec]) -> int:
     return sum(spec.estimate_mb for spec in missing)
 
 
-def quick_component_snapshot(install_root: Path, python: Path | None = None) -> dict[str, object]:
+def quick_component_snapshot(install_root: Path, python: Path | None = None, *,
+                             runtime_profile: str | None = None) -> dict[str, object]:
     layout = InstallLayout(install_root.expanduser().resolve())
     assets, missing_specs = scan_assets(layout, None)
     asset_paths = {key: str(path) for key, path in assets.items()}
@@ -1050,7 +1088,11 @@ def quick_component_snapshot(install_root: Path, python: Path | None = None) -> 
         or (layout.root / "python" / "python.exe").is_file()
         or (layout.resource / "runtime" / "python.exe").is_file()
     )
-    py_est_mb = PYTHON_PORTABLE_TORCH_MB if getattr(sys, "frozen", False) else PYTHON_DOWNLOAD_MB
+    py_est_mb = PYTHON_DOWNLOAD_MB
+    if getattr(sys, "frozen", False):
+        installed = detect_installed_profile_fast(layout.root, python)["installed_profile"]
+        profile = installed if runtime_profile is None and installed in PROFILES else resolve_runtime_profile(runtime_profile)
+        py_est_mb = get_profile_spec(profile).estimated_download_mb
     runtime_missing_mb = 0 if has_py else py_est_mb
     return {
         "assets": asset_paths,
@@ -1115,32 +1157,63 @@ def _verify_python_installer_signature(installer: Path) -> None:
         raise RuntimeError("Python 安装包数字签名无效，已停止安装")
 
 
+def _select_install_profile(layout: InstallLayout, requested: str | None, python: Path | None,
+                            state: dict | None = None) -> tuple[str, bool]:
+    if python is None and not layout.python.is_file():
+        return resolve_runtime_profile(requested), False
+    compat = inspect_installed_runtime(layout.root, python, probe_result=state)
+    current = compat["installed_profile"]
+    override = os.environ.get("VOICE_EXTRACT_RUNTIME_PROFILE", "").strip().lower()
+    if requested not in (None, "auto") or override in PROFILES:
+        resolved = resolve_runtime_profile(requested, compat["nvidia"])
+        switch = current != resolved
+    else:
+        resolved = compat["recommended_profile"]
+        switch = compat["mismatch"]
+        if not switch and current in PROFILES:
+            resolved = current
+    if switch and resolved == PROFILE_CU128 and compat["driver_warning"]:
+        raise RuntimeError(compat["driver_warning"])
+    return resolved, switch
+
+
 def install_python_runtime(
     install_root: Path,
     reporter: Reporter,
+    *,
+    runtime_profile: str | None = None,
 ) -> Path:
     """Install the official Python distribution for the current user."""
 
     layout = InstallLayout(install_root.expanduser().resolve())
+    existing = layout.python if layout.python.is_file() else None
+    resolved, switch = _select_install_profile(layout, runtime_profile, existing)
+    spec = get_profile_spec(resolved)
+    if switch:
+        stage_and_switch_runtime(layout.root, resolved, reporter)
+        return layout.python
     layout.prepare()
     if getattr(sys, "frozen", False):
-        return install_embedded_python(layout.root, reporter)
+        return install_embedded_python(layout.root, reporter, profile=resolved)
     destination = layout.resource / "python"
     python = destination / "python.exe"
     if python.is_file() and probe_python_runtime(python).get("runnable"):
         reporter(1.0, f"Python 已存在：{python}")
         return python
 
-    installer = layout.work / PYTHON_INSTALLER_FILENAME
-    reporter(0.02, f"正在下载 Python {PYTHON_INSTALLER_VERSION} 官方安装包")
+    version = spec.python_version
+    filename = f"python-{version}-amd64.exe"
+    installer = layout.work / filename
+    reporter(0.02, f"正在下载 Python {version} 官方安装包")
     _download_file(
-        DirectFile(PYTHON_INSTALLER_FILENAME, PYTHON_INSTALLER_MIRROR_URL,
-                   fallback_urls=(PYTHON_INSTALLER_URL,)),
+        DirectFile(filename, f"https://repo.huaweicloud.com/python/{version}/{filename}",
+                   fallback_urls=(f"https://registry.npmmirror.com/-/binary/python/{version}/{filename}",
+                                  f"https://www.python.org/ftp/python/{version}/{filename}")),
         installer,
         reporter,
         0.02,
         0.58,
-        f"Python {PYTHON_INSTALLER_VERSION}",
+        f"Python {version}",
     )
     reporter(0.62, "正在验证 Python 官方数字签名")
     _verify_python_installer_signature(installer)
@@ -1184,8 +1257,183 @@ def install_python_runtime(
     state = probe_python_runtime(python)
     if not state.get("runnable"):
         raise RuntimeError("Python 安装完成，但运行验证失败")
-    reporter(1.0, f"Python {PYTHON_INSTALLER_VERSION} 安装完成")
+    reporter(1.0, f"Python {version} 安装完成")
     return python
+
+
+@contextmanager
+def _runtime_switch_lock(resource: Path):
+    lock = resource / ".runtime-switch.lock"
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_TEMPORARY", 0)
+    try:
+        descriptor = os.open(lock, flags, 0o600)
+    except FileExistsError as exc:
+        raise RuntimeError("已有运行库切换任务正在进行，请稍后再试。") from exc
+    try:
+        yield
+    finally:
+        os.close(descriptor)
+        if not hasattr(os, "O_TEMPORARY"):
+            lock.unlink(missing_ok=True)
+
+
+def _stage_runtime_archive(meta: dict, staging_py: Path, staging_pkgs: Path,
+                           spec: RuntimeProfileSpec, reporter: Reporter) -> bool:
+    url = str(meta.get("url") or "").strip()
+    digest = str(meta.get("sha256") or "").strip().lower()
+    if not url or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        return False
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError("预打包运行库地址无效")
+        with tempfile.TemporaryDirectory(dir=staging_py.parent, prefix=".runtime_") as temporary:
+            archive = Path(temporary) / "runtime.zip"
+            unpacked = Path(temporary) / "unpacked"
+            download(url, archive, reporter, digest, label="预打包运行库")
+            reporter(1.0, "正在解压已通过 SHA-256 校验的运行库")
+            extract_checked(archive, unpacked, limit=16 * 1024**3)
+            source = unpacked / "python" if (unpacked / "python" / "python.exe").is_file() else unpacked
+            if not (source / "python.exe").is_file():
+                raise ValueError("运行库压缩包缺少 python.exe")
+            if any((source / f"python{other.python_short_ver}.dll").is_file()
+                   for other in PROFILES.values() if other != spec):
+                raise ValueError(f"预打包运行库的 Python 版本与{spec.short_label}不匹配")
+            if (unpacked / "python_packages").is_dir():
+                (unpacked / "python_packages").rename(staging_pkgs)
+            source.rename(staging_py)
+        return True
+    except (OSError, ValueError, RuntimeError, http.client.HTTPException, zipfile.BadZipFile, EOFError) as exc:
+        reporter(0.0, f"预打包运行库下载、校验或解压失败，改用镜像安装：{exc}")
+        for path in (staging_py, staging_pkgs):
+            if path.exists():
+                shutil.rmtree(path)
+        return False
+
+
+def _validate_staged_runtime(python: Path, extra_paths: list[Path], spec: RuntimeProfileSpec) -> dict:
+    state = probe_python_runtime(python)
+    for field, label in (("runnable", "Python"), ("torch", "PyTorch"), ("torchaudio", "torchaudio")):
+        if not state.get(field):
+            detail = state.get(f"{field}_error") or state.get("error") or "无法加载"
+            raise RuntimeError(f"暂存运行库校验失败：{label} {detail}")
+    version = state.get("version")
+    if version and str(version).split(".")[:2] != spec.python_version.split(".")[:2]:
+        raise RuntimeError(f"暂存运行库 Python 版本不匹配：检测到 {version}，目标为 {spec.python_version}")
+    cuda_build = str(state.get("cuda_build") or "")
+    expected = "12." if spec.profile_id == PROFILE_CU128 else "11."
+    if not cuda_build.startswith(expected):
+        raise RuntimeError(f"暂存运行库与{spec.short_label}不符：PyTorch CUDA 构建为 {cuda_build or 'CPU'}")
+    if spec.profile_id == PROFILE_CU128 and not any(
+        arch in ("sm_120", "compute_120") for arch in (state.get("arch_list") or [])
+    ):
+        raise RuntimeError("暂存运行库未检测到 sm_120 或 compute_120 支持，请检查 NVIDIA 驱动与 PyTorch 构建。")
+    if "CUDAExecutionProvider" not in (state.get("ort_providers") or []):
+        raise RuntimeError("暂存运行库 ONNX Runtime 缺少 CUDAExecutionProvider。")
+    modules = probe_modules(python, extra_paths, profile=spec.profile_id)
+    missing = [name for name in spec.module_packages if not modules.get(name)]
+    if missing:
+        raise RuntimeError("暂存运行库无法导入：" + "、".join(missing))
+    return state
+
+
+def _swap_runtime(layout: InstallLayout, staging_py: Path, staging_pkgs: Path, profile: str) -> list[Path]:
+    payload = {}
+    if layout.settings_path.is_file():
+        payload = json.loads(layout.settings_path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise RuntimeError("安装记录格式错误，已取消切换以保留原有配置。")
+    payload.update(python=str(layout.python), runtime_profile=profile)
+    timestamp = time.time_ns()
+    moves: list[tuple[Path, Path]] = []
+    backups = []
+    try:
+        for live, staged in ((layout.python.parent, staging_py), (layout.packages, staging_pkgs)):
+            if live.exists():
+                backup = live.with_name(f"{live.name}.bak_{timestamp}")
+                live.rename(backup)
+                moves.append((live, backup))
+                backups.append(backup)
+            staged.rename(live)
+            moves.append((staged, live))
+        _write_installation(layout.settings_path, payload)
+    except BaseException as exc:
+        errors = []
+        for original, moved in reversed(moves):
+            try:
+                moved.rename(original)
+            except OSError as error:
+                errors.append(f"{moved} → {original}：{error}")
+        status = "回滚未完成，请保留备份并手动恢复：" + "；".join(errors) if errors else "原环境已恢复"
+        raise RuntimeError(f"运行库切换失败，请停止后台任务后重试。{status}。原因：{exc}") from exc
+    return backups
+
+
+def stage_and_switch_runtime(
+    install_root: Path, target_profile: str, reporter: Reporter, *, archive_meta: dict | None = None,
+    source_root: Path | None = None,
+) -> dict:
+    if target_profile is None:
+        raise ValueError("请选择 auto、cu118 或 cu128")
+    resolved = resolve_runtime_profile(target_profile)
+    spec = get_profile_spec(resolved)
+    layout = InstallLayout(install_root.expanduser().resolve())
+    resource = layout.resource
+    if resource.resolve() != resource:
+        raise RuntimeError("运行库目录不能指向安装目录以外的位置。")
+    resource.mkdir(parents=True, exist_ok=True)
+    staging_py = resource / f"python.staging_{resolved}"
+    staging_pkgs = resource / f"python_packages.staging_{resolved}"
+    effective_source = source_root or (resource if getattr(sys, "frozen", False) else bundle_source_root())
+    python = staging_py / "python.exe"
+
+    def sub_reporter(progress: float, message: str) -> None:
+        reporter(0.02 + 0.65 * progress, message)
+
+    def modules_reporter(progress: float, message: str) -> None:
+        reporter(min(0.82, 0.68 + 0.14 * max(0.0, progress)), message)
+
+    def cleanup(path: Path) -> None:
+        if path.exists():
+            try:
+                shutil.rmtree(path)
+            except OSError as exc:
+                reporter(0.99, f"无法清理 {path}，请停止占用它的任务后手动清理：{exc}")
+
+    with _runtime_switch_lock(resource):
+        for path in (layout.python.parent, layout.packages, staging_py, staging_pkgs, layout.settings_path):
+            if path.is_symlink() or path.resolve() != path:
+                raise RuntimeError(f"运行库切换不允许重定向路径：{path}")
+        for path in (staging_py, staging_pkgs):
+            if path.exists():
+                shutil.rmtree(path)
+        try:
+            reporter(0.01, f"正在暂存{spec.short_label}，预计下载 {spec.estimated_download_mb} MB")
+            from_archive = bool(archive_meta) and _stage_runtime_archive(
+                archive_meta, staging_py, staging_pkgs, spec, sub_reporter,
+            )
+            staging_pkgs.mkdir(exist_ok=True)
+            if not from_archive:
+                install_embedded_python(layout.root, sub_reporter, profile=resolved, target_dir=staging_py)
+            configure_embedded_paths(staging_py, spec, staging_pkgs.name)
+            reporter(0.68, "正在检查暂存运行库依赖")
+            ensure_python_modules(python, layout, effective_source, modules_reporter,
+                                  profile=resolved, packages_dir=staging_pkgs)
+            reporter(0.83, "正在验证暂存运行库的 CUDA 架构、ONNX 加速和全部依赖")
+            state = _validate_staged_runtime(python, [staging_pkgs, effective_source / "vendor"], spec)
+            configure_embedded_paths(staging_py, spec)
+            details = {"torch_version": state.get("torch_version") or "", "cuda_build": state["cuda_build"]}
+            write_runtime_profile_marker(staging_py, resolved, {**details, "python_version": state.get("version") or spec.python_version})
+            reporter(0.96, "验证通过，正在切换 Python 和配套依赖")
+            backups = _swap_runtime(layout, staging_py, staging_pkgs, resolved)
+        finally:
+            cleanup(staging_py)
+            cleanup(staging_pkgs)
+        for backup in backups:
+            cleanup(backup)
+    reporter(1.0, f"已切换至{spec.short_label}")
+    return {"profile": resolved, "label": spec.label, "python": str(layout.python), **details,
+            "method": "archive" if from_archive else "pip"}
 
 
 def _download_modelscope(
@@ -1202,7 +1450,7 @@ def _download_modelscope(
         "from modelscope import snapshot_download; "
         "import sys; snapshot_download(sys.argv[1], local_dir=sys.argv[2])"
     )
-    env = _python_probe_environment([layout.packages, source_root / "vendor"])
+    env = _python_probe_environment([layout.packages, source_root / "vendor"], python)
     env["MODELSCOPE_CACHE"] = str(layout.model / "modelscope_cache")
     _stream_process(
         [str(python), "-c", code, spec.model_id, str(destination)],
@@ -1229,7 +1477,7 @@ def _download_whisper(
         "'model.safetensors', 'tokenizer.json', 'tokenizer_config.json', 'vocab.json', "
         "'merges.txt', 'normalizer.json', 'special_tokens_map.json', 'added_tokens.json'])"
     )
-    env = _python_probe_environment([layout.packages, source_root / "vendor"])
+    env = _python_probe_environment([layout.packages, source_root / "vendor"], python)
     env.pop("HF_HUB_OFFLINE", None)
     command = [str(python), "-c", code, spec.model_id, str(destination)]
     if env.get("HF_ENDPOINT"):
@@ -1599,52 +1847,18 @@ def finalize_inspected_context(
 
 
 def inspect_nvidia_environment() -> dict[str, object]:
+    nvidia = detect_nvidia_gpus()
+    recommended, reason = recommend_runtime_profile(nvidia)
     result: dict[str, object] = {
-        "driver_available": False,
-        "gpus": [],
-        "driver_version": "",
+        **nvidia,
+        "gpus": nvidia["gpu_names"],
+        "gpus_detail": nvidia["gpus"],
+        "compute_cap": nvidia["max_compute_cap"],
+        "recommended_profile": recommended,
+        "recommended_label": get_profile_spec(recommended).label,
+        "recommendation_reason": reason,
         "cuda_toolkit": "",
     }
-    nvidia_smi = shutil.which("nvidia-smi.exe") or shutil.which("nvidia-smi")
-    if not nvidia_smi:
-        conventional = (
-            Path(os.environ.get("ProgramFiles", Path(WINDOWS_DRIVE) / "Program Files"))
-            / "NVIDIA Corporation"
-            / "NVSMI"
-            / "nvidia-smi.exe"
-        )
-        if conventional.is_file():
-            nvidia_smi = str(conventional)
-    if nvidia_smi:
-        try:
-            completed = subprocess.run(
-                [
-                    nvidia_smi,
-                    "--query-gpu=name,driver_version",
-                    "--format=csv,noheader",
-                ],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=CREATE_NO_WINDOW,
-                timeout=20,
-                check=False,
-            )
-            rows = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
-            if completed.returncode == 0 and rows:
-                result["driver_available"] = True
-                gpus: list[str] = []
-                drivers: list[str] = []
-                for row in rows:
-                    name, _, driver = row.rpartition(",")
-                    gpus.append(name.strip() or row)
-                    if driver.strip():
-                        drivers.append(driver.strip())
-                result["gpus"] = gpus
-                result["driver_version"] = ", ".join(dict.fromkeys(drivers))
-        except (OSError, subprocess.TimeoutExpired):
-            pass
 
     nvcc = shutil.which("nvcc.exe") or shutil.which("nvcc")
     if nvcc:
@@ -1673,20 +1887,22 @@ def inspect_nvidia_environment() -> dict[str, object]:
 def prepare_context(
     install_root: Path, preferred_python: Path | None, reporter: Reporter, *,
     selected_groups: Iterable[str] | None = None, component_keys: Iterable[str] | None = None,
+    runtime_profile: str | None = None,
 ) -> BootstrapContext:
     return _prepare_context(install_root, preferred_python, reporter, portable=False,
-                            selected_groups=selected_groups, component_keys=component_keys)
+                            selected_groups=selected_groups, component_keys=component_keys, runtime_profile=runtime_profile)
 
 
 def prepare_portable_context(
     install_root: Path, reporter: Reporter, *, selected_groups: Iterable[str] | None = None,
-    component_keys: Iterable[str] | None = None,
+    component_keys: Iterable[str] | None = None, runtime_profile: str | None = None,
 ) -> BootstrapContext:
     return _prepare_context(install_root, None, reporter, portable=True,
-                            selected_groups=selected_groups, component_keys=component_keys)
+                            selected_groups=selected_groups, component_keys=component_keys, runtime_profile=runtime_profile)
 
 
-def _prepare_context(install_root, preferred_python, reporter, *, portable, selected_groups, component_keys):
+def _prepare_context(install_root, preferred_python, reporter, *, portable, selected_groups, component_keys,
+                     runtime_profile: str | None = None):
     groups = tuple(selected_groups) if selected_groups is not None else None
     target_keys = expand_selected_components(groups, component_keys)
     zero_entry = groups == () and component_keys is None
@@ -1710,11 +1926,21 @@ def _prepare_context(install_root, preferred_python, reporter, *, portable, sele
             python = layout.python
         else:
             python = discover_python(preferred_python or layout.python, install_root=layout.root)
-        if python is None:
-            python = install_embedded_python(layout.root, reporter)
+        resolved, switch = _select_install_profile(
+            layout, runtime_profile, python, state if python == layout.python else None,
+        )
+        if python is None and layout.python.is_file():
+            switch = True
+        if switch:
+            stage_and_switch_runtime(layout.root, resolved, lambda progress, text: reporter(progress * 0.12, text),
+                                     source_root=source_root)
+            python = layout.python
+        elif python is None:
+            python = install_embedded_python(layout.root, reporter, profile=resolved)
         if not portable and target_keys is None and not probe_python_runtime(python).get("cuda_available"):
             raise RuntimeError("已找到 PyTorch，但 CUDA 当前不可用；请使用安装页提供的 PyTorch/CUDA 官方链接。")
-        ensure_python_modules(python, layout, source_root, reporter)
+        if not switch:
+            ensure_python_modules(python, layout, source_root, reporter, profile=resolved)
     ffmpeg, ffprobe, uvr_code, sv_code = ensure_local_tools(layout, source_root, None, reporter)
     if zero_entry:
         assets, _ = scan_assets(layout, None)
@@ -1786,6 +2012,7 @@ def inspect_installation(
         tools["rows"]["核心提取脚本"] = None
         tools["missing"].append("核心提取脚本")
     nvidia = inspect_nvidia_environment()
+    runtime_compat = inspect_installed_runtime(layout.root, python, probe_result=selected_state, nvidia_info=nvidia)
     model_mb = missing_download_size_mb(missing)
     python_install_required = any_python is None or (
         getattr(sys, "frozen", False) and selected_state is None
@@ -1794,8 +2021,10 @@ def inspect_installation(
     supplementary_missing = [
         name for name in missing_modules if name not in {"torch", "torchaudio"}
     ]
-    py_est_mb = PYTHON_PORTABLE_TORCH_MB if getattr(sys, "frozen", False) else PYTHON_DOWNLOAD_MB
+    py_est_mb = runtime_compat["estimated_download_mb"] if getattr(sys, "frozen", False) else PYTHON_DOWNLOAD_MB
     runtime_missing_mb = py_est_mb if selected_state is None else (120 if supplementary_missing else 0)
+    if runtime_compat["mismatch"]:
+        runtime_missing_mb = runtime_compat["estimated_download_mb"]
     sizes = {spec.key: spec.estimate_mb for spec in COMPONENTS}
     feature_groups = []
     for group in FEATURE_GROUPS:
@@ -1806,7 +2035,7 @@ def inspect_installation(
             "ready": not missing_keys, "missing_keys": missing_keys,
             "own_missing_mb": sum(sizes[key] for key in missing_keys),
         })
-    total_download_mb = model_mb + (py_est_mb if python_install_required else 0)
+    total_download_mb = model_mb + runtime_missing_mb
     ready = (
         runtime_ready
         and not missing
@@ -1826,6 +2055,7 @@ def inspect_installation(
         "python_install_required": python_install_required,
         "runtime_ready": runtime_ready,
         "nvidia": nvidia,
+        "runtime_compat": runtime_compat,
         "gpt_root": None,
         "assets": assets,
         "missing": missing,

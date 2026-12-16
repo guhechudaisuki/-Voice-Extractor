@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 import hashlib
 import ipaddress
 import json
+import logging
 import os
 from pathlib import Path, PurePosixPath
 import shutil
@@ -14,6 +15,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+from threading import Lock
 import time
 from typing import Callable
 import urllib.error
@@ -21,8 +23,8 @@ from urllib.parse import urlsplit
 import urllib.request
 import zipfile
 
-APP_VERSION = "1.3.4"
-APP_BUILD = 2026121601
+APP_VERSION = "1.3.5"
+APP_BUILD = 2026121602
 GITHUB_REPO = "guhechudaisuki/-Voice-Extractor"
 DEFAULT_MANIFEST_URLS: tuple[str, ...] = (
     f"https://github.com/{GITHUB_REPO}/releases/latest/download/update_manifest.json",
@@ -183,6 +185,22 @@ class ExeDelta:
     size: int
 
 
+@dataclass(frozen=True)
+class RuntimeMigrationDelta:
+    from_profile: str
+    to_profile: str
+    from_label: str
+    to_label: str
+    reason: str
+    gpu_name: str = ""
+    compute_cap: str = ""
+    driver_warning: str = ""
+    estimated_bytes: int = 0
+    archive_url: str = ""
+    archive_sha256: str = ""
+    archive_size: int = 0
+
+
 @dataclass
 class UpdatePlan:
     current_version: str
@@ -198,14 +216,26 @@ class UpdatePlan:
     patch_archive: dict | None = None
     use_patch_archive: bool = False
     manifest: dict = field(default_factory=dict)
+    runtime_compat: dict = field(default_factory=dict)
+    runtime_migration: RuntimeMigrationDelta | None = None
 
     @property
     def is_newer_version(self) -> bool:
         return self.remote_build > self.current_build
 
     @property
-    def has_update(self) -> bool:
+    def has_code_update(self) -> bool:
         return bool(self.is_newer_version or self.changed_files or self.removed_files or self.exe_update)
+
+    @property
+    def has_update(self) -> bool:
+        return self.has_code_update or (self.runtime_migration is not None and not self.runtime_migration.driver_warning)
+
+    @property
+    def runtime_download_bytes(self) -> int:
+        if self.runtime_migration is None:
+            return 0
+        return self.runtime_migration.archive_size or self.runtime_migration.estimated_bytes
 
     @property
     def download_bytes(self) -> int:
@@ -406,6 +436,40 @@ def _cached_local_sha256(path: Path, root: Path, stat_cache: dict[str, list]) ->
     return digest, rel_key
 
 
+def runtime_archive_for(manifest: dict, profile: str) -> dict:
+    archives = manifest.get("runtime_archives")
+    archive = archives.get(profile) if isinstance(archives, dict) else None
+    if not isinstance(archive, dict):
+        return {}
+    return {
+        "url": str(archive.get("url") or "").strip(),
+        "sha256": str(archive.get("sha256") or "").strip().lower(),
+        "size": max(0, _safe_int(archive.get("size"))),
+    }
+
+
+def _runtime_migration(compat: dict, manifest: dict) -> RuntimeMigrationDelta | None:
+    if not compat.get("mismatch"):
+        return None
+    target = compat["recommended_profile"]
+    archive = runtime_archive_for(manifest, target)
+    nvidia = compat.get("nvidia") or {}
+    return RuntimeMigrationDelta(
+        from_profile=str(compat.get("installed_profile") or ""),
+        to_profile=target,
+        from_label=str(compat.get("installed_label") or ""),
+        to_label=str(compat.get("recommended_label") or target),
+        reason=str(compat.get("recommendation_reason") or ""),
+        gpu_name=str(nvidia.get("primary_gpu") or nvidia.get("gpu_name") or ""),
+        compute_cap=str(nvidia.get("max_compute_cap") or nvidia.get("compute_cap") or ""),
+        driver_warning=str(compat.get("driver_warning") or ""),
+        estimated_bytes=max(0, _safe_int(compat.get("estimated_download_mb"))) * 1024 * 1024,
+        archive_url=archive.get("url", ""),
+        archive_sha256=archive.get("sha256", ""),
+        archive_size=archive.get("size", 0),
+    )
+
+
 def compute_update_plan(
     install_root: Path,
     manifest: dict,
@@ -456,6 +520,13 @@ def compute_update_plan(
         patch_archive=patch_meta,
         manifest=manifest,
     )
+    try:
+        from launcher.runtime_profile import inspect_installed_runtime
+
+        plan.runtime_compat = inspect_installed_runtime(root)
+        plan.runtime_migration = _runtime_migration(plan.runtime_compat, manifest)
+    except Exception:
+        logging.getLogger(__name__).warning("检测运行库兼容性失败，继续检查程序更新", exc_info=True)
     if rem_build < cur_build:
         save_check(old_stat_cache)
         return plan
@@ -641,10 +712,54 @@ def apply_update_plan(
     install_root: Path,
     plan: UpdatePlan,
     reporter: Callable[[float, str], None] | None = None,
+    *,
+    apply_runtime_migration: bool = False,
 ) -> dict[str, object]:
-    """Download, verify SHA-256 in staging, and atomically commit an incremental update with rollback."""
-    report = reporter or (lambda _p, _m: None)
+    raw_report = reporter or (lambda _p, _m: None)
+    last_progress = 0.0
+    progress_lock = Lock()
+
+    def report(value: float, message: str) -> None:
+        nonlocal last_progress
+        with progress_lock:
+            last_progress = max(last_progress, min(1.0, max(0.0, float(value))))
+            raw_report(last_progress, message)
+
     root = install_root.resolve()
+    migration = plan.runtime_migration if apply_runtime_migration else None
+    if migration is not None:
+        if migration.driver_warning:
+            raise RuntimeError(migration.driver_warning)
+        from launcher.desktop_bootstrap import stage_and_switch_runtime
+
+    if plan.has_code_update:
+        code_report = report if migration is None else lambda value, message: report(value * 0.25, message)
+        result = _apply_code_update(root, plan, code_report)
+    else:
+        result = {"version": plan.current_version, "build": plan.current_build,
+                  "updated_files": 0, "removed_files": 0, "exe_updated": False}
+    if migration is None:
+        return result
+
+    start = 0.25 if plan.has_code_update else 0.02
+
+    def sub_report(value: float, message: str) -> None:
+        report(start + (0.98 - start) * value, message)
+
+    archive_meta = None
+    if migration.archive_url and migration.archive_sha256:
+        archive_meta = {"url": migration.archive_url, "sha256": migration.archive_sha256,
+                        "size": migration.archive_size}
+    sub_report(0.0, f"正在切换运行库至 {migration.to_label}……")
+    mig_res = stage_and_switch_runtime(root, migration.to_profile, sub_report, archive_meta=archive_meta)
+    save_update_state(root, {**load_update_state(root), "runtime_profile": migration.to_profile})
+    report(1.0, f"运行库已切换至 {migration.to_label}！")
+    return {**result, "runtime_migrated": True, "runtime_profile": migration.to_profile,
+            "runtime_method": mig_res.get("method", "")}
+
+
+def _apply_code_update(root: Path, plan: UpdatePlan, report: Callable[[float, str], None]) -> dict[str, object]:
+    """Download, verify SHA-256 in staging, and atomically commit an incremental update with rollback."""
     resource = root / "resource"
     temp_root = resource / "temp"
     temp_root.mkdir(parents=True, exist_ok=True)
@@ -721,7 +836,7 @@ def apply_update_plan(
                         done_path = fut.result()
                         completed_count += 1
                         report(
-                            min(0.88, 0.10 + 0.75 * (completed_count / total_files)),
+                            min(0.88, 0.10 + 0.78 * (completed_count / total_files)),
                             f"已校验 ({completed_count}/{total_files})：{done_path}",
                         )
             except _ChecksumMismatchError:
@@ -868,6 +983,7 @@ def apply_update_plan(
             else {}
         )
 
+        runtime_profile = load_update_state(root).get("runtime_profile")
         new_state = {
             "schema": 1,
             "version": plan.remote_version,
@@ -878,6 +994,7 @@ def apply_update_plan(
             "launcher_hashes": launcher_hashes,
             "tracked_files": tracked_list,
             "stat_cache": stat_cache,
+            **({"runtime_profile": runtime_profile} if runtime_profile else {}),
             **res_arch_meta,
             **(
                 {"pending_exe": pending_exe_rel, "pending_exe_sha256": plan.exe_update.sha256}

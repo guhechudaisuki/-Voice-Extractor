@@ -3,11 +3,243 @@
  */
 
 // ============================================================================
+// Runtime Profile Helpers (CUDA 11.8 Standard / CUDA 12.8 RTX 50 Blackwell)
+// ============================================================================
+
+const DEFAULT_RUNTIME_PROFILES = [
+  {
+    id: "cu118",
+    label: "标准版（CUDA 11.8 · Python 3.9）",
+    short_label: "标准版 CUDA 11.8",
+    description: "适用于 GTX / RTX 20 / 30 / 40 系显卡及通用环境",
+    estimated_download_mb: 2650,
+  },
+  {
+    id: "cu128",
+    label: "RTX 50 系专版（CUDA 12.8 · Python 3.11）",
+    short_label: "50系专版 CUDA 12.8",
+    description: "针对 RTX 50 系（Blackwell）提供的 CUDA 12.8 专用加速环境",
+    estimated_download_mb: 3100,
+  },
+];
+
+function _getRuntimeCompat(source) {
+  if (!source || typeof source !== "object") return null;
+  const direct = source.runtime_compat;
+  if (direct && typeof direct === "object") return direct;
+  const nested = source.inspection?.runtime_compat;
+  if (nested && typeof nested === "object") return nested;
+  return null;
+}
+
+function _getRuntimeProfiles(compat) {
+  const raw = Array.isArray(compat?.available_profiles) && compat.available_profiles.length
+    ? compat.available_profiles
+    : null;
+  const fallbackById = new Map(DEFAULT_RUNTIME_PROFILES.map((p) => [p.id, p]));
+  if (!raw) return DEFAULT_RUNTIME_PROFILES.map((p) => ({ ...p }));
+  return raw
+    .filter((p) => p && typeof p === "object" && p.id)
+    .map((p) => {
+      const fb = fallbackById.get(p.id) || {};
+      return {
+        id: String(p.id),
+        label: String(p.label || fb.label || p.id),
+        short_label: String(p.short_label || fb.short_label || p.label || p.id),
+        description: String(p.description || fb.description || ""),
+        estimated_download_mb: Number(p.estimated_download_mb || fb.estimated_download_mb || 0),
+      };
+    });
+}
+
+function _findRuntimeProfile(compat, profileId) {
+  if (!profileId) return null;
+  return _getRuntimeProfiles(compat).find((p) => p.id === profileId) || null;
+}
+
+function _formatComputeCap(cap) {
+  const raw = String(cap || "").trim();
+  if (!raw) return "";
+  if (/^sm_/i.test(raw)) return raw.toLowerCase();
+  const match = raw.match(/^(\d+)\.(\d+)$/);
+  if (match) return `sm_${match[1]}${match[2]}`;
+  return raw;
+}
+
+function _formatBytesReadable(bytes) {
+  const num = Number(bytes || 0);
+  if (!Number.isFinite(num) || num <= 0) return "";
+  if (num >= 1024 ** 3) return `${(num / 1024 ** 3).toFixed(2)} GB`;
+  if (num >= 1024 ** 2) return `${(num / 1024 ** 2).toFixed(1)} MB`;
+  if (num >= 1024) return `${(num / 1024).toFixed(0)} KB`;
+  return `${Math.round(num)} B`;
+}
+
+function _formatMbReadable(mb) {
+  const num = Number(mb || 0);
+  if (!Number.isFinite(num) || num <= 0) return "";
+  if (num >= 1024) return `${(num / 1024).toFixed(2)} GB`;
+  return `${Math.round(num)} MB`;
+}
+
+function _getInstalledShortLabel(compat, boot = null) {
+  if (compat) {
+    const id = String(compat.installed_profile || "").trim();
+    const matched = _findRuntimeProfile(compat, id);
+    if (matched) return matched.short_label;
+    if (id === "cpu") return "仅 CPU 运行环境";
+    if (id === "none") return "未安装运行库";
+    if (compat.installed_label) return String(compat.installed_label);
+    if (compat.cuda_build) return `CUDA ${compat.cuda_build}`;
+    if (id === "unknown") return "自定义运行环境";
+  }
+  if (boot) {
+    if (boot.cuda) return `CUDA ${boot.cuda}`;
+    if (boot.runtime?.cuda_available) return "CUDA 已就绪";
+    if (boot.runtime?.torch) return "仅 CPU 运行环境";
+  }
+  return "";
+}
+
+function _getInstalledDisplayLine(compat, boot = null) {
+  if (compat) {
+    const id = String(compat.installed_profile || "").trim();
+    const pyVer = String(compat.python_version || "").trim();
+    if (id === "none") {
+      return pyVer ? `未安装独立运行库 · 系统 Python ${pyVer}` : "尚未安装独立运行库";
+    }
+    const shortLabel = _getInstalledShortLabel(compat, boot) || compat.installed_label || "自定义运行环境";
+    if (pyVer && !shortLabel.includes(pyVer)) {
+      return `${shortLabel} · Python ${pyVer}`;
+    }
+    return shortLabel;
+  }
+  if (boot) {
+    const parts = [];
+    if (boot.cuda) parts.push(`CUDA ${boot.cuda}`);
+    else if (boot.runtime?.cuda_available) parts.push("CUDA 已就绪");
+    else if (boot.runtime?.torch) parts.push("仅 CPU 运行环境");
+    if (boot.python) parts.push(String(boot.python));
+    if (parts.length) return parts.join(" · ");
+  }
+  return "尚未检测到 AI 运行环境";
+}
+
+function _getRecommendedShortLabel(compat) {
+  const recId = compat?.recommended_profile || "cu118";
+  const matched = _findRuntimeProfile(compat, recId);
+  if (matched) return matched.short_label;
+  if (compat?.recommended_label) return String(compat.recommended_label);
+  return recId === "cu128" ? "50系专版 CUDA 12.8" : "标准版 CUDA 11.8";
+}
+
+function _getGpuSummary(compat, rtMig = null, gpuFallback = null) {
+  const nvidia = compat?.nvidia && typeof compat.nvidia === "object" ? compat.nvidia : {};
+  const name = String(rtMig?.gpu_name || nvidia.primary_gpu || gpuFallback?.gpu_name || "").trim();
+  const capText = _formatComputeCap(rtMig?.compute_cap || nvidia.max_compute_cap || "");
+  const driver = String(nvidia.driver_version || gpuFallback?.driver_version || "").trim();
+  const hasBlackwell = Boolean(nvidia.has_blackwell);
+  return { name, capText, driver, hasBlackwell };
+}
+
+function _getMigrationSizeText(info, rtMig, compat) {
+  const direct = String(info?.runtime_download_size || "").trim();
+  if (direct && direct !== "0 B") return direct;
+  const fromBytes = _formatBytesReadable(
+    info?.runtime_download_bytes || rtMig?.archive_size || rtMig?.estimated_bytes || 0
+  );
+  if (fromBytes) return fromBytes;
+  const targetMeta = _findRuntimeProfile(compat, rtMig?.to_profile || compat?.recommended_profile);
+  const fromMb = _formatMbReadable(targetMeta?.estimated_download_mb || compat?.estimated_download_mb || 0);
+  return fromMb || "约 3 GB";
+}
+
+function _renderRuntimeMigrationCardHtml({
+  rtMig,
+  compat,
+  sizeText,
+  hasCodeUpdate,
+  escapeHtml,
+}) {
+  const driverWarning = String(rtMig?.driver_warning || "").trim();
+  const hasDriverWarning = Boolean(driverWarning);
+  const gpu = _getGpuSummary(compat, rtMig, null);
+  const fromMeta = _findRuntimeProfile(compat, rtMig?.from_profile);
+  const toMeta = _findRuntimeProfile(compat, rtMig?.to_profile);
+  const fromLabel = String(
+    rtMig?.from_label || fromMeta?.label || _getInstalledShortLabel(compat) || "当前运行库"
+  );
+  const toLabel = String(
+    rtMig?.to_label || toMeta?.label || _getRecommendedShortLabel(compat) || "目标运行库"
+  );
+  const toShort = String(toMeta?.short_label || "");
+  const reason = String(rtMig?.reason || compat?.recommendation_reason || "").trim();
+  const gpuPillText = gpu.name ? `${gpu.name}${gpu.capText ? ` · ${gpu.capText}` : ""}` : "";
+
+  return `
+    <div class="updater-runtime-card ${hasDriverWarning ? "is-warning" : ""}">
+      <div class="updater-runtime-head">
+        <div class="updater-runtime-title-wrap">
+          <svg class="ico updater-runtime-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <rect x="3.5" y="3.5" width="9" height="9" rx="1.6" stroke="currentColor" stroke-width="1.35"/>
+            <rect x="6" y="6" width="4" height="4" rx="0.6" fill="currentColor" opacity="0.85"/>
+            <path d="M6 1.5v2M10 1.5v2M6 12.5v2M10 12.5v2M1.5 6h2M1.5 10h2M12.5 6h2M12.5 10h2" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>
+          </svg>
+          <span class="updater-runtime-title">显卡运行库适配升级</span>
+        </div>
+        <div class="updater-runtime-badges">
+          ${gpuPillText ? `<span class="pill mono runtime-gpu-pill" title="${escapeHtml(gpuPillText)}">${escapeHtml(gpuPillText)}</span>` : ""}
+          ${sizeText ? `<span class="pill ${hasDriverWarning ? "" : "pill-amber"} mono">运行库约 ${escapeHtml(sizeText)}</span>` : ""}
+        </div>
+      </div>
+
+      <div class="runtime-flow-badges" aria-label="运行库版本变更">
+        <span class="runtime-flow-badge is-from">${escapeHtml(fromLabel)}</span>
+        <span class="runtime-flow-arrow" aria-hidden="true">→</span>
+        <span class="runtime-flow-badge is-to">${escapeHtml(toLabel)}</span>
+      </div>
+
+      ${reason ? `<div class="updater-runtime-reason">${escapeHtml(reason)}</div>` : ""}
+
+      ${
+        hasDriverWarning
+          ? `<div class="runtime-driver-alert" role="alert">
+              <svg class="ico runtime-alert-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M8 2.2L14.2 13H1.8L8 2.2z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
+                <path d="M8 6.2v3.2M8 11.2h.01" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/>
+              </svg>
+              <div class="runtime-driver-alert-body">
+                <div class="runtime-driver-alert-title">需先升级 NVIDIA 显卡驱动</div>
+                <div class="runtime-driver-alert-msg">${escapeHtml(driverWarning)}</div>
+              </div>
+            </div>`
+          : ""
+      }
+
+      ${
+        hasCodeUpdate
+          ? `<div class="updater-runtime-opt">
+              <label class="check-label ${hasDriverWarning ? "is-disabled" : ""}">
+                <input type="checkbox" id="upd-apply-runtime-chk" ${hasDriverWarning ? "disabled" : "checked"} />
+                <span>同步升级至目标运行库${toShort ? `（${escapeHtml(toShort)}）` : ""}</span>
+              </label>
+              <span class="mono muted updater-runtime-opt-hint">
+                ${hasDriverWarning ? "升级驱动后可启用" : `预计下载 ${escapeHtml(sizeText)}`}
+              </span>
+            </div>`
+          : ""
+      }
+    </div>
+  `;
+}
+
+// ============================================================================
 // 0. Setup Gate (shown when /api/bootstrap/state returns status !== "ready")
 // ============================================================================
 
 let _setupBound = false;
 let _setupSelectedGroups = new Set(["diarize", "target_extract", "stt"]);
+let _setupRuntimeProfile = "auto";
 
 const SETUP_GROUP_SUBTITLES = {
   diarize: "按说话人自动聚类切分对白（含人声分离与切句底座）",
@@ -31,14 +263,26 @@ export function renderSetupGate(container, ctx) {
   const scan = boot.inspection || {};
   const gpu = boot.gpu || {};
   const runtime = boot.runtime || {};
+  const compat = _getRuntimeCompat(boot);
+  const runtimeProfiles = _getRuntimeProfiles(compat);
+  const validProfileIds = new Set(["auto", ...runtimeProfiles.map((p) => p.id)]);
+  if (!validProfileIds.has(_setupRuntimeProfile)) {
+    _setupRuntimeProfile = "auto";
+  }
+
   const compRows = Array.isArray(scan.component_rows) ? scan.component_rows : [];
   const toolRows = scan.tools?.rows ? Object.entries(scan.tools.rows) : [];
   const missingModules = Array.isArray(scan.missing_modules) ? scan.missing_modules : [];
   const groups = getFeatureGroups(boot);
   const readyCompCount = compRows.filter((r) => r.ready).length;
 
-  const gpuText = gpu.gpu_name
-    ? `${gpu.gpu_name}${gpu.driver_version ? ` · 驱动 ${gpu.driver_version}` : ""}`
+  const gpuInfo = _getGpuSummary(compat, null, gpu);
+  const recProfileId = compat?.recommended_profile || "cu118";
+  const recShortLabel = _getRecommendedShortLabel(compat);
+  const driverWarning = String(compat?.driver_warning || "").trim();
+
+  const gpuText = gpuInfo.name
+    ? `${gpuInfo.name}${gpuInfo.capText ? ` (${gpuInfo.capText})` : ""}${gpuInfo.driver ? ` · 驱动 ${gpuInfo.driver}` : ""}`
     : gpu.available === false
     ? "未检测到 NVIDIA 显卡"
     : "点击「重新扫描」检测硬件";
@@ -46,6 +290,10 @@ export function renderSetupGate(container, ctx) {
     ? `${boot.python}${runtime.cuda_available ? " (CUDA 可用)" : runtime.torch ? " (仅 CPU)" : ""}`
     : "尚未检测到可用 Python 环境";
   const cudaText = boot.cuda ? `CUDA ${boot.cuda}` : runtime.cuda_available ? "CUDA 已就绪" : "待检测 / 待安装";
+
+  const matchGpuLabel = gpuInfo.name || (gpu.available === false ? "未检测到 NVIDIA 显卡" : "硬件待检测");
+  const matchPillClass = recProfileId === "cu128" ? "pill-amber" : gpuInfo.name ? "pill-info" : "";
+  const matchActionText = gpuInfo.name ? `自动匹配 ${recShortLabel}` : `默认匹配 ${recShortLabel}`;
 
   container.innerHTML = `
     <div class="setup-scroll">
@@ -82,6 +330,55 @@ export function renderSetupGate(container, ctx) {
               <span class="diag-val mono">${escapeHtml(cudaText)}</span>
             </div>
           </div>
+
+          <div class="setup-runtime-card ${driverWarning ? "is-warning" : recProfileId === "cu128" ? "is-highlight" : ""}">
+            <div class="setup-runtime-top">
+              <div class="setup-runtime-match">
+                <div class="setup-runtime-match-line">
+                  <span class="setup-runtime-gpu">${escapeHtml(matchGpuLabel)}</span>
+                  ${gpuInfo.capText ? `<span class="runtime-cap-tag mono">${escapeHtml(gpuInfo.capText)}</span>` : ""}
+                  <span class="runtime-arrow" aria-hidden="true">→</span>
+                  <span class="pill ${matchPillClass}">${escapeHtml(matchActionText)}</span>
+                </div>
+                ${
+                  compat?.recommendation_reason
+                    ? `<div class="setup-runtime-reason">${escapeHtml(compat.recommendation_reason)}</div>`
+                    : `<div class="setup-runtime-reason">将根据检测到的显卡架构自动匹配对应的 PyTorch / CUDA 运行环境。</div>`
+                }
+              </div>
+              <div class="setup-runtime-control">
+                <label class="setup-runtime-label" for="setup-runtime-profile">运行库版本</label>
+                <select class="select select-sm setup-runtime-select" id="setup-runtime-profile" aria-label="选择运行库版本">
+                  <option value="auto" ${_setupRuntimeProfile === "auto" ? "selected" : ""}>自动检测（推荐：${escapeHtml(recShortLabel)}）</option>
+                  ${runtimeProfiles
+                    .map(
+                      (p) =>
+                        `<option value="${escapeHtml(p.id)}" ${_setupRuntimeProfile === p.id ? "selected" : ""}>${escapeHtml(p.label)}${p.id === recProfileId ? " · 推荐" : ""}</option>`
+                    )
+                    .join("")}
+                </select>
+              </div>
+            </div>
+            ${
+              driverWarning
+                ? `<div class="runtime-driver-alert" role="alert">
+                    <svg class="ico runtime-alert-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path d="M8 2.2L14.2 13H1.8L8 2.2z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
+                      <path d="M8 6.2v3.2M8 11.2h.01" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/>
+                    </svg>
+                    <div class="runtime-driver-alert-body">
+                      <div class="runtime-driver-alert-title">检测到显卡驱动版本偏低</div>
+                      <div class="runtime-driver-alert-msg">${escapeHtml(driverWarning)}</div>
+                    </div>
+                  </div>`
+                : ""
+            }
+            <div class="setup-runtime-foot">
+              <span id="setup-runtime-profile-meta"></span>
+              <span class="mono" id="setup-runtime-profile-size"></span>
+            </div>
+          </div>
+
           ${
             missingModules.length
               ? `<div style="font-size:12px;color:var(--sem-partial);">缺失 Python 依赖： <span class="mono">${escapeHtml(missingModules.join(", "))}</span></div>`
@@ -186,6 +483,9 @@ export function renderSetupGate(container, ctx) {
   const progBox = container.querySelector("#setup-progress-box");
   const estPill = container.querySelector("#setup-est-pill");
   const runtimeHint = container.querySelector("#setup-runtime-hint");
+  const profileSelect = container.querySelector("#setup-runtime-profile");
+  const profileMetaEl = container.querySelector("#setup-runtime-profile-meta");
+  const profileSizeEl = container.querySelector("#setup-runtime-profile-size");
 
   const getSelectedGroupKeys = () => groups.map((g) => g.key).filter((k) => _setupSelectedGroups.has(k));
 
@@ -197,7 +497,39 @@ export function renderSetupGate(container, ctx) {
       chk.closest("[data-setup-group-row]")?.classList.toggle("is-selected", isOn);
     });
 
-    const stats = calcGroupsDownloadStats(boot, selectedKeys);
+    const effectiveProfileId = _setupRuntimeProfile === "auto" ? recProfileId : _setupRuntimeProfile;
+    const effectiveProfile = _findRuntimeProfile(compat, effectiveProfileId) || runtimeProfiles[0];
+    const effectiveShort = effectiveProfile?.short_label || recShortLabel;
+    const effectiveEstMb = Number(
+      effectiveProfile?.estimated_download_mb ||
+        (effectiveProfileId === recProfileId ? compat?.estimated_download_mb : 0) ||
+        0
+    );
+
+    if (profileMetaEl) {
+      const isBlackwellMismatch = gpuInfo.hasBlackwell && effectiveProfileId === "cu118";
+      profileMetaEl.classList.toggle("is-caution", isBlackwellMismatch);
+      if (isBlackwellMismatch) {
+        profileMetaEl.textContent = "提示：RTX 50 系显卡选用 CUDA 11.8 可能无法启用 GPU 加速，建议选择自动检测或 50 系专版。";
+      } else {
+        const modePrefix = _setupRuntimeProfile === "auto" ? "当前按自动检测部署：" : "已手动指定运行库：";
+        profileMetaEl.textContent = `${modePrefix}${effectiveProfile?.label || effectiveShort}`;
+      }
+    }
+    if (profileSizeEl) {
+      const hasMissingRt = Number(scan.runtime_missing_mb || 0) > 0;
+      if (hasMissingRt && effectiveEstMb > 0) {
+        profileSizeEl.textContent = `运行库约 ${_formatMbReadable(effectiveEstMb)} (${Math.round(effectiveEstMb)} MB)`;
+      } else if (!hasMissingRt && compat?.installed_profile && compat.installed_profile !== "none") {
+        profileSizeEl.textContent = `当前已装：${_getInstalledShortLabel(compat, boot)}`;
+      } else {
+        profileSizeEl.textContent = effectiveEstMb > 0 ? `参考体积约 ${_formatMbReadable(effectiveEstMb)}` : "";
+      }
+    }
+
+    const stats = calcGroupsDownloadStats(boot, selectedKeys, {
+      runtimeProfile: _setupRuntimeProfile,
+    });
     if (selectedKeys.length === 0) {
       if (estPill) {
         estPill.textContent = "跳过模型 · 0 MB";
@@ -218,11 +550,19 @@ export function renderSetupGate(container, ctx) {
         estPill.className = "pill pill-amber mono";
       }
       if (runtimeHint) {
-        runtimeHint.textContent = stats.runtimeMb > 0 ? `含 Python / PyTorch 运行环境约 ${stats.runtimeMb} MB` : "";
+        runtimeHint.textContent =
+          stats.runtimeMb > 0 ? `含 ${effectiveShort} 运行环境约 ${stats.runtimeMb} MB` : "";
       }
       btnInstall.textContent = "一键部署所选环境";
     }
   };
+
+  if (profileSelect) {
+    profileSelect.addEventListener("change", () => {
+      _setupRuntimeProfile = profileSelect.value || "auto";
+      syncSelectionUI();
+    });
+  }
 
   container.querySelector("#setup-feature-list").addEventListener("change", (ev) => {
     const chk = ev.target.closest(".setup-group-chk");
@@ -247,6 +587,7 @@ export function renderSetupGate(container, ctx) {
   const setBusy = (busy) => {
     btnScan.disabled = busy;
     btnInstall.disabled = busy;
+    if (profileSelect) profileSelect.disabled = busy;
     container.querySelectorAll(".setup-group-chk").forEach((chk) => {
       chk.disabled = busy;
     });
@@ -286,6 +627,7 @@ export function renderSetupGate(container, ctx) {
         install_root: rootInput.value,
         mode: "portable",
         selected_groups: selectedGroups,
+        runtime_profile: _setupRuntimeProfile,
       });
     } catch (err) {
       setBusy(false);
@@ -338,8 +680,10 @@ export function renderSetupGate(container, ctx) {
       } else if (ev.status === "error") {
         const sBtn = container.querySelector("#setup-scan-btn");
         const iBtn = container.querySelector("#setup-install-btn");
+        const pSel = container.querySelector("#setup-runtime-profile");
         if (sBtn) sBtn.disabled = false;
         if (iBtn) iBtn.disabled = false;
+        if (pSel) pSel.disabled = false;
         container.querySelectorAll(".setup-group-chk").forEach((chk) => {
           chk.disabled = false;
         });
@@ -659,6 +1003,17 @@ export function initSettingsView(container, ctx) {
             </div>
             <button class="btn btn-sm btn-accent-soft" id="set-check-update-btn" type="button">立即检查更新</button>
           </div>
+          <div class="settings-row settings-runtime-row">
+            <div class="settings-row-info">
+              <div class="settings-runtime-head">
+                <span class="settings-row-label">AI 运行环境（CUDA / Python）</span>
+                <span class="pill" id="set-runtime-status-pill">检测中…</span>
+              </div>
+              <span class="mono muted settings-runtime-meta" id="set-runtime-info">—</span>
+              <span class="settings-runtime-gpu-note is-hidden" id="set-runtime-gpu-note"></span>
+            </div>
+            <button class="btn btn-sm" id="set-switch-runtime-btn" type="button">切换运行库</button>
+          </div>
           <div class="settings-row">
             <div class="settings-row-info">
               <span class="settings-row-label">启动时自动检查更新</span>
@@ -802,6 +1157,69 @@ export function initSettingsView(container, ctx) {
     container.querySelector("#set-dir-logs").textContent = dirs.logs || "—";
     container.querySelector("#set-dir-work").textContent = dirs.work || "—";
     container.querySelector("#set-ver-info").textContent = `Voice Extractor v${boot.version || "—"} (Build ${boot.build || "—"})`;
+
+    // AI Runtime Environment row (CUDA / Python + auto-recommendation status)
+    const rtCompat = _getRuntimeCompat(boot) || _getRuntimeCompat(store.updateInfo);
+    const rtInfoEl = container.querySelector("#set-runtime-info");
+    const rtStatusPill = container.querySelector("#set-runtime-status-pill");
+    const rtGpuNote = container.querySelector("#set-runtime-gpu-note");
+    const rtSwitchBtn = container.querySelector("#set-switch-runtime-btn");
+
+    if (rtInfoEl) {
+      rtInfoEl.textContent = _getInstalledDisplayLine(rtCompat, boot);
+      rtInfoEl.title = rtCompat?.torch_version
+        ? `PyTorch ${rtCompat.torch_version}${rtCompat.cuda_build ? ` · CUDA ${rtCompat.cuda_build}` : ""}`
+        : "";
+    }
+    if (rtStatusPill) {
+      if (!rtCompat) {
+        rtStatusPill.textContent = boot.cuda ? `CUDA ${boot.cuda}` : "未检测";
+        rtStatusPill.className = "pill";
+      } else if (rtCompat.driver_warning) {
+        rtStatusPill.textContent = "需升级显卡驱动";
+        rtStatusPill.className = "pill pill-amber";
+      } else if (rtCompat.mismatch || rtCompat.upgrade_available) {
+        const recId = rtCompat.recommended_profile;
+        const recShort = _getRecommendedShortLabel(rtCompat);
+        rtStatusPill.textContent =
+          recId === "cu128"
+            ? "建议升级至 50 系专版"
+            : recId === "cu118"
+            ? "建议切换至标准版"
+            : `建议升级至 ${recShort}`;
+        rtStatusPill.className = "pill pill-amber";
+      } else if (rtCompat.installed_profile === "none") {
+        rtStatusPill.textContent = "尚未安装";
+        rtStatusPill.className = "pill pill-amber";
+      } else {
+        rtStatusPill.textContent = "已匹配当前显卡";
+        rtStatusPill.className = "pill pill-success";
+      }
+    }
+    if (rtGpuNote) {
+      const gpuInfo = _getGpuSummary(rtCompat, null, boot.gpu);
+      const drvWarn = String(rtCompat?.driver_warning || "").trim();
+      if (drvWarn) {
+        rtGpuNote.textContent = drvWarn;
+        rtGpuNote.classList.remove("is-hidden");
+        rtGpuNote.classList.add("is-warning");
+      } else if (gpuInfo.name) {
+        const parts = [`当前显卡：${gpuInfo.name}${gpuInfo.capText ? ` (${gpuInfo.capText})` : ""}`];
+        if (gpuInfo.driver) parts.push(`驱动 ${gpuInfo.driver}`);
+        rtGpuNote.textContent = parts.join(" · ");
+        rtGpuNote.classList.remove("is-hidden", "is-warning");
+      } else {
+        rtGpuNote.textContent = "";
+        rtGpuNote.classList.add("is-hidden");
+        rtGpuNote.classList.remove("is-warning");
+      }
+    }
+    if (rtSwitchBtn) {
+      const highlightUpgrade = Boolean(
+        rtCompat && (rtCompat.mismatch || rtCompat.upgrade_available) && !rtCompat.driver_warning
+      );
+      rtSwitchBtn.className = highlightUpgrade ? "btn btn-sm btn-accent-soft" : "btn btn-sm";
+    }
 
     const groups = typeof getFeatureGroups === "function" ? getFeatureGroups(boot) : [];
     const totalGroups = groups.length || 3;
@@ -1348,6 +1766,7 @@ export function initSettingsView(container, ctx) {
 
   container.querySelector("#set-manage-models").addEventListener("click", () => openInstallModal?.());
   container.querySelector("#set-check-update-btn").addEventListener("click", () => openUpdater());
+  container.querySelector("#set-switch-runtime-btn").addEventListener("click", () => openRuntimeSwitchModal(ctx));
 
   bus.on("settings:change", syncUI);
   bus.on("bootstrap:updated", syncUI);
@@ -1363,11 +1782,313 @@ export function initSettingsView(container, ctx) {
 }
 
 // ============================================================================
-// 2. Online Updater Modal (callable from Header, Settings & Setup Gate)
+// 2. Runtime Profile Switch Modal (callable from Settings View)
+// ============================================================================
+
+export function openRuntimeSwitchModal(ctx) {
+  const { api, bus, store, toast, modal, escapeHtml, refreshBootstrap } = ctx;
+  const boot = store.bootstrap || {};
+  const compat = _getRuntimeCompat(boot) || _getRuntimeCompat(store.updateInfo);
+  const profiles = _getRuntimeProfiles(compat);
+  const installedId = String(compat?.installed_profile || "none");
+  const installedLine = _getInstalledDisplayLine(compat, boot);
+  const installedShort = _getInstalledShortLabel(compat, boot) || "当前环境";
+  const recId = String(compat?.recommended_profile || "cu118");
+  const recShort = _getRecommendedShortLabel(compat);
+  const gpuInfo = _getGpuSummary(compat, null, boot.gpu);
+  const driverWarning = String(compat?.driver_warning || "").trim();
+
+  let selectedProfile = "auto";
+  let switching = false;
+  let closed = false;
+  let unsub = null;
+
+  const cleanupSub = () => {
+    if (unsub) {
+      unsub();
+      unsub = null;
+    }
+  };
+
+  const getEffectiveProfile = (choice) => (choice === "auto" ? recId : choice);
+  const getProfileEstText = (profileId) => {
+    const p = _findRuntimeProfile(compat, profileId);
+    const mb = Number(p?.estimated_download_mb || (profileId === recId ? compat?.estimated_download_mb : 0) || 0);
+    return mb > 0 ? `约 ${_formatMbReadable(mb)}` : "待测体积";
+  };
+
+  const autoDesc = gpuInfo.name
+    ? `按检测到的 ${gpuInfo.name}${gpuInfo.capText ? ` (${gpuInfo.capText})` : ""} 自动匹配 ${recShort}`
+    : `自动选择适合当前设备的 ${recShort}`;
+
+  const optionItemsHtml = [
+    `
+      <label class="runtime-profile-option is-selected" data-rt-opt="auto">
+        <div class="runtime-profile-main">
+          <input type="radio" name="rt-switch-profile" value="auto" checked />
+          <div class="runtime-profile-info">
+            <div class="runtime-profile-title-row">
+              <span class="runtime-profile-title">自动推荐</span>
+              <span class="pill pill-amber">${escapeHtml(recShort)}</span>
+            </div>
+            <span class="runtime-profile-desc">${escapeHtml(autoDesc)}</span>
+          </div>
+        </div>
+        <span class="mono muted runtime-profile-size">${escapeHtml(getProfileEstText(recId))}</span>
+      </label>
+    `,
+    ...profiles.map((p) => {
+      const isCurrent = installedId === p.id;
+      const isRec = recId === p.id;
+      return `
+        <label class="runtime-profile-option" data-rt-opt="${escapeHtml(p.id)}">
+          <div class="runtime-profile-main">
+            <input type="radio" name="rt-switch-profile" value="${escapeHtml(p.id)}" />
+            <div class="runtime-profile-info">
+              <div class="runtime-profile-title-row">
+                <span class="runtime-profile-title">${escapeHtml(p.short_label)}</span>
+                ${isCurrent ? `<span class="pill pill-success">当前已装</span>` : ""}
+                ${isRec ? `<span class="pill pill-info">显卡推荐</span>` : ""}
+              </div>
+              <span class="runtime-profile-desc">${escapeHtml(p.label)}${p.description ? ` · ${escapeHtml(p.description)}` : ""}</span>
+            </div>
+          </div>
+          <span class="mono muted runtime-profile-size">${escapeHtml(getProfileEstText(p.id))}</span>
+        </label>
+      `;
+    }),
+  ].join("");
+
+  let triggerSwitch = null;
+
+  const handle = modal.open({
+    title: "切换 AI 运行库",
+    size: "md",
+    bodyHtml: `
+      <div class="runtime-switch-summary">
+        <div class="runtime-switch-summary-row">
+          <span class="muted">当前运行环境</span>
+          <span class="mono runtime-switch-summary-val">${escapeHtml(installedLine)}</span>
+        </div>
+        ${
+          gpuInfo.name
+            ? `<div class="runtime-switch-summary-row">
+                <span class="muted">检测到显卡</span>
+                <span class="mono runtime-switch-summary-val">${escapeHtml(gpuInfo.name)}${gpuInfo.capText ? ` (${escapeHtml(gpuInfo.capText)})` : ""}${gpuInfo.driver ? ` · 驱动 ${escapeHtml(gpuInfo.driver)}` : ""}</span>
+              </div>`
+            : ""
+        }
+      </div>
+
+      ${
+        driverWarning
+          ? `<div class="runtime-driver-alert" role="alert">
+              <svg class="ico runtime-alert-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M8 2.2L14.2 13H1.8L8 2.2z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
+                <path d="M8 6.2v3.2M8 11.2h.01" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/>
+              </svg>
+              <div class="runtime-driver-alert-body">
+                <div class="runtime-driver-alert-title">驱动版本提醒</div>
+                <div class="runtime-driver-alert-msg">${escapeHtml(driverWarning)}</div>
+              </div>
+            </div>`
+          : ""
+      }
+
+      <div class="runtime-profile-list" id="rt-profile-list" role="radiogroup" aria-label="目标运行库版本">
+        ${optionItemsHtml}
+      </div>
+
+      <div class="runtime-switch-note" id="rt-switch-note"></div>
+
+      <label class="check-label runtime-switch-relaunch">
+        <input type="checkbox" id="rt-switch-relaunch" checked />
+        <span>切换完成后自动重启 Voice Extractor Studio（推荐）</span>
+      </label>
+
+      <div class="install-modal-progress runtime-switch-progress is-hidden" id="rt-prog-wrap">
+        <div class="install-modal-prog-head">
+          <span class="truncate" id="rt-prog-msg">正在准备切换运行库…</span>
+          <span class="mono" id="rt-prog-pct" style="color:var(--accent);">0%</span>
+        </div>
+        <div class="progress-track"><div class="progress-fill" id="rt-prog-fill"></div></div>
+      </div>
+    `,
+    footerButtons: [
+      { id: "rt-cancel-btn", label: "取消", className: "btn-ghost" },
+      {
+        id: "rt-confirm-btn",
+        label: "开始切换运行库",
+        className: "btn-primary",
+        onClick: () => {
+          triggerSwitch?.();
+        },
+      },
+    ],
+    onMount: ({ body, footer }) => {
+      const listEl = body.querySelector("#rt-profile-list");
+      const noteEl = body.querySelector("#rt-switch-note");
+      const relaunchChk = body.querySelector("#rt-switch-relaunch");
+      const progWrap = body.querySelector("#rt-prog-wrap");
+      const msgEl = body.querySelector("#rt-prog-msg");
+      const pctEl = body.querySelector("#rt-prog-pct");
+      const fillEl = body.querySelector("#rt-prog-fill");
+      const cancelBtn = footer?.querySelector("#rt-cancel-btn");
+      const confirmBtn = footer?.querySelector("#rt-confirm-btn");
+
+      const setControlsDisabled = (disabled) => {
+        if (confirmBtn) confirmBtn.disabled = disabled;
+        if (cancelBtn) cancelBtn.disabled = disabled;
+        if (relaunchChk) relaunchChk.disabled = disabled;
+        body.querySelectorAll('input[name="rt-switch-profile"]').forEach((r) => {
+          r.disabled = disabled;
+          r.closest(".runtime-profile-option")?.classList.toggle("is-disabled", disabled);
+        });
+      };
+
+      const syncOptionUI = () => {
+        body.querySelectorAll(".runtime-profile-option").forEach((el) => {
+          const isSel = el.dataset.rtOpt === selectedProfile;
+          el.classList.toggle("is-selected", isSel);
+          const radio = el.querySelector('input[type="radio"]');
+          if (radio) radio.checked = isSel;
+        });
+
+        const effId = getEffectiveProfile(selectedProfile);
+        const effMeta = _findRuntimeProfile(compat, effId);
+        const effShort = effMeta?.short_label || effId;
+        const estText = getProfileEstText(effId);
+
+        if (noteEl) {
+          noteEl.classList.remove("is-warning");
+          if (effId === "cu128" && driverWarning) {
+            noteEl.classList.add("is-warning");
+            noteEl.textContent = `注意：当前驱动不满足 CUDA 12.8 要求，建议先升级 NVIDIA 驱动后再切换至 ${effShort}。`;
+          } else if (effId === "cu118" && gpuInfo.hasBlackwell) {
+            noteEl.classList.add("is-warning");
+            noteEl.textContent = "注意：RTX 50 系显卡在 CUDA 11.8 下可能无法正常启用 GPU 加速，建议优先选择自动推荐或 50 系专版。";
+          } else if (installedId === effId) {
+            noteEl.textContent = `所选目标与当前已装环境（${installedShort}）一致，继续执行将重新下载校验并覆盖修复运行库（${estText}）。`;
+          } else {
+            noteEl.textContent = `将切换至 ${effShort}（预计下载 ${estText}），已下载的本地 AI 模型与用户配置会保留。`;
+          }
+        }
+        if (confirmBtn && !switching) {
+          confirmBtn.textContent = installedId === effId ? "重新部署此运行库" : "开始切换运行库";
+        }
+      };
+
+      const attachProgressListener = (relaunchOnFinish) => {
+        cleanupSub();
+        unsub = bus.on("runtime_progress", (ev) => {
+          if (closed) return;
+          progWrap?.classList.remove("is-hidden", "is-error");
+          const pct = Math.max(0, Math.min(100, Math.round((Number(ev.progress) || 0) * 100)));
+          if (msgEl && ev.message) msgEl.textContent = ev.message;
+          if (pctEl) pctEl.textContent = `${pct}%`;
+          if (fillEl) fillEl.style.width = `${pct}%`;
+
+          if (ev.status === "complete") {
+            switching = false;
+            cleanupSub();
+            progWrap?.classList.add("is-complete");
+            if (pctEl) pctEl.textContent = "100%";
+            if (fillEl) fillEl.style.width = "100%";
+            if (cancelBtn) {
+              cancelBtn.disabled = false;
+              cancelBtn.textContent = "完成";
+            }
+            if (confirmBtn) {
+              confirmBtn.disabled = true;
+              confirmBtn.textContent = "已完成";
+            }
+            if (relaunchOnFinish) {
+              if (msgEl) msgEl.textContent = "运行库切换完成，程序正在自动重启…";
+              toast.success("运行库切换完成，正在重新启动 Voice Extractor Studio", 6500);
+            } else {
+              if (msgEl) msgEl.textContent = "运行库切换完成，请重启软件以启用新环境。";
+              toast.success("运行库已切换完成，请重启软件以生效", 6500);
+              refreshBootstrap?.().catch(() => {});
+            }
+          } else if (ev.status === "error") {
+            switching = false;
+            cleanupSub();
+            setControlsDisabled(false);
+            syncOptionUI();
+            const errMsg = ev.error || ev.message || "未知错误";
+            progWrap?.classList.add("is-error");
+            if (msgEl) msgEl.textContent = `切换失败：${errMsg}`;
+            toast.error(`运行库切换失败：${errMsg}`, 7000);
+          }
+        });
+      };
+
+      listEl?.addEventListener("change", (ev) => {
+        const radio = ev.target.closest('input[name="rt-switch-profile"]');
+        if (!radio || radio.disabled) return;
+        selectedProfile = radio.value || "auto";
+        syncOptionUI();
+      });
+
+      triggerSwitch = async () => {
+        if (switching) return;
+        const relaunch = Boolean(relaunchChk?.checked);
+        switching = true;
+        setControlsDisabled(true);
+        progWrap?.classList.remove("is-hidden", "is-error", "is-complete");
+        if (msgEl) msgEl.textContent = "正在启动运行库切换…";
+        if (pctEl) pctEl.textContent = "0%";
+        if (fillEl) fillEl.style.width = "0%";
+
+        attachProgressListener(relaunch);
+
+        try {
+          await api.post("/api/runtime/switch", {
+            target_profile: selectedProfile,
+            relaunch,
+          });
+        } catch (err) {
+          if (closed) return;
+          switching = false;
+          cleanupSub();
+          setControlsDisabled(false);
+          syncOptionUI();
+          progWrap?.classList.add("is-error");
+          if (msgEl) msgEl.textContent = `启动切换失败：${err.message}`;
+          toast.error(`启动运行库切换失败：${err.message}`, 6500);
+        }
+      };
+
+      syncOptionUI();
+
+      // Re-attach seamlessly if a runtime switch task is already running
+      const activeTask = store.bootstrap?.tasks?.runtime_progress;
+      if (activeTask && activeTask.status === "running") {
+        switching = true;
+        setControlsDisabled(true);
+        progWrap?.classList.remove("is-hidden", "is-error", "is-complete");
+        const pct = Math.max(0, Math.min(100, Math.round((Number(activeTask.progress) || 0) * 100)));
+        if (msgEl) msgEl.textContent = activeTask.message || "正在切换运行库…";
+        if (pctEl) pctEl.textContent = `${pct}%`;
+        if (fillEl) fillEl.style.width = `${pct}%`;
+        attachProgressListener(Boolean(relaunchChk?.checked));
+      }
+    },
+    onClose: () => {
+      closed = true;
+      cleanupSub();
+    },
+  });
+
+  return handle;
+}
+
+// ============================================================================
+// 3. Online Updater Modal (callable from Header, Settings & Setup Gate)
 // ============================================================================
 
 export async function openUpdaterModal(ctx) {
-  const { api, bus, toast, modal, escapeHtml, setUpdateIndicator } = ctx;
+  const { api, bus, store, toast, modal, escapeHtml, setUpdateIndicator, refreshBootstrap } = ctx;
 
   let unsub = null;
   let closed = false;
@@ -1424,7 +2145,6 @@ export async function openUpdaterModal(ctx) {
     try {
       info = await api.get("/api/updates/check");
       if (closed || seq !== checkSeq) return;
-      setUpdateIndicator(Boolean(info.has_update), info);
     } catch (err) {
       if (closed || seq !== checkSeq) return;
       const errText = err?.message || "无法连接更新服务器";
@@ -1445,16 +2165,41 @@ export async function openUpdaterModal(ctx) {
       return;
     }
 
+    const rtCompat = _getRuntimeCompat(info) || _getRuntimeCompat(store?.bootstrap);
+    const rtMig =
+      info && typeof info.runtime_migration === "object" && info.runtime_migration !== null
+        ? info.runtime_migration
+        : null;
+    const hasCodeUpdate =
+      typeof info?.has_code_update === "boolean"
+        ? info.has_code_update
+        : Boolean(info?.has_update && !rtMig);
+    const driverWarning = String(rtMig?.driver_warning || "").trim();
+    const hasDriverWarning = Boolean(driverWarning);
+    const canMigrateRuntime = Boolean(rtMig && !hasDriverWarning);
+
+    setUpdateIndicator(Boolean(hasCodeUpdate || canMigrateRuntime), info);
+
+    const installedShort = _getInstalledShortLabel(rtCompat, store?.bootstrap);
+    const runtimePillHtml = installedShort
+      ? `<span class="pill runtime-env-pill" title="当前已安装运行库">${escapeHtml(installedShort)}</span>`
+      : "";
+    const rtSizeText = rtMig ? _getMigrationSizeText(info, rtMig, rtCompat) : "";
+
     const changed = Array.isArray(info.changed_files) ? info.changed_files : [];
     const removed = Array.isArray(info.removed_files) ? info.removed_files : [];
     const changelog = Array.isArray(info.changelog) ? info.changelog : [];
 
-    if (!info.has_update) {
+    // Case 1: Completely up to date (no code update & no runtime migration)
+    if (!hasCodeUpdate && !rtMig) {
       handle.body.innerHTML = `
-        <div style="display:flex;align-items:center;justify-content:space-between;padding:12px 14px;border-radius:var(--radius-md);background:var(--sem-correct-soft);border:1px solid rgba(52,179,126,0.35);">
-          <div>
-            <div style="font-weight:650;color:var(--sem-correct);">当前已是最新版本</div>
-            <div class="mono muted" style="font-size:11.5px;margin-top:2px;">v${escapeHtml(info.current_version)} (Build ${escapeHtml(info.current_build)})</div>
+        <div class="updater-uptodate-card">
+          <div class="updater-uptodate-main">
+            <div class="updater-uptodate-title">当前已是最新版本</div>
+            <div class="updater-sub-meta">
+              <span class="mono muted">v${escapeHtml(info.current_version)} (Build ${escapeHtml(info.current_build)})</span>
+              ${runtimePillHtml}
+            </div>
           </div>
           <span class="pill pill-success">最新</span>
         </div>
@@ -1468,57 +2213,153 @@ export async function openUpdaterModal(ctx) {
       return;
     }
 
-    handle.body.innerHTML = `
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
-        <div>
-          <div style="font-size:14px;font-weight:650;">发现可用更新：v${escapeHtml(info.remote_version)}</div>
-          <div class="mono muted" style="font-size:11.5px;margin-top:2px;">
-            当前 v${escapeHtml(info.current_version)} (${escapeHtml(info.current_build)}) / 最新 v${escapeHtml(info.remote_version)} (${escapeHtml(info.remote_build)})
-            ${info.published_at ? ` · ${escapeHtml(info.published_at)}` : ""}
+    // Case 2: Code is up to date, runtime migration detected but blocked by driver warning
+    if (!hasCodeUpdate && rtMig && hasDriverWarning) {
+      handle.body.innerHTML = `
+        <div class="updater-uptodate-card">
+          <div class="updater-uptodate-main">
+            <div class="updater-uptodate-title">程序代码已是最新版本</div>
+            <div class="updater-sub-meta">
+              <span class="mono muted">v${escapeHtml(info.current_version)} (Build ${escapeHtml(info.current_build)})</span>
+              ${runtimePillHtml}
+            </div>
           </div>
+          <span class="pill pill-success">代码最新</span>
         </div>
-        <span class="pill pill-amber mono">下载大小 ${escapeHtml(info.download_size || "0 B")}</span>
-      </div>
+        ${_renderRuntimeMigrationCardHtml({
+          rtMig,
+          compat: rtCompat,
+          sizeText: rtSizeText,
+          hasCodeUpdate: false,
+          escapeHtml,
+        })}
+      `;
+      const recheckBtn = document.createElement("button");
+      recheckBtn.type = "button";
+      recheckBtn.className = "btn btn-sm";
+      recheckBtn.textContent = "重新检查";
+      recheckBtn.addEventListener("click", () => runCheck());
+      setSimpleFooter([recheckBtn]);
+      return;
+    }
 
-      ${
-        changelog.length
-          ? `<div>
-              <div style="font-size:12px;font-weight:600;margin-bottom:5px;">更新日志</div>
-              <ul style="margin:0;padding-left:18px;color:var(--text-secondary);font-size:12.5px;display:flex;flex-direction:column;gap:3px;">
-                ${changelog.map((line) => `<li>${escapeHtml(line)}</li>`).join("")}
-              </ul>
-            </div>`
-          : ""
-      }
+    // Case 3: Runtime-only upgrade (code is latest, runtime migration available without driver warning)
+    const isRuntimeOnly = !hasCodeUpdate && canMigrateRuntime;
 
-      ${
-        info.exe_update
-          ? `<div class="pill pill-info" style="align-self:flex-start;">包含启动器 EXE 更新 (v${escapeHtml(info.exe_update.version)})</div>`
-          : ""
-      }
-
-      ${
-        changed.length || removed.length
-          ? `<div>
-              <div style="font-size:12px;font-weight:600;margin-bottom:5px;">文件变更清单（+${changed.length} 更新 / -${removed.length} 清理）</div>
-              <div class="update-file-list">
-                ${changed.map((f) => `<div><span style="color:var(--accent);">[${escapeHtml(f.action || "modify")}]</span> ${escapeHtml(f.path)}</div>`).join("")}
-                ${removed.map((p) => `<div><span style="color:var(--sem-wrong);">[remove]</span> ${escapeHtml(p)}</div>`).join("")}
-              </div>
-            </div>`
-          : ""
-      }
-
-      <div id="upd-prog-wrap" class="is-hidden" style="display:flex;flex-direction:column;gap:6px;">
-        <div style="display:flex;justify-content:space-between;font-size:12px;">
-          <span id="upd-prog-msg">正在准备下载…</span>
-          <span class="mono" id="upd-prog-pct" style="color:var(--accent);">0%</span>
+    if (isRuntimeOnly) {
+      handle.body.innerHTML = `
+        <div class="updater-header-row">
+          <div class="updater-header-main">
+            <div class="updater-header-title">程序代码已是最新，检测到可为当前显卡升级专用运行库</div>
+            <div class="updater-sub-meta">
+              <span class="mono muted">v${escapeHtml(info.current_version)} (Build ${escapeHtml(info.current_build)})</span>
+              ${runtimePillHtml}
+            </div>
+          </div>
+          <span class="pill pill-amber mono">预计下载 ${escapeHtml(rtSizeText)}</span>
         </div>
-        <div class="progress-track"><div class="progress-fill" id="upd-prog-fill"></div></div>
-      </div>
-    `;
 
-    // Rebuild modal footer with Apply button
+        ${_renderRuntimeMigrationCardHtml({
+          rtMig,
+          compat: rtCompat,
+          sizeText: rtSizeText,
+          hasCodeUpdate: false,
+          escapeHtml,
+        })}
+
+        <div id="upd-prog-wrap" class="updater-progress-wrap is-hidden">
+          <div style="display:flex;justify-content:space-between;font-size:12px;">
+            <span id="upd-prog-msg">正在准备下载运行库…</span>
+            <span class="mono" id="upd-prog-pct" style="color:var(--accent);">0%</span>
+          </div>
+          <div class="progress-track"><div class="progress-fill" id="upd-prog-fill"></div></div>
+        </div>
+      `;
+    } else {
+      // Case 4: Has code update (optionally accompanied by runtime migration card)
+      const codeSizeText = info.download_size || "0 B";
+      const initialSizeBadge =
+        rtMig && !hasDriverWarning
+          ? `程序 ${codeSizeText} + 运行库 ${rtSizeText}`
+          : `下载大小 ${codeSizeText}`;
+
+      handle.body.innerHTML = `
+        <div class="updater-header-row">
+          <div class="updater-header-main">
+            <div class="updater-header-title">发现可用更新：v${escapeHtml(info.remote_version)}</div>
+            <div class="updater-sub-meta">
+              <span class="mono muted">
+                当前 v${escapeHtml(info.current_version)} (${escapeHtml(info.current_build)}) / 最新 v${escapeHtml(info.remote_version)} (${escapeHtml(info.remote_build)})
+                ${info.published_at ? ` · ${escapeHtml(info.published_at)}` : ""}
+              </span>
+              ${runtimePillHtml}
+            </div>
+          </div>
+          <span class="pill pill-amber mono" id="upd-size-pill">${escapeHtml(initialSizeBadge)}</span>
+        </div>
+
+        ${
+          rtMig
+            ? _renderRuntimeMigrationCardHtml({
+                rtMig,
+                compat: rtCompat,
+                sizeText: rtSizeText,
+                hasCodeUpdate: true,
+                escapeHtml,
+              })
+            : ""
+        }
+
+        ${
+          changelog.length
+            ? `<div>
+                <div style="font-size:12px;font-weight:600;margin-bottom:5px;">更新日志</div>
+                <ul style="margin:0;padding-left:18px;color:var(--text-secondary);font-size:12.5px;display:flex;flex-direction:column;gap:3px;">
+                  ${changelog.map((line) => `<li>${escapeHtml(line)}</li>`).join("")}
+                </ul>
+              </div>`
+            : ""
+        }
+
+        ${
+          info.exe_update
+            ? `<div class="pill pill-info" style="align-self:flex-start;">包含启动器 EXE 更新 (v${escapeHtml(info.exe_update.version)})</div>`
+            : ""
+        }
+
+        ${
+          changed.length || removed.length
+            ? `<div>
+                <div style="font-size:12px;font-weight:600;margin-bottom:5px;">文件变更清单（+${changed.length} 更新 / -${removed.length} 清理）</div>
+                <div class="update-file-list">
+                  ${changed.map((f) => `<div><span style="color:var(--accent);">[${escapeHtml(f.action || "modify")}]</span> ${escapeHtml(f.path)}</div>`).join("")}
+                  ${removed.map((p) => `<div><span style="color:var(--sem-wrong);">[remove]</span> ${escapeHtml(p)}</div>`).join("")}
+                </div>
+              </div>`
+            : ""
+        }
+
+        <div id="upd-prog-wrap" class="updater-progress-wrap is-hidden">
+          <div style="display:flex;justify-content:space-between;font-size:12px;">
+            <span id="upd-prog-msg">正在准备下载…</span>
+            <span class="mono" id="upd-prog-pct" style="color:var(--accent);">0%</span>
+          </div>
+          <div class="progress-track"><div class="progress-fill" id="upd-prog-fill"></div></div>
+        </div>
+      `;
+
+      const rtChk = handle.body.querySelector("#upd-apply-runtime-chk");
+      const sizePill = handle.body.querySelector("#upd-size-pill");
+      if (rtChk && sizePill && rtMig) {
+        rtChk.addEventListener("change", () => {
+          sizePill.textContent = rtChk.checked
+            ? `程序 ${codeSizeText} + 运行库 ${rtSizeText}`
+            : `下载大小 ${codeSizeText}`;
+        });
+      }
+    }
+
+    // Rebuild modal footer with Apply buttons
     if (handle.footer) {
       handle.footer.innerHTML = "";
       const closeBtn = document.createElement("button");
@@ -1530,57 +2371,107 @@ export async function openUpdaterModal(ctx) {
       const applyNoRestart = document.createElement("button");
       applyNoRestart.type = "button";
       applyNoRestart.className = "btn";
-      applyNoRestart.textContent = "仅下载并应用";
+      applyNoRestart.textContent = isRuntimeOnly ? "仅升级运行库" : "仅下载并应用";
 
       const applyRestart = document.createElement("button");
       applyRestart.type = "button";
       applyRestart.className = "btn btn-primary";
-      applyRestart.textContent = "下载更新并重启";
+      applyRestart.textContent = isRuntimeOnly ? "升级运行库并重启" : "下载更新并重启";
 
       const triggerApply = async (relaunch) => {
+        const rtChk = handle.body.querySelector("#upd-apply-runtime-chk");
+        const applyRuntimeMigration = isRuntimeOnly
+          ? true
+          : Boolean(rtChk && rtChk.checked && !rtChk.disabled);
+
         applyRestart.disabled = true;
         applyNoRestart.disabled = true;
         closeBtn.disabled = true;
+        if (rtChk) rtChk.disabled = true;
+
         const wrap = handle.body.querySelector("#upd-prog-wrap");
-        wrap?.classList.remove("is-hidden");
+        const msgEl = handle.body.querySelector("#upd-prog-msg");
+        const pctEl = handle.body.querySelector("#upd-prog-pct");
+        const fillEl = handle.body.querySelector("#upd-prog-fill");
+        wrap?.classList.remove("is-hidden", "is-error", "is-complete");
+        if (msgEl) msgEl.textContent = isRuntimeOnly ? "正在准备升级运行库…" : "正在准备下载…";
+        if (pctEl) pctEl.textContent = "0%";
+        if (fillEl) fillEl.style.width = "0%";
+
+        const restoreOnError = () => {
+          applyRestart.disabled = false;
+          applyNoRestart.disabled = false;
+          closeBtn.disabled = false;
+          if (rtChk && !hasDriverWarning) rtChk.disabled = false;
+        };
 
         cleanupSub();
         unsub = bus.on("update_progress", (ev) => {
           if (closed) return;
           const pct = Math.max(0, Math.min(100, Math.round((Number(ev.progress) || 0) * 100)));
-          const msgEl = handle.body.querySelector("#upd-prog-msg");
-          const pctEl = handle.body.querySelector("#upd-prog-pct");
-          const fillEl = handle.body.querySelector("#upd-prog-fill");
-          if (msgEl) msgEl.textContent = ev.message || "";
+          if (msgEl && ev.message) msgEl.textContent = ev.message;
           if (pctEl) pctEl.textContent = `${pct}%`;
           if (fillEl) fillEl.style.width = `${pct}%`;
 
           if (ev.status === "complete") {
+            cleanupSub();
+            wrap?.classList.add("is-complete");
+            if (pctEl) pctEl.textContent = "100%";
+            if (fillEl) fillEl.style.width = "100%";
             closeBtn.disabled = false;
             closeBtn.textContent = "完成";
-            setUpdateIndicator(false);
+            setUpdateIndicator(Boolean(canMigrateRuntime && !applyRuntimeMigration));
             if (relaunch) {
-              if (msgEl) msgEl.textContent = "更新已应用，程序正在重启…";
-              toast.success("更新已完成，正在重新启动 Voice Extractor Studio", 6000);
+              if (msgEl) {
+                msgEl.textContent = isRuntimeOnly
+                  ? "运行库升级已应用，程序正在重启…"
+                  : applyRuntimeMigration
+                  ? "程序与运行库更新已应用，程序正在重启…"
+                  : "更新已应用，程序正在重启…";
+              }
+              toast.success(
+                isRuntimeOnly
+                  ? "运行库升级已完成，正在重新启动 Voice Extractor Studio"
+                  : "更新已完成，正在重新启动 Voice Extractor Studio",
+                6000
+              );
             } else {
-              if (msgEl) msgEl.textContent = "更新已成功写入，下次重启软件即可生效。";
-              toast.success("更新已应用，请重启应用以加载最新版本", 6000);
+              if (msgEl) {
+                msgEl.textContent = isRuntimeOnly
+                  ? "运行库升级已成功写入，下次重启软件即可生效。"
+                  : applyRuntimeMigration
+                  ? "程序与运行库更新已写入，下次重启软件即可生效。"
+                  : "更新已成功写入，下次重启软件即可生效。";
+              }
+              toast.success(
+                isRuntimeOnly
+                  ? "运行库升级已应用，请重启应用以启用新运行库"
+                  : "更新已应用，请重启应用以加载最新版本",
+                6000
+              );
+              refreshBootstrap?.().catch(() => {});
             }
           } else if (ev.status === "error") {
-            applyRestart.disabled = false;
-            applyNoRestart.disabled = false;
-            closeBtn.disabled = false;
-            toast.error(`更新失败：${ev.error || ev.message}`, 7000);
+            cleanupSub();
+            restoreOnError();
+            wrap?.classList.add("is-error");
+            const errMsg = ev.error || ev.message || "未知错误";
+            if (msgEl) msgEl.textContent = `更新失败：${errMsg}`;
+            toast.error(`更新失败：${errMsg}`, 7000);
           }
         });
 
         try {
-          await api.post("/api/updates/apply", { relaunch });
+          await api.post("/api/updates/apply", {
+            relaunch,
+            apply_runtime_migration: applyRuntimeMigration,
+          });
         } catch (err) {
           if (closed) return;
-          applyRestart.disabled = false;
-          applyNoRestart.disabled = false;
-          closeBtn.disabled = false;
+          cleanupSub();
+          restoreOnError();
+          wrap?.classList.add("is-error");
+          if (msgEl) msgEl.textContent = `启动更新失败：${err.message}`;
           toast.error(`启动更新失败：${err.message}`);
         }
       };
