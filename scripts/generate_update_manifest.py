@@ -18,9 +18,9 @@ if str(ROOT) not in sys.path:
 from launcher.app_updater import APP_BUILD, APP_VERSION, GITHUB_REPO, SKIP_MANIFEST_SYNC_FILES
 
 DEFAULT_CHANGELOG = [
-    "新增 RTX 50 系（Blackwell sm_120）显卡自动识别与双运行库管理（标准版 CUDA 11.8 / 50 系专版 CUDA 12.8），安装器与在线更新器可按显卡自动匹配，并支持在更新弹窗与偏好设置中一键无损升级/切换运行库（内置华为云、NPMMirror、上海交大、南京大学、清华、中科大、阿里云国内多镜像级联与失败自动回滚）",
-    "全面加固全引擎（重叠检测、歌声扫描、Anime/WeSpeaker 声纹、Whisper、UVR5、WavLM 局部身份与模型池）非 OOM CUDA/cuDNN 异常恢复、ORT 静默降级状态同步及永久 CPU 兜底机制，彻底修复新架构显卡在旧运行库下中途崩溃问题",
-    "新增 CTranslate2 4.9+ 与 Transformers 4.43 的 Whisper 首次转换兼容层、Windows CUDA 12 / cuDNN 9 便携 DLL 路径自动注入，并修复更新进度条单调性与现代 pip 自动升级",
+    "优化「全部人物」审听视图底部判定区：将原有平铺的人物按钮墙收拢为单行 6 列复合归属下拉卡（支持快捷键 1 确认归属、2 展开人物下拉框及 Enter/Escape 自动释放焦点），修复 1024×768 窄屏底部裁切，同时保留顶部人物胶囊栏不变",
+    "修复「全部人物」下人物归属与「部分混入」互斥问题：改为正交叠加态（人物归属与部分混入同时生效、下拉换人物保留红区混入并正常裁切导出），并对无具体归属片段（如 _minor_speakers）标混入前做纯文字提示拦截",
+    "优化「全部人物」左侧片段列表去重显示（顶行绿标 ✓ 展示已归属人物，不再在底行重复打印人名），并支持在「全部人物」视图下按程序当前分类「一键信任主输出」（自动跳过 _minor_speakers，支持 Ctrl+Z 撤销）",
 ]
 
 
@@ -162,7 +162,7 @@ def generate(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", default="v1.3.5", help="GitHub Release tag for asset URLs")
+    parser.add_argument("--tag", default="v1.3.6", help="GitHub Release tag for asset URLs")
     parser.add_argument("--dist", type=Path, default=ROOT / "dist")
     parser.add_argument("--runtime-cu118-zip", type=Path, help="标准版 CUDA 11.8 运行库 ZIP")
     parser.add_argument("--runtime-cu128-zip", type=Path, help="RTX 50 系 CUDA 12.8 运行库 ZIP")
