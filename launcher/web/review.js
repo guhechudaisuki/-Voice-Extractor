@@ -76,6 +76,43 @@ export function initReviewView(container, ctx) {
     }
   }
 
+  let allSpkBlurRaf = 0;
+  let allSpkBlurTimer = null;
+
+  function _clearAllSpkSelectBlur() {
+    if (allSpkBlurRaf) {
+      window.cancelAnimationFrame(allSpkBlurRaf);
+      allSpkBlurRaf = 0;
+    }
+    if (allSpkBlurTimer !== null) {
+      window.clearTimeout(allSpkBlurTimer);
+      allSpkBlurTimer = null;
+    }
+  }
+
+  function _releaseAllSpkSelectFocus(sel) {
+    _clearAllSpkSelectBlur();
+    if (sel && document.activeElement === sel) {
+      sel.blur();
+    }
+  }
+
+  function _scheduleAllSpkSelectBlur(sel) {
+    _clearAllSpkSelectBlur();
+    allSpkBlurTimer = window.setTimeout(() => {
+      allSpkBlurTimer = null;
+      if (document.activeElement === sel) {
+        sel.blur();
+      }
+    }, 0);
+    allSpkBlurRaf = window.requestAnimationFrame(() => {
+      allSpkBlurRaf = 0;
+      if (document.activeElement === sel) {
+        sel.blur();
+      }
+    });
+  }
+
   const state = {
     batches: [],
     currentBatch: "",
@@ -527,8 +564,24 @@ export function initReviewView(container, ctx) {
     return _batchSpeakers().length > 0 && state.activeSpeaker === "";
   }
 
+  function _hasConcreteSpeakerAttribution(seg, rev = _rev(seg)) {
+    return Boolean(
+      seg &&
+        !_isMinorSpeakerLabel(seg.speaker_label, seg.speaker_kind) &&
+        rev?.label !== "wrong" &&
+        String(seg.speaker_label || "").trim()
+    );
+  }
+
   function _confirmedSpeakerInAllView(seg, rev = _rev(seg)) {
     if (seg && rev?.label === "correct" && !_isMinorSpeakerLabel(seg.speaker_label, seg.speaker_kind)) {
+      return String(seg.speaker_label).trim();
+    }
+    return "";
+  }
+
+  function _attributedActiveSpeakerInAllView(seg, rev = _rev(seg)) {
+    if ((rev?.label === "correct" || rev?.label === "partial") && _hasConcreteSpeakerAttribution(seg, rev)) {
       return String(seg.speaker_label).trim();
     }
     return "";
@@ -561,6 +614,11 @@ export function initReviewView(container, ctx) {
     if (splitBtn) splitBtn.disabled = state.segmentOpBusy || !curSeg;
     const mergeBtn = container.querySelector("#rev-merge-segs-btn");
     if (mergeBtn) mergeBtn.disabled = state.segmentOpBusy || state.selectedSegIndices.size < 2;
+    const allSpkSel = container.querySelector("#rev-allspk-select");
+    if (allSpkSel) {
+      const hasSelectable = _concreteSpeakers().length > 0 || _hasConcreteSpeakerAttribution(curSeg);
+      allSpkSel.disabled = state.segmentOpBusy || !hasSelectable;
+    }
     _syncUndoButton();
     _renderSpanBar();
   }
@@ -1722,6 +1780,124 @@ export function initReviewView(container, ctx) {
     }
   }
 
+  function _openAllSpkSelectPicker({ warnIfEmpty = true } = {}) {
+    if (!_seg()) return false;
+    const sel = container.querySelector("#rev-allspk-select");
+    if (!sel) return false;
+    if (sel.disabled || !_concreteSpeakers().length) {
+      if (warnIfEmpty) {
+        toast.info("当前批次暂无可选具体人物", 1800);
+      }
+      return false;
+    }
+    _clearAllSpkSelectBlur();
+    sel.focus();
+    try {
+      sel.showPicker?.();
+    } catch {
+      // Some environments restrict programmatic showPicker; focus is already set
+    }
+    return true;
+  }
+
+  function _handleAllSpkConfirmAction() {
+    const seg = _seg();
+    if (!seg) return;
+    const rev = _rev(seg);
+    if (_hasConcreteSpeakerAttribution(seg, rev)) {
+      assignOrConfirmSpeakerInAllView(seg.speaker_label);
+      return;
+    }
+    _openAllSpkSelectPicker({ warnIfEmpty: false });
+    toast.info(
+      _concreteSpeakers().length ? "请先在下拉框中选择归属人物" : "当前批次暂无可选具体人物",
+      1800
+    );
+  }
+
+  function _syncDecisionGridState(seg = _seg(), { allowRender = true } = {}) {
+    const rev = _rev(seg) || {};
+    if (state.seedMode) {
+      container.querySelectorAll("#rev-decision-grid [data-seed-action]").forEach((btn) => {
+        const want = btn.dataset.seedAction === "keep";
+        btn.classList.toggle("is-selected", Boolean(seg && seg.is_seed) === want);
+      });
+      return;
+    }
+    if (_isAllSpeakersView()) {
+      let pad = container.querySelector("#rev-allspk-pad");
+      if (!pad && allowRender) {
+        _renderDecisionGrid();
+        pad = container.querySelector("#rev-allspk-pad");
+      }
+      if (pad) {
+        const hasAttr = _hasConcreteSpeakerAttribution(seg, rev);
+        const activeSpk = _attributedActiveSpeakerInAllView(seg, rev);
+        const curSpk = hasAttr ? String(seg.speaker_label).trim() : "";
+        const isPartial = rev.label === "partial";
+        pad.classList.toggle("is-active", Boolean(activeSpk));
+        pad.classList.toggle("is-unattributed", !hasAttr);
+
+        const confirmBtn = pad.querySelector("[data-allspk-confirm]");
+        const statusEl = pad.querySelector(".allspk-status-text");
+        if (statusEl) {
+          statusEl.textContent = activeSpk ? "✓ 已归属" : hasAttr ? "确认归属" : "未归属";
+        }
+        if (confirmBtn) {
+          confirmBtn.title = activeSpk
+            ? isPartial
+              ? `当前已归属「${activeSpk}」并含部分混入（如需去掉混入请点「清除混入」）`
+              : `已确认为「${activeSpk}」（再次按 1 或点击可取消确认）`
+            : hasAttr
+            ? `确认归属为「${curSpk}」（快捷键 1）`
+            : "当前未归属具体人物，请按 1/2 或在下方下拉框选择人物";
+        }
+
+        const sel = pad.querySelector("#rev-allspk-select");
+        if (sel) {
+          const concreteSpeakers = _concreteSpeakers();
+          const hasConcreteList = concreteSpeakers.length > 0;
+          Array.from(sel.options).forEach((opt) => {
+            if (opt.dataset.fallbackSpk === "1" && (!hasAttr || opt.value !== curSpk)) {
+              opt.remove();
+            }
+          });
+          const placeholder = Array.from(sel.options).find((o) => o.value === "");
+          if (!hasAttr) {
+            const placeholderText = hasConcreteList ? "未归属 · 请选择人物" : "未归属 · 暂无可选人物";
+            if (!placeholder) {
+              const opt = document.createElement("option");
+              opt.value = "";
+              opt.disabled = true;
+              opt.textContent = placeholderText;
+              sel.insertBefore(opt, sel.firstChild);
+            } else if (placeholder.textContent !== placeholderText) {
+              placeholder.textContent = placeholderText;
+            }
+            sel.disabled = !hasConcreteList || state.segmentOpBusy;
+            sel.value = "";
+          } else {
+            if (placeholder) placeholder.remove();
+            if (!Array.from(sel.options).some((o) => o.value === curSpk)) {
+              const opt = document.createElement("option");
+              opt.value = curSpk;
+              opt.dataset.fallbackSpk = "1";
+              opt.textContent = curSpk;
+              sel.appendChild(opt);
+            }
+            sel.disabled = state.segmentOpBusy;
+            if (sel.value !== curSpk) {
+              sel.value = curSpk;
+            }
+          }
+        }
+      }
+    }
+    container.querySelectorAll("#rev-decision-grid [data-label]").forEach((btn) => {
+      btn.classList.toggle("is-active", Boolean(rev.label) && btn.dataset.label === rev.label);
+    });
+  }
+
   function _renderDecisionGrid() {
     const grid = container.querySelector("#rev-decision-grid");
     if (!grid) return;
@@ -1749,20 +1925,43 @@ export function initReviewView(container, ctx) {
     } else if (allSpkMode) {
       const seg = _seg();
       const rev = _rev(seg) || {};
-      const confirmedSpk = _confirmedSpeakerInAllView(seg, rev);
+      const hasAttr = _hasConcreteSpeakerAttribution(seg, rev);
+      const activeSpk = _attributedActiveSpeakerInAllView(seg, rev);
+      const curSpk = hasAttr ? String(seg.speaker_label).trim() : "";
       const speakers = _concreteSpeakers();
-      const assignHtml = speakers.length
-        ? `<div class="all-spk-assign-grid">${speakers
-            .map(
-              (s) => `
-          <button class="decision-pad decision-pad-speaker ${confirmedSpk === s.speaker_label ? "is-active" : ""}" data-assign-speaker="${escapeHtml(s.speaker_label)}" type="button" title="确认为 ${escapeHtml(s.speaker_label)}（再次点击可取消标记）">
-            <span class="decision-pad-dot" aria-hidden="true"></span>
-            <span class="decision-pad-label truncate">${escapeHtml(s.speaker_label)}</span>
-          </button>`
-            )
-            .join("")}</div>`
+      const placeholderOption = !hasAttr
+        ? `<option value="" disabled selected>${speakers.length ? "未归属 · 请选择人物" : "未归属 · 暂无可选人物"}</option>`
         : "";
-      const defectHtml = `<div class="all-spk-defect-grid">${ALL_SPEAKERS_DEFECT_DECISIONS.map(
+      const speakerOptions = speakers
+        .map((s) => {
+          const cnt = s.reviewable_count ?? s.accepted_count ?? 0;
+          const isSel = hasAttr && s.speaker_label === curSpk;
+          return `<option value="${escapeHtml(s.speaker_label)}"${isSel ? " selected" : ""}>${escapeHtml(s.speaker_label)} (${cnt}句)</option>`;
+        })
+        .join("");
+      const fallbackOption =
+        hasAttr && !speakers.some((s) => s.speaker_label === curSpk)
+          ? `<option value="${escapeHtml(curSpk)}" data-fallback-spk="1" selected>${escapeHtml(curSpk)}</option>`
+          : "";
+      const statusText = activeSpk ? "✓ 已归属" : hasAttr ? "确认归属" : "未归属";
+      const speakerPadHtml = `
+        <div class="decision-pad allspk-speaker-pad${activeSpk ? " is-active" : ""}${!hasAttr ? " is-unattributed" : ""}" id="rev-allspk-pad">
+          <div class="allspk-pad-top">
+            <button class="allspk-confirm-trigger" data-allspk-confirm="1" type="button">
+              <span class="kbd">1</span>
+              <span class="allspk-status-text">${statusText}</span>
+            </button>
+            <button class="allspk-pick-trigger" data-allspk-pick="1" type="button" title="按 2 或点击展开人物下拉框">
+              <span class="kbd">2</span>
+              <span>选人物</span>
+            </button>
+          </div>
+          <select class="select allspk-speaker-select" id="rev-allspk-select" aria-label="选择归属人物"${!speakers.length && !hasAttr ? " disabled" : ""}>
+            ${placeholderOption}${speakerOptions}${fallbackOption}
+          </select>
+        </div>
+      `;
+      const defectHtml = ALL_SPEAKERS_DEFECT_DECISIONS.map(
         (d) => `
           <button class="decision-pad ${Boolean(rev.label) && rev.label === d.label ? "is-active" : ""}" data-label="${d.label}" type="button">
             <div class="decision-pad-top">
@@ -1771,8 +1970,9 @@ export function initReviewView(container, ctx) {
             </div>
             <div class="decision-pad-label">${d.text}</div>
           </button>`
-      ).join("")}</div>`;
-      grid.innerHTML = assignHtml + defectHtml;
+      ).join("");
+      grid.innerHTML = speakerPadHtml + defectHtml;
+      _syncDecisionGridState(seg, { allowRender: false });
     } else {
       const seg = _seg();
       const rev = _rev(seg) || {};
@@ -2036,10 +2236,21 @@ export function initReviewView(container, ctx) {
       const gradeCls = grade === "Gold" ? "grade-gold" : grade === "Silver" ? "grade-silver" : grade === "Review" ? "grade-review" : "";
       const scoreHtml = !blind && seg.score != null ? `<span class="seg-score mono">${Number(seg.score).toFixed(2)}</span>` : "";
       const gradeHtml = !blind && grade ? `<span class="seg-grade ${gradeCls}">${escapeHtml(grade)}</span>` : "";
-      const spkHtml =
-        seg.speaker_label && !(allSpkView && rev?.label === "wrong")
-          ? `<span class="seg-spk-tag truncate">${escapeHtml(seg.speaker_label)}</span>`
-          : "";
+      let spkHtml = "";
+      if (seg.speaker_label && !(allSpkView && rev?.label === "wrong")) {
+        if (allSpkView) {
+          const activeSpk = _attributedActiveSpeakerInAllView(seg, rev);
+          if (activeSpk) {
+            spkHtml = `<span class="seg-spk-tag is-confirmed truncate" title="已归属：${escapeHtml(activeSpk)}">✓ ${escapeHtml(seg.speaker_label)}</span>`;
+          } else if (_isMinorSpeakerLabel(seg.speaker_label, seg.speaker_kind)) {
+            spkHtml = `<span class="seg-spk-tag is-minor truncate" title="${escapeHtml(seg.speaker_label)}">${escapeHtml(seg.speaker_label)}</span>`;
+          } else {
+            spkHtml = `<span class="seg-spk-tag truncate" title="${escapeHtml(seg.speaker_label)}">${escapeHtml(seg.speaker_label)}</span>`;
+          }
+        } else {
+          spkHtml = `<span class="seg-spk-tag truncate">${escapeHtml(seg.speaker_label)}</span>`;
+        }
+      }
       const multiCheckHtml = isMultiSel ? `<span class="seg-multi-check" aria-hidden="true"></span>` : "";
       const textPreviewHtml = seg.stt_pending
         ? `<span class="seg-stt-pending"><span class="stt-pulse-dot" aria-hidden="true"></span>STT 识别中…</span>`
@@ -2057,12 +2268,9 @@ export function initReviewView(container, ctx) {
       if (state.seedMode) {
         badgeHtml = seg.is_seed ? `<span class="dec-badge dec-seed">种子</span>` : "";
       } else if (allSpkView) {
-        const confirmedSpk = _confirmedSpeakerInAllView(seg, rev);
-        if (confirmedSpk) {
-          badgeHtml = `<span class="dec-badge dec-correct truncate" style="max-width:120px;" title="${escapeHtml(confirmedSpk)}">${escapeHtml(confirmedSpk)}</span>`;
-        } else if (!rev?.label || rev.label === "wrong" || rev.label === "correct") {
-          badgeHtml = "";
-        } else if (dec) {
+        if (rev?.label === "partial") {
+          badgeHtml = `<span class="dec-badge dec-partial">${DECISION_MAP.partial.short}</span>`;
+        } else if (rev?.label && ALL_SPEAKERS_DEFECT_LABELS.has(rev.label) && dec) {
           badgeHtml = `<span class="dec-badge dec-${dec.label}">${dec.short}</span>`;
         }
       } else if (dec) {
@@ -2477,20 +2685,7 @@ export function initReviewView(container, ctx) {
     _autoGrowTextarea(ta);
 
     // Decision / Seed pad highlights
-    if (state.seedMode) {
-      container.querySelectorAll("#rev-decision-grid [data-seed-action]").forEach((btn) => {
-        const want = btn.dataset.seedAction === "keep";
-        btn.classList.toggle("is-selected", Boolean(seg.is_seed) === want);
-      });
-    } else {
-      const confirmedSpk = _isAllSpeakersView() ? _confirmedSpeakerInAllView(seg, rev) : "";
-      container.querySelectorAll("#rev-decision-grid [data-assign-speaker]").forEach((btn) => {
-        btn.classList.toggle("is-active", Boolean(confirmedSpk) && btn.dataset.assignSpeaker === confirmedSpk);
-      });
-      container.querySelectorAll("#rev-decision-grid [data-label]").forEach((btn) => {
-        btn.classList.toggle("is-active", Boolean(rev.label) && btn.dataset.label === rev.label);
-      });
-    }
+    _syncDecisionGridState(seg);
     const segPath = seg.path || seg.file || seg.audio_file || "";
     if (segPath && deck.path === segPath) {
       deck.setNeighbors(_computeDeckNeighbors(seg));
@@ -2607,6 +2802,11 @@ export function initReviewView(container, ctx) {
       _clearPartialIntervals();
       return;
     }
+    if (_isAllSpeakersView() && !_hasConcreteSpeakerAttribution(seg, _rev(seg))) {
+      deck.setIntervals(_getIntervals(state.reviews[ordStr]));
+      toast.warn("请先选择归属人物，再标记部分混入");
+      return;
+    }
     const dur = deck.duration || seg.duration || 0;
     const merged = mergeIntervals(intervals, dur);
     if (!merged.length || !hasValidKeepSegment(dur, merged)) {
@@ -2623,6 +2823,7 @@ export function initReviewView(container, ctx) {
     state.reviews[ordStr] = {
       ...(prev.revised_text !== undefined ? { revised_text: prev.revised_text } : {}),
       ...(prev.boundary_adjust ? { boundary_adjust: prev.boundary_adjust } : {}),
+      ...(prev.notes !== undefined && prev.notes !== null ? { notes: prev.notes } : {}),
       partial_text: prev.partial_text || "",
       ordinal: seg.ordinal,
       filename: seg.filename,
@@ -2645,7 +2846,17 @@ export function initReviewView(container, ctx) {
     const prev = state.reviews[ordStr];
     if (prev && prev.label === "partial") {
       _pushUndo([ordStr]);
-      delete state.reviews[ordStr];
+      const next = { ...prev };
+      delete next.label;
+      delete next.partial_intervals;
+      delete next.partial_start;
+      delete next.partial_end;
+      delete next.partial_text;
+      if (!_hasDraftPayload(next)) {
+        delete state.reviews[ordStr];
+      } else {
+        state.reviews[ordStr] = next;
+      }
       scheduleSaveReviews(150);
     }
     deck.setIntervals([]);
@@ -2661,6 +2872,10 @@ export function initReviewView(container, ctx) {
     const prev = state.reviews[ordStr] || {};
 
     if (label === "partial") {
+      if (_isAllSpeakersView() && !_hasConcreteSpeakerAttribution(seg, prev)) {
+        toast.warn("请先选择归属人物，再标记部分混入");
+        return;
+      }
       await _openPartialModal(seg, prev);
       return;
     }
@@ -2732,13 +2947,27 @@ export function initReviewView(container, ctx) {
 
   async function assignOrConfirmSpeakerInAllView(targetSpeaker) {
     const seg = _seg();
-    if (!state.currentBatch || state.segmentOpBusy || !seg || !targetSpeaker) return;
+    const target = String(targetSpeaker || "").trim();
+    if (!state.currentBatch || state.segmentOpBusy || !seg || !target) {
+      _syncDecisionGridState();
+      return;
+    }
     const rev = _rev(seg);
-    if (_confirmedSpeakerInAllView(seg, rev) === targetSpeaker) {
+    const isPartial = rev?.label === "partial";
+    const isSameConcreteSpeaker =
+      !_isMinorSpeakerLabel(seg.speaker_label, seg.speaker_kind) &&
+      String(seg.speaker_label || "").trim() === target;
+
+    if (isPartial && isSameConcreteSpeaker) {
+      toast.info(`当前已归属「${target}」并含混入区，如需去掉混入请点「清除混入」`, 2400);
+      _syncDecisionGridState(seg);
+      return;
+    }
+    if (!isPartial && _confirmedSpeakerInAllView(seg, rev) === target) {
       clearCurrentDecisionLabel();
       return;
     }
-    if (seg.speaker_label === targetSpeaker) {
+    if (!isPartial && isSameConcreteSpeaker) {
       await applyDecision("correct");
       return;
     }
@@ -2761,7 +2990,7 @@ export function initReviewView(container, ctx) {
         ? state.filteredIndices[posBefore + 1]
         : -1;
     const nextKeepOrd =
-      store.settings.auto_next_on_rate && nextSegIdx >= 0 && state.detail?.segments?.[nextSegIdx]
+      !isPartial && store.settings.auto_next_on_rate && nextSegIdx >= 0 && state.detail?.segments?.[nextSegIdx]
         ? state.detail.segments[nextSegIdx].ordinal
         : seg.ordinal;
 
@@ -2770,11 +2999,11 @@ export function initReviewView(container, ctx) {
     try {
       const res = await api.post(`/api/batches/${encodeURIComponent(state.currentBatch)}/segments/reassign`, {
         ordinals: [seg.ordinal],
-        target_speaker: targetSpeaker,
+        target_speaker: target,
       });
       const updated = res?.detail || res;
       _pushBatchEditUndo({
-        label: `归入 ${targetSpeaker}`,
+        label: isPartial ? `改归 ${target}（保留混入）` : `归入 ${target}`,
         prevOrdinal: prevOrd,
         prevSpeaker,
         prevFilter,
@@ -2787,14 +3016,18 @@ export function initReviewView(container, ctx) {
       if (updated) {
         _applyBatchDetail(updated, {
           keepSpeaker: true,
-          keepOrdinal: store.settings.auto_next_on_rate ? nextKeepOrd : seg.ordinal,
+          keepOrdinal: !isPartial && store.settings.auto_next_on_rate ? nextKeepOrd : seg.ordinal,
           preserveUndo: true,
-          autoPlay: Boolean(store.settings.auto_next_on_rate && nextKeepOrd !== seg.ordinal),
+          autoPlay: Boolean(!isPartial && store.settings.auto_next_on_rate && nextKeepOrd !== seg.ordinal),
         });
       }
-      toast.success(`已确认为「${targetSpeaker}」`, 1800);
+      toast.success(
+        isPartial ? `已改归「${target}」（保留部分混入）` : `已确认为「${target}」`,
+        1800
+      );
     } catch (err) {
       toast.error(`确认人物失败：${err.message}`);
+      _syncDecisionGridState();
     } finally {
       state.segmentOpBusy = false;
       _syncSegmentOpButtons();
@@ -2864,6 +3097,7 @@ export function initReviewView(container, ctx) {
             state.reviews[ordStr] = {
               ...(prev.revised_text !== undefined ? { revised_text: prev.revised_text } : {}),
               ...(prev.boundary_adjust ? { boundary_adjust: prev.boundary_adjust } : {}),
+              ...(prev.notes !== undefined && prev.notes !== null ? { notes: prev.notes } : {}),
               partial_text: pText,
               ordinal: seg.ordinal,
               filename: seg.filename,
@@ -2907,11 +3141,14 @@ export function initReviewView(container, ctx) {
     const btn = container.querySelector("#rev-trust-main-btn");
     if (!btn) return;
     const hasSpeakers = _batchSpeakers().length > 0;
-    const needsSpeaker = _isAllSpeakersView();
-    btn.classList.toggle("is-needs-speaker", needsSpeaker);
+    const isAllView = _isAllSpeakersView();
+    const isMinorSelected = hasSpeakers && Boolean(state.activeSpeaker) && _isMinorSpeakerLabel(state.activeSpeaker);
+    btn.classList.toggle("is-needs-speaker", isMinorSelected);
     btn.textContent = "一键信任主输出";
-    if (needsSpeaker) {
-      btn.title = "无参考 / 多角色批次请先在上方选择单个说话人，再对该说话人一键信任主输出";
+    if (isAllView) {
+      btn.title = "按程序当前人物分类，将所有具体人物未标注的主输出标为已确认（自动跳过 _minor_speakers）";
+    } else if (isMinorSelected) {
+      btn.title = "「_minor_speakers」为未归属散句，无法直接信任，请先归入具体人物或切回全部人物";
     } else if (hasSpeakers && state.activeSpeaker) {
       btn.title = `仅将「${state.activeSpeaker}」未标注的主输出片段一键标为目标（不影响其他人物）`;
     } else {
@@ -2922,10 +3159,65 @@ export function initReviewView(container, ctx) {
   async function trustMainOutput() {
     if (!state.detail) return;
     if (_isAllSpeakersView()) {
-      toast.warn("无参考 / 多角色批次请先在上方人物栏点击选择单个说话人，再对该说话人执行「一键信任主输出」");
+      const pending = state.detail.segments.filter(
+        (seg) =>
+          seg.view === "A" &&
+          !_isMinorSpeakerLabel(seg.speaker_label, seg.speaker_kind) &&
+          Boolean(String(seg.speaker_label || "").trim()) &&
+          !state.reviews[String(seg.ordinal)]?.label
+      );
+      const minorSkipped = state.detail.segments.filter(
+        (seg) =>
+          seg.view === "A" &&
+          _isMinorSpeakerLabel(seg.speaker_label, seg.speaker_kind) &&
+          !state.reviews[String(seg.ordinal)]?.label
+      ).length;
+      if (!pending.length) {
+        toast.info(
+          minorSkipped > 0
+            ? `没有待标注的具体人物主输出片段（已自动跳过 ${minorSkipped} 段 _minor_speakers）`
+            : "没有待标注的具体人物主输出片段"
+        );
+        return;
+      }
+      const spkCount = new Set(pending.map((seg) => String(seg.speaker_label).trim())).size;
+      const skipHint =
+        minorSkipped > 0
+          ? `自动跳过 ${minorSkipped} 段 _minor_speakers 未归属散句，`
+          : "自动跳过 _minor_speakers，";
+      const ok = await modal.confirm({
+        title: "按各自人物一键信任主输出",
+        message: `将按程序当前人物分类，把 ${spkCount} 位具体人物共 ${pending.length} 段未标注主输出标为「已确认人物」（${skipHint}随时可 Ctrl+Z 撤销）。继续？`,
+        confirmText: `确认归属 (${pending.length})`,
+      });
+      if (!ok) return;
+
+      _pushUndo(pending.map((s) => s.ordinal));
+      for (const seg of pending) {
+        const prev = state.reviews[String(seg.ordinal)];
+        state.reviews[String(seg.ordinal)] = {
+          ...(prev && typeof prev === "object" ? prev : {}),
+          ordinal: seg.ordinal,
+          filename: seg.filename,
+          label: "correct",
+        };
+      }
+      _rebuildFiltered(true);
+      _renderDeck();
+      await saveReviewsNow(true);
+      toast.success(
+        minorSkipped > 0
+          ? `已按各自人物确认 ${spkCount} 位人物共 ${pending.length} 段主输出（跳过 ${minorSkipped} 段 _minor_speakers）`
+          : `已按各自人物确认 ${spkCount} 位人物共 ${pending.length} 段主输出`
+      );
       return;
     }
+
     const targetSpeaker = state.activeSpeaker;
+    if (targetSpeaker && _isMinorSpeakerLabel(targetSpeaker)) {
+      toast.warn("「_minor_speakers」为未归属散句，无法直接信任，请先归入具体人物或切回全部人物");
+      return;
+    }
     const pending = state.detail.segments.filter(
       (seg) =>
         seg.view === "A" &&
@@ -5291,13 +5583,7 @@ export function initReviewView(container, ctx) {
     _renderVirtualRows();
     _syncSttButton();
     if (!state.seedMode) {
-      const confirmedSpk = _isAllSpeakersView() ? _confirmedSpeakerInAllView(seg, rev) : "";
-      container.querySelectorAll("#rev-decision-grid [data-assign-speaker]").forEach((btn) => {
-        btn.classList.toggle("is-active", Boolean(confirmedSpk) && btn.dataset.assignSpeaker === confirmedSpk);
-      });
-      container.querySelectorAll("#rev-decision-grid [data-label]").forEach((btn) => {
-        btn.classList.toggle("is-active", Boolean(rev.label) && btn.dataset.label === rev.label);
-      });
+      _syncDecisionGridState(seg);
     }
     scheduleSaveReviews(400);
   });
@@ -5308,16 +5594,28 @@ export function initReviewView(container, ctx) {
   });
 
   // Decision / Seed Hotkey Cards
-  container.querySelector("#rev-decision-grid").addEventListener("click", (ev) => {
+  const decisionGridEl = container.querySelector("#rev-decision-grid");
+  decisionGridEl.addEventListener("click", (ev) => {
+    if (ev.target.closest("#rev-allspk-select")) {
+      ev.stopPropagation();
+      return;
+    }
     if (state.seedMode) {
       const seedPad = ev.target.closest("[data-seed-action]");
       if (!seedPad) return;
       setCurrentSeed(seedPad.dataset.seedAction === "keep");
       return;
     }
-    const assignBtn = ev.target.closest("[data-assign-speaker]");
-    if (assignBtn) {
-      assignOrConfirmSpeakerInAllView(assignBtn.dataset.assignSpeaker);
+    const pickBtn = ev.target.closest("[data-allspk-pick]");
+    if (pickBtn) {
+      ev.preventDefault();
+      _openAllSpkSelectPicker();
+      return;
+    }
+    const confirmBtn = ev.target.closest("[data-allspk-confirm]");
+    if (confirmBtn) {
+      if (ev.detail > 0) confirmBtn.blur();
+      _handleAllSpkConfirmAction();
       return;
     }
     const pad = ev.target.closest("[data-label]");
@@ -5327,6 +5625,57 @@ export function initReviewView(container, ctx) {
       return;
     }
     applyDecision(pad.dataset.label);
+  });
+  decisionGridEl.addEventListener("change", (ev) => {
+    const sel = ev.target.closest("#rev-allspk-select");
+    if (!sel) return;
+    const targetSpeaker = String(sel.value || "").trim();
+    _clearAllSpkSelectBlur();
+    sel.blur();
+    if (!targetSpeaker) return;
+    assignOrConfirmSpeakerInAllView(targetSpeaker);
+  });
+  decisionGridEl.addEventListener("keydown", (ev) => {
+    const sel = ev.target.closest("#rev-allspk-select");
+    if (!sel) return;
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      ev.stopPropagation();
+      _releaseAllSpkSelectFocus(sel);
+      return;
+    }
+    if (
+      ev.key === "Enter" &&
+      !ev.isComposing &&
+      !ev.ctrlKey &&
+      !ev.metaKey &&
+      !ev.altKey &&
+      !ev.shiftKey
+    ) {
+      // Allow native <select> Enter commit/close to finish first so changed selections
+      // still emit `change`, then immediately blur if focus remains trapped on unchanged commits.
+      _scheduleAllSpkSelectBlur(sel);
+    }
+  });
+  decisionGridEl.addEventListener("keyup", (ev) => {
+    const sel = ev.target.closest("#rev-allspk-select");
+    if (!sel) return;
+    if (
+      ev.key === "Escape" ||
+      (ev.key === "Enter" && !ev.isComposing && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey)
+    ) {
+      _releaseAllSpkSelectFocus(sel);
+    }
+  });
+  decisionGridEl.addEventListener("focusin", (ev) => {
+    if (ev.target.closest("#rev-allspk-select")) {
+      _clearAllSpkSelectBlur();
+    }
+  });
+  decisionGridEl.addEventListener("focusout", (ev) => {
+    if (ev.target.closest("#rev-allspk-select")) {
+      _clearAllSpkSelectBlur();
+    }
   });
 
   // Seed mode footer actions
@@ -5425,6 +5774,15 @@ export function initReviewView(container, ctx) {
     // Ignore other modified combos
     if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
 
+    if (ev.key === "Backspace" && !state.seedMode && _isAllSpeakersView()) {
+      const curLabel = _rev(_seg())?.label || "";
+      if (curLabel && curLabel !== "partial") {
+        ev.preventDefault();
+        clearCurrentDecisionLabel();
+      }
+      return;
+    }
+
     const numMap = { "1": "correct", "2": "wrong", "3": "partial", "4": "singing", "5": "overlap", "6": "skip" };
     if (numMap[key]) {
       ev.preventDefault();
@@ -5435,21 +5793,11 @@ export function initReviewView(container, ctx) {
       }
       if (_isAllSpeakersView()) {
         if (key === "1") {
-          const seg = _seg();
-          if (seg && !_isMinorSpeakerLabel(seg.speaker_label, seg.speaker_kind) && _rev(seg)?.label !== "wrong") {
-            applyDecision("correct");
-          } else {
-            toast.info("请在右侧点击具体人物以确认归属", 1800);
-          }
+          _handleAllSpkConfirmAction();
           return;
         }
         if (key === "2") {
-          const curLabel = _rev(_seg())?.label || "";
-          if (curLabel && curLabel !== "wrong") {
-            clearCurrentDecisionLabel();
-          } else if (store.settings.auto_next_on_rate) {
-            stepSegment(1);
-          }
+          _openAllSpkSelectPicker();
           return;
         }
       }
@@ -5538,6 +5886,7 @@ export function initReviewView(container, ctx) {
     },
     onDeactivate: () => {
       _clearActivateSync();
+      _clearAllSpkSelectBlur();
       _closeWaveCtxMenu();
       deck.pause();
       const v = _getVideoEl();

@@ -2150,12 +2150,34 @@ html.has-custom-bg .setup-container {
 
 .seg-spk-tag {
   font-size: 10.5px;
+  line-height: 1.45;
   padding: 0 5px;
   border-radius: 3px;
   background: var(--bg-inset);
   border: 1px solid var(--border);
   color: var(--text-secondary);
   max-width: 96px;
+  flex-shrink: 1;
+}
+
+.seg-spk-tag.is-confirmed {
+  background: var(--sem-correct-soft);
+  border-color: rgba(52, 179, 126, 0.42);
+  color: var(--sem-correct);
+  font-weight: 600;
+  max-width: 112px;
+}
+
+[data-theme="light"] .seg-spk-tag.is-confirmed {
+  border-color: rgba(31, 143, 96, 0.36);
+}
+
+.seg-spk-tag.is-minor {
+  border-style: dashed;
+  border-color: var(--border-strong);
+  background: transparent;
+  color: var(--text-muted);
+  opacity: 0.88;
 }
 
 .seg-dur {
@@ -3082,48 +3104,165 @@ html.has-custom-bg .setup-container {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
-.decision-grid.is-all-speakers-grid {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+/* All-Speakers Compound Attribution Pad (cols 1–2 of the 1-row 6-col grid) */
+.decision-pad.allspk-speaker-pad {
+  grid-column: span 2;
+  align-items: stretch;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 6px 9px;
+  min-height: 62px;
+  cursor: default;
 }
 
-.all-spk-assign-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
-  gap: 6px;
-  max-height: 136px;
-  overflow-y: auto;
+.decision-pad.allspk-speaker-pad:active {
+  transform: none;
 }
 
-.decision-pad.decision-pad-speaker {
-  flex-direction: row;
-  align-items: center;
-  justify-content: flex-start;
-  gap: 7px;
-  min-height: 38px;
-  padding: 7px 10px;
-}
-
-.decision-pad.decision-pad-speaker .decision-pad-dot {
-  background: var(--sem-correct);
-}
-
-.decision-pad.decision-pad-speaker .decision-pad-label {
-  min-width: 0;
-  flex: 1;
-}
-
-.decision-pad.decision-pad-speaker.is-active {
+.decision-pad.allspk-speaker-pad.is-active {
   background: var(--sem-correct-soft);
   border-color: var(--sem-correct);
   color: var(--sem-correct);
 }
 
-.all-spk-defect-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
+.decision-pad.allspk-speaker-pad.is-active:hover {
+  background: var(--sem-correct-soft);
+}
+
+.decision-pad.allspk-speaker-pad.is-unattributed {
+  border-style: dashed;
+}
+
+.allspk-pad-top {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.allspk-confirm-trigger,
+.allspk-pick-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 1px 4px;
+  margin: -1px -4px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: inherit;
+  line-height: 1.2;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.allspk-confirm-trigger {
+  flex: 1;
+  justify-content: flex-start;
+  text-align: left;
+}
+
+.allspk-confirm-trigger:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+[data-theme="light"] .allspk-confirm-trigger:hover {
+  background: rgba(15, 23, 42, 0.06);
+}
+
+.allspk-status-text {
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.decision-pad.allspk-speaker-pad.is-unattributed .allspk-status-text {
+  color: var(--text-muted);
+}
+
+.decision-pad.allspk-speaker-pad.is-active .allspk-status-text {
+  color: var(--sem-correct);
+}
+
+.decision-pad.allspk-speaker-pad.is-active .allspk-confirm-trigger .kbd {
+  border-color: rgba(52, 179, 126, 0.45);
+  color: var(--sem-correct);
+}
+
+[data-theme="light"] .decision-pad.allspk-speaker-pad.is-active .allspk-confirm-trigger .kbd {
+  border-color: rgba(31, 143, 96, 0.4);
+}
+
+.allspk-pick-trigger {
+  flex: none;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.allspk-pick-trigger:hover {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.06);
+}
+
+[data-theme="light"] .allspk-pick-trigger:hover {
+  background: rgba(15, 23, 42, 0.06);
+}
+
+.allspk-pick-trigger .kbd {
+  min-width: 16px;
+  height: 15px;
+  font-size: 9.5px;
+  padding: 0 3px;
+}
+
+.select.allspk-speaker-select {
+  width: 100%;
+  height: 25px;
+  padding: 0 7px;
+  font-size: 12px;
+  font-weight: 550;
+  border-radius: var(--radius-xs);
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.select.allspk-speaker-select:hover:not(:disabled) {
+  border-color: var(--border-strong);
+}
+
+.select.allspk-speaker-select:focus {
+  border-color: var(--accent);
+}
+
+.select.allspk-speaker-select:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.decision-pad.allspk-speaker-pad.is-unattributed .select.allspk-speaker-select {
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.decision-pad.allspk-speaker-pad.is-active .select.allspk-speaker-select {
+  border-color: rgba(52, 179, 126, 0.48);
+  color: var(--text-primary);
+  background: var(--bg-panel);
+}
+
+[data-theme="light"] .decision-pad.allspk-speaker-pad.is-active .select.allspk-speaker-select {
+  border-color: rgba(31, 143, 96, 0.42);
+}
+
+html.has-custom-bg .decision-pad.allspk-speaker-pad.is-active .select.allspk-speaker-select {
+  background: var(--bg-inset);
 }
 
 .decision-pad[data-seed-action="keep"] .decision-pad-dot {
@@ -5028,13 +5167,51 @@ body.is-file-dragging .console-section[data-drop-zone].is-drop-active::after {
     grid-template-columns: 300px minmax(0, 1fr);
   }
   .decision-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .decision-pad {
+    min-width: 0;
+    padding: 9px 8px;
+  }
+  .decision-pad-label {
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .decision-pad.allspk-speaker-pad {
+    padding: 6px 8px;
+  }
+  .allspk-pad-top {
+    gap: 4px;
+  }
+  .select.allspk-speaker-select {
+    padding: 0 6px;
   }
   .btn-label {
     display: none;
   }
   .setup-runtime-control {
     flex: 1 1 230px;
+  }
+}
+
+@media (max-width: 920px) {
+  .decision-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .decision-pad {
+    padding: 9px 10px;
+  }
+  .decision-pad.allspk-speaker-pad {
+    padding: 6px 9px;
+  }
+  .allspk-pad-top {
+    gap: 6px;
+  }
+  .select.allspk-speaker-select {
+    padding: 0 7px;
   }
 }
 
