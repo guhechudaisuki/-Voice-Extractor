@@ -239,6 +239,8 @@ function _renderRuntimeMigrationCardHtml({
 
 let _setupBound = false;
 let _setupSelectedGroups = new Set(["diarize", "target_extract", "stt"]);
+let _setupSelectedAsrModels = new Set(["whisper_turbo"]);
+let _setupAsrSelectionTouched = false;
 let _setupRuntimeProfile = "auto";
 
 const SETUP_GROUP_SUBTITLES = {
@@ -257,6 +259,7 @@ export function renderSetupGate(container, ctx) {
     refreshBootstrap,
     openUpdater,
     getFeatureGroups,
+    getAsrModels,
     calcGroupsDownloadStats,
   } = ctx;
   const boot = store.bootstrap || {};
@@ -274,6 +277,25 @@ export function renderSetupGate(container, ctx) {
   const toolRows = scan.tools?.rows ? Object.entries(scan.tools.rows) : [];
   const missingModules = Array.isArray(scan.missing_modules) ? scan.missing_modules : [];
   const groups = getFeatureGroups(boot);
+  const asrModels = typeof getAsrModels === "function" ? getAsrModels(boot) : [];
+  const validAsrIds = new Set(asrModels.map((m) => m.id));
+  const defaultAsrId = asrModels.find((m) => m.default)?.id || asrModels[0]?.id || "whisper_turbo";
+  if (!_setupAsrSelectionTouched) {
+    const readyAsr = asrModels.filter((m) => m.ready);
+    if (readyAsr.length > 0) {
+      _setupSelectedAsrModels = new Set(readyAsr.map((m) => m.id));
+    } else {
+      _setupSelectedAsrModels = new Set([defaultAsrId]);
+    }
+  } else {
+    for (const id of [..._setupSelectedAsrModels]) {
+      if (!validAsrIds.has(id)) _setupSelectedAsrModels.delete(id);
+    }
+    if (_setupSelectedGroups.has("stt") && _setupSelectedAsrModels.size === 0) {
+      const readyAsr = asrModels.filter((m) => m.ready);
+      _setupSelectedAsrModels = new Set(readyAsr.length ? readyAsr.map((m) => m.id) : [defaultAsrId]);
+    }
+  }
   const readyCompCount = compRows.filter((r) => r.ready).length;
 
   const gpuInfo = _getGpuSummary(compat, null, gpu);
@@ -410,8 +432,46 @@ export function renderSetupGate(container, ctx) {
                 const sub = SETUP_GROUP_SUBTITLES[g.key] || g.description || "";
                 const ownMb = Math.round(Number(g.own_missing_mb || 0));
                 const badge = g.ready
-                  ? `<span class="pill pill-success">已就绪</span>`
-                  : `<span class="pill pill-amber mono">${ownMb > 0 ? `待下载 ${ownMb} MB` : "待安装"}</span>`;
+                  ? `<span class="pill pill-success" ${g.key === "stt" ? 'id="setup-stt-badge"' : ""}>已就绪</span>`
+                  : `<span class="pill pill-amber mono" ${g.key === "stt" ? 'id="setup-stt-badge"' : ""}>${ownMb > 0 ? `待下载 ${ownMb} MB` : "待安装"}</span>`;
+                const asrSubPanel =
+                  g.key === "stt" && asrModels.length
+                    ? `
+                      <div class="setup-asr-panel ${checked ? "" : "is-hidden"}" id="setup-asr-panel">
+                        <div class="setup-asr-head">
+                          <span>选择语音识别模型（共 ${asrModels.length} 款）</span>
+                          <span class="muted">默认仅勾选推荐项，按需勾选避免冗余</span>
+                        </div>
+                        <div class="setup-asr-list" id="setup-asr-list">
+                          ${asrModels
+                            .map((m) => {
+                              const asrChecked = _setupSelectedAsrModels.has(m.id);
+                              const estMb = Math.round(Number(m.estimate_mb || 0));
+                              const dlMb = Math.round(Number(m.missing_mb || m.estimate_mb || 0));
+                              const asrBadge = m.ready
+                                ? `<span class="pill pill-success">已就绪</span>`
+                                : `<span class="pill pill-amber mono">${dlMb > 0 ? `~${dlMb} MB` : "待安装"}</span>`;
+                              return `
+                                <label class="setup-asr-item ${asrChecked ? "is-selected" : ""}" data-setup-asr-row="${escapeHtml(m.id)}">
+                                  <div class="feature-group-main">
+                                    <input type="checkbox" class="setup-asr-chk" data-asr-id="${escapeHtml(m.id)}" ${asrChecked ? "checked" : ""} />
+                                    <div class="feature-group-info">
+                                      <div class="asr-model-title-row">
+                                        <span class="setup-asr-title">${escapeHtml(m.label)}</span>
+                                        ${m.languages ? `<span class="asr-lang-tag">${escapeHtml(m.languages)}</span>` : ""}
+                                      </div>
+                                      <span class="feature-group-desc">${escapeHtml(m.description)}${m.ready && estMb > 0 ? ` · 约 ${estMb} MB` : ""}</span>
+                                    </div>
+                                  </div>
+                                  ${asrBadge}
+                                </label>
+                              `;
+                            })
+                            .join("")}
+                        </div>
+                      </div>
+                    `
+                    : "";
                 return `
                   <label class="feature-group-item ${checked ? "is-selected" : ""}" data-setup-group-row="${escapeHtml(g.key)}">
                     <div class="feature-group-main">
@@ -423,6 +483,7 @@ export function renderSetupGate(container, ctx) {
                     </div>
                     ${badge}
                   </label>
+                  ${asrSubPanel}
                 `;
               })
               .join("")}
@@ -488,14 +549,47 @@ export function renderSetupGate(container, ctx) {
   const profileSizeEl = container.querySelector("#setup-runtime-profile-size");
 
   const getSelectedGroupKeys = () => groups.map((g) => g.key).filter((k) => _setupSelectedGroups.has(k));
+  const getSelectedAsrIds = () =>
+    _setupSelectedGroups.has("stt")
+      ? asrModels.map((m) => m.id).filter((id) => _setupSelectedAsrModels.has(id))
+      : [];
 
   const syncSelectionUI = () => {
     const selectedKeys = getSelectedGroupKeys();
+    const selectedAsrIds = getSelectedAsrIds();
+    const sttOn = _setupSelectedGroups.has("stt");
     container.querySelectorAll(".setup-group-chk").forEach((chk) => {
       const isOn = _setupSelectedGroups.has(chk.dataset.groupKey);
       chk.checked = isOn;
       chk.closest("[data-setup-group-row]")?.classList.toggle("is-selected", isOn);
     });
+    const asrPanel = container.querySelector("#setup-asr-panel");
+    if (asrPanel) {
+      asrPanel.classList.toggle("is-hidden", !sttOn);
+    }
+    container.querySelectorAll(".setup-asr-chk").forEach((chk) => {
+      const isOn = _setupSelectedAsrModels.has(chk.dataset.asrId);
+      chk.checked = isOn;
+      chk.closest("[data-setup-asr-row]")?.classList.toggle("is-selected", isOn);
+    });
+    const sttBadge = container.querySelector("#setup-stt-badge");
+    if (sttBadge) {
+      const readyAsrCount = asrModels.filter((m) => m.ready).length;
+      if (!sttOn) {
+        sttBadge.textContent = readyAsrCount > 0 ? `已装 ${readyAsrCount} 个` : "按需可选";
+        sttBadge.className = readyAsrCount > 0 ? "pill pill-success" : "pill";
+      } else {
+        const chosenAsrObjs = asrModels.filter((m) => _setupSelectedAsrModels.has(m.id));
+        const sttOnlyStats = calcGroupsDownloadStats(boot, ["stt"], { asrModels: selectedAsrIds });
+        if (chosenAsrObjs.length > 0 && chosenAsrObjs.every((m) => m.ready) && sttOnlyStats.compMb === 0) {
+          sttBadge.textContent = "已就绪";
+          sttBadge.className = "pill pill-success";
+        } else {
+          sttBadge.textContent = sttOnlyStats.compMb > 0 ? `待下载 ${sttOnlyStats.compMb} MB` : "待安装";
+          sttBadge.className = "pill pill-amber mono";
+        }
+      }
+    }
 
     const effectiveProfileId = _setupRuntimeProfile === "auto" ? recProfileId : _setupRuntimeProfile;
     const effectiveProfile = _findRuntimeProfile(compat, effectiveProfileId) || runtimeProfiles[0];
@@ -529,6 +623,7 @@ export function renderSetupGate(container, ctx) {
 
     const stats = calcGroupsDownloadStats(boot, selectedKeys, {
       runtimeProfile: _setupRuntimeProfile,
+      asrModels: selectedAsrIds,
     });
     if (selectedKeys.length === 0) {
       if (estPill) {
@@ -565,6 +660,23 @@ export function renderSetupGate(container, ctx) {
   }
 
   container.querySelector("#setup-feature-list").addEventListener("change", (ev) => {
+    const asrChk = ev.target.closest(".setup-asr-chk");
+    if (asrChk) {
+      const id = asrChk.dataset.asrId;
+      _setupAsrSelectionTouched = true;
+      if (asrChk.checked) {
+        _setupSelectedAsrModels.add(id);
+        _setupSelectedGroups.add("stt");
+      } else {
+        _setupSelectedAsrModels.delete(id);
+        if (_setupSelectedAsrModels.size === 0) {
+          _setupSelectedGroups.delete("stt");
+        }
+      }
+      syncSelectionUI();
+      return;
+    }
+
     const chk = ev.target.closest(".setup-group-chk");
     if (!chk) return;
     const key = chk.dataset.groupKey;
@@ -572,6 +684,9 @@ export function renderSetupGate(container, ctx) {
       _setupSelectedGroups.add(key);
       if (key === "target_extract") {
         _setupSelectedGroups.add("diarize");
+      } else if (key === "stt" && _setupSelectedAsrModels.size === 0) {
+        const readyAsr = asrModels.filter((m) => m.ready);
+        _setupSelectedAsrModels = new Set(readyAsr.length ? readyAsr.map((m) => m.id) : [defaultAsrId]);
       }
     } else {
       _setupSelectedGroups.delete(key);
@@ -588,7 +703,7 @@ export function renderSetupGate(container, ctx) {
     btnScan.disabled = busy;
     btnInstall.disabled = busy;
     if (profileSelect) profileSelect.disabled = busy;
-    container.querySelectorAll(".setup-group-chk").forEach((chk) => {
+    container.querySelectorAll(".setup-group-chk, .setup-asr-chk").forEach((chk) => {
       chk.disabled = busy;
     });
     progBox.classList.toggle("is-hidden", !busy && !container.querySelector("#setup-prog-log").textContent);
@@ -619,6 +734,7 @@ export function renderSetupGate(container, ctx) {
 
   btnInstall.addEventListener("click", async () => {
     const selectedGroups = getSelectedGroupKeys();
+    const selectedAsr = getSelectedAsrIds();
     setBusy(true);
     container.querySelector("#setup-prog-log").textContent =
       selectedGroups.length === 0 ? "正在以零模型模式进入音频工作台…\n" : "正在启动所选运行环境部署…\n";
@@ -627,6 +743,7 @@ export function renderSetupGate(container, ctx) {
         install_root: rootInput.value,
         mode: "portable",
         selected_groups: selectedGroups,
+        asr_models: selectedAsr,
         runtime_profile: _setupRuntimeProfile,
       });
     } catch (err) {
@@ -684,7 +801,7 @@ export function renderSetupGate(container, ctx) {
         if (sBtn) sBtn.disabled = false;
         if (iBtn) iBtn.disabled = false;
         if (pSel) pSel.disabled = false;
-        container.querySelectorAll(".setup-group-chk").forEach((chk) => {
+        container.querySelectorAll(".setup-group-chk, .setup-asr-chk").forEach((chk) => {
           chk.disabled = false;
         });
         toast.error(`环境初始化失败：${ev.error || ev.message}`, 7000);
@@ -727,11 +844,20 @@ export function initSettingsView(container, ctx) {
     updateSettings,
     openUpdater,
     getFeatureGroups,
+    getAsrModels,
+    CUSTOM_ASR_ENGINES,
+    resolveAsrEngine,
+    isAsrApiConfigured,
+    resolveEffectiveAsrModel,
+    renderInstalledAsrModelOptionsHtml,
+    renderCustomAsrEngineOptionsHtml,
+    renderSttLanguageOptionsHtml,
     openInstallModal,
   } = ctx;
 
   let themePresets = [];
   let selectedPresetFile = "";
+  let revealAsrApi = false;
 
   container.innerHTML = `
     <div class="settings-scroll">
@@ -921,6 +1047,67 @@ export function initSettingsView(container, ctx) {
           </div>
           <div class="settings-row">
             <div class="settings-row-info">
+              <span class="settings-row-label">默认 ASR 语音识别模型</span>
+              <span class="settings-row-desc">仅列出已下载的官方模型；可随时管理模型或切换自定义目录 / API</span>
+            </div>
+            <div class="asr-model-control-row">
+              <select class="select select-sm" id="set-asr-model"></select>
+              <button class="btn btn-sm btn-ghost asr-manage-btn" id="set-asr-manage-btn" type="button" title="安装或删除本地 AI / ASR 模型">管理模型</button>
+            </div>
+          </div>
+          <div class="settings-subcard asr-custom-subcard is-hidden" id="set-asr-custom-wrap">
+            <div class="settings-row">
+              <div class="settings-row-info">
+                <span class="settings-row-label" style="font-size:12.5px;">接入方式</span>
+                <span class="settings-row-desc" id="set-asr-engine-hint">自动探测本地模型目录，或通过 OpenAI 兼容接口调用在线 / 本地 ASR 服务</span>
+              </div>
+              <select class="select select-sm" id="set-asr-engine" style="width:270px;"></select>
+            </div>
+            <div class="settings-subcard-row" id="set-asr-local-wrap">
+              <span class="settings-row-label" style="font-size:12.5px;flex:none;">本地模型目录</span>
+              <div class="settings-path-field">
+                <input class="input input-sm mono" id="set-asr-model-path" type="text" placeholder="选择或输入本地模型文件夹路径…" />
+                <button class="btn btn-xs" id="set-pick-asr-path" type="button">选择目录</button>
+              </div>
+            </div>
+            <div class="asr-api-config is-hidden" id="set-asr-api-wrap">
+              <div class="asr-api-head">
+                <span class="settings-row-label" style="font-size:12.5px;">OpenAI 兼容 ASR API 配置</span>
+                <span class="pill" id="set-asr-api-status-pill">未配置</span>
+              </div>
+              <div class="llm-config-grid">
+                <label class="llm-field">
+                  <span class="llm-field-label">Base URL</span>
+                  <input class="input input-sm mono" id="set-asr-api-base-url" type="text" placeholder="https://api.openai.com/v1 或 http://127.0.0.1:8000/v1" autocomplete="off" spellcheck="false" />
+                </label>
+                <label class="llm-field">
+                  <span class="llm-field-label">Model</span>
+                  <input class="input input-sm mono" id="set-asr-api-model" type="text" placeholder="whisper-1 / FunAudioLLM/SenseVoiceSmall" autocomplete="off" spellcheck="false" />
+                </label>
+              </div>
+              <div class="llm-field">
+                <span class="llm-field-label">API Key</span>
+                <div class="llm-key-row">
+                  <input class="input input-sm mono" id="set-asr-api-key" type="password" placeholder="输入 OpenAI 兼容 API Key（本地服务可填任意占位符）" autocomplete="new-password" />
+                  <button class="btn btn-xs btn-ghost" id="set-asr-api-clear-key" type="button" disabled>清除 Key</button>
+                </div>
+              </div>
+              <div class="llm-actions-row">
+                <button class="btn btn-sm btn-primary" id="set-asr-api-save" type="button">保存 ASR API</button>
+                <button class="btn btn-sm" id="set-asr-api-test" type="button">测试连接</button>
+                <span class="llm-test-status" id="set-asr-api-test-status"></span>
+              </div>
+            </div>
+          </div>
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <span class="settings-row-label">默认识别语种</span>
+              <span class="settings-inline-hint is-hidden" id="set-paraformer-lang-hint">提示：Paraformer 为普通话专用模型，外语或粤语请切换 Whisper 系列模型。</span>
+            </div>
+            <select class="select select-sm" id="set-stt-lang" style="width:220px;"></select>
+          </div>
+          <div class="settings-row">
+            <div class="settings-row-info">
               <span class="settings-row-label">默认导出采样率</span>
             </div>
             <select class="select select-sm mono" id="set-sr" style="width:140px;">
@@ -955,6 +1142,45 @@ export function initSettingsView(container, ctx) {
             </div>
             <label class="check-label"><input type="checkbox" id="set-cleanup" /><span>启用</span></label>
           </div>
+        </section>
+
+        <!-- LLM Subtitle Correction (OpenAI-compatible) -->
+        <section class="settings-group" id="set-llm-section">
+          <div class="settings-group-head">
+            <div class="settings-group-title">LLM 字幕纠偏（OpenAI 兼容接口）</div>
+            <span class="pill" id="set-llm-status-pill">未配置</span>
+          </div>
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <span class="settings-row-label">提取后自动执行 LLM 字幕纠偏</span>
+            </div>
+            <label class="check-label"><input type="checkbox" id="set-llm-auto" /><span>启用</span></label>
+          </div>
+          <div class="settings-subcard llm-config-card">
+            <div class="llm-config-grid">
+              <label class="llm-field">
+                <span class="llm-field-label">Base URL</span>
+                <input class="input input-sm mono" id="set-llm-base-url" type="text" placeholder="https://api.deepseek.com/v1" autocomplete="off" spellcheck="false" />
+              </label>
+              <label class="llm-field">
+                <span class="llm-field-label">Model</span>
+                <input class="input input-sm mono" id="set-llm-model" type="text" placeholder="deepseek-chat / qwen-plus / gpt-4o-mini" autocomplete="off" spellcheck="false" />
+              </label>
+            </div>
+            <div class="llm-field">
+              <span class="llm-field-label">API Key</span>
+              <div class="llm-key-row">
+                <input class="input input-sm mono" id="set-llm-api-key" type="password" placeholder="sk-..." autocomplete="new-password" />
+                <button class="btn btn-xs btn-ghost" id="set-llm-clear-key" type="button" disabled>清除 Key</button>
+              </div>
+            </div>
+            <div class="llm-actions-row">
+              <button class="btn btn-sm btn-primary" id="set-llm-save" type="button">保存 LLM 配置</button>
+              <button class="btn btn-sm" id="set-llm-test" type="button">测试连接</button>
+              <span class="llm-test-status" id="set-llm-test-status"></span>
+            </div>
+          </div>
+          <div class="settings-row-desc llm-privacy-note">仅发送 STT 台词与对齐字幕纯文本，不上传音频，极省 Token；自动复用外挂字幕与容器内封软字幕。</div>
         </section>
 
         <!-- Directories & Work Cache Maintenance -->
@@ -1152,6 +1378,154 @@ export function initSettingsView(container, ctx) {
     container.querySelector("#set-auto-update").checked = Boolean(s.check_updates_on_startup);
 
     const boot = store.bootstrap || {};
+
+    // ASR model (installed-only + custom), custom engine / ASR API & 100-language selector
+    const asrModels = typeof getAsrModels === "function" ? getAsrModels(boot) : [];
+    const asrModelSel = container.querySelector("#set-asr-model");
+    const savedModel = String(s.asr_model ?? "").trim();
+    const effectiveModel = revealAsrApi
+      ? "custom"
+      : typeof resolveEffectiveAsrModel === "function"
+      ? resolveEffectiveAsrModel(savedModel, boot)
+      : savedModel;
+    const curAsrEngine = revealAsrApi
+      ? "openai_api"
+      : typeof resolveAsrEngine === "function"
+      ? resolveAsrEngine(effectiveModel, s.asr_engine || "auto", boot)
+      : s.asr_engine || "auto";
+
+    if (asrModelSel && typeof renderInstalledAsrModelOptionsHtml === "function") {
+      asrModelSel.innerHTML = renderInstalledAsrModelOptionsHtml(effectiveModel, boot);
+      asrModelSel.value = effectiveModel;
+    }
+
+    const isCustomAsr = effectiveModel === "custom";
+    const isApiEngine = isCustomAsr && curAsrEngine === "openai_api";
+    const customAsrWrap = container.querySelector("#set-asr-custom-wrap");
+    if (customAsrWrap) {
+      customAsrWrap.classList.toggle("is-hidden", !isCustomAsr);
+    }
+    const asrEngineSel = container.querySelector("#set-asr-engine");
+    if (asrEngineSel) {
+      if (typeof renderCustomAsrEngineOptionsHtml === "function") {
+        asrEngineSel.innerHTML = renderCustomAsrEngineOptionsHtml(curAsrEngine);
+      } else if (Array.isArray(CUSTOM_ASR_ENGINES)) {
+        asrEngineSel.innerHTML = CUSTOM_ASR_ENGINES.map(
+          (item) => `<option value="${escapeHtml(item.value)}">${escapeHtml(item.label)}</option>`
+        ).join("");
+      }
+      asrEngineSel.value = curAsrEngine;
+    }
+    const asrEngineHint = container.querySelector("#set-asr-engine-hint");
+    if (asrEngineHint) {
+      const hints = {
+        auto: "自动探测本地目录结构（兼容 Whisper/CT2、SenseVoice ONNX、FunASR 与 Transformers）",
+        whisper: "加载本地 faster-whisper / CTranslate2 转换目录（含 model.bin）",
+        sensevoice_onnx: "加载本地 SenseVoice / Sherpa ONNX 推理目录",
+        funasr: "加载本地 ModelScope FunASR 模型目录",
+        transformers: "加载本地 HuggingFace Transformers 通用 ASR 目录（含 config.json）",
+        openai_api: "调用 OpenAI /audio/transcriptions 兼容接口（支持云端或本地服务）",
+      };
+      asrEngineHint.textContent = hints[curAsrEngine] || hints.auto;
+    }
+    const asrLocalWrap = container.querySelector("#set-asr-local-wrap");
+    if (asrLocalWrap) {
+      asrLocalWrap.classList.toggle("is-hidden", isApiEngine);
+    }
+    const asrApiWrap = container.querySelector("#set-asr-api-wrap");
+    if (asrApiWrap) {
+      asrApiWrap.classList.toggle("is-hidden", !isApiEngine);
+    }
+    const asrPathInput = container.querySelector("#set-asr-model-path");
+    if (asrPathInput && document.activeElement !== asrPathInput) {
+      asrPathInput.value = String(s.asr_model_path || "");
+    }
+
+    // Custom ASR API inputs & status pill
+    const asrApiUrlInput = container.querySelector("#set-asr-api-base-url");
+    if (asrApiUrlInput && document.activeElement !== asrApiUrlInput) {
+      asrApiUrlInput.value = String(s.asr_api_base_url || "");
+    }
+    const asrApiModelInput = container.querySelector("#set-asr-api-model");
+    if (asrApiModelInput && document.activeElement !== asrApiModelInput) {
+      asrApiModelInput.value = String(s.asr_api_model || "");
+    }
+    const asrApiKeyInput = container.querySelector("#set-asr-api-key");
+    const asrApiClearBtn = container.querySelector("#set-asr-api-clear-key");
+    const asrKeySet = Boolean(s.asr_api_key_set);
+    if (asrApiKeyInput) {
+      asrApiKeyInput.placeholder = asrKeySet
+        ? `已保存 (${s.asr_api_key_masked || "sk-••••"})，留空则保持不变`
+        : "输入 OpenAI 兼容 API Key（本地服务可填任意占位符）";
+    }
+    if (asrApiClearBtn) {
+      asrApiClearBtn.disabled = !asrKeySet;
+    }
+    const asrApiStatusPill = container.querySelector("#set-asr-api-status-pill");
+    if (asrApiStatusPill) {
+      const apiReady = typeof isAsrApiConfigured === "function" ? isAsrApiConfigured(s) : false;
+      const hasUrlAndModel = Boolean(String(s.asr_api_base_url || "").trim() && String(s.asr_api_model || "").trim());
+      if (apiReady) {
+        asrApiStatusPill.textContent = "已配置";
+        asrApiStatusPill.className = "pill pill-success";
+      } else if (hasUrlAndModel && !asrKeySet) {
+        asrApiStatusPill.textContent = "待填 API Key";
+        asrApiStatusPill.className = "pill pill-amber";
+      } else {
+        asrApiStatusPill.textContent = "未配置";
+        asrApiStatusPill.className = "pill";
+      }
+    }
+
+    const sttLangSel = container.querySelector("#set-stt-lang");
+    const curSttLang = String(s.stt_language || "auto").trim().toLowerCase() || "auto";
+    if (sttLangSel && typeof renderSttLanguageOptionsHtml === "function") {
+      sttLangSel.innerHTML = renderSttLanguageOptionsHtml(curSttLang, boot);
+      sttLangSel.value = curSttLang;
+    }
+    const paraHint = container.querySelector("#set-paraformer-lang-hint");
+    if (paraHint) {
+      let langHintText = "";
+      if (effectiveModel === "funasr_paraformer" || (isCustomAsr && curAsrEngine === "funasr")) {
+        langHintText = "提示：Paraformer 为普通话专用模型，外语或粤语请切换 Whisper 或 SenseVoice 系列。";
+      } else if (effectiveModel === "anime_whisper" || effectiveModel === "kotoba_whisper_v2") {
+        langHintText = "提示：当前模型为日语专精模型，中文或多语种素材建议切换 Whisper 通用版或 SenseVoice。";
+      } else if (effectiveModel === "sensevoice_small" || (isCustomAsr && curAsrEngine === "sensevoice_onnx")) {
+        langHintText = "提示：SenseVoiceSmall 专精中/粤/英/日/韩 5 语种极速识别。";
+      }
+      paraHint.textContent = langHintText;
+      paraHint.classList.toggle("is-hidden", !langHintText);
+    }
+
+    // LLM subtitle correction controls
+    const llmAutoChk = container.querySelector("#set-llm-auto");
+    if (llmAutoChk) llmAutoChk.checked = Boolean(s.use_llm_correction);
+    const llmUrlInput = container.querySelector("#set-llm-base-url");
+    if (llmUrlInput && document.activeElement !== llmUrlInput) {
+      llmUrlInput.value = String(s.llm_base_url || "");
+    }
+    const llmModelInput = container.querySelector("#set-llm-model");
+    if (llmModelInput && document.activeElement !== llmModelInput) {
+      llmModelInput.value = String(s.llm_model || "");
+    }
+    const llmKeyInput = container.querySelector("#set-llm-api-key");
+    const llmClearBtn = container.querySelector("#set-llm-clear-key");
+    const keySet = Boolean(s.llm_api_key_set);
+    if (llmKeyInput) {
+      llmKeyInput.placeholder = keySet
+        ? `已保存 (${s.llm_api_key_masked || "sk-••••"})，留空则保持不变`
+        : "输入 OpenAI 兼容 API Key (sk-...)";
+    }
+    if (llmClearBtn) {
+      llmClearBtn.disabled = !keySet;
+    }
+    const llmStatusPill = container.querySelector("#set-llm-status-pill");
+    if (llmStatusPill) {
+      const configured = Boolean(String(s.llm_base_url || "").trim() && String(s.llm_model || "").trim() && keySet);
+      llmStatusPill.textContent = configured ? "已配置" : "未配置";
+      llmStatusPill.className = configured ? "pill pill-success" : "pill";
+    }
+
     const dirs = boot.directories || {};
     container.querySelector("#set-dir-output").textContent = dirs.output || "—";
     container.querySelector("#set-dir-logs").textContent = dirs.logs || "—";
@@ -1223,22 +1597,31 @@ export function initSettingsView(container, ctx) {
 
     const groups = typeof getFeatureGroups === "function" ? getFeatureGroups(boot) : [];
     const totalGroups = groups.length || 3;
-    const readyGroups = groups.filter((g) => g.ready);
+    const readyAsrModels = asrModels.filter((m) => m.ready);
+    const readyNonStt = groups.filter((g) => g.key !== "stt" && g.ready);
+    const readyGroupCount = groups.filter((g) => (g.key === "stt" ? g.ready || readyAsrModels.length > 0 : g.ready)).length;
     const badgeEl = container.querySelector("#set-models-badge");
     const summaryEl = container.querySelector("#set-models-summary");
     if (badgeEl) {
-      badgeEl.textContent = `已就绪 ${readyGroups.length}/${totalGroups} 组`;
+      badgeEl.textContent = `已就绪 ${readyGroupCount}/${totalGroups} 组`;
       badgeEl.className = `pill mono ${
-        readyGroups.length >= totalGroups ? "pill-success" : readyGroups.length > 0 ? "pill-amber" : ""
+        readyGroupCount >= totalGroups ? "pill-success" : readyGroupCount > 0 ? "pill-amber" : ""
       }`.trim();
     }
     if (summaryEl) {
-      summaryEl.textContent =
-        readyGroups.length >= totalGroups
-          ? "全部 AI 模型组件已就绪"
-          : readyGroups.length === 0
-          ? "尚未安装本地 AI 模型（可按需补装）"
-          : `${readyGroups.map((g) => g.label).join(" · ")} 已就绪`;
+      const asrNamesText = readyAsrModels.length ? `已安装：${readyAsrModels.map((m) => m.label).join("、")}` : "";
+      let text = "当前为零模型纯审听工作台（可随时按需补装提取模型）";
+      if (readyGroupCount >= totalGroups && asrNamesText) {
+        text = `全部功能组已就绪 · ${asrNamesText}`;
+      } else if (readyNonStt.length > 0 && asrNamesText) {
+        text = `${readyNonStt.map((g) => g.label).join(" · ")} 已就绪 · ${asrNamesText}`;
+      } else if (asrNamesText) {
+        text = asrNamesText;
+      } else if (readyNonStt.length > 0) {
+        text = `${readyNonStt.map((g) => g.label).join(" · ")} 已就绪（尚未安装 STT 识别模型）`;
+      }
+      summaryEl.textContent = text;
+      summaryEl.title = text;
     }
   }
 
@@ -1737,6 +2120,267 @@ export function initSettingsView(container, ctx) {
     savePatch({ export_sample_rate: Number(ev.target.value) });
   });
 
+  // ASR model, custom engine / ASR API & 100-language bindings
+  container.querySelector("#set-asr-manage-btn")?.addEventListener("click", () => {
+    openInstallModal?.();
+  });
+
+  container.querySelector("#set-asr-model").addEventListener("change", (ev) => {
+    const nextModel = String(ev.target.value || "").trim();
+    if (!nextModel) return;
+    const prevModel = String(store.settings.asr_model || "").trim();
+    revealAsrApi = false;
+    let nextEngine;
+    if (nextModel === "custom") {
+      if (prevModel !== "custom") {
+        const hasLocalPath = Boolean(String(store.settings.asr_model_path || "").trim());
+        const apiReady = typeof isAsrApiConfigured === "function" ? isAsrApiConfigured(store.settings) : false;
+        nextEngine = !hasLocalPath && apiReady ? "openai_api" : "auto";
+      } else {
+        nextEngine =
+          typeof resolveAsrEngine === "function"
+            ? resolveAsrEngine("custom", store.settings.asr_engine || "auto", store.bootstrap)
+            : store.settings.asr_engine || "auto";
+      }
+    } else {
+      nextEngine =
+        typeof resolveAsrEngine === "function"
+          ? resolveAsrEngine(nextModel, store.settings.asr_engine || "auto", store.bootstrap)
+          : "whisper";
+    }
+    savePatch({ asr_model: nextModel, asr_engine: nextEngine }, "默认 ASR 模型已保存");
+  });
+
+  container.querySelector("#set-asr-engine").addEventListener("change", (ev) => {
+    const rawEngine = String(ev.target.value || "auto").trim();
+    const nextEngine =
+      typeof resolveAsrEngine === "function"
+        ? resolveAsrEngine("custom", rawEngine, store.bootstrap)
+        : rawEngine || "auto";
+    revealAsrApi = false;
+    savePatch({ asr_model: "custom", asr_engine: nextEngine }, "自定义 ASR 接入方式已保存");
+  });
+
+  const asrPathInputEl = container.querySelector("#set-asr-model-path");
+  const commitCustomAsrPath = () => {
+    const nextPath = String(asrPathInputEl.value || "").trim();
+    if (nextPath !== String(store.settings.asr_model_path || "").trim()) {
+      savePatch({ asr_model_path: nextPath }, "自定义模型目录已保存");
+    }
+  };
+  asrPathInputEl.addEventListener("change", commitCustomAsrPath);
+  asrPathInputEl.addEventListener("blur", commitCustomAsrPath);
+
+  container.querySelector("#set-pick-asr-path").addEventListener("click", async () => {
+    try {
+      const folder = await api.post("/api/dialog/pick-folder", {
+        title: "选择自定义本地 ASR 模型目录",
+        initial_dir: asrPathInputEl.value || store.bootstrap?.install_root || "",
+      });
+      if (!folder) return;
+      asrPathInputEl.value = folder;
+      savePatch({ asr_model_path: folder }, "自定义模型目录已保存");
+    } catch (err) {
+      toast.error(`选择目录失败：${err.message}`);
+    }
+  });
+
+  // Custom ASR API (OpenAI-compatible) bindings
+  const asrApiSaveBtn = container.querySelector("#set-asr-api-save");
+  const asrApiTestBtn = container.querySelector("#set-asr-api-test");
+  const asrApiClearKeyBtn = container.querySelector("#set-asr-api-clear-key");
+  const asrApiTestStatusEl = container.querySelector("#set-asr-api-test-status");
+
+  const setAsrApiTestStatus = (mode, text, title = "") => {
+    if (!asrApiTestStatusEl) return;
+    asrApiTestStatusEl.textContent = text || "";
+    asrApiTestStatusEl.title = title || text || "";
+    asrApiTestStatusEl.className = `llm-test-status ${mode ? `is-${mode}` : ""}`.trim();
+  };
+
+  asrApiSaveBtn?.addEventListener("click", async () => {
+    const baseUrl = String(container.querySelector("#set-asr-api-base-url").value || "").trim();
+    const model = String(container.querySelector("#set-asr-api-model").value || "").trim();
+    const apiKeyInput = container.querySelector("#set-asr-api-key");
+    const apiKey = String(apiKeyInput.value || "").trim();
+    const patch = {
+      asr_api_base_url: baseUrl,
+      asr_api_model: model,
+    };
+    if (apiKey) {
+      patch.asr_api_key = apiKey;
+    }
+    const effectiveSaved =
+      typeof resolveEffectiveAsrModel === "function"
+        ? resolveEffectiveAsrModel(store.settings.asr_model, store.bootstrap)
+        : store.settings.asr_model;
+    if (store.settings.asr_model === "custom" || !effectiveSaved) {
+      patch.asr_model = "custom";
+      patch.asr_engine = "openai_api";
+    }
+    asrApiSaveBtn.disabled = true;
+    try {
+      await updateSettings(patch);
+      apiKeyInput.value = "";
+      setAsrApiTestStatus("", "");
+      toast.success("ASR API 配置已保存", 2000);
+    } catch {
+      syncUI();
+    } finally {
+      asrApiSaveBtn.disabled = false;
+    }
+  });
+
+  asrApiClearKeyBtn?.addEventListener("click", async () => {
+    if (!store.settings.asr_api_key_set) return;
+    const ok = await modal.confirm({
+      title: "清除已保存的 ASR API Key",
+      message: "确认清除当前已保存的 ASR API Key？清除后需重新填写才可调用 OpenAI 兼容 ASR 服务。",
+      confirmText: "确认清除",
+      danger: true,
+    });
+    if (!ok) return;
+    asrApiClearKeyBtn.disabled = true;
+    try {
+      await updateSettings({ asr_clear_api_key: true });
+      const apiKeyInput = container.querySelector("#set-asr-api-key");
+      if (apiKeyInput) apiKeyInput.value = "";
+      setAsrApiTestStatus("", "");
+      toast.success("已清除保存的 ASR API Key", 2000);
+    } catch {
+      syncUI();
+    }
+  });
+
+  asrApiTestBtn?.addEventListener("click", async () => {
+    const baseUrl = String(container.querySelector("#set-asr-api-base-url").value || "").trim();
+    const model = String(container.querySelector("#set-asr-api-model").value || "").trim();
+    const apiKey = String(container.querySelector("#set-asr-api-key").value || "").trim();
+    const payload = {};
+    if (baseUrl) payload.base_url = baseUrl;
+    if (model) payload.model = model;
+    if (apiKey) payload.api_key = apiKey;
+
+    asrApiTestBtn.disabled = true;
+    setAsrApiTestStatus("loading", "正在测试连接…");
+    try {
+      const res = await api.post("/api/asr/test", payload);
+      if (res && res.ok !== false) {
+        const ms = Math.round(Number(res.latency_ms || 0));
+        const modelLabel = res.model ? ` · ${res.model}` : "";
+        setAsrApiTestStatus("ok", `连接成功 · ${ms} ms${modelLabel}`);
+        toast.success(`ASR API 接口测试通过（${ms} ms）`, 2600);
+      } else {
+        const reason = res?.error || "接口返回异常";
+        setAsrApiTestStatus("err", `连接失败：${reason}`);
+        toast.error(`ASR API 测试失败：${reason}`);
+      }
+    } catch (err) {
+      setAsrApiTestStatus("err", `连接失败：${err.message}`);
+      toast.error(`ASR API 测试失败：${err.message}`);
+    } finally {
+      asrApiTestBtn.disabled = false;
+    }
+  });
+
+  container.querySelector("#set-stt-lang").addEventListener("change", (ev) => {
+    const nextLang = String(ev.target.value || "auto").trim().toLowerCase() || "auto";
+    savePatch({ stt_language: nextLang }, "默认识别语种已保存");
+  });
+
+  // LLM Subtitle Correction bindings
+  bindCheck("#set-llm-auto", "use_llm_correction");
+
+  const llmSaveBtn = container.querySelector("#set-llm-save");
+  const llmTestBtn = container.querySelector("#set-llm-test");
+  const llmClearKeyBtn = container.querySelector("#set-llm-clear-key");
+  const llmTestStatusEl = container.querySelector("#set-llm-test-status");
+
+  const setLlmTestStatus = (mode, text, title = "") => {
+    if (!llmTestStatusEl) return;
+    llmTestStatusEl.textContent = text || "";
+    llmTestStatusEl.title = title || text || "";
+    llmTestStatusEl.className = `llm-test-status ${mode ? `is-${mode}` : ""}`.trim();
+  };
+
+  llmSaveBtn.addEventListener("click", async () => {
+    const baseUrl = String(container.querySelector("#set-llm-base-url").value || "").trim();
+    const model = String(container.querySelector("#set-llm-model").value || "").trim();
+    const apiKeyInput = container.querySelector("#set-llm-api-key");
+    const apiKey = String(apiKeyInput.value || "").trim();
+    const patch = {
+      llm_base_url: baseUrl,
+      llm_model: model,
+    };
+    if (apiKey) {
+      patch.llm_api_key = apiKey;
+    }
+    llmSaveBtn.disabled = true;
+    try {
+      await updateSettings(patch);
+      apiKeyInput.value = "";
+      setLlmTestStatus("", "");
+      toast.success("LLM 接口配置已保存", 2000);
+    } catch {
+      syncUI();
+    } finally {
+      llmSaveBtn.disabled = false;
+    }
+  });
+
+  llmClearKeyBtn.addEventListener("click", async () => {
+    if (!store.settings.llm_api_key_set) return;
+    const ok = await modal.confirm({
+      title: "清除已保存的 API Key",
+      message: "确认清除当前已保存的 LLM API Key？清除后需重新填写才可执行字幕纠偏。",
+      confirmText: "确认清除",
+      danger: true,
+    });
+    if (!ok) return;
+    llmClearKeyBtn.disabled = true;
+    try {
+      await updateSettings({ llm_clear_api_key: true });
+      const apiKeyInput = container.querySelector("#set-llm-api-key");
+      if (apiKeyInput) apiKeyInput.value = "";
+      setLlmTestStatus("", "");
+      toast.success("已清除保存的 API Key", 2000);
+    } catch {
+      syncUI();
+    }
+  });
+
+  llmTestBtn.addEventListener("click", async () => {
+    const baseUrl = String(container.querySelector("#set-llm-base-url").value || "").trim();
+    const model = String(container.querySelector("#set-llm-model").value || "").trim();
+    const apiKey = String(container.querySelector("#set-llm-api-key").value || "").trim();
+    const payload = {};
+    if (baseUrl) payload.base_url = baseUrl;
+    if (model) payload.model = model;
+    if (apiKey) payload.api_key = apiKey;
+
+    llmTestBtn.disabled = true;
+    setLlmTestStatus("loading", "正在测试连接…");
+    try {
+      const res = await api.post("/api/llm/test", payload);
+      if (res && res.ok !== false) {
+        const ms = Math.round(Number(res.latency_ms || 0));
+        const modelLabel = res.model ? ` · ${res.model}` : "";
+        const replyHint = res.reply ? `返回：${res.reply}` : "";
+        setLlmTestStatus("ok", `连接成功 · ${ms} ms${modelLabel}`, replyHint);
+        toast.success(`LLM 接口测试通过（${ms} ms）`, 2600);
+      } else {
+        const reason = res?.error || "接口返回异常";
+        setLlmTestStatus("err", `连接失败：${reason}`);
+        toast.error(`LLM 测试失败：${reason}`);
+      }
+    } catch (err) {
+      setLlmTestStatus("err", `连接失败：${err.message}`);
+      toast.error(`LLM 测试失败：${err.message}`);
+    } finally {
+      llmTestBtn.disabled = false;
+    }
+  });
+
   container.querySelector("#set-open-output").addEventListener("click", async () => {
     const p = store.bootstrap?.directories?.output;
     if (p) api.post("/api/open-path", { path: p }).catch((e) => toast.error(e.message));
@@ -1774,9 +2418,43 @@ export function initSettingsView(container, ctx) {
   refreshThemePresets();
 
   return {
-    onActivate: () => {
+    onActivate: (options = {}) => {
+      revealAsrApi = options?.focusSection === "asr-api";
       syncUI();
       refreshThemePresets();
+      if (options?.focusSection === "llm") {
+        const llmSec = container.querySelector("#set-llm-section");
+        if (llmSec) {
+          window.requestAnimationFrame(() => {
+            llmSec.scrollIntoView({ behavior: "smooth", block: "center" });
+            llmSec.classList.remove("is-flash-highlight");
+            void llmSec.offsetWidth;
+            llmSec.classList.add("is-flash-highlight");
+            const urlEl = llmSec.querySelector("#set-llm-base-url");
+            if (urlEl && !urlEl.value) urlEl.focus({ preventScroll: true });
+          });
+        }
+      } else if (options?.focusSection === "asr-api") {
+        const asrCustomWrap = container.querySelector("#set-asr-custom-wrap");
+        if (asrCustomWrap) {
+          window.requestAnimationFrame(() => {
+            asrCustomWrap.scrollIntoView({ behavior: "smooth", block: "center" });
+            asrCustomWrap.classList.remove("is-flash-highlight");
+            void asrCustomWrap.offsetWidth;
+            asrCustomWrap.classList.add("is-flash-highlight");
+            const urlEl = asrCustomWrap.querySelector("#set-asr-api-base-url");
+            const modelEl = asrCustomWrap.querySelector("#set-asr-api-model");
+            const keyEl = asrCustomWrap.querySelector("#set-asr-api-key");
+            if (urlEl && !urlEl.value) {
+              urlEl.focus({ preventScroll: true });
+            } else if (modelEl && !modelEl.value) {
+              modelEl.focus({ preventScroll: true });
+            } else if (keyEl && !store.settings.asr_api_key_set) {
+              keyEl.focus({ preventScroll: true });
+            }
+          });
+        }
+      }
     },
   };
 }

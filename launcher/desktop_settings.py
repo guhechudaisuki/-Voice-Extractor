@@ -6,6 +6,9 @@ import os
 from pathlib import Path
 import tempfile
 
+from extractor.asr_backend import ASR_ENGINES, ASR_PRESETS
+from extractor.languages import normalize_stt_language
+
 DEFAULT_SETTINGS: dict[str, object] = {
     "auto_next_on_rate": True,
     "auto_jump_on_create": True,
@@ -17,6 +20,17 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "use_diarization": True,
     "use_target_extract": True,
     "use_stt": True,
+    "stt_language": "auto",
+    "asr_engine": "whisper",
+    "asr_model": "whisper_turbo",
+    "asr_model_path": "",
+    "asr_api_base_url": "",
+    "asr_api_model": "",
+    "asr_api_key": "",
+    "use_llm_correction": False,
+    "llm_base_url": "",
+    "llm_model": "",
+    "llm_api_key": "",
     "use_overlap_detector": True,
     "use_singing_detector": True,
     "branch_validation": False,
@@ -27,6 +41,21 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "export_pad_ms": 50,
     "cleanup_work": False,
 }
+
+
+def mask_api_key(key: str) -> str:
+    if not key:
+        return ""
+    return "••••••••" + (key[-4:] if len(key) > 8 else "")
+
+
+def public_settings(settings: dict) -> dict:
+    public = dict(settings)
+    for name in ("llm_api_key", "asr_api_key"):
+        key = str(public.pop(name, "") or "")
+        public[name + "_set"] = bool(key)
+        public[name + "_masked"] = mask_api_key(key)
+    return public
 
 
 def settings_path() -> Path:
@@ -65,10 +94,35 @@ def sanitize_settings(raw: dict | None) -> dict[str, object]:
     if rate not in {16000, 24000, 32000, 44100, 48000}:
         rate = 16000
     use_diarization = bool(merged.get("use_diarization", True))
+    try:
+        language = normalize_stt_language(merged.get("stt_language"))
+    except ValueError:
+        language = "auto"
+    engine = merged.get("asr_engine")
+    if engine not in ASR_ENGINES:
+        engine = "whisper"
+    model = str(merged.get("asr_model") or "").strip()
+    if isinstance(raw, dict) and "asr_model" not in raw and "asr_engine" in raw:
+        model = next((name for name, spec in ASR_PRESETS.items() if spec["engine"] == engine), "custom")
+    if model not in ("custom", ""):
+        if model not in ASR_PRESETS:
+            model = "whisper_turbo"
+        engine = ASR_PRESETS[model]["engine"]
     return {
         "use_diarization": use_diarization,
         "use_target_extract": use_diarization and bool(merged.get("use_target_extract", True)),
         "use_stt": bool(merged.get("use_stt", True)),
+        "stt_language": language,
+        "asr_engine": engine,
+        "asr_model": model,
+        "asr_model_path": str(merged.get("asr_model_path") or "").strip(),
+        "asr_api_base_url": str(merged.get("asr_api_base_url") or "").strip(),
+        "asr_api_model": str(merged.get("asr_api_model") or "").strip(),
+        "asr_api_key": str(merged.get("asr_api_key") or "").strip(),
+        "use_llm_correction": bool(merged.get("use_llm_correction")),
+        "llm_base_url": str(merged.get("llm_base_url") or "").strip(),
+        "llm_model": str(merged.get("llm_model") or "").strip(),
+        "llm_api_key": str(merged.get("llm_api_key") or "").strip(),
         "auto_next_on_rate": bool(merged.get("auto_next_on_rate", True)),
         "auto_jump_on_create": bool(merged.get("auto_jump_on_create", True)),
         "blind_mode": bool(merged.get("blind_mode", True)),

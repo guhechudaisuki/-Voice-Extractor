@@ -9,6 +9,7 @@ import re
 import shutil
 import statistics
 from pathlib import Path
+from extractor.languages import normalize_stt_language
 from extractor.model_store import reference_key
 import subprocess
 import sys
@@ -131,19 +132,21 @@ VALID_GPT_SOVITS_LANGUAGES = frozenset({'JA', 'ZH', 'EN', 'KO', 'YUE'})
 
 
 def export_language(row, fallback='JA'):
-    norm_fallback = str(fallback or 'JA').upper()
-    if norm_fallback not in VALID_GPT_SOVITS_LANGUAGES:
-        norm_fallback = 'JA'
-    value = str(row.get('language') or row.get('language_code') or norm_fallback).upper()
-    aliases = {'JAPANESE': 'JA', 'JP': 'JA', 'CHINESE': 'ZH', 'CN': 'ZH',
-               'MANDARIN': 'ZH', 'ENGLISH': 'EN', 'KOREAN': 'KO', 'CANTONESE': 'YUE',
-               'AUTO': norm_fallback}
-    value = aliases.get(value, value)
-    if not value or any(char in value for char in '|\r\n'):
-        raise ValueError('语言代码无效')
-    if value not in VALID_GPT_SOVITS_LANGUAGES:
-        return norm_fallback
-    return value
+    for value in (row.get('language') or row.get('language_code'), fallback):
+        if any(char in str(value) for char in '|\r\n'):
+            raise ValueError('语言代码无效')
+        try:
+            code = normalize_stt_language(value)
+        except ValueError:
+            continue
+        if code != 'auto':
+            return code.upper()
+    return 'JA'
+
+
+def _sovits_language(record):
+    code = export_language(record)
+    return code if code in VALID_GPT_SOVITS_LANGUAGES else 'JA'
 
 
 def write_training_manifests(archive, records: list[dict], speaker: str) -> dict:
@@ -151,7 +154,7 @@ def write_training_manifests(archive, records: list[dict], speaker: str) -> dict
         raise ValueError('说话人不可为空或包含索引分隔符')
     valid = [record for record in records if record['duration_seconds'] > 0
              and any(unicodedata.category(char)[0] in 'LN' for char in record['text'])]
-    lines = [f"{record['path']}|{speaker}|{export_language(record)}|{record['text']}" for record in valid]
+    lines = [f"{record['path']}|{speaker}|{_sovits_language(record)}|{record['text']}" for record in valid]
     archive.writestr('slicer_opt.list', ''.join(line + '\n' for line in lines))
     metadata = [{'audio_filepath': record['path'], 'text': record['text'],
                  'duration': record['duration_seconds'], 'speaker': speaker, 'language': export_language(record)} for record in valid]
@@ -969,7 +972,7 @@ def clean_reviews(reviews: dict) -> dict:
         raise ValueError('标注格式无效')
     fields = {"ordinal", "filename", "label", "partial_start", "partial_end",
               "partial_text", "partial_intervals", "partial_texts", "notes",
-              "revised_text", "boundary_adjust"}
+              "revised_text", "boundary_adjust", "trim"}
     cleaned = {}
     for key, item in reviews.items():
         if not isinstance(item, dict):

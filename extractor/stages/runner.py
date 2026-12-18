@@ -681,20 +681,18 @@ class RunnerMethods:
                         candidate.text = candidate.whisper_text = ""
                 elif accepted:
                     progress(.80, f"直接合流：对 {len(accepted)} 个通过区间转写并保留完整音频")
-                    fragments = common.WhisperSegmenter(self.device).transcribe_spans(
+                    fragments = self._transcribe_spans(
                         stem, [common.TimeSpan(c.start,c.end) for c in accepted],
                         progress=lambda value,message: progress(.80+.13*value,message),
                         waveform=target_waveform)
-                    attach_transcripts(accepted, fragments)
+                    attach_transcripts(accepted, fragments, forced_language=self.options.stt_language)
             else:
                 accepted: list[common.CandidateSentence] = []
                 by_turn_fragments: dict[tuple[float, float], list[common.CandidateSentence]] = {}
-                segmenter = None
                 if accepted_turns:
                     accepted_turns.sort(key=lambda item: (item.start, item.end))
                     progress(0.80, f"筛选完成：仅对 {len(accepted_turns)} 个目标人物回合执行 STT")
-                    segmenter = common.WhisperSegmenter(self.device)
-                    transcribed = segmenter.transcribe_spans(
+                    transcribed = self._transcribe_spans(
                         stem,
                         [common.TimeSpan(candidate.start, candidate.end) for candidate in accepted_turns],
                         progress=lambda value, message: progress(0.80 + 0.13 * value, message),
@@ -756,10 +754,10 @@ class RunnerMethods:
                         'branch_validation':self.options.branch_validation}) for s in extra_spans]
                 if remaining and self.options.use_stt:
                     progress(.94, f'导出全部：转写目标结果之外的 {len(remaining)} 个单句')
-                    fragments = common.WhisperSegmenter(self.device).transcribe_spans(
+                    fragments = self._transcribe_spans(
                         stem, extra_spans, progress=lambda value,message: progress(.94+.01*value,message),
                         waveform=target_waveform)
-                    attach_transcripts(remaining,fragments)
+                    attach_transcripts(remaining, fragments, forced_language=self.options.stt_language)
                     from ..acoustic_qc import split_overlong_sentences
                     by_span = {i:[] for i in range(len(remaining))}
                     for fragment in fragments:
@@ -767,12 +765,17 @@ class RunnerMethods:
                     remaining = split_overlong_sentences(remaining,target_waveform.cpu().numpy(),
                         {(c.start,c.end):by_span[i] for i,c in enumerate(remaining)})
                 if remaining:
+                    if guide_for_tracks is not None:
+                        from ..llm_correction import attach_subtitle_context
+                        attach_subtitle_context(remaining, guide_for_tracks)
                     annotate_navigation(remaining,target_waveform,verifier,profile)
                 rejected.extend(remaining)
                 self._trace_spans('remaining_single_speech',remaining)
                 self._stage_audit['remaining_export'] = {
                     'count':len(remaining), 'excluded_target_spans':[[c.start,c.end] for c in accepted],
                     'target_voice_filter':False}
+            self._finish_transcripts(accepted, guide_for_tracks,
+                                     lambda value, message: progress(.95 + .01 * value, message))
             self._trace_spans("final_accepted", accepted)
             from ..training_context import save_training_context
             save_training_context(paths["output"], target, reference_clips, identity_references=references)

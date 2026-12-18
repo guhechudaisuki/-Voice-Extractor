@@ -1,4 +1,4 @@
-"""Whisper worker for Studio's UTF-8 JSON Lines protocol."""
+"""ASR worker for Studio's UTF-8 JSON Lines protocol."""
 from __future__ import annotations
 
 import json
@@ -58,11 +58,13 @@ def _request_lines(stdin_fd):
 
 
 def main():
+    asr_api_key = os.environ.pop("VOICE_EXTRACT_ASR_API_KEY", "")
     # Isolate the protocol at descriptor level, including native library output.
     output = os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8", newline="\n")
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
     sys.stdout = sys.stderr
     model = None
+    active_spec = None
     try:
         for line in _request_lines(sys.stdin.fileno()):
             request_id = None
@@ -72,24 +74,23 @@ def main():
                 audio = Path(request["audio_path"])
                 if not audio.is_absolute() or not audio.is_file():
                     raise ValueError("识别音频不存在或路径无效")
-                import torch
-                from extractor.audio import load_mono
-                from extractor.transcription import _clean_text, infer_language, whisper_snapshot
-                from extractor.whisper_backend import whisper_backend
+                from extractor.asr_backend import ASRTranscriber
+                from extractor.languages import normalize_stt_language
+                from extractor.model_pool import MODEL_POOL
 
-                if model is None:
-                    device = "cuda" if torch.cuda.is_available() else "cpu"
-                    model = whisper_backend(whisper_snapshot(), device)
-                # FasterWhisperBackend passes ISO codes directly to CTranslate2.
-                hint = str(request.get("language") or "").lower()
-                if hint not in ("ja", "zh", "en", "ko", "yue"):
-                    hint = None
-                result = model.recognize_many([load_mono(audio, 16000).numpy()], language=hint)[0]
-                raw = result.get("text") or ""
-                reported = result.get("language") or hint
-                language = "yue" if reported == "yue" else infer_language(raw, reported)
-                text = " ".join(raw.split()) if language in ("en", "ko") else _clean_text(raw)
-                reply = {"id": request_id, "ok": True, "text": text, "language": language.upper()}
+                hint = normalize_stt_language(request.get("language"))
+                config = request.get("asr_api_config") or {}
+                spec = (request.get("asr_engine") or "whisper", request.get("asr_model") or "whisper_turbo",
+                        request.get("asr_model_path") or "", config.get("base_url"), config.get("model"))
+                if model is None or spec != active_spec:
+                    if model is not None:
+                        model = None
+                        MODEL_POOL.clear()
+                    model = ASRTranscriber(asr_engine=spec[0], asr_model=spec[1], asr_model_path=spec[2],
+                                           asr_api_config=dict(base_url=spec[3], model=spec[4], api_key=asr_api_key))
+                    active_spec = spec
+                result = model.transcribe_single_clip(audio, language=hint)
+                reply = {"id": request_id, "ok": True, "text": result["text"], "language": result["language"].upper()}
             except Exception as exc:
                 reply = {"id": request_id, "ok": False, "error": str(exc)}
             output.write(json.dumps(reply, ensure_ascii=False) + "\n")

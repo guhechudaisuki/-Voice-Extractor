@@ -16,7 +16,9 @@ for _extra in (
     if _extra and _extra not in sys.path and Path(_extra).exists():
         sys.path.insert(0, _extra)
 
+from extractor.asr_backend import ASR_ENGINES
 from extractor.config import OUTPUT_ROOT
+from extractor.languages import normalize_stt_language
 from extractor.pipeline import ExtractionPipeline, PipelineOptions
 from extractor.types import new_batch_id
 from launcher.feedback import BatchFeedback
@@ -65,6 +67,19 @@ def main() -> int:
         help="导出采样率；高于 16k 时保留母带",
     )
     parser.add_argument("--no-singing", action="store_true", help="关闭唱歌检测")
+    parser.add_argument("--language", type=normalize_stt_language, default="auto", help="自动检测或 Whisper 语种码")
+    parser.add_argument("--asr-engine", choices=ASR_ENGINES, default="auto")
+    parser.add_argument("--asr-model", help="内置模型 ID 或本地模型目录")
+    parser.add_argument("--asr-model-path", default="", help="指定本地模型目录，优先于预设")
+    parser.add_argument("--asr-api-base-url", default="")
+    parser.add_argument("--asr-api-model", default="")
+    parser.add_argument("--asr-api-key", default=os.environ.pop("VOICE_EXTRACT_ASR_API_KEY", ""),
+                        help="推荐改用 VOICE_EXTRACT_ASR_API_KEY，避免密钥进入命令历史")
+    parser.add_argument("--llm-correct", action="store_true", help="使用兼容接口进行纯文本纠偏")
+    parser.add_argument("--llm-base-url", default="")
+    parser.add_argument("--llm-model", default="")
+    parser.add_argument("--llm-api-key", default=os.environ.pop("VOICE_EXTRACT_LLM_API_KEY", ""),
+                        help="推荐改用 VOICE_EXTRACT_LLM_API_KEY，避免密钥进入命令历史")
     args = parser.parse_args()
     if not 0.50 <= args.threshold <= 0.90:
         parser.error("声纹阈值应在 0.50 到 0.90 之间")
@@ -79,6 +94,11 @@ def main() -> int:
         feedback.progress(value, message)
 
     options = PipelineOptions(
+        stt_language=args.language,
+        asr_engine=args.asr_engine,
+        asr_model=args.asr_model or "whisper_turbo",
+        asr_model_path=args.asr_model_path,
+        use_llm_correction=args.llm_correct,
         speaker_threshold=args.threshold,
         silence_min_seconds=args.silence_min,
         silence_split_seconds=args.silence_max,
@@ -97,7 +117,9 @@ def main() -> int:
         'negative_groups': args.exclude_role, 'options': asdict(options),
     })
     with feedback.cli_session():
-        batch = ExtractionPipeline(options).run_many(
+        llm_config = dict(base_url=args.llm_base_url, model=args.llm_model, api_key=args.llm_api_key)
+        asr_api_config = dict(base_url=args.asr_api_base_url, model=args.asr_api_model, api_key=args.asr_api_key)
+        batch = ExtractionPipeline(options, llm_config=llm_config, asr_api_config=asr_api_config).run_many(
             [Path(item) for item in args.reference],
             [Path(item) for item in args.target],
             negative_references=[[Path(item) for item in group] for group in args.exclude_role],

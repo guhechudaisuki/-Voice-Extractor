@@ -1,6 +1,8 @@
 param(
     [string]$WorkspaceRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')),
     [string]$GptRoot = $env:VOICE_EXTRACT_GPT_ROOT,
+    [ValidateSet('whisper_turbo','whisper_large_v3','whisper_small','anime_whisper','kotoba_whisper_v2','sensevoice_small','funasr_paraformer','all','none')]
+    [string]$AsrModel = 'whisper_turbo',
     [switch]$WhatIf
 )
 
@@ -84,40 +86,69 @@ Fetch-File 'https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-
 Fetch-File 'https://zenodo.org/records/3987831/files/Cnn10_mAP%3D0.380.pth?download=1' (Join-Path $toolRoot 'models\panns\Cnn10_mAP=0.380.pth')
 Fetch-File 'https://github.com/guhechudaisuki/-Voice-Extractor/raw/main/models/panns/class_labels_indices.csv' (Join-Path $toolRoot 'models\panns\class_labels_indices.csv') -FallbackUrls @('https://storage.googleapis.com/us_audioset/youtube_corpus/v1/csv/class_labels_indices.csv')
 
+if ($AsrModel -in 'sensevoice_small','all') {
+    $senseVoice = 'https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main'
+    foreach ($name in 'model.int8.onnx','tokens.txt') {
+        Fetch-File ("{0}/{1}?download=true" -f $senseVoice, $name) (Join-Path $modelRoot "stt\sensevoice-small-onnx\$name")
+    }
+}
+
 $whisperCache = Join-Path $modelRoot 'stt\whisper\hf_cache'
-$whisperSnapshots = Join-Path $whisperCache 'models--openai--whisper-large-v3-turbo\snapshots'
-$whisperReady = (Test-Path -LiteralPath $whisperSnapshots -PathType Container) -and
-    (@(Get-ChildItem -LiteralPath $whisperSnapshots -Directory -ErrorAction SilentlyContinue).Count -gt 0)
-if ($whisperReady) {
-    Write-Host ('[OK] Whisper large-v3-turbo: {0}' -f $whisperSnapshots) -ForegroundColor Green
-} else {
-    $hf = Get-Command hf -ErrorAction SilentlyContinue
-    if (-not $hf) { $hf = Get-Command huggingface-cli -ErrorAction SilentlyContinue }
-    if ($hf) {
-        if ($WhatIf) {
-            Write-Host ('DOWNLOAD openai/whisper-large-v3-turbo -> {0}' -f $whisperCache)
-        } else {
-            $whisperArgs = @('download', 'openai/whisper-large-v3-turbo', '--cache-dir', $whisperCache)
-            if (-not $env:HF_ENDPOINT) {
-                try {
-                    $env:HF_ENDPOINT = 'https://hf-mirror.com'
-                    & $hf.Source @whisperArgs
-                    if ($LASTEXITCODE -ne 0) { throw 'Whisper mirror failed.' }
-                } catch {
-                    Write-Warning 'Whisper mirror failed. Retrying Hugging Face.'
-                    Remove-Item -LiteralPath Env:HF_ENDPOINT -ErrorAction SilentlyContinue
+$whisperVersions = @()
+if ($AsrModel -in 'whisper_turbo','all') { $whisperVersions += 'openai/whisper-large-v3-turbo' }
+if ($AsrModel -in 'whisper_large_v3','all') { $whisperVersions += 'openai/whisper-large-v3' }
+if ($AsrModel -in 'whisper_small','all') { $whisperVersions += 'openai/whisper-small' }
+if ($AsrModel -in 'anime_whisper','all') { $whisperVersions += 'litagin/anime-whisper' }
+if ($AsrModel -in 'kotoba_whisper_v2','all') { $whisperVersions += 'kotoba-tech/kotoba-whisper-v2.0-faster' }
+foreach ($version in $whisperVersions) {
+    $whisperSnapshots = Join-Path $whisperCache ("models--{0}\snapshots" -f $version.Replace('/', '--'))
+    $whisperReady = (Test-Path -LiteralPath $whisperSnapshots -PathType Container) -and
+        (@(Get-ChildItem -LiteralPath $whisperSnapshots -Directory | Where-Object {
+            $ct2 = (Test-Path -LiteralPath (Join-Path $_.FullName 'model.bin') -PathType Leaf) -and
+                ((Test-Path -LiteralPath (Join-Path $_.FullName 'vocabulary.json') -PathType Leaf) -or
+                 (Test-Path -LiteralPath (Join-Path $_.FullName 'vocabulary.txt') -PathType Leaf))
+            $hfSnapshot = (Test-Path -LiteralPath (Join-Path $_.FullName 'config.json') -PathType Leaf) -and
+            ((Test-Path -LiteralPath (Join-Path $_.FullName 'tokenizer.json') -PathType Leaf) -or
+             (Test-Path -LiteralPath (Join-Path $_.FullName 'vocab.json') -PathType Leaf)) -and
+            ((Test-Path -LiteralPath (Join-Path $_.FullName 'model.safetensors') -PathType Leaf) -or
+             (Test-Path -LiteralPath (Join-Path $_.FullName 'pytorch_model.bin') -PathType Leaf))
+            $ct2 -or $hfSnapshot
+        }).Count -gt 0)
+    if ($whisperReady) {
+        Write-Host ("[OK] $version`: {0}" -f $whisperSnapshots) -ForegroundColor Green
+    } else {
+        $hf = Get-Command hf -ErrorAction SilentlyContinue
+        if (-not $hf) { $hf = Get-Command huggingface-cli -ErrorAction SilentlyContinue }
+        if ($hf -or $WhatIf) {
+            if ($WhatIf) {
+                Write-Host ("DOWNLOAD $version -> {0}" -f $whisperCache)
+            } else {
+                $whisperArgs = @('download', $version, '--cache-dir', $whisperCache,
+                    '--include', 'config.json', 'generation_config.json', 'preprocessor_config.json', 'model.safetensors',
+                    'model.bin', 'vocabulary.json', 'vocabulary.txt',
+                    'tokenizer.json', 'tokenizer_config.json', 'vocab.json', 'merges.txt', 'normalizer.json',
+                    'special_tokens_map.json', 'added_tokens.json')
+                if (-not $env:HF_ENDPOINT) {
+                    try {
+                        $env:HF_ENDPOINT = 'https://hf-mirror.com'
+                        & $hf.Source @whisperArgs
+                        if ($LASTEXITCODE -ne 0) { throw 'Whisper mirror failed.' }
+                    } catch {
+                        Write-Warning 'Whisper mirror failed. Retrying Hugging Face.'
+                        Remove-Item -LiteralPath Env:HF_ENDPOINT -ErrorAction SilentlyContinue
+                        & $hf.Source @whisperArgs
+                        if ($LASTEXITCODE -ne 0) { throw 'Whisper download failed.' }
+                    } finally {
+                        Remove-Item -LiteralPath Env:HF_ENDPOINT -ErrorAction SilentlyContinue
+                    }
+                } else {
                     & $hf.Source @whisperArgs
                     if ($LASTEXITCODE -ne 0) { throw 'Whisper download failed.' }
-                } finally {
-                    Remove-Item -LiteralPath Env:HF_ENDPOINT -ErrorAction SilentlyContinue
                 }
-            } else {
-                & $hf.Source @whisperArgs
-                if ($LASTEXITCODE -ne 0) { throw 'Whisper download failed.' }
             }
+        } else {
+            Write-Warning 'hf/huggingface-cli not found; download Whisper manually.'
         }
-    } else {
-        Write-Warning 'hf/huggingface-cli not found; download Whisper manually.'
     }
 }
 
@@ -129,6 +160,7 @@ $funAsr = @(
 )
 $missingFunAsr = @()
 foreach ($item in $funAsr) {
+    if ($item[1] -notlike 'speech_fsmn_vad_*' -and $AsrModel -notin 'funasr_paraformer','all') { continue }
     $destination = Join-Path $asrRoot $item[1]
     $modelFile = Join-Path $destination 'model.pt'
     if ((Test-Path -LiteralPath $modelFile -PathType Leaf) -and (Get-Item -LiteralPath $modelFile).Length -gt 0) {
@@ -157,5 +189,5 @@ if ($missingFunAsr.Count -gt 0) {
 if ($WhatIf) {
     Write-Host 'WhatIf complete. No files were downloaded.'
 } else {
-    & (Join-Path $PSScriptRoot 'check_assets.ps1') -WorkspaceRoot $WorkspaceRoot -GptRoot $GptRoot
+    & (Join-Path $PSScriptRoot 'check_assets.ps1') -WorkspaceRoot $WorkspaceRoot -GptRoot $GptRoot -AsrModel $AsrModel
 }

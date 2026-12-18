@@ -26,6 +26,7 @@ import threading
 import time
 import uuid
 from typing import Sequence
+from urllib.parse import unquote
 import wave
 
 try:
@@ -33,7 +34,15 @@ try:
 except ImportError:  # Python 3.13+ no longer ships audioop.
     _signed_pcm_max = None
 
-from extractor.subtitles import SUBTITLE_SUFFIXES, discover_subtitle_for_target, discover_subtitles_for_target
+from extractor.asr_backend import (
+    ASR_ENGINES, normalize_audio_transcriptions_url, resolve_asr_model, test_asr_api_connection,
+    validate_asr_api_config,
+)
+from extractor.languages import STT_LANGUAGE_CATALOG, normalize_stt_language
+from extractor.llm_correction import (
+    SubtitleContextIndex, correct_transcripts_with_llm, normalize_chat_completions_url, test_llm_connection,
+)
+from extractor.subtitles import SUBTITLE_SUFFIXES, SubtitleGuide, discover_subtitle_for_target, discover_subtitles_for_target
 from extractor.types import new_batch_id
 from launcher.feedback import BatchFeedback, sync_reviews
 from launcher.app_updater import (
@@ -45,13 +54,16 @@ from launcher.corpus_worker import (
     parse_merge_entry, resolve_batch_merge_reviews, summarize_batch_speakers,
 )
 from launcher.desktop_bootstrap import (
-    APP_VERSION, BootstrapContext, COMPONENTS, FEATURE_GROUPS, InstallLayout, MODULE_PACKAGES,
+    APP_VERSION, ASR_BY_ID, ASR_MODELS, BootstrapContext, COMPONENTS, FEATURE_GROUPS, InstallLayout, MODULE_PACKAGES,
+    components_ready, remove_asr_model as uninstall_asr_model, remove_model_group as uninstall_model_group,
     CUDA_OFFICIAL_URL, PYTORCH_OFFICIAL_URL, PYTHON_DOWNLOAD_MB, PYTHON_PORTABLE_TORCH_MB,
-    discover_python, expand_selected_components, probe_modules, scan_assets,
+    discover_python, probe_modules, scan_assets,
     finalize_inspected_context, inspect_installation, install_python_runtime,
     load_cached_context, prepare_context, prepare_portable_context, quick_component_snapshot, suggested_install_root,
 )
-from launcher.desktop_settings import DEFAULT_SETTINGS, _clamp_float, load_settings, sanitize_settings, save_settings, settings_path
+from launcher.desktop_settings import (
+    DEFAULT_SETTINGS, _clamp_float, load_settings, public_settings, sanitize_settings, save_settings, settings_path,
+)
 from launcher.media_probe import probe_media_streams, resolve_ffprobe, select_best_embedded_subtitle, select_default_audio_stream, win_cli_path
 from launcher.portable_resources import resolve_frozen_python
 from launcher.review_store import existing_review_path, read_review, review_path, write_review
@@ -917,6 +929,8 @@ def _edited_row(source, relative, start, end, *, concat=False):
     if not isinstance(row.get("diagnostics"), dict):
         row["diagnostics"] = {}
     row["diagnostics"]["source_span"] = [start, end]
+    row["diagnostics"].pop("subtitle_context", None)
+    row["diagnostics"].pop("llm_correction", None)
     if concat:
         row["diagnostics"]["is_merged_clip"] = True
     return row
@@ -1193,9 +1207,9 @@ class StudioBackend:
             raise BusyError("正在检查更新，请稍后再试")
         self._activity = name
 
-    def _background_task(self, name, event, work):
+    def _background_task(self, name, event, work, **metadata):
         def publish(status, value, message, **extra):
-            data = dict(operation=name, status=status, progress=value, message=str(message), **extra)
+            data = dict(operation=name, status=status, progress=value, message=str(message), **metadata, **extra)
             with self.lock:
                 self._task_state[event] = data
                 self.events.publish(event, data)
@@ -1236,8 +1250,22 @@ class StudioBackend:
         with self.lock:
             appearance, image = self._read_appearance()
             st = image.stat() if image else None
-            return {**load_settings(), **appearance, "has_bg_image": image is not None,
+            return {**public_settings(load_settings()), **appearance, "has_bg_image": image is not None,
                     "bg_version": f"{st.st_mtime_ns}-{st.st_size}-{self._bg_seq}" if st else self._bg_seq}
+
+    @staticmethod
+    def _select_asr_options(options, changes, stored):
+        engine = options["asr_engine"]
+        if engine not in ASR_ENGINES:
+            raise ValueError("未知 ASR 引擎")
+        model = options["asr_model"]
+        if not isinstance(model, str) or (model not in ASR_BY_ID and model not in ("custom", "")):
+            raise ValueError("未知 ASR 模型")
+        if "asr_model" not in changes and model != "custom" and engine != stored["asr_engine"]:
+            model = next((item["id"] for item in ASR_MODELS if item["engine"] == engine), "custom")
+            options["asr_model"] = model
+        if model in ASR_BY_ID:
+            options["asr_engine"] = ASR_BY_ID[model]["engine"]
 
     def set_settings(self, changes):
         with self.lock:
@@ -1250,8 +1278,32 @@ class StudioBackend:
             if "theme" not in changes and any(appearance[k] != current[k] for k in ("panel_color", "backdrop_color")):
                 effective_color = appearance["panel_color"] or appearance["backdrop_color"]
                 appearance["theme"] = "light" if _is_light_hex(effective_color) else "dark"
-            if DEFAULT_SETTINGS.keys() & changes.keys():
-                save_settings(sanitize_settings({**load_settings(), **changes}))
+            if (DEFAULT_SETTINGS.keys() & changes.keys() or changes.get("llm_clear_api_key") is True
+                    or changes.get("asr_clear_api_key") is True):
+                stored = load_settings()
+                updated = {**stored, **changes}
+                for prefix in ("llm", "asr"):
+                    field = prefix + "_api_key"
+                    key = changes.get(field)
+                    if changes.get(prefix + "_clear_api_key") is True:
+                        updated[field] = ""
+                    elif not isinstance(key, str) or not key.strip():
+                        updated[field] = stored[field]
+                if "stt_language" in changes:
+                    updated["stt_language"] = normalize_stt_language(changes["stt_language"])
+                self._select_asr_options(updated, changes, stored)
+                clean = sanitize_settings(updated)
+                if clean["llm_base_url"]:
+                    normalize_chat_completions_url(clean["llm_base_url"])
+                if clean["asr_api_base_url"]:
+                    normalize_audio_transcriptions_url(clean["asr_api_base_url"])
+                for secret in (clean["llm_api_key"], clean["asr_api_key"], os.getenv("VOICE_EXTRACT_ASR_API_KEY")):
+                    if secret and any(secret in unquote(clean[field]) for field in (
+                            "llm_base_url", "llm_model", "asr_api_base_url", "asr_api_model", "asr_model_path")):
+                        raise ValueError("接口地址、模型名称和路径不能包含 API Key")
+                save_settings(clean)
+                if any(clean[name] != stored[name] for name in clean if name.startswith("asr_")):
+                    self._stop_stt_worker()
             path.parent.mkdir(parents=True, exist_ok=True)
             _atomic_json(path, appearance)
             theme_keys = ("theme", "surface_tint", "backdrop_color", "panel_color", "text_color")
@@ -1454,12 +1506,13 @@ class StudioBackend:
                 "status": "ready" if ctx else "needs_setup", "install_root": str(root),
                 "python": str((ctx.python if ctx else scan.get("python") or scan.get("any_python")) or ""),
                 "installed_assets": sorted(ctx.assets if ctx else scan.get("assets") or {}),
-                "partial_install": bool(ctx and (ctx.python is None or len(ctx.assets) < len(COMPONENTS))),
+                "partial_install": bool(ctx and (ctx.python is None or not components_ready(ctx.assets))),
                 "runtime": runtime, "gpu": gpu, "cuda": runtime.get("cuda_build") or gpu.get("cuda_toolkit"),
                 "cuda_url": CUDA_OFFICIAL_URL, "pytorch_url": PYTORCH_OFFICIAL_URL,
                 "directories": {"output": str(self.output_root), "work": str(root / "work"),
                                 "logs": str(root / "logs"), "seeds": str(root / "seeds")},
                 "inspection": scan, "settings": self.get_settings(), "tasks": dict(self._task_state),
+                "stt_languages": STT_LANGUAGE_CATALOG,
             }
         compat = scan.get("runtime_compat")
         if not compat:
@@ -1490,9 +1543,12 @@ class StudioBackend:
         root = _path(data.get("install_root") or self.install_root).resolve()
         mode = data.get("mode", "portable")
         runtime_profile = self._runtime_profile(data.get("runtime_profile")) if action == "install" else None
-        selection = {key: _list(data[key], key) for key in ("selected_groups", "component_keys")
+        selection = {key: _list(data[key], key) for key in ("selected_groups", "component_keys", "asr_models")
                      if action == "install" and key in data}
-        zero_entry = selection.get("selected_groups") == [] and "component_keys" not in selection
+        models = selection.get("asr_models") or []
+        if any(not isinstance(model_id, str) or model_id not in ASR_BY_ID for model_id in models):
+            raise ValueError("未知 ASR 模型")
+        zero_entry = selection.get("selected_groups") == [] and "component_keys" not in selection and not models
         def run(report):
             if action == "scan":
                 inspection = inspect_installation(root, reporter=report)
@@ -1502,7 +1558,7 @@ class StudioBackend:
                     layout = InstallLayout(root)
                     context = None
                     cached = load_cached_context(root)
-                    if cached and (cached.python is None or len(cached.assets) < len(COMPONENTS)
+                    if cached and (cached.python is None or not components_ready(cached.assets)
                                    or (layout.settings_path.is_file()
                                        and _read_dict(layout.settings_path).get("partial_install") is True)):
                         cached.python = inspection.get("python") or inspection.get("any_python") or cached.python
@@ -1520,6 +1576,7 @@ class StudioBackend:
                 else:
                     raise ValueError("未知安装方式")
                 inspection = inspect_installation(root, preferred_python=context.python, reporter=report)
+                self._select_installed_asr(context.assets, models[0] if len(models) == 1 else None)
             # Expose simple JSON, including the human-readable missing component rows.
             scan = {k: v for k, v in inspection.items() if k != "missing"}
             scan["missing"] = [item.key for item in inspection.get("missing", [])]
@@ -1535,6 +1592,62 @@ class StudioBackend:
                 result["zero_model_entry"] = True
             return result
         return self._background_task(action, "bootstrap_progress", run)
+
+    def _select_installed_asr(self, assets, preferred=None):
+        with self.lock:
+            settings = load_settings()
+            current = settings["asr_model"]
+            if current == "custom":
+                return
+            installed = [model for model in ASR_MODELS if set(model["component_keys"]).issubset(assets)]
+            if any(model["id"] == current for model in installed):
+                return
+            selected = next((model for model in installed if not preferred or model["id"] == preferred), None)
+            if selected:
+                settings.update(asr_engine=selected["engine"], asr_model=selected["id"], asr_model_path="")
+                save_settings(settings)
+            elif not installed and current:
+                settings.update(asr_model="", asr_engine="auto")
+                save_settings(settings)
+
+    def remove_asr_model(self, data):
+        model_id = str(data.get("model_id") or "")
+        if model_id not in ASR_BY_ID:
+            raise ValueError("未知 ASR 模型")
+        return self._remove_models(uninstall_asr_model, model_id)
+
+    def remove_model_group(self, data):
+        group_key = str(data.get("group_key") or "")
+        if group_key not in {"diarize", "target_extract", "all_models"}:
+            raise ValueError("未知模型组件组")
+        return self._remove_models(uninstall_model_group, group_key)
+
+    def _remove_models(self, uninstall, key):
+        with self._stt_ready:
+            self._require_runtime_idle()
+            self._claim("remove_model")
+            root = self.install_root
+        try:
+            self._pause_runtime_worker()
+            result = uninstall(root, key)
+            scan = quick_component_snapshot(root, self.context.python if self.context else None)
+            assets = {key: Path(value) for key, value in scan["assets"].items()}
+            with self.lock:
+                inspection = {**scan, **self.inspection}
+                for key in ("assets", "missing", "component_rows", "feature_groups", "asr_models",
+                            "model_missing_mb", "ready"):
+                    inspection[key] = scan[key]
+                inspection["missing_mb"] = inspection["model_missing_mb"] + inspection["runtime_missing_mb"]
+                self.inspection = inspection
+                if self.context:
+                    self.context.assets = assets
+                self._select_installed_asr(assets)
+            return {**result, "inspection": inspection}
+        finally:
+            with self._stt_ready:
+                self._runtime_switching = False
+                self._activity = None
+                self._stt_ready.notify_all()
 
     def probe(self, paths):
         with self.lock:
@@ -1855,11 +1968,22 @@ class StudioBackend:
         targets = [str(media_path(p)) for p in _list(data.get("targets"), "targets")]
         if not targets:
             raise ValueError("请至少添加一个待提取文件")
-        prefs = self.get_settings()
-        excluded = ("blind_mode", "auto_next_on_rate", "auto_jump_on_create", "check_updates_on_startup", "export_fade_ms", "export_pad_ms")
-        options = {k: prefs[k] for k in DEFAULT_SETTINGS if k not in excluded}
+        prefs = load_settings()
+        excluded = {"blind_mode", "auto_next_on_rate", "auto_jump_on_create", "check_updates_on_startup",
+                    "export_fade_ms", "export_pad_ms", "llm_base_url", "llm_model", "llm_api_key",
+                    "asr_api_base_url", "asr_api_model", "asr_api_key"}
+        options = {key: prefs[key] for key in DEFAULT_SETTINGS if key not in excluded}
         options["cluster_identity_mode"] = "enforce"
-        options.update((k, v) for k, v in _object(data.get("options", {}), "options").items() if k not in excluded)
+        extra = {"cluster_bootstrap", "cluster_bootstrap_max_rounds", "cluster_target_margin",
+                 "cluster_keep_narration", "cluster_embedding_cache", "cluster_require_dominant",
+                 "cluster_wavlm_channel", "cluster_wespeaker_arbitration", "cluster_raw_crosscheck",
+                 "cluster_cross_episode_pool", "silence_split_seconds", "normalize_lufs", "target_lufs"}
+        supplied = _object(data.get("options", {}), "options")
+        options.update((key, value) for key, value in supplied.items() if key in options or key in extra)
+        options["stt_language"] = normalize_stt_language(options["stt_language"])
+        self._select_asr_options(options, supplied, prefs)
+        if options["asr_model"] != "custom" or options["asr_engine"] == "openai_api":
+            options["asr_model_path"] = ""
         for key in ("use_diarization", "use_target_extract", "use_stt"):
             options[key] = bool(options.get(key, True))
         options["use_target_extract"] = options["use_diarization"] and options["use_target_extract"]
@@ -1899,6 +2023,12 @@ class StudioBackend:
                    "audio_tracks": tracks, "negative_groups": groups,
                    "export_all_speakers": options["use_diarization"] and bool(data.get("export_all_speakers") or not roles),
                    "options": options, "output_root": str(output)}
+        if options["use_stt"] and options["asr_engine"] == "openai_api":
+            request["asr_api_config"] = self._asr_public_config(prefs)
+        if options.get("use_llm_correction"):
+            if prefs["llm_base_url"]:
+                normalize_chat_completions_url(prefs["llm_base_url"])
+            request["llm_config"] = {"base_url": prefs["llm_base_url"], "model": prefs["llm_model"]}
         if resume:
             request["resume_batch_dir"] = str(batch)
         return request
@@ -1934,6 +2064,10 @@ class StudioBackend:
         if not groups:
             groups = [g for g in FEATURE_GROUPS if requested.intersection(g.component_keys) - {"vad_model"}]
         missing_groups = [g.label for g in groups if any(k in missing_keys for k in g.component_keys)]
+        if any(set(model["own_component_keys"]).intersection(missing_keys) for model in ASR_MODELS):
+            label = next(group.label for group in FEATURE_GROUPS if group.key == "stt")
+            if label not in missing_groups:
+                missing_groups.append(label)
         return {"started": False, "needs_install": True, "missing_runtime": bool(runtime_mb),
                 "runtime_download_mb": runtime_mb, "missing_groups": missing_groups,
                 "missing_components": [{"key": s.key, "label": s.label, "download_mb": s.estimate_mb}
@@ -1941,28 +2075,62 @@ class StudioBackend:
                 "component_keys": missing_keys or list(dict.fromkeys(required_component_keys)),
                 "total_download_mb": runtime_mb + sum(s.estimate_mb for s in missing_specs), "reason": reason}
 
+    @staticmethod
+    def _asr_public_config(settings):
+        return {"base_url": settings["asr_api_base_url"], "model": settings["asr_api_model"]}
+
+    @staticmethod
+    def _asr_api_settings(settings, overrides=None):
+        overrides = overrides or {}
+        base_url = str(overrides.get("base_url") or overrides.get("asr_api_base_url")
+                       or settings["asr_api_base_url"]).strip()
+        model = str(overrides.get("model") or overrides.get("asr_api_model") or settings["asr_api_model"]).strip()
+        key = str(overrides.get("api_key") or overrides.get("asr_api_key") or "").strip()
+        if not key and base_url and (not settings["asr_api_base_url"] or (
+                normalize_audio_transcriptions_url(base_url) != normalize_audio_transcriptions_url(settings["asr_api_base_url"]))):
+            raise ValueError("测试其他 ASR 接口时请重新填写 API Key")
+        return validate_asr_api_config(dict(base_url=base_url, model=model, api_key=key or settings["asr_api_key"]))
+
+    def test_asr_api(self, data):
+        return test_asr_api_connection(**self._asr_api_settings(load_settings(), data))
+
+    @staticmethod
+    def _asr_components(options, settings=None):
+        model_id = options.get("asr_model", "whisper_turbo")
+        if not model_id:
+            raise ValueError("请先选择已安装的 ASR 模型或配置自定义识别引擎")
+        if model_id == "custom":
+            engine = options.get("asr_engine", "auto")
+            if engine == "openai_api":
+                StudioBackend._asr_api_settings(settings or load_settings())
+            else:
+                try:
+                    resolve_asr_model(engine, model_id, options.get("asr_model_path"))
+                except OSError as exc:
+                    raise ValueError(str(exc)) from exc
+            return []
+        if model_id not in ASR_BY_ID:
+            raise ValueError("未知 ASR 模型")
+        return list(ASR_BY_ID[model_id]["own_component_keys"])
+
     def _job_components(self, request):
         options = request["options"]
-        if not options["use_diarization"] and options["use_stt"]:
-            return ["vad_model", "whisper_cache"], expand_selected_components(["stt"])
-        required = ["uvr_model", "vad_model"]
-        if options.get("use_singing_detector", True):
-            required.append("panns_model")
-        if options.get("use_overlap_detector", True):
-            required.append("overlap_model")
-        if not options["use_diarization"]:
-            return required, required
-        groups = ["diarize"]
-        required.extend(("sv_model", "camplus_model", "anime_char_model", "anime_va_model"))
-        if options["use_target_extract"] and request["target_roles"]:
-            groups.append("target_extract")
-            required.extend(("wavlm_model", "wespeaker_model", "classifier_v2"))
+        required = []
+        if options["use_diarization"] or not options["use_stt"] or options.get("asr_model") != "custom":
+            required.append("vad_model")
         if options["use_stt"]:
-            groups.append("stt")
-            required.append("whisper_cache")
-            if options.get("branch_validation"):
-                required.extend(("paraformer_model", "punc_model"))
-        return required, expand_selected_components(groups)
+            required.extend(self._asr_components(options))
+        if options["use_diarization"] or not options["use_stt"]:
+            required.append("uvr_model")
+            if options.get("use_singing_detector", True):
+                required.append("panns_model")
+            if options.get("use_overlap_detector", True):
+                required.append("overlap_model")
+        if options["use_diarization"]:
+            required.extend(("sv_model", "camplus_model", "anime_char_model", "anime_va_model"))
+            if options["use_target_extract"] and request["target_roles"]:
+                required.extend(("wavlm_model", "wespeaker_model", "classifier_v2"))
+        return required, tuple(required)
 
     def start_job(self, data):
         with self.lock:
@@ -1997,6 +2165,25 @@ class StudioBackend:
                 else:
                     request['reserved_batch_id'] = new_batch_id()
                     batch = output / request['reserved_batch_id']
+                env = ctx.backend_environment(output)
+                env.pop("VOICE_EXTRACT_ASR_API_KEY", None)
+                env.pop("VOICE_EXTRACT_LLM_API_KEY", None)
+                stored = load_settings()
+                serialized = json.dumps(request, ensure_ascii=False)
+                if any(key and json.dumps(key, ensure_ascii=False)[1:-1] in serialized for key in (
+                        stored["asr_api_key"], os.getenv("VOICE_EXTRACT_ASR_API_KEY"))):
+                    raise ValueError("任务参数不能包含 API Key")
+                if request.get("asr_api_config"):
+                    if self._asr_public_config(stored) != request["asr_api_config"]:
+                        raise ValueError("ASR 接口配置已变更，请重新启动提取")
+                    env["VOICE_EXTRACT_ASR_API_KEY"] = self._asr_api_settings(stored)["api_key"]
+                if request.get("llm_config"):
+                    if stored["llm_base_url"] != request["llm_config"]["base_url"]:
+                        raise ValueError("LLM 接口配置已变更，请重新启动提取")
+                    api_key = stored["llm_api_key"] or os.environ.get("VOICE_EXTRACT_LLM_API_KEY", "")
+                    if api_key and api_key in json.dumps(request, ensure_ascii=False):
+                        raise ValueError("任务参数不能包含 API Key")
+                    env["VOICE_EXTRACT_LLM_API_KEY"] = api_key
                 feedback = BatchFeedback(ctx.layout.logs, batch, request)
                 request['report_runtime'] = True
                 output.mkdir(parents=True, exist_ok=True)
@@ -2006,7 +2193,6 @@ class StudioBackend:
                 request_path = ctx.layout.requests / f"request_{job_id}.json"
                 _atomic_json(request_path, request)
                 log = (ctx.layout.logs / f"job_{job_id}.log").open("w", encoding="utf-8", buffering=1)
-                env = ctx.backend_environment(output)
                 if not request["options"].get("cleanup_work", False):
                     env.setdefault("VOICE_EXTRACT_PERSIST_CACHE", "1")
                 process = subprocess.Popen(
@@ -2380,14 +2566,36 @@ class StudioBackend:
         _relative(batch, manifest_path(batch).name)
         return load_batch_manifest(batch)
 
+    def _stt_selection(self):
+        settings = load_settings()
+        ctx = self.context
+        assets = ctx.assets if ctx else {}
+        model_id = settings["asr_model"]
+        if model_id == "custom":
+            self._asr_components(settings, settings)
+            return settings, [], True
+        model = ASR_BY_ID.get(model_id)
+        if not model or not set(model["own_component_keys"]).issubset(assets):
+            assets, _ = scan_assets(InstallLayout(self.install_root), None, quick=True)
+            if ctx:
+                ctx.assets = assets
+            if not model_id:
+                model = next((entry for entry in ASR_MODELS
+                              if set(entry["own_component_keys"]).issubset(assets)), None)
+        if not model:
+            raise ValueError("没有可用的 ASR 模型，请安装模型或配置自定义识别引擎")
+        settings.update(asr_engine=model["engine"], asr_model=model["id"], asr_model_path="")
+        required = list(model["own_component_keys"])
+        return settings, required, set(required).issubset(assets)
+
     def _stt_available(self) -> bool:
         ctx = self.context
-        if not (ctx and "whisper_cache" in ctx.assets):
-            available, _ = scan_assets(InstallLayout(self.install_root), None)
-            if ctx:
-                ctx.assets.update(available)
-            if "whisper_cache" not in available:
-                return False
+        try:
+            _, _, available = self._stt_selection()
+        except ValueError:
+            return False
+        if not available:
+            return False
 
         python = ctx.python if ctx and ctx.python and ctx.python.is_file() else None
         if python is None:
@@ -2402,7 +2610,7 @@ class StudioBackend:
                 ctx.python = python
         return python is not None
 
-    def _start_stt_worker(self):
+    def _start_stt_worker(self, settings=None):
         python, resource, environment, preamble = resolve_frozen_python(self.install_root)
         if self.context and self.context.python:
             python = self.context.python
@@ -2414,6 +2622,11 @@ class StudioBackend:
             resource = source
         if self.context:
             environment.update(self.context.backend_environment(self.output_root))
+        environment.pop("VOICE_EXTRACT_LLM_API_KEY", None)
+        environment.pop("VOICE_EXTRACT_ASR_API_KEY", None)
+        settings = settings or load_settings()
+        if settings["asr_engine"] == "openai_api":
+            environment["VOICE_EXTRACT_ASR_API_KEY"] = self._asr_api_settings(settings)["api_key"]
         environment["PYTHONIOENCODING"] = "utf-8"
         script = preamble + "from launcher.stt_worker import main; main()"
         proc = subprocess.Popen([str(python), "-B", "-X", "utf8", "-u", "-c", script],
@@ -2462,9 +2675,15 @@ class StudioBackend:
         finally:
             job.close()
 
-    def _request_stt(self, audio, language):
+    def _request_stt(self, audio, language, settings):
         request_id = uuid.uuid4().hex
-        line = json.dumps({"id": request_id, "audio_path": str(audio), "language": language}) + "\n"
+        payload = {"id": request_id, "audio_path": str(audio), "language": language,
+                   "asr_engine": settings["asr_engine"], "asr_model": settings["asr_model"],
+                   "asr_model_path": settings["asr_model_path"]}
+        if settings["asr_engine"] == "openai_api":
+            payload["asr_api_config"] = self._asr_public_config(settings)
+            payload["asr_model_path"] = ""
+        line = json.dumps(payload) + "\n"
         failures = 0
         while True:
             proc = None
@@ -2474,9 +2693,13 @@ class StudioBackend:
                         self._activity != "extraction" and not self._runtime_switching))
                     if self.shutdown_requested.is_set():
                         raise RuntimeError("工作室已关闭")
+                    if settings["asr_engine"] == "openai_api":
+                        stored = load_settings()
+                        if any(settings[name] != stored[name] for name in stored if name.startswith("asr_")):
+                            raise ValueError("ASR 接口配置已变更，请重新转写")
                     if self._stt_proc is None or self._stt_proc.poll() is not None:
                         self._stop_stt_worker()
-                        self._start_stt_worker()
+                        self._start_stt_worker(settings)
                     proc, replies = self._stt_proc, self._stt_replies
                     proc.stdin.write(line)
                     proc.stdin.flush()
@@ -2516,11 +2739,14 @@ class StudioBackend:
             self.events.publish("segment_stt", {**event, "status": "running"})
         try:
             audio = _relative(batch, relative)
-            language = str(row.get("language") or row.get("language_code") or "").upper()
-            aliases = {"JAPANESE": "JA", "CHINESE": "ZH", "MANDARIN": "ZH", "ENGLISH": "EN",
-                       "KOREAN": "KO", "CANTONESE": "YUE"}
-            language = aliases.get(language, language)
-            result = self._request_stt(audio, language if language in ("JA", "ZH", "EN", "KO", "YUE") else "auto")
+            settings, _, _ = self._stt_selection()
+            language = settings["stt_language"]
+            if language == "auto":
+                try:
+                    language = normalize_stt_language(row.get("language") or row.get("language_code"))
+                except ValueError:
+                    language = "auto"
+            result = self._request_stt(audio, language, settings)
         except Exception as exc:
             result = {"error": str(exc)}
         with self.batch_lock:
@@ -2530,6 +2756,7 @@ class StudioBackend:
                 return
             if "error" not in result:
                 row.update(**result, whisper_text=result["text"])
+                (row.get("diagnostics") or {}).pop("llm_correction", None)
             row.pop("stt_pending", None)
             _atomic_json(_relative(batch, manifest_path(batch).name), manifest)
             self.events.publish("segment_stt", {**event, "ordinal": ordinal, **result,
@@ -2571,8 +2798,9 @@ class StudioBackend:
             self._stt_queue.put((batch, row["audio_file"]))
 
     def transcribe_batch_segments(self, identifier, data):
+        _, required, _ = self._stt_selection()
         check = self._check_runtime_and_components(
-            ["whisper_cache"], suggested_install_keys=expand_selected_components(["stt"]),
+            required, suggested_install_keys=required,
             reason="台词识别需要先安装 STT 语音识别组件")
         if check is not None:
             return check
@@ -2702,6 +2930,136 @@ class StudioBackend:
                     "batch_has_video": any(segment["has_video_source"] for segment in segments),
                     "review_path": str(review_path(batch)), "segments": segments, "speakers": list(speakers.values()),
                     "cluster_summary": self._cluster_summary(batch), "languages": sorted(languages)}
+
+    @staticmethod
+    def _llm_settings(data=None):
+        settings = load_settings()
+        overrides = data or {}
+        base_url = str(overrides.get("base_url") or settings["llm_base_url"]).strip()
+        model = str(overrides.get("model") or settings["llm_model"]).strip()
+        key = str(overrides.get("api_key") or settings["llm_api_key"]).strip()
+        if not base_url or not key or not model:
+            raise ValueError("请先配置 LLM 接口地址、模型名称和 API Key")
+        normalize_chat_completions_url(base_url)
+        if key in base_url or key in model:
+            raise ValueError("接口地址和模型名称不能包含 API Key")
+        return dict(base_url=base_url, model=model, api_key=key)
+
+    def test_llm(self, data):
+        return test_llm_connection(**self._llm_settings(data))
+
+    def correct_batch_with_llm(self, identifier, data):
+        config = self._llm_settings()
+        scope = str(data.get("scope") or "all")
+        if scope not in {"all", "current", "unreviewed", "speaker"}:
+            raise ValueError("未知纠偏范围")
+        speaker = str(data.get("speaker") or "").strip()
+        if scope == "speaker" and not speaker:
+            raise ValueError("请选择待纠偏的说话人")
+        current = None
+        if scope == "current":
+            try:
+                current = int(data.get("ordinal"))
+            except (TypeError, ValueError):
+                raise ValueError("请选择当前句") from None
+        subtitle = None
+        if data.get("subtitle_path"):
+            subtitle = _path(data["subtitle_path"]).resolve(strict=True)
+            if not subtitle.is_file() or subtitle.suffix.lower() not in SUBTITLE_SUFFIXES:
+                raise ValueError("字幕仅支持 ASS、SSA、SRT、VTT")
+        batch = self._batch_dir(identifier)
+
+        def source_text(row, review):
+            if review.get("revised_text") is not None:
+                return str(review["revised_text"])
+            return str(row.get("text") or row.get("whisper_text") or "")
+
+        def selected(ordinal, row, review):
+            if scope == "current":
+                return ordinal == current
+            if scope == "speaker":
+                return _speaker(row) == speaker
+            if scope == "unreviewed":
+                return not review.get("label")
+            return True
+
+        def run(report):
+            with self.batch_lock:
+                manifest = self._manifest(batch)
+                reviews = read_review(batch).get("reviews", {})
+                rows = reviewable(batch, manifest)
+            sources = {}
+            guides = {}
+            originals = {}
+            items = []
+            for ordinal, row, _clip, relative in rows:
+                review = reviews.get(str(ordinal), {})
+                if not selected(ordinal, row, review):
+                    continue
+                start = float(row.get("start") or 0)
+                end = float(row.get("end") or 0)
+                text = source_text(row, review)
+                diagnostics = row.get("diagnostics") if subtitle is None else None
+                context = diagnostics.get("subtitle_context") if isinstance(diagnostics, dict) else None
+                if not isinstance(context, dict):
+                    context = None
+                if not context and text:
+                    path = subtitle
+                    if path is None:
+                        media = _edit_source_media(row, manifest)
+                        if media and media not in sources:
+                            target = Path(media)
+                            sources[media] = discover_subtitle_for_target(target) if target.is_file() else None
+                        path = sources.get(media)
+                    if path and path not in guides:
+                        try:
+                            guides[path] = SubtitleContextIndex(SubtitleGuide.load(path))
+                        except (OSError, ValueError):
+                            if subtitle is not None:
+                                raise
+                            guides[path] = None
+                            report(0, "同目录字幕无法读取，继续仅按原文纠偏")
+                    if guides.get(path):
+                        context = guides[path].context(start, end)
+                originals[ordinal] = (relative, start, end, text, review.get("revised_text"))
+                items.append(dict(id=ordinal, text=text, start=start, end=end,
+                                  language=row.get("language") or row.get("language_code") or "auto",
+                                  subtitle_context=context))
+            if not items and scope == "current":
+                raise ValueError("当前句不存在或缺少音频")
+            result = correct_transcripts_with_llm(items, progress=report, **config)
+            with self.batch_lock:
+                latest = self._manifest(batch)
+                annotation = read_review(batch, preserve_fields=True)
+                reviews = annotation.setdefault("reviews", {})
+                live = {ordinal: (row, clip, relative) for ordinal, row, clip, relative in reviewable(batch, latest)}
+                for ordinal, correction in result["corrections"].items():
+                    if not correction["changed"]:
+                        continue
+                    key = str(ordinal)
+                    review = reviews.get(key, {})
+                    if ordinal in live:
+                        row, clip, relative = live[ordinal]
+                        identity = (relative, float(row.get("start") or 0), float(row.get("end") or 0),
+                                    source_text(row, review), review.get("revised_text"))
+                        if identity == originals[ordinal] and selected(ordinal, row, review) and not row.get("stt_pending"):
+                            reviews[key] = {**review, "ordinal": ordinal, "filename": clip.name,
+                                            "revised_text": correction["after"]}
+                            continue
+                    result["updated_count"] -= 1
+                    result["skipped_count"] += 1
+                if result["updated_count"]:
+                    annotation.update(version="2.0", batch_id=batch.name, updated_at=time.time())
+                    annotation.setdefault("reviewer", "desktop_user")
+                    write_review(batch, annotation, preserve_fields=True)
+                    sync_reviews(self.install_root / "logs", batch, latest, reviews)
+            return {"batch": batch.name, "total_count": len(items), "updated_count": result["updated_count"],
+                    "unchanged_count": result["unchanged_count"], "skipped_count": result["skipped_count"],
+                    "failed_batches": result["failed_batches"], "errors": result["errors"],
+                    "subtitle_used": sum(entry["used_subtitle"] for entry in result["corrections"].values()),
+                    "reviews": reviews}
+
+        return self._background_task("llm_correction", "llm_correction_progress", run, batch=batch.name)
 
     def save_review(self, identifier, data):
         with self.batch_lock:

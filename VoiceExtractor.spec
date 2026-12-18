@@ -8,7 +8,7 @@ ROOT = Path(SPECPATH).resolve()
 
 a = Analysis(
     [str(ROOT / "launcher" / "app_entry.py")],
-    pathex=[str(ROOT / "launcher"), str(ROOT)],
+    pathex=[str(ROOT / "launcher"), str(ROOT), str(ROOT / "vendor")],
     binaries=(
         collect_dynamic_libs("webview")
         + collect_dynamic_libs("pythonnet")
@@ -31,6 +31,10 @@ a = Analysis(
         "_cffi_backend",
         "proxy_tools",
         "bottle",
+        "pysubs2",
+        "pysubs2.formats.substation",
+        "pysubs2.formats.subrip",
+        "pysubs2.formats.webvtt",
         "concurrent.futures",
         "http.server",
         "http.cookies",
@@ -62,8 +66,14 @@ a = Analysis(
         "launcher.audio_export",
         "launcher.media_probe",
         "extractor",
+        "extractor.asr_backend",
+        "extractor.sensevoice_onnx",
+        "extractor.languages",
+        "extractor.llm_correction",
+        "extractor.model_pool",
         "extractor.model_store",
         "extractor.recall",
+        "extractor.subtitles",
         "extractor.training_context",
         "extractor.types",
         "extractor.word_boundaries",

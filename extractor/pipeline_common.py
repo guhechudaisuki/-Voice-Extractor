@@ -39,7 +39,8 @@ from .candidate_lattice import propose_raw_vad_subturns, reserves_audio
 from .config import ASSET_ROOT, OUTPUT_ROOT, WORK_ROOT, WAVLM_SV_MODEL, ensure_local_assets
 from .filters import OverlapDetector, SingingDetector
 from .model_pool import MODEL_POOL, pooled_encoder
-from .config import PANNS_MODEL, OVERLAP_MODEL, UVR_MODEL
+from .config import PANNS_MODEL, OVERLAP_MODEL, UVR_MODEL, VAD_MODEL
+from .asr_backend import ASR_ENGINES, ASR_PRESETS
 from .extraction_guards import (
     VocalTractGeometryGuard,
     PitchRegisterGuard, SubtitleJoinGuard, carve_tainted_spans, subtitle_atomic_spans,
@@ -54,6 +55,7 @@ from .speaker import (
     SpeakerMatchProfile,
     SpeakerProfile,
 )
+from .languages import normalize_stt_language, resolve_detected_language
 from .transcription import FunASRTools, WhisperSegmenter
 from .acoustic_qc import (
     acoustic_qc_flags, detect_speaker_change_valleys, evaluate_clip_acoustics,
@@ -143,8 +145,25 @@ class PipelineOptions:
     use_diarization: bool = True
     use_target_extract: bool = True
     use_stt: bool = True
+    stt_language: str = "auto"
+    asr_engine: str = "whisper"
+    asr_model: str = "whisper_turbo"
+    asr_model_path: str = ""
+    use_llm_correction: bool = False
 
     def __post_init__(self) -> None:
+        self.stt_language = normalize_stt_language(self.stt_language)
+        if self.asr_engine not in ASR_ENGINES:
+            raise ValueError("未知 ASR 引擎")
+        if self.asr_engine == "openai_api":
+            self.asr_model, self.asr_model_path = "custom", ""
+        elif self.asr_model_path:
+            self.asr_model = "custom"
+        elif self.asr_model == "whisper_turbo" and self.asr_engine not in ("whisper", "auto"):
+            self.asr_model = next((name for name, preset in ASR_PRESETS.items()
+                                   if preset["engine"] == self.asr_engine), "custom")
+        elif self.asr_model in ASR_PRESETS and self.asr_engine in ("whisper", "auto"):
+            self.asr_engine = ASR_PRESETS[self.asr_model]["engine"]
         if self.export_sample_rate not in {16000, 24000, 32000, 44100, 48000}:
             raise ValueError('导出采样率必须为 16000、24000、32000、44100 或 48000')
         if not -36.0 <= float(self.target_lufs) <= -12.0:
@@ -187,17 +206,8 @@ def _safe_name(value: str, fallback: str = "sentence") -> str:
     return value[:80] or fallback
 
 
-def _language_from_text(text: str, current: str) -> str:
-    # Whisper can report Chinese for a short Japanese sentence even while its
-    # own transcript contains kana.  Prefer the observed script before routing
-    # to the Chinese-only refinement model, which would overwrite that text.
-    if re.search(r"[\u3040-\u30ff]", text):
-        return "ja"
-    if current in {"zh", "ja", "en", "ko"}:
-        return current
-    if re.search(r"[\u4e00-\u9fff]", text):
-        return "zh"
-    return current or "auto"
+def _language_from_text(text: str, current: str, *, forced_language=None) -> str:
+    return resolve_detected_language(text, current, forced_language=forced_language)
 
 
 def _srt_time(seconds: float) -> str:

@@ -13,6 +13,8 @@ import { WaveformDeck, hasValidKeepSegment, mergeIntervals } from "./waveform.js
 const ROW_HEIGHT = 56;
 const OVERSCAN = 6;
 const MAX_UNDO = 60;
+const PARTIAL_TRANSCRIPT_PLACEHOLDER = "多段以 ;; 分隔，留空自动截取";
+const DEFAULT_TRANSCRIPT_PLACEHOLDER = "输入或校对台词";
 
 const DECISIONS = [
   { key: "1", label: "correct", text: "目标", short: "目标" },
@@ -55,6 +57,8 @@ export function initReviewView(container, ctx) {
     videoSliceUrl,
     waveformUrl,
     updateSettings,
+    switchView,
+    getSttLanguages,
     openInstallModal,
   } = ctx;
 
@@ -62,6 +66,8 @@ export function initReviewView(container, ctx) {
   let importingFolder = false;
   let mergeModalOpening = false;
   let sttTriggerBusy = false;
+  let llmCorrectBusy = false;
+  let activeLlmCorrectJob = null;
   let activateSyncRaf = 0;
   let activateSyncTimer = null;
 
@@ -167,6 +173,7 @@ export function initReviewView(container, ctx) {
         <div class="review-toolbar-right">
           <span class="pill mono" id="rev-progress-pill">已复核 0 / 0</span>
           <button class="btn btn-sm btn-ghost" id="rev-trust-main-btn" type="button" title="将未标注的主输出片段一键标为目标">一键信任主输出</button>
+          <button class="btn btn-sm btn-ghost" id="rev-llm-correct-btn" type="button" disabled title="使用 LLM 结合对齐字幕批量纠偏台词文本">LLM 字幕纠偏</button>
           <button class="btn btn-sm btn-ghost" id="rev-undo-btn" type="button" disabled title="撤销上一次修改 (Ctrl+Z)">撤销 <span class="kbd">Ctrl+Z</span></button>
           <label class="check-label" title="隐藏声纹分与质量评级以避免主观锚定 (快捷键 B)">
             <input type="checkbox" id="rev-blind-chk" />
@@ -346,7 +353,11 @@ export function initReviewView(container, ctx) {
             <!-- Transcript Editor -->
             <div class="transcript-box">
               <div class="transcript-head">
-                <span id="rev-text-label">识别台词</span>
+                <div class="transcript-head-left">
+                  <span id="rev-text-label">识别台词</span>
+                  <span class="pill mono seg-lang-pill is-hidden" id="rev-lang-pill"></span>
+                  <span class="transcript-partial-hint is-hidden" id="rev-partial-full-hint"></span>
+                </div>
                 <div class="transcript-head-right">
                   <span class="save-indicator" id="rev-save-status">就绪</span>
                   <button class="btn btn-xs btn-ghost is-hidden" id="rev-run-stt-btn" type="button"></button>
@@ -620,6 +631,7 @@ export function initReviewView(container, ctx) {
       allSpkSel.disabled = state.segmentOpBusy || !hasSelectable;
     }
     _syncUndoButton();
+    _syncLlmCorrectButton();
     _renderSpanBar();
   }
 
@@ -910,6 +922,19 @@ export function initReviewView(container, ctx) {
     return [];
   }
 
+  function _formatLanguageDisplay(rawCode) {
+    const code = String(rawCode || "").trim().toLowerCase();
+    if (!code || code === "auto") return null;
+    const langs = typeof getSttLanguages === "function" ? getSttLanguages(store.bootstrap) : [];
+    const matched = langs.find((item) => item && item.code === code);
+    const short = code.toUpperCase();
+    return {
+      code,
+      short,
+      label: matched?.label || short,
+    };
+  }
+
   function _syncUndoButton() {
     const undoBtn = container.querySelector("#rev-undo-btn");
     if (undoBtn) {
@@ -918,6 +943,8 @@ export function initReviewView(container, ctx) {
       undoBtn.title =
         top?.kind === "jump_back"
           ? "退回原句位置 (Ctrl+Z)"
+          : top?.label
+          ? `撤销${top.label} (Ctrl+Z)`
           : "撤销上一次修改 (Ctrl+Z)";
     }
   }
@@ -1227,6 +1254,9 @@ export function initReviewView(container, ctx) {
       if (prev === undefined) delete state.reviews[k];
       else state.reviews[k] = prev;
     }
+    if (state.detail) {
+      state.detail.reviews = JSON.parse(JSON.stringify(state.reviews));
+    }
     _syncUndoButton();
     _rebuildFiltered(false);
     if (item.segIndex >= 0 && item.segIndex < (state.detail?.segments.length || 0)) {
@@ -1238,7 +1268,7 @@ export function initReviewView(container, ctx) {
       _renderSpeakerStrip();
     }
     await saveReviewsNow(true);
-    toast.info("已撤销上一次标注修改");
+    toast.info(item.label ? `已撤销${item.label}` : "已撤销上一次标注修改");
   }
 
   function _setSaveIndicator(mode, text) {
@@ -1627,11 +1657,33 @@ export function initReviewView(container, ctx) {
       }
     }
 
-    // Auto-select language hint from batch
-    if (Array.isArray(detail.languages) && detail.languages.length === 1) {
-      const langMap = { ja: "JA", zh: "ZH", en: "EN", ko: "KO", yue: "YUE" };
-      const mapped = langMap[String(detail.languages[0]).toLowerCase()];
-      if (mapped) container.querySelector("#exp-lang").value = mapped;
+    // Auto-select language hint from batch (supports all 100 Whisper languages)
+    const expLangSel = container.querySelector("#exp-lang");
+    if (expLangSel) {
+      const sovitsLangMap = { ja: "JA", zh: "ZH", en: "EN", ko: "KO", yue: "YUE" };
+      const uniqueLangs = [
+        ...new Set(
+          (Array.isArray(detail.languages) ? detail.languages : [])
+            .map((x) => String(x || "").trim().toLowerCase())
+            .filter((x) => x && x !== "auto")
+        ),
+      ];
+      if (uniqueLangs.length === 1) {
+        const mapped = sovitsLangMap[uniqueLangs[0]];
+        if (mapped) {
+          expLangSel.value = mapped;
+          expLangSel.title = `已按批次语种自动选择 ${mapped}`;
+        } else {
+          expLangSel.value = "auto";
+          const info = _formatLanguageDisplay(uniqueLangs[0]);
+          expLangSel.title = `检测到语种 ${info ? info.label : uniqueLangs[0].toUpperCase()}（非 GPT-SoVITS 5 语种，导出自动设为 auto 保留原语种）`;
+        }
+      } else if (uniqueLangs.length > 1) {
+        expLangSel.value = "auto";
+        expLangSel.title = `检测到多语种（${uniqueLangs.map((c) => c.toUpperCase()).join(" / ")}），导出自动设为 auto`;
+      } else {
+        expLangSel.title = "导出语种标记（选 auto 时保留各句检测语种）";
+      }
     }
 
     _syncExportSpeakerState();
@@ -2600,6 +2652,7 @@ export function initReviewView(container, ctx) {
         if (emptySub) emptySub.textContent = "请先在左上角选择批次，或直接拖入本地音频文件夹导入。";
         if (emptyBtn) emptyBtn.classList.remove("is-hidden");
       }
+      _syncPartialFullHint(null, null, null);
       _syncVideoSource(null);
       _syncSegmentOpButtons();
       _syncSttButton();
@@ -2670,18 +2723,31 @@ export function initReviewView(container, ctx) {
       tagsEl.innerHTML = `<span class="muted">未标记污染区间</span>`;
     }
 
-    // Transcript box
+    // Transcript box & segment language pill (supports all 100 Whisper languages)
+    const langPill = container.querySelector("#rev-lang-pill");
+    if (langPill) {
+      const langInfo = _formatLanguageDisplay(seg.language || seg.row?.language || "");
+      if (langInfo) {
+        langPill.textContent = langInfo.short;
+        langPill.title = `识别语种：${langInfo.label}`;
+        langPill.classList.remove("is-hidden");
+      } else {
+        langPill.textContent = "";
+        langPill.title = "";
+        langPill.classList.add("is-hidden");
+      }
+    }
+
     const ta = container.querySelector("#rev-transcript");
     const labelEl = container.querySelector("#rev-text-label");
     if (rev.label === "partial") {
       labelEl.textContent = "保留段台词";
       ta.value = rev.partial_text || "";
-      ta.placeholder = "多段以 ;; 分隔，留空自动截取";
     } else {
       labelEl.textContent = "识别台词";
       ta.value = rev.revised_text !== undefined && rev.revised_text !== null ? rev.revised_text : seg.text || "";
-      ta.placeholder = "输入或校对台词";
     }
+    _syncPartialFullHint(seg, rev, ta);
     _autoGrowTextarea(ta);
 
     // Decision / Seed pad highlights
@@ -2692,6 +2758,40 @@ export function initReviewView(container, ctx) {
     }
     _syncSegmentOpButtons();
     _syncSttButton();
+  }
+
+  function _resolveFullTranscriptText(seg, rev) {
+    const raw =
+      rev && rev.revised_text !== undefined && rev.revised_text !== null
+        ? String(rev.revised_text)
+        : String(seg?.text || "");
+    return raw.replace(/[\r\n]+/g, " ").trim();
+  }
+
+  function _syncPartialFullHint(seg, rev, ta = container.querySelector("#rev-transcript")) {
+    const hintEl = container.querySelector("#rev-partial-full-hint");
+    const isPartial = rev?.label === "partial";
+    const fullText = isPartial ? _resolveFullTranscriptText(seg, rev) : "";
+    if (hintEl) {
+      if (isPartial && fullText) {
+        hintEl.textContent = `整句参考（留空将自动截取）：${fullText}`;
+        hintEl.title = fullText;
+        hintEl.classList.remove("is-hidden");
+      } else {
+        hintEl.textContent = "";
+        hintEl.title = "";
+        hintEl.classList.add("is-hidden");
+      }
+    }
+    if (ta) {
+      if (isPartial) {
+        ta.placeholder = fullText
+          ? `${PARTIAL_TRANSCRIPT_PLACEHOLDER}（当前整句：${fullText}）`
+          : PARTIAL_TRANSCRIPT_PLACEHOLDER;
+      } else {
+        ta.placeholder = DEFAULT_TRANSCRIPT_PLACEHOLDER;
+      }
+    }
   }
 
   function _autoGrowTextarea(ta) {
@@ -2707,6 +2807,7 @@ export function initReviewView(container, ctx) {
     _syncExportVideoState();
     _renderSpeakerStrip();
     _syncTrustMainButton();
+    _syncLlmCorrectButton();
     _renderFilterChips();
     _renderDecisionGrid();
     _renderExportFooter();
@@ -3136,6 +3237,380 @@ export function initReviewView(container, ctx) {
   // ============================================================================
   // Trust Main Output, Speaker Operations, Export & Multi-Batch Merge
   // ============================================================================
+
+  function _syncLlmCorrectButton() {
+    const btn = container.querySelector("#rev-llm-correct-btn");
+    if (!btn) return;
+    const hasBatch = Boolean(state.currentBatch && state.detail && (state.detail.segments || []).length > 0);
+    btn.disabled = !hasBatch || state.segmentOpBusy || llmCorrectBusy;
+    btn.textContent = llmCorrectBusy ? "LLM 纠偏中…" : "LLM 字幕纠偏";
+  }
+
+  function _hasSubtitleContext(seg) {
+    const sc = seg?.row?.diagnostics?.subtitle_context;
+    if (!sc) return false;
+    if (typeof sc === "string") return sc.trim().length > 0;
+    if (Array.isArray(sc)) return sc.length > 0;
+    if (typeof sc === "object") return Object.keys(sc).length > 0;
+    return Boolean(sc);
+  }
+
+  function _handleLlmCorrectionProgress(ev) {
+    if (!ev || typeof ev !== "object") return;
+    const job = activeLlmCorrectJob;
+    const refs = job?.modalRefs && !job.modalRefs.closed ? job.modalRefs : null;
+
+    if (refs) {
+      refs.progWrap?.classList.remove("is-hidden", "is-error", "is-complete");
+      const pct = Math.max(0, Math.min(100, Math.round((Number(ev.progress) || 0) * 100)));
+      if (refs.msgEl && ev.message) refs.msgEl.textContent = ev.message;
+      if (refs.pctEl) refs.pctEl.textContent = `${pct}%`;
+      if (refs.fillEl) refs.fillEl.style.width = `${pct}%`;
+    }
+
+    if (ev.status === "complete") {
+      activeLlmCorrectJob = null;
+      llmCorrectBusy = false;
+      _syncLlmCorrectButton();
+
+      const res = ev.result && typeof ev.result === "object" ? ev.result : {};
+      const updatedCount = Number(res.updated_count ?? 0);
+      const unchangedCount = Number(res.unchanged_count ?? 0);
+      const failedBatches = Number(res.failed_batches ?? 0);
+
+      if (job && state.currentBatch === job.batchName && res.reviews && typeof res.reviews === "object") {
+        const nextReviews = JSON.parse(JSON.stringify(res.reviews));
+        const prevReviews = job.preReviews || {};
+        const allKeys = new Set([...Object.keys(prevReviews), ...Object.keys(nextReviews)]);
+        const undoSnapshot = {};
+        let changedAny = false;
+        for (const k of allKeys) {
+          const prevVal = Object.prototype.hasOwnProperty.call(prevReviews, k) ? prevReviews[k] : undefined;
+          const nextVal = Object.prototype.hasOwnProperty.call(nextReviews, k) ? nextReviews[k] : undefined;
+          if (JSON.stringify(prevVal) !== JSON.stringify(nextVal)) {
+            changedAny = true;
+          }
+          undoSnapshot[k] = prevVal;
+        }
+        if (changedAny || updatedCount > 0) {
+          state.undoStack.push({
+            kind: "review",
+            label: "LLM 字幕纠偏",
+            snapshot: undoSnapshot,
+            segIndex: job.segIndex,
+          });
+          if (state.undoStack.length > MAX_UNDO) state.undoStack.shift();
+          _syncUndoButton();
+        }
+        state.reviews = nextReviews;
+        if (state.detail) {
+          state.detail.reviews = JSON.parse(JSON.stringify(nextReviews));
+        }
+        state.transcriptDirtyOrd = null;
+        _rebuildFiltered(true);
+        _renderDeck();
+      }
+
+      if (refs) {
+        refs.closeModal();
+      }
+
+      const failNote = failedBatches > 0 ? `（${failedBatches} 批失败）` : "";
+      if (updatedCount > 0) {
+        toast.success(`已纠偏 ${updatedCount} 句，未变化 ${unchangedCount} 句${failNote}（按 Ctrl+Z 可撤销）`, 5200);
+      } else {
+        toast.info(`已纠偏 0 句，未变化 ${unchangedCount} 句${failNote}`, 4200);
+      }
+      return;
+    }
+
+    if (ev.status === "error") {
+      activeLlmCorrectJob = null;
+      llmCorrectBusy = false;
+      _syncLlmCorrectButton();
+      const errMsg = ev.error || ev.message || "未知错误";
+      if (refs) {
+        refs.progWrap?.classList.add("is-error");
+        if (refs.msgEl) refs.msgEl.textContent = `纠偏失败：${errMsg}`;
+        refs.restoreControls();
+      }
+      toast.error(`LLM 字幕纠偏失败：${errMsg}`, 6500);
+    }
+  }
+
+  function openLlmCorrectionModal() {
+    if (!state.currentBatch || !state.detail) return;
+    if (llmCorrectBusy) {
+      toast.info("当前已有 LLM 字幕纠偏任务正在后台运行，请稍候");
+      return;
+    }
+
+    const segs = state.detail.segments || [];
+    const totalSegs = segs.length;
+    const withTextAll = segs.filter((s) => !_isSegTranscriptEmpty(s)).length;
+    const subCtxCount = segs.filter(_hasSubtitleContext).length;
+    const activeSpk = String(state.activeSpeaker || "");
+    const hasActiveSpk = Boolean(activeSpk);
+    const withTextSpk = hasActiveSpk
+      ? segs.filter((s) => s.speaker_label === activeSpk && !_isSegTranscriptEmpty(s)).length
+      : 0;
+    const withTextUnreviewed = segs.filter((s) => !_rev(s)?.label && !_isSegTranscriptEmpty(s)).length;
+    const curSeg = _seg();
+    const curSegHasText = Boolean(curSeg && !_isSegTranscriptEmpty(curSeg));
+
+    const s = store.settings || {};
+    const llmConfigured = Boolean(
+      String(s.llm_base_url || "").trim() && String(s.llm_model || "").trim() && s.llm_api_key_set
+    );
+
+    let selectedScope = "all";
+    let subtitlePath = "";
+    let modalRefs = null;
+
+    modal.open({
+      title: "LLM 字幕纯文本纠偏",
+      size: "md",
+      closeOnBackdrop: true,
+      bodyHtml: `
+        <div class="llm-correct-modal">
+          ${
+            llmConfigured
+              ? `<div class="llm-endpoint-line">
+                  <span class="pill pill-success">接口已就绪</span>
+                  <span class="mono truncate" title="${escapeHtml(s.llm_base_url || "")}">${escapeHtml(s.llm_model || "")} · ${escapeHtml(s.llm_base_url || "")}</span>
+                </div>`
+              : `<div class="llm-warn-banner" role="alert">
+                  <div class="llm-warn-banner-text">
+                    <strong>尚未完成 LLM 接口配置</strong>
+                    <span>请先在「偏好设置」中填写 Base URL、Model 与 API Key。</span>
+                  </div>
+                  <button class="btn btn-xs btn-accent-soft" id="llm-goto-settings-btn" type="button">前往偏好设置</button>
+                </div>`
+          }
+
+          <div class="llm-ctx-banner">
+            <div class="llm-ctx-head">
+              <span>当前批次字幕上下文覆盖</span>
+              <span class="pill mono ${subCtxCount > 0 ? "pill-success" : "pill-amber"}">${subCtxCount} / ${totalSegs} 句</span>
+            </div>
+            <div class="llm-ctx-desc">
+              ${
+                subCtxCount > 0
+                  ? `批次共有台词 ${withTextAll} 句，已对齐 ${subCtxCount} 句字幕上下文；仅发送纯文本，不上传音频。`
+                  : `批次共有台词 ${withTextAll} 句，当前无内置字幕上下文；可在下方挂载外挂字幕对照，或由 LLM 仅基于台词文本纠错。`
+              }
+            </div>
+          </div>
+
+          <div class="llm-modal-section">
+            <div class="llm-modal-section-title">纠偏范围</div>
+            <div class="llm-scope-list" id="llm-scope-list" role="radiogroup" aria-label="纠偏范围">
+              <label class="llm-scope-option is-selected" data-scope-opt="all">
+                <span class="llm-scope-main">
+                  <input type="radio" name="llm-scope" value="all" checked />
+                  <span>当前批次全部有台词句</span>
+                </span>
+                <span class="mono muted">${withTextAll} 句</span>
+              </label>
+              <label class="llm-scope-option ${hasActiveSpk ? "" : "is-disabled"}" data-scope-opt="speaker">
+                <span class="llm-scope-main">
+                  <input type="radio" name="llm-scope" value="speaker" ${hasActiveSpk ? "" : "disabled"} />
+                  <span class="truncate">仅当前筛选角色${hasActiveSpk ? `：${escapeHtml(activeSpk)}` : ""}</span>
+                </span>
+                <span class="mono muted">${hasActiveSpk ? `${withTextSpk} 句` : "请先筛选角色"}</span>
+              </label>
+              <label class="llm-scope-option" data-scope-opt="unreviewed">
+                <span class="llm-scope-main">
+                  <input type="radio" name="llm-scope" value="unreviewed" />
+                  <span>仅未审句</span>
+                </span>
+                <span class="mono muted">${withTextUnreviewed} 句</span>
+              </label>
+              <label class="llm-scope-option ${curSeg ? "" : "is-disabled"}" data-scope-opt="current">
+                <span class="llm-scope-main">
+                  <input type="radio" name="llm-scope" value="current" ${curSeg ? "" : "disabled"} />
+                  <span>仅当前句${curSeg ? ` (#${String(curSeg.ordinal).padStart(3, "0")})` : ""}</span>
+                </span>
+                <span class="mono muted">${curSeg ? (curSegHasText ? "1 句" : "无台词") : "未选中"}</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="llm-modal-section">
+            <div class="llm-modal-section-title">外挂字幕文件（可选，.ass / .srt / .vtt）</div>
+            <div class="llm-sub-picker-row">
+              <input class="input input-sm mono" id="llm-sub-path" type="text" readonly placeholder="留空则默认复用批次已对齐字幕；可临时挂载外挂字幕…" />
+              <button class="btn btn-xs" id="llm-sub-browse" type="button">浏览…</button>
+              <button class="btn btn-xs btn-ghost" id="llm-sub-clear" type="button" disabled>清除</button>
+            </div>
+          </div>
+
+          <div class="install-modal-progress is-hidden" id="llm-prog-wrap">
+            <div class="install-modal-prog-head">
+              <span class="truncate" id="llm-prog-msg">正在准备 LLM 字幕纠偏…</span>
+              <span class="mono" id="llm-prog-pct" style="color:var(--accent);">0%</span>
+            </div>
+            <div class="progress-track"><div class="progress-fill" id="llm-prog-fill"></div></div>
+          </div>
+        </div>
+      `,
+      footerButtons: [
+        { id: "llm-cancel-btn", label: "取消", className: "btn-ghost" },
+        {
+          id: "llm-start-btn",
+          label: "开始纠偏",
+          className: "btn-primary",
+          disabled: !llmConfigured,
+          onClick: async ({ body, footer, close, button }) => {
+            if (!llmConfigured || llmCorrectBusy || !state.currentBatch) return;
+            const progWrap = body.querySelector("#llm-prog-wrap");
+            const msgEl = body.querySelector("#llm-prog-msg");
+            const pctEl = body.querySelector("#llm-prog-pct");
+            const fillEl = body.querySelector("#llm-prog-fill");
+            const cancelBtn = footer?.querySelector("#llm-cancel-btn");
+            const subBrowseBtn = body.querySelector("#llm-sub-browse");
+            const subClearBtn = body.querySelector("#llm-sub-clear");
+
+            const setModalDisabled = (disabled) => {
+              button.disabled = disabled || !llmConfigured;
+              if (cancelBtn) cancelBtn.disabled = disabled;
+              if (subBrowseBtn) subBrowseBtn.disabled = disabled;
+              if (subClearBtn) subClearBtn.disabled = disabled || !subtitlePath;
+              body.querySelectorAll('input[name="llm-scope"]').forEach((r) => {
+                if (disabled) {
+                  r.disabled = true;
+                } else {
+                  const val = r.value;
+                  r.disabled = (val === "speaker" && !hasActiveSpk) || (val === "current" && !curSeg);
+                }
+              });
+            };
+
+            const restoreControls = () => {
+              setModalDisabled(false);
+              button.textContent = "开始纠偏";
+            };
+
+            // Flush any pending unsaved transcript / label edits before server reads reviews
+            if (state.saveTimer) {
+              await saveReviewsNow(true);
+            }
+
+            const batchName = state.currentBatch;
+            const preReviews = JSON.parse(JSON.stringify(state.reviews || {}));
+            const segIndex = state.currentSegIndex;
+            const payload = { scope: selectedScope };
+            if (selectedScope === "speaker" && activeSpk) {
+              payload.speaker = activeSpk;
+            } else if (selectedScope === "current" && curSeg) {
+              payload.ordinal = Number(curSeg.ordinal);
+            }
+            if (subtitlePath) {
+              payload.subtitle_path = subtitlePath;
+            }
+
+            llmCorrectBusy = true;
+            _syncLlmCorrectButton();
+            setModalDisabled(true);
+            button.textContent = "纠偏中…";
+            progWrap?.classList.remove("is-hidden", "is-error", "is-complete");
+            if (msgEl) msgEl.textContent = "正在提交 LLM 字幕纠偏任务…";
+            if (pctEl) pctEl.textContent = "0%";
+            if (fillEl) fillEl.style.width = "0%";
+
+            modalRefs = {
+              progWrap,
+              msgEl,
+              pctEl,
+              fillEl,
+              startBtn: button,
+              cancelBtn,
+              restoreControls,
+              closeModal: close,
+              closed: false,
+            };
+            activeLlmCorrectJob = {
+              batchName,
+              preReviews,
+              segIndex,
+              modalRefs,
+            };
+
+            try {
+              await api.post(`/api/batches/${encodeURIComponent(batchName)}/llm-correct`, payload);
+            } catch (err) {
+              activeLlmCorrectJob = null;
+              llmCorrectBusy = false;
+              _syncLlmCorrectButton();
+              if (modalRefs && !modalRefs.closed) {
+                progWrap?.classList.add("is-error");
+                if (msgEl) msgEl.textContent = `启动失败：${err.message}`;
+                restoreControls();
+              }
+              toast.error(`启动 LLM 字幕纠偏失败：${err.message}`);
+            }
+          },
+        },
+      ],
+      onMount: ({ body, close }) => {
+        const gotoBtn = body.querySelector("#llm-goto-settings-btn");
+        if (gotoBtn) {
+          gotoBtn.addEventListener("click", () => {
+            close();
+            switchView?.("settings", { focusSection: "llm" });
+          });
+        }
+
+        const scopeList = body.querySelector("#llm-scope-list");
+        scopeList?.addEventListener("change", (ev) => {
+          const radio = ev.target.closest('input[name="llm-scope"]');
+          if (!radio || radio.disabled) return;
+          selectedScope = radio.value || "all";
+          scopeList.querySelectorAll(".llm-scope-option").forEach((opt) => {
+            opt.classList.toggle("is-selected", opt.dataset.scopeOpt === selectedScope);
+          });
+        });
+
+        const subInput = body.querySelector("#llm-sub-path");
+        const subBrowse = body.querySelector("#llm-sub-browse");
+        const subClear = body.querySelector("#llm-sub-clear");
+
+        subBrowse?.addEventListener("click", async () => {
+          try {
+            const picked = await api.post("/api/dialog/pick-files", {
+              kind: "subtitle",
+              title: "选择外挂字幕文件 (.ass / .srt / .vtt)",
+              multiple: false,
+            });
+            const chosen = Array.isArray(picked) ? picked[0] : typeof picked === "string" ? picked : "";
+            if (!chosen) return;
+            subtitlePath = String(chosen).trim();
+            if (subInput) {
+              subInput.value = subtitlePath;
+              subInput.title = subtitlePath;
+            }
+            if (subClear) subClear.disabled = !subtitlePath;
+          } catch (err) {
+            toast.error(`选择字幕文件失败：${err.message}`);
+          }
+        });
+
+        subClear?.addEventListener("click", () => {
+          subtitlePath = "";
+          if (subInput) {
+            subInput.value = "";
+            subInput.title = "";
+          }
+          if (subClear) subClear.disabled = true;
+        });
+      },
+      onClose: () => {
+        if (modalRefs) {
+          modalRefs.closed = true;
+        }
+      },
+    });
+  }
 
   function _syncTrustMainButton() {
     const btn = container.querySelector("#rev-trust-main-btn");
@@ -4330,12 +4805,13 @@ export function initReviewView(container, ctx) {
           </div>
           <div class="param-control">
             <div class="param-control-head"><span>默认语种</span></div>
-            <select class="select select-sm mono" id="cm-lang">
+            <select class="select select-sm mono" id="cm-lang" title="GPT-SoVITS 5 语种或 auto（其他语种请保持 auto 保留原语种）">
               <option value="JA">JA</option>
               <option value="ZH">ZH</option>
               <option value="EN">EN</option>
               <option value="KO">KO</option>
               <option value="YUE">YUE</option>
+              <option value="auto">auto</option>
             </select>
           </div>
           <div class="param-control">
@@ -4385,6 +4861,11 @@ export function initReviewView(container, ctx) {
         <label class="check-label"><input type="checkbox" id="cm-restore-hf" /><span>高频声学修复</span></label>
       `,
       onMount: ({ body }) => {
+        const cmLangSel = body.querySelector("#cm-lang");
+        const expLangVal = container.querySelector("#exp-lang")?.value;
+        if (cmLangSel && expLangVal) {
+          cmLangSel.value = expLangVal;
+        }
         const listEl = body.querySelector("#cm-batch-list");
         const searchInput = body.querySelector("#cm-search-input");
         const clearBtn = body.querySelector("#cm-search-clear");
@@ -5200,14 +5681,24 @@ export function initReviewView(container, ctx) {
           rev && (isPartial ? Boolean(rev.partial_text) : Boolean(String(rev.revised_text ?? "").trim()))
         );
         const isDirty = state.transcriptDirtyOrd === seg.ordinal && Boolean(ta && ta.value.trim());
-        if (ta && !hasManualRevision && !isDirty) {
-          if (isPartial) {
-            ta.placeholder = "多段以 ;; 分隔，留空自动截取";
-          } else {
-            ta.value = nextText;
-            _autoGrowTextarea(ta);
+        if (isPartial) {
+          _syncPartialFullHint(seg, rev, ta);
+          if (ta && !hasManualRevision && !isDirty) {
+            _setSaveIndicator("saved", "后台 STT 已更新");
           }
+        } else if (ta && !hasManualRevision && !isDirty) {
+          ta.value = nextText;
+          _autoGrowTextarea(ta);
           _setSaveIndicator("saved", "后台 STT 已更新");
+        }
+        const langPill = container.querySelector("#rev-lang-pill");
+        if (langPill) {
+          const langInfo = _formatLanguageDisplay(seg.language || seg.row?.language || "");
+          if (langInfo) {
+            langPill.textContent = langInfo.short;
+            langPill.title = `识别语种：${langInfo.label}`;
+            langPill.classList.remove("is-hidden");
+          }
         }
       }
       _syncSttButton();
@@ -5258,6 +5749,7 @@ export function initReviewView(container, ctx) {
   container.querySelector("#rev-refresh-btn").addEventListener("click", () => loadBatches(state.currentBatch));
   container.querySelector("#rev-merge-corpus-btn").addEventListener("click", openCorpusMergeModal);
   container.querySelector("#rev-trust-main-btn").addEventListener("click", trustMainOutput);
+  container.querySelector("#rev-llm-correct-btn").addEventListener("click", openLlmCorrectionModal);
   container.querySelector("#rev-undo-btn").addEventListener("click", undoLast);
 
   container.querySelector("#rev-blind-chk").addEventListener("change", (ev) => {
@@ -5848,6 +6340,7 @@ export function initReviewView(container, ctx) {
   });
 
   bus.on("segment_stt", _handleSegmentSttEvent);
+  bus.on("llm_correction_progress", _handleLlmCorrectionProgress);
 
   bus.on("export_progress", (ev) => {
     if (ev.status === "running") {
@@ -5868,6 +6361,7 @@ export function initReviewView(container, ctx) {
 
   _syncExportEdgeControls();
   _syncTrustMainButton();
+  _syncLlmCorrectButton();
 
   return {
     saveReview: () => saveReviewsNow(false),

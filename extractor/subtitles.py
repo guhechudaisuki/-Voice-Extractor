@@ -46,6 +46,7 @@ class SubtitleCue:
     # ASS/SSA 的 Actor（角色名）字段。多数字幕组留空；带角色名的字幕
     # 可直接辅助锁定目标/排除角色的正文区间。
     actor: str = ""
+    translation: str = ""
 
 
 def read_subtitles(path: Path) -> list[SubtitleCue]:
@@ -54,9 +55,13 @@ def read_subtitles(path: Path) -> list[SubtitleCue]:
     if path.stat().st_size > 16 * 1024 * 1024:
         raise ValueError("字幕文件超过 16 MB")
     # The parser ships with the application; no model/runtime download is needed.
-    vendor = str(Path(__file__).resolve().parents[1] / "vendor")
-    if vendor not in sys.path:
-        sys.path.insert(0, vendor)
+    vendor_dirs = [Path(__file__).resolve().parents[1] / "vendor"]
+    if getattr(sys, "frozen", False):
+        vendor_dirs.append(Path(sys.executable).resolve().parent / "resource" / "vendor")
+    for vendor_dir in vendor_dirs:
+        vendor = str(vendor_dir)
+        if vendor not in sys.path and vendor_dir.is_dir():
+            sys.path.insert(0, vendor)
     import pysubs2
 
     content = path.read_bytes()
@@ -98,7 +103,9 @@ def read_subtitles(path: Path) -> list[SubtitleCue]:
                 and _parallel_caption(folded[-1], cue)):
             previous = folded[-1]
             if _has_kana(cue.text) and not _has_kana(previous.text):
-                folded[-1] = replace(previous, text=cue.text)
+                folded[-1] = replace(previous, text=cue.text, translation=previous.text)
+            else:
+                folded[-1] = replace(previous, translation=cue.text)
             continue
         folded.append(cue)
     if not folded:
@@ -119,6 +126,11 @@ def _parallel_caption(left: SubtitleCue, right: SubtitleCue) -> bool:
         return False
     translation = right.text if _has_kana(left.text) else left.text
     return bool(re.search(r"[\u4e00-\u9fff]", translation))
+
+
+def format_cue_for_llm(cue: SubtitleCue) -> str:
+    lines = [*cue.text.splitlines(), *cue.translation.splitlines()]
+    return " / ".join(dict.fromkeys(text for line in lines if (text := clean_dialogue_text(line))))
 
 
 def clean_dialogue_text(text: str) -> str:

@@ -390,10 +390,7 @@ def _quality(row: dict, audio: Path, *, cropped=False) -> dict:
 
 
 def _language(row: dict, fallback: str) -> str:
-    try:
-        return export_language(row, fallback)
-    except ValueError:
-        return export_language({}, fallback)
+    return export_language(row, fallback)
 
 
 def _dataset_report(records: list[dict], skipped: dict, indexed: bool, minimum) -> dict:
@@ -406,7 +403,7 @@ def _dataset_report(records: list[dict], skipped: dict, indexed: bool, minimum) 
         distribution[grade] = {'count': amount, 'ratio': amount / count if count else 0.0}
     snr = [value for record in records if (value := _finite(record['acoustic_qc'].get('snr_db'))) is not None]
     clipping = [value for record in records if (value := _finite(record['acoustic_qc'].get('clipping_ratio'))) is not None]
-    languages = {code: 0 for code in ('JA', 'ZH', 'EN')}
+    languages = {}
     buckets = dict.fromkeys(('<1.2s', '1.2~3s', '3~6s', '6~10s', '>10s'), 0)
     for record in records:
         code = record['language']

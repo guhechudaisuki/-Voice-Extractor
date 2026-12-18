@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -61,6 +62,11 @@ COMPONENT_ENVIRONMENT_PATHS = {
     "vad_model": ("VOICE_EXTRACT_VAD_MODEL",),
     "punc_model": ("VOICE_EXTRACT_PUNC_MODEL",),
     "whisper_cache": ("VOICE_EXTRACT_WHISPER_CACHE",),
+    "whisper_large_v3": ("VOICE_EXTRACT_WHISPER_LARGE_V3_CACHE",),
+    "whisper_small": ("VOICE_EXTRACT_WHISPER_SMALL_CACHE",),
+    "anime_whisper": ("VOICE_EXTRACT_ANIME_WHISPER_CACHE",),
+    "kotoba_whisper_v2": ("VOICE_EXTRACT_KOTOBA_WHISPER_V2_CACHE",),
+    "sensevoice_small": ("VOICE_EXTRACT_SENSEVOICE_MODEL",),
 }
 
 
@@ -96,6 +102,7 @@ class ComponentSpec:
     model_id: str = ""
     check_file: str = ""
     resource_only: bool = False
+    optional: bool = False
 
 
 COMPONENTS = (
@@ -222,7 +229,7 @@ COMPONENTS = (
         "modelscope",
         950,
         model_id="iic/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-pytorch",
-        check_file="model.pt",
+        check_file="model.pt", optional=True,
     ),
     ComponentSpec(
         "vad_model",
@@ -240,7 +247,7 @@ COMPONENTS = (
         "modelscope",
         280,
         model_id="iic/punc_ct-transformer_zh-cn-common-vocab272727-pytorch",
-        check_file="model.pt",
+        check_file="model.pt", optional=True,
     ),
     ComponentSpec(
         "classifier_v2",
@@ -291,7 +298,30 @@ COMPONENTS = (
         "model/stt/whisper/hf_cache",
         "whisper",
         1550,
-        model_id="openai/whisper-large-v3-turbo",
+        model_id="openai/whisper-large-v3-turbo", optional=True,
+    ),
+    ComponentSpec(
+        "whisper_large_v3", "Whisper large-v3（高精度全量）", "model/stt/whisper/hf_cache",
+        "whisper", 2950, model_id="openai/whisper-large-v3", optional=True,
+    ),
+    ComponentSpec(
+        "whisper_small", "Whisper small（轻量）", "model/stt/whisper/hf_cache",
+        "whisper", 480, model_id="openai/whisper-small", optional=True,
+    ),
+    ComponentSpec(
+        "anime_whisper", "Anime-Whisper（日语动漫专精）", "model/stt/whisper/hf_cache",
+        "whisper", 1550, model_id="litagin/anime-whisper", optional=True,
+    ),
+    ComponentSpec(
+        "kotoba_whisper_v2", "Kotoba-Whisper v2.0（日语极速）", "model/stt/whisper/hf_cache",
+        "whisper", 1500, model_id="kotoba-tech/kotoba-whisper-v2.0-faster", optional=True,
+    ),
+    ComponentSpec(
+        "sensevoice_small", "SenseVoiceSmall ONNX（中粤英日韩）", "model/stt/sensevoice-small-onnx",
+        "direct", 230, tuple(DirectFile(name, "https://huggingface.co/csukuangfj/"
+                                      "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/"
+                                      f"{name}?download=true") for name in ("model.int8.onnx", "tokens.txt")),
+        check_file="model.int8.onnx", optional=True,
     ),
 )
 
@@ -312,22 +342,94 @@ FEATURE_GROUPS = (
     FeatureGroup("target_extract", "提取人物", "按参考音频定向提取目标角色（需开启声纹切人）", ("diarize",),
                  ("wavlm_model", "wespeaker_model", "classifier_v2")),
     FeatureGroup("stt", "STT 台词识别", "自动识别多语种台词文本（独立可选，体积较大）", (),
-                 ("whisper_cache", "paraformer_model", "punc_model", "vad_model")),
+                 ("whisper_cache", "vad_model")),
 )
 
 
+ASR_MODELS = (
+    dict(id="whisper_turbo", engine="whisper", label="Whisper large-v3-turbo",
+         description="全 100 语种通用，速度快、显存低（推荐）", languages="全 100 语种",
+         component_keys=("whisper_cache", "vad_model"), own_component_keys=("whisper_cache",),
+         estimate_mb=1550, default=True),
+    dict(id="whisper_large_v3", engine="whisper", label="Whisper large-v3（高精度）",
+         description="全 100 语种高精度全量版，粤语及小语种更稳", languages="全 100 语种",
+         component_keys=("whisper_large_v3", "vad_model"), own_component_keys=("whisper_large_v3",),
+         estimate_mb=2950, default=False),
+    dict(id="whisper_small", engine="whisper", label="Whisper small（轻量）",
+         description="轻量多语种识别，适合低显存设备", languages="多语种",
+         component_keys=("whisper_small", "vad_model"), own_component_keys=("whisper_small",),
+         estimate_mb=480, default=False),
+    dict(id="anime_whisper", engine="whisper", label="Anime-Whisper（日语动漫专精）",
+         description="针对日语动画对白优化", languages="日语",
+         component_keys=("anime_whisper", "vad_model"), own_component_keys=("anime_whisper",),
+         estimate_mb=1550, default=False),
+    dict(id="kotoba_whisper_v2", engine="whisper", label="Kotoba-Whisper v2.0（日语极速）",
+         description="日语快速识别，预转换 CT2 权重", languages="日语",
+         component_keys=("kotoba_whisper_v2", "vad_model"), own_component_keys=("kotoba_whisper_v2",),
+         estimate_mb=1500, default=False),
+    dict(id="sensevoice_small", engine="sensevoice_onnx", label="SenseVoiceSmall ONNX（中粤英日韩）",
+         description="轻量 ONNX 识别，支持自动语种检测", languages="普通话、粤语、英语、日语、韩语",
+         component_keys=("sensevoice_small", "vad_model"), own_component_keys=("sensevoice_small",),
+         estimate_mb=230, default=False),
+    dict(id="funasr_paraformer", engine="funasr", label="FunASR Paraformer（普通话）",
+         description="纯中文普通话专精，识别极快，含标点模型", languages="中文普通话",
+         component_keys=("paraformer_model", "punc_model", "vad_model"),
+         own_component_keys=("paraformer_model", "punc_model"), estimate_mb=1230, default=False),
+)
+ASR_BY_ID = {model["id"]: model for model in ASR_MODELS}
+_DEFAULT_ASR = next(model for model in ASR_MODELS if model["default"])
+
+
 def expand_selected_components(selected_groups: Iterable[str] | None = None,
-                               component_keys: Iterable[str] | None = None) -> tuple[str, ...] | None:
-    if selected_groups is None and component_keys is None:
+                               component_keys: Iterable[str] | None = None,
+                               asr_models: Iterable[str] | None = None) -> tuple[str, ...] | None:
+    models = tuple(asr_models or ())
+    if selected_groups is None and component_keys is None and not models:
         return None
     selected = set(selected_groups or ())
     if "target_extract" in selected:
         selected.add("diarize")
     keys = set(component_keys or ())
+    if models:
+        keys.difference_update(spec.key for spec in COMPONENTS if spec.optional)
+    if "stt" in selected and not models:
+        models = (_DEFAULT_ASR["id"],)
+    for model_id in models:
+        if not isinstance(model_id, str) or model_id not in ASR_BY_ID:
+            raise ValueError(f"未知 ASR 模型：{model_id}")
+        keys.update(ASR_BY_ID[model_id]["component_keys"])
     for group in FEATURE_GROUPS:
-        if group.key in selected:
+        if group.key != "stt" and group.key in selected:
             keys.update(group.component_keys)
     return tuple(spec.key for spec in COMPONENTS if spec.key in keys)
+
+
+def components_ready(assets) -> bool:
+    return (all(spec.optional or spec.key in assets for spec in COMPONENTS)
+            and any(set(model["component_keys"]).issubset(assets) for model in ASR_MODELS))
+
+
+def _model_status(assets):
+    sizes = {spec.key: spec.estimate_mb for spec in COMPONENTS}
+    models = []
+    for model in ASR_MODELS:
+        missing = [key for key in model["component_keys"] if key not in assets]
+        models.append(dict(model, ready=not missing, missing_keys=missing,
+                           missing_mb=sum(sizes[key] for key in missing)))
+    stt = next((model for model in models if model["ready"]), _DEFAULT_ASR)
+    groups = []
+    for group in FEATURE_GROUPS:
+        keys = stt["component_keys"] if group.key == "stt" else group.component_keys
+        missing = [key for key in keys if key not in assets]
+        groups.append({
+            "key": group.key, "label": group.label, "description": group.description,
+            "depends_on": list(group.depends_on), "component_keys": list(keys),
+            "ready": not missing, "missing_keys": missing,
+            "own_missing_mb": sum(sizes[key] for key in missing),
+        })
+    required_missing = [spec for spec in COMPONENTS if spec.key not in assets
+                        and (not spec.optional or spec.key in stt["component_keys"])]
+    return models, groups, required_missing
 
 
 @dataclass
@@ -413,6 +515,7 @@ class BootstrapContext:
 
     def backend_environment(self, output_root: Path | None = None) -> dict[str, str]:
         env = os.environ.copy()
+        env.pop("VOICE_EXTRACT_ASR_API_KEY", None)
         if getattr(sys, "frozen", False):
             env.update(portable_environment(self.layout.root))
         python_paths = [
@@ -932,12 +1035,19 @@ def _valid_file(path: Path, expected_hash: str | None = None) -> bool:
     return True
 
 
+def _ct2_ready(snapshot: Path, valid) -> bool:
+    return valid(snapshot / "model.bin") and any(
+        valid(snapshot / name) for name in ("vocabulary.json", "vocabulary.txt"))
+
+
 def _component_ready(spec: ComponentSpec, path: Path) -> bool:
     if spec.kind == "whisper":
-        snapshots = path / "models--openai--whisper-large-v3-turbo" / "snapshots"
+        snapshots = path / f"models--{spec.model_id.replace('/', '--')}" / "snapshots"
         for snapshot in snapshots.glob("*"):
             if not snapshot.is_dir():
                 continue
+            if _ct2_ready(snapshot, _valid_file):
+                return True
             model = snapshot / "model.safetensors"
             if not model.is_file():
                 model = snapshot / "pytorch_model.bin"
@@ -963,14 +1073,13 @@ def _component_quick_ready(spec: ComponentSpec, path: Path) -> bool:
     """Check cached file metadata without loading or hashing model weights."""
 
     if spec.kind == "whisper":
-        snapshots = path / "models--openai--whisper-large-v3-turbo" / "snapshots"
+        snapshots = path / f"models--{spec.model_id.replace('/', '--')}" / "snapshots"
         return any(
             snapshot.is_dir()
-            and (snapshot / "config.json").is_file()
-            and (
-                (snapshot / "model.safetensors").is_file()
-                or (snapshot / "pytorch_model.bin").is_file()
-            )
+            and (_ct2_ready(snapshot, Path.is_file) or (
+                (snapshot / "config.json").is_file() and (
+                    (snapshot / "model.safetensors").is_file()
+                    or (snapshot / "pytorch_model.bin").is_file())))
             for snapshot in snapshots.glob("*")
         )
     if spec.kind == "direct":
@@ -990,9 +1099,9 @@ def _component_quick_ready(spec: ComponentSpec, path: Path) -> bool:
 def _normalise_component_candidate(spec: ComponentSpec, value: Path) -> Path:
     value = value.expanduser()
     if spec.kind == "whisper":
-        if value.name == "models--openai--whisper-large-v3-turbo":
+        if value.name == f"models--{spec.model_id.replace('/', '--')}":
             return value.parent
-        if value.name == "snapshots" and value.parent.name == "models--openai--whisper-large-v3-turbo":
+        if value.name == "snapshots" and value.parent.name == f"models--{spec.model_id.replace('/', '--')}":
             return value.parent.parent
         return value
     if value.suffix or value.is_file():
@@ -1029,7 +1138,9 @@ def _legacy_component_paths(
 def scan_assets(
     layout: InstallLayout,
     gpt_root: Path | None = None,
+    *, quick: bool = False,
 ) -> tuple[dict[str, Path], list[ComponentSpec]]:
+    ready = _component_quick_ready if quick else _component_ready
     assets: dict[str, Path] = {}
     missing: list[ComponentSpec] = []
     stored = _read_json(layout.settings_path).get("assets", {})
@@ -1042,7 +1153,7 @@ def scan_assets(
                 candidates.append(stored_path)
         candidates.extend(_legacy_component_paths(spec, layout, gpt_root))
         found = next(
-            (candidate for candidate in candidates if _component_ready(spec, candidate)),
+            (candidate for candidate in candidates if ready(spec, candidate)),
             None,
         )
         if found is None:
@@ -1052,6 +1163,126 @@ def scan_assets(
     return assets, missing
 
 
+def _checked_model_path(layout, path):
+    if (path in (layout.resource, layout.model, layout.models) or not path.is_relative_to(layout.resource)
+            or not _is_within_root(path, layout.resource)):
+        raise ValueError("拒绝清理资源目录以外的模型或模型根目录")
+    for parent in (path, *path.parents):
+        if parent == layout.root:
+            break
+        try:
+            info = parent.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError(f"拒绝清理符号链接或联接目录：{parent}")
+    return path
+
+
+def _remove_components(layout, keys, *, group=False):
+    from extractor.model_pool import resource_key
+
+    targets = {}
+    direct_folders = set()
+    bundled = _read_json(layout.resource / "program_manifest.json").get("files") or ()
+
+    def add_tree(folder, key):
+        _checked_model_path(layout, folder)
+        if not folder.is_dir():
+            return
+        pending = [folder]
+        size = 0
+        while pending:
+            for child in pending.pop().iterdir():
+                _checked_model_path(layout, child)
+                if child.is_dir():
+                    pending.append(child)
+                elif child.is_file():
+                    size += child.stat().st_size
+        targets[folder] = (key, size, True)
+
+    for spec in COMPONENTS:
+        if spec.key not in keys:
+            continue
+        folder = _checked_model_path(layout, layout.resource / spec.relative_path)
+        if spec.kind == "whisper":
+            folder = folder / ("models--" + spec.model_id.replace("/", "--"))
+            add_tree(folder, spec.key)
+            for snapshot in (folder / "snapshots").glob("*"):
+                if snapshot.is_dir():
+                    cache_key = resource_key("ct2-whisper-float16-v1", snapshot)
+                    digest = hashlib.sha256(repr(cache_key).encode()).hexdigest()
+                    add_tree(layout.resource / "cache" / "whisper_ct2" / digest, spec.key)
+        elif spec.kind == "direct":
+            files = [item.filename for item in spec.files]
+            if spec.key == "sensevoice_small":
+                files.append("model.onnx")
+            for name in files:
+                path = _checked_model_path(layout, folder / name)
+                if name == "class_labels_indices.csv" and path.relative_to(layout.resource).as_posix() in bundled:
+                    continue
+                if path.is_file():
+                    targets[path] = (spec.key, path.stat().st_size, False)
+                    direct_folders.add(folder)
+        else:
+            add_tree(folder, spec.key)
+
+    _checked_model_path(layout, layout.settings_path)
+    freed = 0
+    removed = []
+    for path, (key, size, tree) in targets.items():
+        _checked_model_path(layout, path)
+        if tree:
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+        freed += size
+        if key not in removed:
+            removed.append(key)
+    for folder in direct_folders:
+        if not any(_checked_model_path(layout, folder).iterdir()):
+            folder.rmdir()
+    assets, _ = scan_assets(layout)
+    record = _read_json(layout.settings_path)
+    record.update(assets={key: str(value) for key, value in assets.items()}, complete=True,
+                  partial_install=group or not record.get("python") or not components_ready(assets))
+    _write_installation(layout.settings_path, record)
+    return {"removed": True, "removed_keys": removed, "freed_mb": round(freed / 1048576, 2)}
+
+
+def _has_asr_weights(assets):
+    return any(model["own_component_keys"][0] in assets for model in ASR_MODELS)
+
+
+def remove_asr_model(install_root: Path, model_id: str) -> dict:
+    model = ASR_BY_ID.get(model_id)
+    if not model:
+        raise ValueError("仅允许清理内置可选 ASR 模型")
+    layout = InstallLayout(install_root.expanduser().resolve())
+    assets, _ = scan_assets(layout, quick=True)
+    keys = set(model["own_component_keys"])
+    diarize = next(group for group in FEATURE_GROUPS if group.key == "diarize")
+    if not _has_asr_weights(assets.keys() - keys) and not set(diarize.component_keys).issubset(assets):
+        keys.add("vad_model")
+    return {**_remove_components(layout, keys), "model_id": model_id}
+
+
+def remove_model_group(install_root: Path, group_key: str) -> dict:
+    if group_key not in {"diarize", "target_extract", "all_models"}:
+        raise ValueError("未知模型组件组")
+    layout = InstallLayout(install_root.expanduser().resolve())
+    groups = {group.key: group.component_keys for group in FEATURE_GROUPS}
+    keys = set(groups["target_extract"])
+    if group_key == "all_models":
+        keys.update(spec.key for spec in COMPONENTS)
+    elif group_key == "diarize":
+        keys.update(groups["diarize"])
+        assets, _ = scan_assets(layout, quick=True)
+        if _has_asr_weights(assets):
+            keys.discard("vad_model")
+    return {**_remove_components(layout, keys, group=True), "group_key": group_key}
+
+
 def missing_download_size_mb(missing: Iterable[ComponentSpec]) -> int:
     return sum(spec.estimate_mb for spec in missing)
 
@@ -1059,7 +1290,8 @@ def missing_download_size_mb(missing: Iterable[ComponentSpec]) -> int:
 def quick_component_snapshot(install_root: Path, python: Path | None = None, *,
                              runtime_profile: str | None = None) -> dict[str, object]:
     layout = InstallLayout(install_root.expanduser().resolve())
-    assets, missing_specs = scan_assets(layout, None)
+    assets, _ = scan_assets(layout, None, quick=True)
+    asr_models, feature_groups, missing_specs = _model_status(assets)
     asset_paths = {key: str(path) for key, path in assets.items()}
     component_rows = [
         {
@@ -1071,17 +1303,6 @@ def quick_component_snapshot(install_root: Path, python: Path | None = None, *,
         }
         for spec in COMPONENTS
     ]
-    sizes = {spec.key: spec.estimate_mb for spec in missing_specs}
-    feature_groups = []
-    for group in FEATURE_GROUPS:
-        missing_keys = [key for key in group.component_keys if key not in assets]
-        feature_groups.append({
-            "key": group.key, "label": group.label, "description": group.description,
-            "depends_on": list(group.depends_on), "component_keys": list(group.component_keys),
-            "ready": not missing_keys, "missing_keys": missing_keys,
-            "own_missing_mb": sum(sizes[key] for key in missing_keys),
-        })
-
     model_missing_mb = missing_download_size_mb(missing_specs)
     has_py = bool(
         (python and python.is_file()) or layout.python.is_file()
@@ -1094,16 +1315,25 @@ def quick_component_snapshot(install_root: Path, python: Path | None = None, *,
         profile = installed if runtime_profile is None and installed in PROFILES else resolve_runtime_profile(runtime_profile)
         py_est_mb = get_profile_spec(profile).estimated_download_mb
     runtime_missing_mb = 0 if has_py else py_est_mb
+    cached = _read_json(layout.settings_path)
+    source_root = layout.resource if getattr(sys, "frozen", False) else bundle_source_root()
+    tools = inspect_local_tools(layout, source_root, None)
+    runtime_ready = has_py and cached.get("complete") is True and bool(cached.get("python"))
+    if getattr(sys, "frozen", False):
+        runtime_ready = runtime_ready and installed in PROFILES and portable_bundle_ready(layout.resource)
     return {
         "assets": asset_paths,
         "missing": [spec.key for spec in missing_specs],
         "component_rows": component_rows,
         "feature_groups": feature_groups,
+        "asr_models": asr_models,
         "model_missing_mb": model_missing_mb,
         "has_py": has_py,
         "py_est_mb": py_est_mb,
         "runtime_missing_mb": runtime_missing_mb,
         "missing_mb": model_missing_mb + runtime_missing_mb,
+        "ready": runtime_ready and components_ready(assets) and not tools["missing"],
+        "runtime_ready": runtime_ready,
         "scan_complete": False,
     }
 
@@ -1474,7 +1704,8 @@ def _download_whisper(
         "from huggingface_hub import snapshot_download; "
         "import sys; snapshot_download(sys.argv[1], cache_dir=sys.argv[2], "
         "allow_patterns=['config.json', 'generation_config.json', 'preprocessor_config.json', "
-        "'model.safetensors', 'tokenizer.json', 'tokenizer_config.json', 'vocab.json', "
+        "'model.safetensors', 'model.bin', 'vocabulary.json', 'vocabulary.txt', "
+        "'tokenizer.json', 'tokenizer_config.json', 'vocab.json', "
         "'merges.txt', 'normalizer.json', 'special_tokens_map.json', 'added_tokens.json'])"
     )
     env = _python_probe_environment([layout.packages, source_root / "vendor"], python)
@@ -1502,11 +1733,14 @@ def ensure_assets(
 ) -> dict[str, Path]:
     requested = None if required_keys is None else set(required_keys)
     assets, missing = scan_assets(layout, gpt_root)
-    if requested is not None:
-        unknown = requested.difference(spec.key for spec in COMPONENTS)
-        if unknown:
-            raise ValueError("未知模型组件：" + "、".join(sorted(unknown)))
-        missing = [spec for spec in missing if spec.key in requested]
+    if requested is None:
+        requested = {spec.key for spec in COMPONENTS if not spec.optional}
+        if not any(set(model["own_component_keys"]).issubset(assets) for model in ASR_MODELS):
+            requested.update(_DEFAULT_ASR["component_keys"])
+    unknown = requested.difference(spec.key for spec in COMPONENTS)
+    if unknown:
+        raise ValueError("未知模型组件：" + "、".join(sorted(unknown)))
+    missing = [spec for spec in missing if spec.key in requested]
     if not missing:
         reporter(0.92, "所需模型已就绪")
         return assets
@@ -1553,8 +1787,7 @@ def ensure_assets(
         if not _component_ready(spec, destination):
             raise RuntimeError(f"{spec.label} 安装后仍不完整")
     assets, missing = scan_assets(layout, gpt_root)
-    if requested is not None:
-        missing = [spec for spec in missing if spec.key in requested]
+    missing = [spec for spec in missing if spec.key in requested]
     if missing:
         raise RuntimeError("仍缺少模型：" + "、".join(spec.label for spec in missing))
     return assets
@@ -1712,7 +1945,7 @@ def load_cached_context(
                 matched = cand.resolve()
                 break
         if matched is None:
-            if partial:
+            if partial or spec.optional:
                 resave_needed |= bool(value)
                 continue
             return None
@@ -1720,6 +1953,9 @@ def load_cached_context(
             resave_needed = True
         assets[spec.key] = matched
 
+    if not partial and not components_ready(assets):
+        return None
+    resave_needed |= partial and python is not None and components_ready(assets)
     source_root = layout.resource if partial and getattr(sys, "frozen", False) else bundle_source_root()
     if getattr(sys, "frozen", False) and not portable_bundle_ready(layout.resource):
         return None
@@ -1772,7 +2008,7 @@ def load_cached_context(
                 layout,
                 python,
                 assets,
-                partial_install=partial and (python is None or len(assets) < len(COMPONENTS)),
+                partial_install=partial and (python is None or not components_ready(assets)),
                 ffmpeg=ffmpeg,
                 ffprobe=ffprobe,
                 uvr_code=uvr_code,
@@ -1887,25 +2123,28 @@ def inspect_nvidia_environment() -> dict[str, object]:
 def prepare_context(
     install_root: Path, preferred_python: Path | None, reporter: Reporter, *,
     selected_groups: Iterable[str] | None = None, component_keys: Iterable[str] | None = None,
-    runtime_profile: str | None = None,
+    runtime_profile: str | None = None, asr_models: Iterable[str] | None = None,
 ) -> BootstrapContext:
     return _prepare_context(install_root, preferred_python, reporter, portable=False,
-                            selected_groups=selected_groups, component_keys=component_keys, runtime_profile=runtime_profile)
+                            selected_groups=selected_groups, component_keys=component_keys,
+                            runtime_profile=runtime_profile, asr_models=asr_models)
 
 
 def prepare_portable_context(
     install_root: Path, reporter: Reporter, *, selected_groups: Iterable[str] | None = None,
     component_keys: Iterable[str] | None = None, runtime_profile: str | None = None,
+    asr_models: Iterable[str] | None = None,
 ) -> BootstrapContext:
     return _prepare_context(install_root, None, reporter, portable=True,
-                            selected_groups=selected_groups, component_keys=component_keys, runtime_profile=runtime_profile)
+                            selected_groups=selected_groups, component_keys=component_keys,
+                            runtime_profile=runtime_profile, asr_models=asr_models)
 
 
 def _prepare_context(install_root, preferred_python, reporter, *, portable, selected_groups, component_keys,
-                     runtime_profile: str | None = None):
+                     runtime_profile: str | None = None, asr_models: Iterable[str] | None = None):
     groups = tuple(selected_groups) if selected_groups is not None else None
-    target_keys = expand_selected_components(groups, component_keys)
-    zero_entry = groups == () and component_keys is None
+    target_keys = expand_selected_components(groups, component_keys, asr_models)
+    zero_entry = groups == () and component_keys is None and not target_keys
     layout = InstallLayout(install_root.expanduser().resolve())
     layout.prepare()
     if (zero_entry or portable) and portable_bundle_ready(layout.resource):
@@ -1946,7 +2185,7 @@ def _prepare_context(install_root, preferred_python, reporter, *, portable, sele
         assets, _ = scan_assets(layout, None)
     else:
         assets = ensure_assets(python, layout, source_root, None, reporter, required_keys=target_keys)
-    save_settings(layout, python, assets, partial_install=python is None or len(assets) < len(COMPONENTS),
+    save_settings(layout, python, assets, partial_install=python is None or not components_ready(assets),
                   ffmpeg=ffmpeg, ffprobe=ffprobe, uvr_code=uvr_code, sv_code=sv_code)
     reporter(1.0, "安装与资源检查完成")
     return BootstrapContext(source_root, layout, python, assets, uvr_code, sv_code,
@@ -2013,6 +2252,7 @@ def inspect_installation(
         tools["missing"].append("核心提取脚本")
     nvidia = inspect_nvidia_environment()
     runtime_compat = inspect_installed_runtime(layout.root, python, probe_result=selected_state, nvidia_info=nvidia)
+    asr_models, feature_groups, missing = _model_status(assets)
     model_mb = missing_download_size_mb(missing)
     python_install_required = any_python is None or (
         getattr(sys, "frozen", False) and selected_state is None
@@ -2025,20 +2265,10 @@ def inspect_installation(
     runtime_missing_mb = py_est_mb if selected_state is None else (120 if supplementary_missing else 0)
     if runtime_compat["mismatch"]:
         runtime_missing_mb = runtime_compat["estimated_download_mb"]
-    sizes = {spec.key: spec.estimate_mb for spec in COMPONENTS}
-    feature_groups = []
-    for group in FEATURE_GROUPS:
-        missing_keys = [key for key in group.component_keys if key not in assets]
-        feature_groups.append({
-            "key": group.key, "label": group.label, "description": group.description,
-            "depends_on": list(group.depends_on), "component_keys": list(group.component_keys),
-            "ready": not missing_keys, "missing_keys": missing_keys,
-            "own_missing_mb": sum(sizes[key] for key in missing_keys),
-        })
     total_download_mb = model_mb + runtime_missing_mb
     ready = (
         runtime_ready
-        and not missing
+        and components_ready(assets)
         and not supplementary_missing
         and not tools["missing"]
     )
@@ -2065,6 +2295,7 @@ def inspect_installation(
         "model_missing_mb": model_mb,
         "runtime_missing_mb": runtime_missing_mb,
         "feature_groups": feature_groups,
+        "asr_models": asr_models,
         "python_download_mb": PYTHON_DOWNLOAD_MB if python_install_required else 0,
         "python_installed_mb": PYTHON_INSTALLED_MB if python_install_required else 0,
         "ready": ready,

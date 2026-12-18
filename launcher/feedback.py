@@ -18,6 +18,8 @@ import threading
 import time
 from weakref import WeakValueDictionary
 
+from extractor.asr_backend import ASR_ENGINES, ASR_PRESETS
+from extractor.languages import WHISPER_LANGUAGE_CODES
 from extractor.types import new_batch_id
 from launcher.app_updater import APP_BUILD, APP_VERSION
 from launcher.training_material import LABELS, partial_intervals, review_candidate
@@ -28,6 +30,7 @@ _LOGGER = logging.getLogger(__name__)
 _ACTIVE = WeakValueDictionary()
 _OPTIONS = (
     'use_diarization use_target_extract use_stt speaker_threshold silence_min_seconds '
+    'stt_language asr_engine asr_model use_llm_correction '
     'silence_split_seconds silence_max_seconds overlap_threshold singing_threshold '
     'min_sentence_seconds min_output_seconds max_sentence_seconds pad_seconds keep_rejected '
     'use_singing_detector use_overlap_detector use_raw_speaker_rescue export_all_sentences '
@@ -273,6 +276,11 @@ class BatchFeedback:
 
     def _options(self, options):
         self.data['config'].update(_numbers(options, _OPTIONS))
+        for key, allowed in (('stt_language', WHISPER_LANGUAGE_CODES | {'auto'}),
+                             ('asr_engine', ASR_ENGINES),
+                             ('asr_model', {*ASR_PRESETS, 'custom', ''})):
+            if isinstance(options.get(key), str) and options[key] in allowed:
+                self.data['config'][key] = options[key]
         if options.get('cluster_identity_mode') in ('off', 'audit', 'enforce'):
             self.data['config']['cluster_identity_mode'] = options['cluster_identity_mode']
 

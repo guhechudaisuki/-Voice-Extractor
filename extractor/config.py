@@ -49,6 +49,7 @@ ASR_MODELS = (
     or MODEL_ROOT / "stt"
 )
 PARAFORMER_MODEL = ASR_MODELS / "speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-pytorch"
+SENSEVOICE_MODEL = _configured_path("VOICE_EXTRACT_SENSEVOICE_MODEL") or ASR_MODELS / "sensevoice-small-onnx"
 VAD_MODEL = ASR_MODELS / "speech_fsmn_vad_zh-cn-16k-common-pytorch"
 PUNC_MODEL = ASR_MODELS / "punc_ct-transformer_zh-cn-common-vocab272727-pytorch"
 PARAFORMER_MODEL = _configured_path("VOICE_EXTRACT_PARAFORMER_MODEL") or PARAFORMER_MODEL
@@ -109,18 +110,17 @@ WORK_ROOT = _configured_path("VOICE_EXTRACT_WORK_ROOT") or DATA_ROOT / "work"
 OUTPUT_ROOT = _configured_path("VOICE_EXTRACT_OUTPUT_ROOT") or DATA_ROOT / "output"
 
 
-def whisper_snapshot() -> Path:
-    snapshots = WHISPER_CACHE / "snapshots"
-    candidates = sorted(p for p in snapshots.glob("*") if p.is_dir())
-    if not candidates:
-        raise FileNotFoundError(f"未找到本地 Whisper 模型：{snapshots}")
-    return candidates[-1]
+def whisper_snapshot(model_spec: str = "whisper_turbo", model_path: str = "") -> Path:
+    from .asr_backend import resolve_whisper_snapshot
+    return resolve_whisper_snapshot(model_spec, model_path)
 
 
 def ensure_local_assets(options: PipelineOptions | None = None) -> None:
     required = {"FFmpeg": FFMPEG}
     if options is not None:
-        required["FSMN-VAD"] = VAD_MODEL / "model.pt"
+        if (options.use_diarization or not options.use_stt
+                or not (options.asr_engine == "openai_api" or options.asr_model == "custom" or options.asr_model_path)):
+            required["FSMN-VAD"] = VAD_MODEL / "model.pt"
         if options.use_diarization:
             required.update({"ERes2NetV2": SV_MODEL, "CAM++ speaker verifier": CAMPLUS_MODEL})
         if options.use_diarization or not options.use_stt:
@@ -133,6 +133,8 @@ def ensure_local_assets(options: PipelineOptions | None = None) -> None:
     if missing:
         raise FileNotFoundError("缺少本地资源：\n" + "\n".join(missing))
     if options is not None and options.use_stt:
-        whisper_snapshot()
+        from .asr_backend import resolve_asr_model
+
+        resolve_asr_model(options.asr_engine, options.asr_model, options.asr_model_path)
     WORK_ROOT.mkdir(parents=True, exist_ok=True)
     OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)

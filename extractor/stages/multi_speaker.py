@@ -16,6 +16,23 @@ from .discovery_clustering import _DiscoveryGroup
 from .dual_track import _trim_cue_dead_silence_edges
 
 
+def _energy_spans(waveform, pause):
+    samples = waveform.detach().cpu().numpy().reshape(-1)
+    if not len(samples):
+        return []
+    length = len(samples) // 320 * 320
+    frames = samples[:length].reshape(-1, 320)
+    power = np.einsum("ij,ij->i", frames, frames) / 320
+    if length < len(samples):
+        power = np.append(power, np.mean(np.square(samples[length:])))
+    active = np.flatnonzero(power > max(1e-8, np.percentile(power, 95) * 1e-4))
+    if not active.size:
+        return []
+    split = np.flatnonzero(np.diff(active) > max(10, round(pause / 0.02))) + 1
+    return [common.TimeSpan(max(0., group[0] * 0.02 - 0.1), min(len(samples) / 16000, group[-1] * 0.02 + 0.12))
+            for group in np.split(active, split)]
+
+
 def _l2_normalize(vec: np.ndarray) -> np.ndarray:
     arr = np.asarray(vec, dtype=np.float32).reshape(-1)
     norm = float(np.linalg.norm(arr))
@@ -776,7 +793,8 @@ class MultiSpeakerMethods:
         with_targets = diarize and self.options.use_target_extract
         role_specs = _unique_role_specs(target_roles) if with_targets else []
         effective_export_all = diarize and bool(export_all_speakers or not role_specs)
-        use_uvr = diarize or not self.options.use_stt or common.UVR_MODEL.is_file()
+        use_vad = diarize or not self.options.use_stt or (common.VAD_MODEL / "model.pt").is_file()
+        use_uvr = diarize or not self.options.use_stt or (use_vad and common.UVR_MODEL.is_file())
         use_singing = use_uvr and self.options.use_singing_detector and (diarize or common.PANNS_MODEL.is_file())
         use_overlap = use_uvr and self.options.use_overlap_detector and (diarize or common.OVERLAP_MODEL.is_file())
         mode = (
@@ -1101,8 +1119,13 @@ class MultiSpeakerMethods:
                                     raise
                                 stem = target_normalized
 
-                    vad_inputs = [] if cache_data else list(dict.fromkeys((stem, raw_original)))
+                    target_waveform = None
+                    vad_inputs = [] if cache_data or not use_vad else list(dict.fromkeys((stem, raw_original)))
                     vad_map = vad_tools.vad_many(vad_inputs, progress=lambda v, m: report_ep(0.36 + 0.06 * v, m)) if vad_inputs else {}
+                    if not use_vad:
+                        report_ep(0.36, "未安装 VAD，按静音间隔切分转写音频")
+                        target_waveform = common.load_mono(stem, 16000)
+                        vad_map[stem] = _energy_spans(target_waveform, self.options.silence_split_seconds)
                     if cache_data:
                         vad_map[stem] = [common.TimeSpan(*sp) for sp in cache_data["initial_vad"]]
                         raw_target_vad = [common.TimeSpan(*sp) for sp in cache_data["raw_initial_vad"]]
@@ -1138,7 +1161,8 @@ class MultiSpeakerMethods:
                             cache_enabled=self.options.cluster_embedding_cache,
                         )
 
-                    target_waveform = common.load_mono(stem, 16000)
+                    if target_waveform is None:
+                        target_waveform = common.load_mono(stem, 16000)
                     self._episode_waveform = target_waveform
                     if diarize:
                         raw_target_waveform = common.load_mono(raw_original, 16000)
@@ -1561,14 +1585,16 @@ class MultiSpeakerMethods:
                         for candidate in all_stt_candidates:
                             candidate.text = candidate.whisper_text = ""
                     elif all_stt_candidates:
-                        report_ep(0.78, f"批量 Whisper 转写：共 {len(all_stt_candidates)} 句（全部人物一次完成）")
-                        fragments = common.WhisperSegmenter(self.device).transcribe_spans(
+                        report_ep(0.78, f"批量 ASR 转写：共 {len(all_stt_candidates)} 句（全部人物一次完成）")
+                        fragments = self._transcribe_spans(
                             stem,
                             [common.TimeSpan(c.start, c.end) for c in all_stt_candidates],
-                            progress=lambda v, m: report_ep(0.78 + 0.14 * v, m),
+                            progress=lambda value, message: report_ep(0.78 + 0.12 * value, message),
                             waveform=target_waveform,
                         )
-                        attach_transcripts(all_stt_candidates, fragments)
+                        attach_transcripts(all_stt_candidates, fragments, forced_language=self.options.stt_language)
+                    self._finish_transcripts(all_stt_candidates, guide_for_tracks,
+                                             lambda value, message: report_ep(.90 + .02 * value, message))
 
                     # ── Pass 4: Shared-Master In-Memory Parallel Export ──
                     from ..audio_mastering import prepare_masters

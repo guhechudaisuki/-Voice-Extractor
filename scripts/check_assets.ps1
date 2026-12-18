@@ -1,6 +1,8 @@
 param(
     [string]$WorkspaceRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')),
-    [string]$GptRoot = $env:VOICE_EXTRACT_GPT_ROOT
+    [string]$GptRoot = $env:VOICE_EXTRACT_GPT_ROOT,
+    [ValidateSet('whisper_turbo','whisper_large_v3','whisper_small','anime_whisper','kotoba_whisper_v2','sensevoice_small','funasr_paraformer','all','none')]
+    [string]$AsrModel = 'whisper_turbo'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,9 +27,7 @@ $checks = @(
     @{ Name='FFprobe'; Path=(Join-Path $gptRoot 'runtime\ffprobe.exe') },
     @{ Name='UVR5 vocals'; Path=(Join-Path $gptRoot 'tools\uvr5\uvr5_weights\HP2_all_vocals.pth') },
     @{ Name='ERes2NetV2'; Path=(Join-Path $modelRoot 'speaker\eres2net\pretrained_eres2netv2w24s4ep4.ckpt') },
-    @{ Name='Paraformer'; Path=(Join-Path $modelRoot 'stt\speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-pytorch\model.pt') },
     @{ Name='FSMN-VAD'; Path=(Join-Path $modelRoot 'stt\speech_fsmn_vad_zh-cn-16k-common-pytorch\model.pt') },
-    @{ Name='CT-Punc'; Path=(Join-Path $modelRoot 'stt\punc_ct-transformer_zh-cn-common-vocab272727-pytorch\model.pt') },
     @{ Name='CAM++'; Path=(Join-Path $modelRoot 'speaker\campplus_voxceleb\campplus_voxceleb.bin'); Hash='5b1a88b6f8d85826fabef804779c3372b42f3af21457fa48bd5c097c0686b2de' },
     @{ Name='WavLM SV'; Path=(Join-Path $modelRoot 'speaker\wavlm-base-plus-sv\pytorch_model.bin'); Hash='e906bce2fa42fb497a1d1a9ecf81548adb7e03b12a5644e32d2f42f0d6500fad' },
     @{ Name='Identity classifier'; Path=(Join-Path $toolRoot 'models\anime_t3\classifier_v2.pt'); Hash='a43ed3b3d0285d61b72d52b102ab5b0aae388e5e3e2dc88a26c0f56a108747a4' },
@@ -44,6 +44,17 @@ $checks = @(
     @{ Name='PANNs'; Path=(Join-Path $toolRoot 'models\panns\Cnn10_mAP=0.380.pth') },
     @{ Name='PANNs labels'; Path=(Join-Path $toolRoot 'models\panns\class_labels_indices.csv') }
 )
+if ($AsrModel -in 'sensevoice_small','all') {
+    foreach ($name in 'model.int8.onnx','tokens.txt') {
+        $checks += @{ Name="SenseVoice $name"; Path=(Join-Path $modelRoot "stt\sensevoice-small-onnx\$name") }
+    }
+}
+if ($AsrModel -in 'funasr_paraformer','all') {
+    $checks += @(
+        @{ Name='Paraformer'; Path=(Join-Path $modelRoot 'stt\speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-pytorch\model.pt') },
+        @{ Name='CT-Punc'; Path=(Join-Path $modelRoot 'stt\punc_ct-transformer_zh-cn-common-vocab272727-pytorch\model.pt') }
+    )
+}
 $missing = @($checks | Where-Object { -not (Test-Asset $_) })
 foreach ($item in $checks) {
     if (Test-Asset $item) { Write-Host ("[OK]   {0}: {1}" -f $item.Name,$item.Path) -ForegroundColor Green }
@@ -51,12 +62,28 @@ foreach ($item in $checks) {
 }
 if ($missing.Count -gt 0) { Write-Error ('Missing {0} asset(s). Run download_assets.ps1 or follow README.' -f $missing.Count) }
 
-$whisperSnapshots = Join-Path $modelRoot 'stt\whisper\hf_cache\models--openai--whisper-large-v3-turbo\snapshots'
-$whisperReady = (Test-Path -LiteralPath $whisperSnapshots -PathType Container) -and
-    (@(Get-ChildItem -LiteralPath $whisperSnapshots -Directory -ErrorAction SilentlyContinue).Count -gt 0)
-if ($whisperReady) {
-    Write-Host ("[OK]   Whisper large-v3-turbo: {0}" -f $whisperSnapshots) -ForegroundColor Green
-} else {
-    Write-Error ("Missing Whisper large-v3-turbo snapshot: {0}" -f $whisperSnapshots)
+$whisperCache = Join-Path $modelRoot 'stt\whisper\hf_cache'
+$whisperVersions = @()
+if ($AsrModel -in 'whisper_turbo','all') { $whisperVersions += 'openai/whisper-large-v3-turbo' }
+if ($AsrModel -in 'whisper_large_v3','all') { $whisperVersions += 'openai/whisper-large-v3' }
+if ($AsrModel -in 'whisper_small','all') { $whisperVersions += 'openai/whisper-small' }
+if ($AsrModel -in 'anime_whisper','all') { $whisperVersions += 'litagin/anime-whisper' }
+if ($AsrModel -in 'kotoba_whisper_v2','all') { $whisperVersions += 'kotoba-tech/kotoba-whisper-v2.0-faster' }
+foreach ($version in $whisperVersions) {
+    $whisperSnapshots = Join-Path $whisperCache ("models--{0}\snapshots" -f $version.Replace('/', '--'))
+    $whisperReady = (Test-Path -LiteralPath $whisperSnapshots -PathType Container) -and
+        (@(Get-ChildItem -LiteralPath $whisperSnapshots -Directory | Where-Object {
+            $ct2 = (Test-Path -LiteralPath (Join-Path $_.FullName 'model.bin') -PathType Leaf) -and
+                ((Test-Path -LiteralPath (Join-Path $_.FullName 'vocabulary.json') -PathType Leaf) -or
+                 (Test-Path -LiteralPath (Join-Path $_.FullName 'vocabulary.txt') -PathType Leaf))
+            $hfSnapshot = (Test-Path -LiteralPath (Join-Path $_.FullName 'config.json') -PathType Leaf) -and
+            ((Test-Path -LiteralPath (Join-Path $_.FullName 'tokenizer.json') -PathType Leaf) -or
+             (Test-Path -LiteralPath (Join-Path $_.FullName 'vocab.json') -PathType Leaf)) -and
+            ((Test-Path -LiteralPath (Join-Path $_.FullName 'model.safetensors') -PathType Leaf) -or
+             (Test-Path -LiteralPath (Join-Path $_.FullName 'pytorch_model.bin') -PathType Leaf))
+            $ct2 -or $hfSnapshot
+        }).Count -gt 0)
+    if (-not $whisperReady) { Write-Error ("Missing {0} snapshot: {1}" -f $version, $whisperSnapshots) }
+    Write-Host ("[OK]   {0}: {1}" -f $version, $whisperSnapshots) -ForegroundColor Green
 }
 Write-Host 'Asset check passed.' -ForegroundColor Green

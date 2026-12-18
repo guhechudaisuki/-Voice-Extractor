@@ -117,7 +117,7 @@ def union_selected(first, second, *, change_points=()):
     return output, audit
 
 
-def attach_transcripts(candidates, fragments):
+def attach_transcripts(candidates, fragments, *, forced_language=None):
     """Attach actual ASR text/words by input index; keep every audio fence."""
     from .s06_transcription import S06TranscriptionMethods
     from ..pipeline_common import _language_from_text
@@ -140,7 +140,7 @@ def attach_transcripts(candidates, fragments):
         cleaned = text.strip()
         candidate.text = candidate.whisper_text = cleaned
         base_lang = languages.most_common(1)[0][0] if languages else "auto"
-        candidate.language = _language_from_text(cleaned, base_lang)
+        candidate.language = _language_from_text(cleaned, base_lang, forced_language=forced_language)
         candidate.diagnostics.update(
             transcript_pending=not bool(cleaned),
             stt_fragment_count=len(kept_parts),

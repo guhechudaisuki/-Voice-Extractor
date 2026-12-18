@@ -211,8 +211,10 @@ def program_ready(resource: Path) -> bool:
         valid_hashes, _, _ = _accepted_resource_hashes(resource)
         marker_sha = str(marker.get('sha256') or '').lower()
         return (bool(marker_sha) and marker_sha in valid_hashes
-                and all((resource / file).is_file() for file in REQUIRED_MODEL_FILES)
-                and all((resource / file).is_file() for file in marker['files']))
+                and (resource / 'desktop_worker.py').is_file()
+                and (resource / 'extractor/pipeline.py').is_file()
+                and all((resource / file).is_file() for file in marker['files']
+                        if Path(file).as_posix() not in REQUIRED_MODEL_FILES))
     except (OSError, ValueError, KeyError, TypeError):
         return False
 
@@ -224,7 +226,6 @@ def portable_bundle_ready(resource: Path) -> bool:
     return (
         (resource / 'desktop_worker.py').is_file()
         and (resource / 'extractor/pipeline.py').is_file()
-        and all((resource / file).is_file() for file in REQUIRED_MODEL_FILES)
     )
 
 
@@ -295,7 +296,7 @@ def ensure_program_files(root: Path, reporter) -> Path:
                         'launcher/studio_backend.py', 'launcher/studio_server.py',
                         'launcher/studio_window.py', 'launcher/desktop_settings.py',
                         'tools/ffmpeg.exe', 'tools/ffprobe.exe', 'dependencies/uvr5/vr.py',
-                        'dependencies/eres2net/ERes2NetV2.py', *REQUIRED_MODEL_FILES)
+                        'dependencies/eres2net/ERes2NetV2.py')
             if not all((staged / name).is_file() for name in required):
                 raise RuntimeError('运行文件不完整，请重新下载发布版本')
             old_files: set[str] = set()

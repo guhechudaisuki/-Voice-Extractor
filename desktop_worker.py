@@ -51,6 +51,8 @@ def main() -> int:
         return 2
 
     request_path = Path(sys.argv[1]).resolve()
+    api_key = os.environ.pop("VOICE_EXTRACT_LLM_API_KEY", "")
+    asr_api_key = os.environ.pop("VOICE_EXTRACT_ASR_API_KEY", "")
     report_runtime = False
     try:
         request = json.loads(request_path.read_text(encoding="utf-8"))
@@ -88,6 +90,11 @@ def main() -> int:
         export_all_speakers = bool(request.get("export_all_speakers", False))
         options_data = request.get("options", {})
         options = PipelineOptions(
+            stt_language=options_data.get("stt_language", "auto"),
+            asr_engine=options_data.get("asr_engine", "whisper"),
+            asr_model=options_data.get("asr_model", "whisper_turbo"),
+            asr_model_path=options_data.get("asr_model_path", ""),
+            use_llm_correction=bool(options_data.get("use_llm_correction", False)),
             use_diarization=bool(options_data.get("use_diarization", True)),
             use_target_extract=bool(options_data.get("use_diarization", True) and options_data.get("use_target_extract", True)),
             use_stt=bool(options_data.get("use_stt", True)),
@@ -131,7 +138,11 @@ def main() -> int:
         if not options.use_diarization or not options.use_target_extract:
             active_roles, references, negative_groups = [], [], []
             export_all_speakers = options.use_diarization
-        pipeline = ExtractionPipeline(options=options)
+        llm_config = dict(request.get("llm_config") or {})
+        llm_config["api_key"] = api_key
+        asr_api_config = dict(request.get("asr_api_config") or {})
+        asr_api_config["api_key"] = asr_api_key
+        pipeline = ExtractionPipeline(options=options, llm_config=llm_config, asr_api_config=asr_api_config)
         if options.use_diarization and len(active_roles) == 1 and not export_all_speakers:
             batch = pipeline.run_many(
                 active_roles[0]["references"],

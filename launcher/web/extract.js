@@ -22,6 +22,15 @@ export function initExtractView(container, ctx) {
     parsePastedPaths,
     mediaUrl,
     updateSettings,
+    switchView,
+    getAsrModels,
+    CUSTOM_ASR_ENGINES,
+    resolveAsrEngine,
+    isAsrApiConfigured,
+    resolveEffectiveAsrModel,
+    renderInstalledAsrModelOptionsHtml,
+    renderCustomAsrEngineOptionsHtml,
+    renderSttLanguageOptionsHtml,
     openInstallModal,
   } = ctx;
 
@@ -46,6 +55,11 @@ export function initExtractView(container, ctx) {
       use_diarization: initDiarize,
       use_target_extract: initTarget,
       use_stt: initStt,
+      stt_language: store.settings.stt_language || "auto",
+      asr_engine: store.settings.asr_engine || "auto",
+      asr_model: store.settings.asr_model ?? "whisper_turbo",
+      asr_model_path: store.settings.asr_model_path || "",
+      use_llm_correction: Boolean(store.settings.use_llm_correction),
       speaker_threshold: store.settings.speaker_threshold ?? 0.68,
       export_sample_rate: store.settings.export_sample_rate ?? 16000,
       use_overlap_detector: store.settings.use_overlap_detector ?? true,
@@ -70,6 +84,12 @@ export function initExtractView(container, ctx) {
     },
     logOpen: false,
     playingPath: "",
+  };
+
+  let lastSyncedAsrPrefs = {
+    asr_model: String(store.settings.asr_model ?? "").trim(),
+    asr_engine: String(store.settings.asr_engine || "auto").trim(),
+    asr_model_path: String(store.settings.asr_model_path || ""),
   };
 
   // Inline audio player for reference clips & live extracted rows
@@ -225,6 +245,53 @@ export function initExtractView(container, ctx) {
                 <input type="checkbox" id="opt-stt" />
                 <span>STT 台词识别</span>
               </label>
+            </div>
+            <div class="stt-subpanel" id="ext-stt-subpanel">
+              <div class="param-grid stt-subpanel-grid">
+                <div class="param-control">
+                  <div class="param-control-head">
+                    <span>ASR 识别模型</span>
+                  </div>
+                  <div class="asr-model-control-row">
+                    <select class="select select-sm" id="opt-asr-model"></select>
+                    <button class="btn btn-xs btn-ghost asr-manage-btn" id="opt-asr-manage-btn" type="button" title="安装或删除本地 AI / ASR 模型">管理模型</button>
+                  </div>
+                </div>
+                <div class="param-control">
+                  <div class="param-control-head">
+                    <span>识别语种</span>
+                  </div>
+                  <select class="select select-sm" id="opt-stt-lang"></select>
+                </div>
+              </div>
+              <div class="stt-custom-panel is-hidden" id="ext-custom-asr-row">
+                <div class="stt-custom-engine-row">
+                  <span class="stt-custom-label">接入方式</span>
+                  <select class="select select-sm" id="opt-asr-engine" aria-label="自定义 ASR 接入方式"></select>
+                </div>
+                <div class="stt-custom-local-row" id="ext-custom-asr-local-row">
+                  <input class="input input-sm mono" id="opt-asr-path" type="text" placeholder="本地模型目录路径…" style="flex:1;min-width:0;" />
+                  <button class="btn btn-xs" id="btn-pick-asr-path" type="button">选择目录</button>
+                </div>
+                <div class="stt-asr-api-bar is-hidden" id="ext-asr-api-bar">
+                  <div class="stt-asr-api-main">
+                    <span class="pill" id="ext-asr-api-pill">未配置</span>
+                    <span class="stt-asr-api-info truncate" id="ext-asr-api-info">尚未配置 ASR API</span>
+                  </div>
+                  <button class="btn btn-xs btn-accent-soft" id="btn-goto-asr-api-settings" type="button">前往配置 ASR API</button>
+                </div>
+              </div>
+              <div class="stt-paraformer-hint is-hidden" id="ext-paraformer-hint">Paraformer 为普通话专用模型，外语或粤语请改选 Whisper 系列</div>
+              <div class="stt-llm-row">
+                <label class="check-label" title="提取后仅发送台词与对齐字幕纯文本给 LLM 做纠偏，不上传音频">
+                  <input type="checkbox" id="opt-llm-correct" />
+                  <span>提取后启用 LLM 字幕纠偏</span>
+                </label>
+                <div class="stt-llm-warn is-hidden" id="ext-llm-unconfigured">
+                  <span>尚未配置 LLM 接口</span>
+                  <button class="btn btn-xs btn-accent-soft" id="btn-goto-llm-settings" type="button">前往配置</button>
+                </div>
+              </div>
             </div>
             <div class="param-grid" style="margin-bottom:12px;">
               <label class="check-label"><input type="checkbox" id="opt-overlap" /><span>过滤多人重叠</span></label>
@@ -552,6 +619,154 @@ export function initExtractView(container, ctx) {
     if (sttEl) {
       sttEl.checked = useStt;
       sttEl.closest(".pipeline-switch")?.classList.toggle("is-on", useStt);
+    }
+
+    // Compact STT subpanel (hidden & disabled when STT is turned off)
+    const sttSubpanel = container.querySelector("#ext-stt-subpanel");
+    const asrModelSel = container.querySelector("#opt-asr-model");
+    const asrManageBtn = container.querySelector("#opt-asr-manage-btn");
+    const sttLangSel = container.querySelector("#opt-stt-lang");
+    const customAsrRow = container.querySelector("#ext-custom-asr-row");
+    const customAsrLocalRow = container.querySelector("#ext-custom-asr-local-row");
+    const asrApiBar = container.querySelector("#ext-asr-api-bar");
+    const asrApiPill = container.querySelector("#ext-asr-api-pill");
+    const asrApiInfo = container.querySelector("#ext-asr-api-info");
+    const asrApiGotoBtn = container.querySelector("#btn-goto-asr-api-settings");
+    const asrEngineSel = container.querySelector("#opt-asr-engine");
+    const asrPathInput = container.querySelector("#opt-asr-path");
+    const pickAsrPathBtn = container.querySelector("#btn-pick-asr-path");
+    const paraHintEl = container.querySelector("#ext-paraformer-hint");
+    const llmCorrectChk = container.querySelector("#opt-llm-correct");
+    const llmWarnEl = container.querySelector("#ext-llm-unconfigured");
+
+    const boot = store.bootstrap || {};
+    const rawAsrModel = String(state.options.asr_model ?? "").trim();
+    const effectiveModel =
+      typeof resolveEffectiveAsrModel === "function"
+        ? resolveEffectiveAsrModel(rawAsrModel, boot)
+        : rawAsrModel;
+    state.options.asr_model = effectiveModel;
+
+    const curAsrEngine =
+      typeof resolveAsrEngine === "function"
+        ? resolveAsrEngine(effectiveModel, state.options.asr_engine || "auto", boot)
+        : state.options.asr_engine || "auto";
+    state.options.asr_engine = curAsrEngine;
+
+    if (sttSubpanel) {
+      sttSubpanel.classList.toggle("is-hidden", !useStt);
+    }
+    if (asrModelSel && typeof renderInstalledAsrModelOptionsHtml === "function") {
+      asrModelSel.innerHTML = renderInstalledAsrModelOptionsHtml(effectiveModel, boot);
+      asrModelSel.value = effectiveModel;
+      asrModelSel.disabled = !useStt;
+    }
+    if (asrManageBtn) {
+      asrManageBtn.disabled = !useStt;
+    }
+    if (sttLangSel && typeof renderSttLanguageOptionsHtml === "function") {
+      const curLang = String(state.options.stt_language || "auto").trim().toLowerCase() || "auto";
+      sttLangSel.innerHTML = renderSttLanguageOptionsHtml(curLang, boot);
+      sttLangSel.value = curLang;
+      sttLangSel.disabled = !useStt;
+    }
+
+    const isCustomAsr = effectiveModel === "custom";
+    const isApiEngine = isCustomAsr && curAsrEngine === "openai_api";
+    if (customAsrRow) {
+      customAsrRow.classList.toggle("is-hidden", !isCustomAsr);
+    }
+    if (asrEngineSel) {
+      if (typeof renderCustomAsrEngineOptionsHtml === "function") {
+        asrEngineSel.innerHTML = renderCustomAsrEngineOptionsHtml(curAsrEngine);
+      } else if (Array.isArray(CUSTOM_ASR_ENGINES)) {
+        asrEngineSel.innerHTML = CUSTOM_ASR_ENGINES.map(
+          (item) => `<option value="${escapeHtml(item.value)}">${escapeHtml(item.label)}</option>`
+        ).join("");
+      }
+      asrEngineSel.value = curAsrEngine;
+      asrEngineSel.disabled = !useStt || !isCustomAsr;
+    }
+    if (customAsrLocalRow) {
+      customAsrLocalRow.classList.toggle("is-hidden", !isCustomAsr || isApiEngine);
+    }
+    if (asrPathInput) {
+      if (document.activeElement !== asrPathInput) {
+        asrPathInput.value = String(state.options.asr_model_path || "");
+      }
+      asrPathInput.disabled = !useStt || !isCustomAsr || isApiEngine;
+    }
+    if (pickAsrPathBtn) {
+      pickAsrPathBtn.disabled = !useStt || !isCustomAsr || isApiEngine;
+    }
+    if (asrApiBar) {
+      asrApiBar.classList.toggle("is-hidden", !isApiEngine);
+      if (isApiEngine) {
+        const apiBaseUrl = String(store.settings.asr_api_base_url || "").trim();
+        const apiModel = String(store.settings.asr_api_model || "").trim();
+        const apiKeySet = Boolean(store.settings.asr_api_key_set);
+        const apiReady = typeof isAsrApiConfigured === "function" ? isAsrApiConfigured(store.settings) : false;
+        asrApiBar.classList.toggle("is-configured", apiReady);
+        asrApiBar.classList.toggle("is-unconfigured", !apiReady);
+        if (apiReady) {
+          const summary = `${apiModel} · ${apiBaseUrl}`;
+          if (asrApiPill) {
+            asrApiPill.textContent = "已配置";
+            asrApiPill.className = "pill pill-success";
+          }
+          if (asrApiInfo) {
+            asrApiInfo.textContent = summary;
+            asrApiInfo.title = summary;
+            asrApiInfo.classList.add("mono");
+          }
+          if (asrApiGotoBtn) {
+            asrApiGotoBtn.textContent = "修改配置";
+            asrApiGotoBtn.className = "btn btn-xs btn-ghost";
+          }
+        } else {
+          const missingKeyOnly = Boolean(apiBaseUrl && apiModel && !apiKeySet);
+          const hint = missingKeyOnly
+            ? "ASR API 尚未设置 API Key"
+            : "尚未配置 ASR API（Base URL / Model / Key）";
+          if (asrApiPill) {
+            asrApiPill.textContent = missingKeyOnly ? "缺 Key" : "未配置";
+            asrApiPill.className = "pill pill-amber";
+          }
+          if (asrApiInfo) {
+            asrApiInfo.textContent = hint;
+            asrApiInfo.title = hint;
+            asrApiInfo.classList.remove("mono");
+          }
+          if (asrApiGotoBtn) {
+            asrApiGotoBtn.textContent = "前往配置 ASR API";
+            asrApiGotoBtn.className = "btn btn-xs btn-accent-soft";
+          }
+        }
+      }
+    }
+    if (paraHintEl) {
+      let hintText = "";
+      if (effectiveModel === "funasr_paraformer" || (isCustomAsr && curAsrEngine === "funasr")) {
+        hintText = "Paraformer 为普通话专用模型，外语或粤语请改选 Whisper 或 SenseVoice 系列";
+      } else if (effectiveModel === "anime_whisper" || effectiveModel === "kotoba_whisper_v2") {
+        hintText = "当前为日语专精模型，中文或多语种素材请改选 Whisper 通用版或 SenseVoice";
+      } else if (effectiveModel === "sensevoice_small" || (isCustomAsr && curAsrEngine === "sensevoice_onnx")) {
+        hintText = "SenseVoiceSmall 专精中/粤/英/日/韩 5 语种极速识别";
+      }
+      paraHintEl.textContent = hintText;
+      paraHintEl.classList.toggle("is-hidden", !hintText);
+    }
+    if (llmCorrectChk) {
+      llmCorrectChk.checked = Boolean(state.options.use_llm_correction);
+      llmCorrectChk.disabled = !useStt;
+    }
+    if (llmWarnEl) {
+      const llmConfigured = Boolean(
+        String(store.settings.llm_base_url || "").trim() &&
+          String(store.settings.llm_model || "").trim() &&
+          store.settings.llm_api_key_set
+      );
+      llmWarnEl.classList.toggle("is-hidden", !(useStt && state.options.use_llm_correction && !llmConfigured));
     }
 
     // Adaptive decluttering: hide role/exclusion sections without clearing in-memory lists
@@ -1313,6 +1528,38 @@ export function initExtractView(container, ctx) {
       const useDiarize = Boolean(state.options.use_diarization);
       const useTarget = Boolean(useDiarize && state.options.use_target_extract);
       const useStt = Boolean(state.options.use_stt);
+      const selectedAsrModel = String(state.options.asr_model ?? "").trim();
+      const resolvedAsrEngine =
+        typeof resolveAsrEngine === "function"
+          ? resolveAsrEngine(selectedAsrModel, state.options.asr_engine || "auto", store.bootstrap)
+          : state.options.asr_engine || "auto";
+      const isCustomAsr = selectedAsrModel === "custom";
+      const isOpenAiApiAsr = isCustomAsr && resolvedAsrEngine === "openai_api";
+      const selectedAsrPath =
+        isCustomAsr && !isOpenAiApiAsr ? String(state.options.asr_model_path || "").trim() : "";
+
+      if (useStt && isCustomAsr) {
+        if (isOpenAiApiAsr) {
+          const apiReady = typeof isAsrApiConfigured === "function" ? isAsrApiConfigured(store.settings) : false;
+          if (!apiReady) {
+            const goSettings = await modal.confirm({
+              title: "尚未配置 ASR API 接口",
+              message:
+                "当前已选择「OpenAI 兼容 ASR API」，但尚未在设置页完成 Base URL、Model 或 API Key 配置。\n是否立即前往设置页进行配置？",
+              confirmText: "前往配置 ASR API",
+              cancelText: "取消",
+            });
+            if (goSettings) {
+              switchView?.("settings", { focusSection: "asr-api" });
+            }
+            return;
+          }
+        } else if (!selectedAsrPath) {
+          toast.warn("已选择自定义本地 ASR 模型，请先填写或选择本地模型目录");
+          container.querySelector("#opt-asr-path")?.focus();
+          return;
+        }
+      }
       const targetRoles = useTarget
         ? state.roles
             .filter((r) => r.references.length > 0)
@@ -1352,6 +1599,11 @@ export function initExtractView(container, ctx) {
           use_diarization: useDiarize,
           use_target_extract: useTarget,
           use_stt: useStt,
+          stt_language: String(state.options.stt_language || "auto").trim().toLowerCase() || "auto",
+          asr_engine: resolvedAsrEngine,
+          asr_model: selectedAsrModel,
+          asr_model_path: selectedAsrPath,
+          use_llm_correction: Boolean(useStt && state.options.use_llm_correction),
           export_video_clips: false,
           speaker_threshold: Number(state.options.speaker_threshold),
           export_sample_rate: Number(state.options.export_sample_rate),
@@ -1798,6 +2050,84 @@ export function initExtractView(container, ctx) {
     updateSettings?.({ use_stt: state.options.use_stt }, { silent: true }).catch(() => {});
   });
 
+  // Compact STT subpanel bindings
+  container.querySelector("#opt-asr-manage-btn")?.addEventListener("click", () => {
+    openInstallModal?.();
+  });
+
+  container.querySelector("#opt-asr-model").addEventListener("change", (ev) => {
+    const prevModel = String(state.options.asr_model ?? "").trim();
+    const nextModel = String(ev.target.value || "").trim();
+    if (!nextModel) return;
+    state.options.asr_model = nextModel;
+    if (nextModel === "custom") {
+      if (prevModel !== "custom") {
+        const hasLocalPath = Boolean(String(state.options.asr_model_path || "").trim());
+        const apiReady = typeof isAsrApiConfigured === "function" ? isAsrApiConfigured(store.settings) : false;
+        state.options.asr_engine = !hasLocalPath && apiReady ? "openai_api" : "auto";
+      } else {
+        state.options.asr_engine =
+          typeof resolveAsrEngine === "function"
+            ? resolveAsrEngine("custom", state.options.asr_engine || "auto", store.bootstrap)
+            : state.options.asr_engine || "auto";
+      }
+    } else {
+      state.options.asr_engine =
+        typeof resolveAsrEngine === "function"
+          ? resolveAsrEngine(nextModel, state.options.asr_engine || "auto", store.bootstrap)
+          : "whisper";
+    }
+    renderParams();
+  });
+
+  container.querySelector("#opt-asr-engine").addEventListener("change", (ev) => {
+    const rawEngine = String(ev.target.value || "auto").trim();
+    state.options.asr_engine =
+      typeof resolveAsrEngine === "function"
+        ? resolveAsrEngine("custom", rawEngine, store.bootstrap)
+        : rawEngine || "auto";
+    renderParams();
+  });
+
+  const optAsrPathEl = container.querySelector("#opt-asr-path");
+  optAsrPathEl.addEventListener("input", () => {
+    state.options.asr_model_path = optAsrPathEl.value;
+  });
+  optAsrPathEl.addEventListener("change", () => {
+    state.options.asr_model_path = String(optAsrPathEl.value || "").trim();
+  });
+
+  container.querySelector("#btn-pick-asr-path").addEventListener("click", async () => {
+    try {
+      const folder = await api.post("/api/dialog/pick-folder", {
+        title: "选择自定义本地 ASR 模型目录",
+        initial_dir: optAsrPathEl.value || store.bootstrap?.install_root || "",
+      });
+      if (!folder) return;
+      state.options.asr_model_path = folder;
+      optAsrPathEl.value = folder;
+    } catch (err) {
+      toast.error(`选择目录失败：${err.message}`);
+    }
+  });
+
+  container.querySelector("#btn-goto-asr-api-settings")?.addEventListener("click", () => {
+    switchView?.("settings", { focusSection: "asr-api" });
+  });
+
+  container.querySelector("#opt-stt-lang").addEventListener("change", (ev) => {
+    state.options.stt_language = String(ev.target.value || "auto").trim().toLowerCase() || "auto";
+  });
+
+  container.querySelector("#opt-llm-correct").addEventListener("change", (ev) => {
+    state.options.use_llm_correction = Boolean(ev.target.checked);
+    renderParams();
+  });
+
+  container.querySelector("#btn-goto-llm-settings").addEventListener("click", () => {
+    switchView?.("settings", { focusSection: "llm" });
+  });
+
   // Parameter bindings
   const bindOptCheck = (sel, key) => {
     container.querySelector(sel).addEventListener("change", (ev) => {
@@ -1957,6 +2287,33 @@ export function initExtractView(container, ctx) {
       if (prefs.use_stt !== undefined) {
         state.options.use_stt = Boolean(prefs.use_stt);
       }
+      if (prefs.stt_language !== undefined) {
+        state.options.stt_language = String(prefs.stt_language || "auto").trim().toLowerCase() || "auto";
+      }
+      if (prefs.asr_model !== undefined) {
+        const nextPrefModel = String(prefs.asr_model ?? "").trim();
+        if (nextPrefModel !== lastSyncedAsrPrefs.asr_model) {
+          state.options.asr_model = nextPrefModel;
+          lastSyncedAsrPrefs.asr_model = nextPrefModel;
+        }
+      }
+      if (prefs.asr_engine !== undefined) {
+        const nextPrefEngine = String(prefs.asr_engine || "auto").trim() || "auto";
+        if (nextPrefEngine !== lastSyncedAsrPrefs.asr_engine) {
+          state.options.asr_engine = nextPrefEngine;
+          lastSyncedAsrPrefs.asr_engine = nextPrefEngine;
+        }
+      }
+      if (prefs.asr_model_path !== undefined) {
+        const nextPrefPath = String(prefs.asr_model_path || "");
+        if (nextPrefPath !== lastSyncedAsrPrefs.asr_model_path) {
+          state.options.asr_model_path = nextPrefPath;
+          lastSyncedAsrPrefs.asr_model_path = nextPrefPath;
+        }
+      }
+      if (prefs.use_llm_correction !== undefined) {
+        state.options.use_llm_correction = Boolean(prefs.use_llm_correction);
+      }
       state.options.speaker_threshold = prefs.speaker_threshold ?? state.options.speaker_threshold;
       state.options.export_sample_rate = prefs.export_sample_rate ?? state.options.export_sample_rate;
       state.options.use_overlap_detector = prefs.use_overlap_detector ?? state.options.use_overlap_detector;
@@ -1965,7 +2322,13 @@ export function initExtractView(container, ctx) {
       state.options.export_all_sentences = prefs.export_all_sentences ?? state.options.export_all_sentences;
       state.options.cleanup_work = prefs.cleanup_work ?? state.options.cleanup_work;
       renderParams();
+    } else {
+      renderParams();
     }
+  });
+
+  bus.on("bootstrap:updated", () => {
+    renderParams();
   });
 
   // Initial render

@@ -269,6 +269,14 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             return backend.heartbeat()
         if path == "/api/shutdown":
             return {"closing": True}
+        if path == "/api/bootstrap/remove-model":
+            return backend.remove_asr_model(data)
+        if path == "/api/bootstrap/remove-group":
+            return backend.remove_model_group(data)
+        if path == "/api/asr/test":
+            return backend.test_asr_api(data)
+        if path == "/api/llm/test":
+            return backend.test_llm(data)
         if path in ("/api/bootstrap/scan", "/api/bootstrap/install"):
             return backend.bootstrap(path.rsplit("/", 1)[1], data)
         if path == "/api/dialog/pick-folder":
@@ -331,11 +339,13 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             return backend.merge_corpus(data)
         if path == "/api/batches/import-folder":
             return backend.import_audio_folder(data.get("folder"))
-        match = re.fullmatch(r"/api/batches/([^/]+)/(review|stt|seeds|export|undo-edit|segments/(?:split|merge|reassign|create|excise)|speakers/(rename|merge|export-seeds))", path)
+        match = re.fullmatch(r"/api/batches/([^/]+)/(review|stt|llm-correct|seeds|export|undo-edit|segments/(?:split|merge|reassign|create|excise)|speakers/(rename|merge|export-seeds))", path)
         if match:
             name, action, speaker_action = match.groups()
             if action == "undo-edit":
                 return backend.undo_batch_edit(name)
+            if action == "llm-correct":
+                return backend.correct_batch_with_llm(name, data)
             if action == "stt":
                 return backend.transcribe_batch_segments(name, data)
             if action == "review":

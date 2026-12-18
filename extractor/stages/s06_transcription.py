@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .. import pipeline_common as common
+from ..llm_correction import is_runaway_repetition
 
 
 class S06TranscriptionMethods:
@@ -11,16 +12,7 @@ class S06TranscriptionMethods:
         r"ご視聴ありがとうございました|チャンネル登録|次回もお楽しみに|"
         r"amara\.org|youtube|niconico|bilibili|[（(]?完[)）]?|[。.．…\-—~～*✦✧ ]+)$"
     )
-    _REPEAT_RUN_RE = common.re.compile(r"(.{1,6}?)\1{7,}")
-
-    @classmethod
-    def _is_runaway_repetition(cls, text: str) -> bool:
-        """Detect Whisper decoder loop artifacts such as 'あああああああああ'."""
-        cleaned = common.re.sub(r"[\s、。,，.．!！?？…・\-—~～]+", "", str(text or ""))
-        if len(cleaned) < 8:
-            return False
-        longest = max((len(m.group(0)) for m in cls._REPEAT_RUN_RE.finditer(cleaned)), default=0)
-        return longest / len(cleaned) >= 0.70
+    _is_runaway_repetition = staticmethod(is_runaway_repetition)
 
     @classmethod
     def _is_hallucinated_text(cls, text: str) -> bool:
@@ -268,7 +260,7 @@ class S06TranscriptionMethods:
                 if languages
                 else "auto"
             )
-            sentence_language = common._language_from_text(text, language)
+            sentence_language = common._language_from_text(text, language, forced_language=self.options.stt_language)
             corrected, correction_info = self._correct_text_with_subtitle(
                 text, sentence_language, audio_start, audio_end,
                 self._subtitle_guide)

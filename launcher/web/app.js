@@ -449,6 +449,7 @@ const SSE_EVENTS = [
   "update_progress",
   "runtime_progress",
   "segment_stt",
+  "llm_correction_progress",
 ];
 
 class EventBus {
@@ -712,6 +713,19 @@ export const store = {
     use_diarization: true,
     use_target_extract: true,
     use_stt: true,
+    stt_language: "auto",
+    asr_engine: "whisper",
+    asr_model: "whisper_turbo",
+    asr_model_path: "",
+    asr_api_base_url: "",
+    asr_api_model: "",
+    asr_api_key_set: false,
+    asr_api_key_masked: "",
+    use_llm_correction: false,
+    llm_base_url: "",
+    llm_model: "",
+    llm_api_key_set: false,
+    llm_api_key_masked: "",
     use_overlap_detector: true,
     use_singing_detector: true,
     branch_validation: false,
@@ -969,7 +983,7 @@ export function switchView(viewName, options = {}) {
   } else if (viewName === "extract" && store.controllers.extract) {
     store.controllers.extract.onActivate?.(options);
   } else if (viewName === "settings" && store.controllers.settings) {
-    store.controllers.settings.onActivate?.();
+    store.controllers.settings.onActivate?.(options);
   }
 }
 
@@ -1026,16 +1040,425 @@ export function getFeatureGroups(boot = store.bootstrap) {
   });
 }
 
+export const DEFAULT_ASR_MODELS = [
+  {
+    id: "whisper_turbo",
+    engine: "whisper",
+    label: "Whisper large-v3-turbo",
+    description: "全 100 语种通用，速度快、显存低（默认推荐）",
+    languages: "全 100 语种",
+    component_keys: ["whisper_cache", "vad_model"],
+    own_component_keys: ["whisper_cache"],
+    estimate_mb: 1550,
+    ready: false,
+    missing_keys: ["whisper_cache", "vad_model"],
+    missing_mb: 1550,
+    default: true,
+  },
+  {
+    id: "whisper_large_v3",
+    engine: "whisper",
+    label: "Whisper large-v3",
+    description: "全 100 语种高精度大模型，适合复杂口音与长难句",
+    languages: "全 100 语种",
+    component_keys: ["whisper_large_v3", "vad_model"],
+    own_component_keys: ["whisper_large_v3"],
+    estimate_mb: 2950,
+    ready: false,
+    missing_keys: ["whisper_large_v3", "vad_model"],
+    missing_mb: 2950,
+    default: false,
+  },
+  {
+    id: "whisper_small",
+    engine: "whisper",
+    label: "Whisper small",
+    description: "轻量 100 语种模型，低显存与纯 CPU 环境友好",
+    languages: "全 100 语种",
+    component_keys: ["whisper_small", "vad_model"],
+    own_component_keys: ["whisper_small"],
+    estimate_mb: 480,
+    ready: false,
+    missing_keys: ["whisper_small", "vad_model"],
+    missing_mb: 480,
+    default: false,
+  },
+  {
+    id: "anime_whisper",
+    engine: "whisper",
+    label: "Anime-Whisper",
+    description: "日语动漫与声优对白专精微调模型，二次元台词准确度高",
+    languages: "日语（动漫）",
+    component_keys: ["anime_whisper", "vad_model"],
+    own_component_keys: ["anime_whisper"],
+    estimate_mb: 1550,
+    ready: false,
+    missing_keys: ["anime_whisper", "vad_model"],
+    missing_mb: 1550,
+    default: false,
+  },
+  {
+    id: "kotoba_whisper_v2",
+    engine: "whisper",
+    label: "Kotoba-Whisper v2.0",
+    description: "日语极速高精度蒸馏模型，吞吐快、延迟低",
+    languages: "日语",
+    component_keys: ["kotoba_whisper_v2", "vad_model"],
+    own_component_keys: ["kotoba_whisper_v2"],
+    estimate_mb: 1500,
+    ready: false,
+    missing_keys: ["kotoba_whisper_v2", "vad_model"],
+    missing_mb: 1500,
+    default: false,
+  },
+  {
+    id: "sensevoice_small",
+    engine: "sensevoice_onnx",
+    label: "SenseVoiceSmall ONNX",
+    description: "中/粤/英/日/韩 极速识别，体积小巧、CPU 亦可流畅运行",
+    languages: "中/粤/英/日/韩",
+    component_keys: ["sensevoice_small", "vad_model"],
+    own_component_keys: ["sensevoice_small"],
+    estimate_mb: 230,
+    ready: false,
+    missing_keys: ["sensevoice_small", "vad_model"],
+    missing_mb: 230,
+    default: false,
+  },
+  {
+    id: "funasr_paraformer",
+    engine: "funasr",
+    label: "FunASR Paraformer",
+    description: "中文普通话极速模型，字准高、自动标点自然",
+    languages: "中文普通话",
+    component_keys: ["paraformer_model", "punc_model", "vad_model"],
+    own_component_keys: ["paraformer_model", "punc_model"],
+    estimate_mb: 1230,
+    ready: false,
+    missing_keys: ["paraformer_model", "punc_model", "vad_model"],
+    missing_mb: 1230,
+    default: false,
+  },
+];
+
+export const CUSTOM_ASR_ENGINES = [
+  { value: "auto", label: "自动识别本地目录（推荐）" },
+  { value: "whisper", label: "Whisper / CTranslate2（本地目录）" },
+  { value: "sensevoice_onnx", label: "ONNX ASR（SenseVoice / Sherpa 本地目录）" },
+  { value: "funasr", label: "FunASR（ModelScope 本地目录）" },
+  { value: "transformers", label: "Transformers 通用本地 ASR（HF 目录）" },
+  { value: "openai_api", label: "OpenAI 兼容 ASR API（在线 / 本地服务）" },
+];
+
+const _CUSTOM_ASR_ENGINE_SET = new Set(CUSTOM_ASR_ENGINES.map((item) => item.value));
+
+const _COMMON_STT_LANG_CODES = new Set(["auto", "ja", "zh", "yue", "en", "ko"]);
+
+export const DEFAULT_STT_LANGUAGES = [
+  { code: "auto", label: "自动检测", common: true },
+  { code: "ja", label: "日语 (ja)", common: true },
+  { code: "zh", label: "中文 / 普通话 (zh)", common: true },
+  { code: "yue", label: "粤语 (yue)", common: true },
+  { code: "en", label: "英语 (en)", common: true },
+  { code: "ko", label: "韩语 (ko)", common: true },
+  { code: "fr", label: "法语 (fr)", common: false },
+  { code: "de", label: "德语 (de)", common: false },
+  { code: "es", label: "西班牙语 (es)", common: false },
+  { code: "ru", label: "俄语 (ru)", common: false },
+  { code: "pt", label: "葡萄牙语 (pt)", common: false },
+  { code: "it", label: "意大利语 (it)", common: false },
+  { code: "th", label: "泰语 (th)", common: false },
+  { code: "vi", label: "越南语 (vi)", common: false },
+  { code: "id", label: "印度尼西亚语 (id)", common: false },
+  { code: "ar", label: "阿拉伯语 (ar)", common: false },
+  { code: "hi", label: "印地语 (hi)", common: false },
+  { code: "tr", label: "土耳其语 (tr)", common: false },
+  { code: "pl", label: "波兰语 (pl)", common: false },
+  { code: "nl", label: "荷兰语 (nl)", common: false },
+  { code: "sv", label: "瑞典语 (sv)", common: false },
+  { code: "uk", label: "乌克兰语 (uk)", common: false },
+  { code: "ms", label: "马来语 (ms)", common: false },
+  { code: "cs", label: "捷克语 (cs)", common: false },
+  { code: "ro", label: "罗马尼亚语 (ro)", common: false },
+  { code: "da", label: "丹麦语 (da)", common: false },
+  { code: "fi", label: "芬兰语 (fi)", common: false },
+  { code: "no", label: "挪威语 (no)", common: false },
+  { code: "hu", label: "匈牙利语 (hu)", common: false },
+  { code: "el", label: "希腊语 (el)", common: false },
+  { code: "he", label: "希伯来语 (he)", common: false },
+  { code: "ta", label: "泰米尔语 (ta)", common: false },
+  { code: "ur", label: "乌尔都语 (ur)", common: false },
+  { code: "bg", label: "保加利亚语 (bg)", common: false },
+  { code: "hr", label: "克罗地亚语 (hr)", common: false },
+  { code: "sk", label: "斯洛伐克语 (sk)", common: false },
+  { code: "sl", label: "斯洛文尼亚语 (sl)", common: false },
+  { code: "sr", label: "塞尔维亚语 (sr)", common: false },
+  { code: "ca", label: "加泰罗尼亚语 (ca)", common: false },
+  { code: "lt", label: "立陶宛语 (lt)", common: false },
+  { code: "lv", label: "拉脱维亚语 (lv)", common: false },
+  { code: "et", label: "爱沙尼亚语 (et)", common: false },
+  { code: "fa", label: "波斯语 (fa)", common: false },
+  { code: "bn", label: "孟加拉语 (bn)", common: false },
+  { code: "te", label: "泰卢固语 (te)", common: false },
+  { code: "ml", label: "马拉雅拉姆语 (ml)", common: false },
+  { code: "kn", label: "卡纳达语 (kn)", common: false },
+  { code: "mr", label: "马拉地语 (mr)", common: false },
+  { code: "pa", label: "旁遮普语 (pa)", common: false },
+  { code: "gu", label: "古吉拉特语 (gu)", common: false },
+  { code: "si", label: "僧伽罗语 (si)", common: false },
+  { code: "ne", label: "尼泊尔语 (ne)", common: false },
+  { code: "km", label: "高棉语 (km)", common: false },
+  { code: "lo", label: "老挝语 (lo)", common: false },
+  { code: "my", label: "缅甸语 (my)", common: false },
+  { code: "bo", label: "藏语 (bo)", common: false },
+  { code: "tl", label: "他加禄语 (tl)", common: false },
+  { code: "jw", label: "爪哇语 (jw)", common: false },
+  { code: "su", label: "巽他语 (su)", common: false },
+  { code: "af", label: "南非荷兰语 (af)", common: false },
+  { code: "sw", label: "斯瓦希里语 (sw)", common: false },
+  { code: "sq", label: "阿尔巴尼亚语 (sq)", common: false },
+  { code: "mk", label: "马其顿语 (mk)", common: false },
+  { code: "bs", label: "波斯尼亚语 (bs)", common: false },
+  { code: "is", label: "冰岛语 (is)", common: false },
+  { code: "cy", label: "威尔士语 (cy)", common: false },
+  { code: "eu", label: "巴斯克语 (eu)", common: false },
+  { code: "gl", label: "加利西亚语 (gl)", common: false },
+  { code: "oc", label: "奥克语 (oc)", common: false },
+  { code: "br", label: "布列塔尼语 (br)", common: false },
+  { code: "la", label: "拉丁语 (la)", common: false },
+  { code: "mi", label: "毛利语 (mi)", common: false },
+  { code: "az", label: "阿塞拜疆语 (az)", common: false },
+  { code: "hy", label: "亚美尼亚语 (hy)", common: false },
+  { code: "ka", label: "格鲁吉亚语 (ka)", common: false },
+  { code: "kk", label: "哈萨克语 (kk)", common: false },
+  { code: "uz", label: "乌兹别克语 (uz)", common: false },
+  { code: "mn", label: "蒙古语 (mn)", common: false },
+  { code: "be", label: "白俄罗斯语 (be)", common: false },
+  { code: "tg", label: "塔吉克语 (tg)", common: false },
+  { code: "tk", label: "土库曼语 (tk)", common: false },
+  { code: "tt", label: "鞑靼语 (tt)", common: false },
+  { code: "ba", label: "巴什基尔语 (ba)", common: false },
+  { code: "sd", label: "信德语 (sd)", common: false },
+  { code: "ps", label: "普什图语 (ps)", common: false },
+  { code: "am", label: "阿姆哈拉语 (am)", common: false },
+  { code: "so", label: "索马里语 (so)", common: false },
+  { code: "ha", label: "豪萨语 (ha)", common: false },
+  { code: "yo", label: "约鲁巴语 (yo)", common: false },
+  { code: "sn", label: "绍纳语 (sn)", common: false },
+  { code: "ln", label: "林加拉语 (ln)", common: false },
+  { code: "mg", label: "马尔加什语 (mg)", common: false },
+  { code: "ht", label: "海地克里奥尔语 (ht)", common: false },
+  { code: "yi", label: "意第绪语 (yi)", common: false },
+  { code: "fo", label: "法罗语 (fo)", common: false },
+  { code: "nn", label: "新挪威语 (nn)", common: false },
+  { code: "mt", label: "马耳他语 (mt)", common: false },
+  { code: "sa", label: "梵语 (sa)", common: false },
+  { code: "lb", label: "卢森堡语 (lb)", common: false },
+  { code: "as", label: "阿萨姆语 (as)", common: false },
+  { code: "haw", label: "夏威夷语 (haw)", common: false },
+];
+
+export function getAsrModels(boot = store.bootstrap) {
+  const scan = boot?.inspection || {};
+  const raw = Array.isArray(scan.asr_models) && scan.asr_models.length ? scan.asr_models : null;
+  const fallbackById = new Map(DEFAULT_ASR_MODELS.map((m) => [m.id, m]));
+  if (raw) {
+    return raw
+      .filter((m) => m && typeof m === "object" && m.id)
+      .map((m) => {
+        const fb = fallbackById.get(m.id) || {};
+        const compKeys = Array.isArray(m.component_keys) ? m.component_keys : fb.component_keys || [];
+        const ownKeys = Array.isArray(m.own_component_keys) ? m.own_component_keys : fb.own_component_keys || [];
+        const missingKeys = Array.isArray(m.missing_keys) ? m.missing_keys : [];
+        const estMb = Number(m.estimate_mb ?? fb.estimate_mb ?? 0);
+        const ready = Boolean(m.ready);
+        return {
+          id: String(m.id),
+          engine: String(m.engine || fb.engine || "whisper"),
+          label: String(m.label || fb.label || m.id),
+          description: String(m.description || fb.description || ""),
+          languages: String(m.languages || fb.languages || ""),
+          component_keys: compKeys,
+          own_component_keys: ownKeys,
+          estimate_mb: estMb,
+          ready,
+          missing_keys: missingKeys,
+          missing_mb: Number(m.missing_mb ?? (ready ? 0 : estMb)),
+          default: Boolean(m.default ?? fb.default ?? false),
+        };
+      });
+  }
+
+  // Fallback when backend has not yet returned inspection.asr_models
+  const compRows = Array.isArray(scan.component_rows) ? scan.component_rows : [];
+  const compMap = new Map(compRows.map((r) => [r.key, r]));
+  return DEFAULT_ASR_MODELS.map((fb) => {
+    if (!compRows.length) return { ...fb };
+    const matchedRows = fb.component_keys.map((k) => compMap.get(k)).filter(Boolean);
+    if (matchedRows.length === 0) return { ...fb };
+    const missingKeys = fb.component_keys.filter((k) => {
+      const row = compMap.get(k);
+      return !row || !row.ready;
+    });
+    const missingMb = missingKeys.reduce((acc, k) => acc + Number(compMap.get(k)?.download_mb || 0), 0);
+    const ready = missingKeys.length === 0;
+    return {
+      ...fb,
+      ready,
+      missing_keys: missingKeys,
+      missing_mb: ready ? 0 : missingMb || fb.estimate_mb,
+    };
+  });
+}
+
+export function resolveAsrEngine(modelId, currentEngine = "auto", boot = store.bootstrap) {
+  const id = String(modelId || "").trim();
+  const normalizedEngine = String(currentEngine || "").trim();
+  if (id === "custom") {
+    return _CUSTOM_ASR_ENGINE_SET.has(normalizedEngine) ? normalizedEngine : "auto";
+  }
+  if (!id) {
+    return _CUSTOM_ASR_ENGINE_SET.has(normalizedEngine) ? normalizedEngine : "auto";
+  }
+  const matched = getAsrModels(boot).find((m) => m.id === id);
+  if (matched?.engine) return matched.engine;
+  if (id === "funasr_paraformer") return "funasr";
+  if (id === "sensevoice_small") return "sensevoice_onnx";
+  return "whisper";
+}
+
+export function isAsrApiConfigured(settings = store.settings) {
+  const baseUrl = String(settings?.asr_api_base_url || "").trim();
+  const model = String(settings?.asr_api_model || "").trim();
+  return Boolean(baseUrl && model && settings?.asr_api_key_set);
+}
+
+export function resolveEffectiveAsrModel(selectedModel, boot = store.bootstrap) {
+  const sel = String(selectedModel ?? "").trim();
+  if (sel === "custom") return "custom";
+  const installed = getAsrModels(boot).filter((m) => m.ready === true);
+  if (installed.length === 0) return "";
+  if (sel && installed.some((m) => m.id === sel)) return sel;
+  return (installed.find((m) => m.default) || installed[0]).id;
+}
+
+export function renderInstalledAsrModelOptionsHtml(selectedModel, boot = store.bootstrap) {
+  const sel = String(selectedModel ?? "").trim();
+  const installed = getAsrModels(boot).filter((m) => m.ready === true);
+  const effective = resolveEffectiveAsrModel(sel, boot);
+  const parts = [];
+
+  if (installed.length === 0) {
+    parts.push(
+      `<option value="" disabled ${effective !== "custom" ? "selected" : ""}>暂无已下载模型（可点击管理模型或选自定义）</option>`
+    );
+  } else {
+    for (const m of installed) {
+      const displayLabel =
+        m.id === "funasr_paraformer" && !String(m.label || "").includes("普通话")
+          ? `${m.label}（普通话）`
+          : m.label;
+      parts.push(
+        `<option value="${escapeHtml(m.id)}" ${m.id === effective ? "selected" : ""}>${escapeHtml(displayLabel)}</option>`
+      );
+    }
+  }
+
+  parts.push(`<option value="custom" ${effective === "custom" ? "selected" : ""}>自定义模型…</option>`);
+  return parts.join("");
+}
+
+export function renderCustomAsrEngineOptionsHtml(selectedEngine = "auto") {
+  const norm = String(selectedEngine || "").trim();
+  const effective = _CUSTOM_ASR_ENGINE_SET.has(norm) ? norm : "auto";
+  return CUSTOM_ASR_ENGINES.map(
+    (item) =>
+      `<option value="${escapeHtml(item.value)}" ${item.value === effective ? "selected" : ""}>${escapeHtml(item.label)}</option>`
+  ).join("");
+}
+
+export function getSttLanguages(boot = store.bootstrap) {
+  const raw = Array.isArray(boot?.stt_languages) && boot.stt_languages.length ? boot.stt_languages : null;
+  if (!raw) return DEFAULT_STT_LANGUAGES.map((item) => ({ ...item }));
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const code = String(item.code || "").trim().toLowerCase();
+    if (!code || seen.has(code)) continue;
+    seen.add(code);
+    const rawLabel = String(item.label || code).trim();
+    const displayLabel =
+      code === "auto" || rawLabel.toLowerCase().includes(`(${code})`)
+        ? rawLabel
+        : `${rawLabel} (${code})`;
+    out.push({
+      code,
+      label: displayLabel,
+      common: typeof item.common === "boolean" ? item.common : _COMMON_STT_LANG_CODES.has(code),
+    });
+  }
+  if (!seen.has("auto")) {
+    out.unshift({ code: "auto", label: "自动检测", common: true });
+  }
+  return out;
+}
+
+export function renderSttLanguageOptionsHtml(selectedCode = "auto", boot = store.bootstrap) {
+  const sel = String(selectedCode || "auto").trim().toLowerCase() || "auto";
+  const langs = getSttLanguages(boot);
+  const commonItems = [];
+  const otherItems = [];
+  let foundSelected = false;
+
+  for (const item of langs) {
+    if (item.code === sel) foundSelected = true;
+    if (item.code === "auto" || item.common) {
+      commonItems.push(item);
+    } else {
+      otherItems.push(item);
+    }
+  }
+  // Ensure "auto" is always first in common group
+  commonItems.sort((a, b) => (a.code === "auto" ? -1 : b.code === "auto" ? 1 : 0));
+
+  const renderOpt = (item) =>
+    `<option value="${escapeHtml(item.code)}" ${item.code === sel ? "selected" : ""}>${escapeHtml(item.label)}</option>`;
+
+  const parts = [];
+  if (!foundSelected) {
+    parts.push(`<option value="${escapeHtml(sel)}" selected>${escapeHtml(sel.toUpperCase())} (${escapeHtml(sel)})</option>`);
+  }
+  if (commonItems.length) {
+    parts.push(`<optgroup label="常用语种">${commonItems.map(renderOpt).join("")}</optgroup>`);
+  }
+  if (otherItems.length) {
+    parts.push(`<optgroup label="全部语种 (Whisper 100)">${otherItems.map(renderOpt).join("")}</optgroup>`);
+  }
+  return parts.join("");
+}
+
 export function calcGroupsDownloadStats(boot, selectedKeys, options = {}) {
   const scan = boot?.inspection || {};
   const compat = boot?.runtime_compat || scan.runtime_compat || null;
   const groups = getFeatureGroups(boot);
+  const asrModelsList = getAsrModels(boot);
   const compRows = Array.isArray(scan.component_rows) ? scan.component_rows : [];
   const compMap = new Map(compRows.map((r) => [r.key, r]));
   const selectedSet = new Set(selectedKeys || []);
   const chosenGroups = groups.filter((g) => selectedSet.has(g.key));
 
-  if (chosenGroups.length === 0) {
+  const hasExplicitAsr = Array.isArray(options?.asrModels) || options?.asrModels instanceof Set;
+  const explicitAsrIds = hasExplicitAsr ? new Set(Array.from(options.asrModels).filter(Boolean)) : null;
+  const chosenAsrObjs = selectedSet.has("stt")
+    ? hasExplicitAsr
+      ? asrModelsList.filter((m) => explicitAsrIds.has(m.id))
+      : []
+    : [];
+  const nonSttChosenGroups = chosenGroups.filter((g) => g.key !== "stt");
+  const sttEffectiveSelected = selectedSet.has("stt") && (!hasExplicitAsr || chosenAsrObjs.length > 0);
+
+  if (nonSttChosenGroups.length === 0 && !sttEffectiveSelected) {
     return {
       totalMb: 0,
       compMb: 0,
@@ -1047,9 +1470,23 @@ export function calcGroupsDownloadStats(boot, selectedKeys, options = {}) {
   }
 
   const uniqueCompKeys = new Set();
-  for (const g of chosenGroups) {
+  for (const g of nonSttChosenGroups) {
     for (const ck of g.component_keys) uniqueCompKeys.add(ck);
     for (const mk of g.missing_keys) uniqueCompKeys.add(mk);
+  }
+  if (sttEffectiveSelected) {
+    if (hasExplicitAsr) {
+      for (const m of chosenAsrObjs) {
+        for (const ck of m.component_keys) uniqueCompKeys.add(ck);
+        for (const mk of m.missing_keys) uniqueCompKeys.add(mk);
+      }
+    } else {
+      const sttGroup = chosenGroups.find((g) => g.key === "stt");
+      if (sttGroup) {
+        for (const ck of sttGroup.component_keys) uniqueCompKeys.add(ck);
+        for (const mk of sttGroup.missing_keys) uniqueCompKeys.add(mk);
+      }
+    }
   }
 
   let compMb = 0;
@@ -1062,9 +1499,38 @@ export function calcGroupsDownloadStats(boot, selectedKeys, options = {}) {
         missingCompKeys.push(ck);
       }
     }
+    // Fallback if a selected unready ASR model's keys are not yet present in component_rows
+    if (sttEffectiveSelected && hasExplicitAsr) {
+      for (const m of chosenAsrObjs) {
+        if (m.ready) continue;
+        const ownOrAll = m.own_component_keys.length ? m.own_component_keys : m.component_keys;
+        const knownInCompMap = ownOrAll.some((ck) => compMap.has(ck));
+        if (!knownInCompMap) {
+          compMb += Number(m.missing_mb || m.estimate_mb || 0);
+          for (const mk of m.missing_keys.length ? m.missing_keys : m.component_keys) {
+            if (!missingCompKeys.includes(mk)) missingCompKeys.push(mk);
+          }
+        }
+      }
+    }
   } else {
-    for (const g of chosenGroups) {
+    for (const g of nonSttChosenGroups) {
       if (!g.ready) compMb += Number(g.own_missing_mb || 0);
+    }
+    if (sttEffectiveSelected) {
+      if (hasExplicitAsr) {
+        for (const m of chosenAsrObjs) {
+          if (!m.ready) {
+            compMb += Number(m.missing_mb || m.estimate_mb || 0);
+            for (const mk of m.missing_keys.length ? m.missing_keys : m.component_keys) {
+              if (!missingCompKeys.includes(mk)) missingCompKeys.push(mk);
+            }
+          }
+        }
+      } else {
+        const sttGroup = chosenGroups.find((g) => g.key === "stt");
+        if (sttGroup && !sttGroup.ready) compMb += Number(sttGroup.own_missing_mb || 0);
+      }
     }
   }
 
@@ -1093,7 +1559,13 @@ export function calcGroupsDownloadStats(boot, selectedKeys, options = {}) {
     }
   }
   const totalMb = Math.round(compMb + runtimeMb);
-  const allReady = chosenGroups.every((g) => g.ready) && missingCompKeys.length === 0 && runtimeMb === 0;
+  const nonSttReady = nonSttChosenGroups.every((g) => g.ready);
+  const sttReady = !sttEffectiveSelected
+    ? true
+    : hasExplicitAsr
+    ? chosenAsrObjs.every((m) => m.ready)
+    : Boolean(chosenGroups.find((g) => g.key === "stt")?.ready);
+  const allReady = nonSttReady && sttReady && missingCompKeys.length === 0 && runtimeMb === 0;
 
   return {
     totalMb,
@@ -1105,7 +1577,7 @@ export function calcGroupsDownloadStats(boot, selectedKeys, options = {}) {
   };
 }
 
-export function openInstallModal(installSpec = null, { onInstalled } = {}) {
+export function openInstallModal(installSpec = null, { onInstalled, _restoreSelection = null } = {}) {
   const isDemandMode = Boolean(installSpec && installSpec.needs_install);
   let unsub = null;
   let closed = false;
@@ -1125,6 +1597,7 @@ export function openInstallModal(installSpec = null, { onInstalled } = {}) {
     const missingComps = Array.isArray(installSpec.missing_components) ? installSpec.missing_components : [];
     const totalMb = Math.round(Number(installSpec.total_download_mb || 0));
     const compKeys = Array.isArray(installSpec.component_keys) ? installSpec.component_keys : [];
+    const demandAsrModels = Array.isArray(installSpec.asr_models) ? installSpec.asr_models : null;
 
     const rowsHtml = [
       missingRuntime
@@ -1223,6 +1696,9 @@ export function openInstallModal(installSpec = null, { onInstalled } = {}) {
                 mode: "portable",
                 component_keys: compKeys,
               };
+              if (demandAsrModels && demandAsrModels.length > 0) {
+                installPayload.asr_models = demandAsrModels;
+              }
               if (
                 compKeys.length === 0 &&
                 missingRuntime &&
@@ -1250,42 +1726,436 @@ export function openInstallModal(installSpec = null, { onInstalled } = {}) {
     return handle;
   }
 
-  // Manual component management mode (opened from Settings)
+  // Manual component management mode (opened from Settings or Extract)
   const boot = store.bootstrap || {};
   const groups = getFeatureGroups(boot);
-  const allGroupsReady = groups.length > 0 && groups.every((g) => g.ready) && Number(boot.inspection?.runtime_missing_mb || 0) <= 0;
-  const selectedNew = new Set();
+  const nonSttGroups = groups.filter((g) => g.key !== "stt");
+  const asrModels = getAsrModels(boot);
+  const readyAsrCount = asrModels.filter((m) => m.ready).length;
+  const allNonSttReady = nonSttGroups.every((g) => g.ready);
+  const allAsrReady = asrModels.length > 0 && asrModels.every((m) => m.ready);
+  const hasAnyReadyModel = nonSttGroups.some((g) => g.ready) || readyAsrCount > 0;
+  const allEverythingReady = allNonSttReady && allAsrReady && Number(boot.inspection?.runtime_missing_mb || 0) <= 0;
+
+  const compRows = Array.isArray(boot.inspection?.component_rows) ? boot.inspection.component_rows : [];
+  const compMap = new Map(compRows.map((r) => [r.key, r]));
+  const estimateGroupMb = (g) => {
+    const keys = Array.isArray(g.component_keys) ? g.component_keys : [];
+    const sum = keys.reduce((acc, k) => acc + Number(compMap.get(k)?.download_mb || 0), 0);
+    return Math.round(sum);
+  };
+
+  const selectedNewGroups = new Set(
+    (_restoreSelection?.groups || []).filter((k) => nonSttGroups.some((g) => g.key === k && !g.ready))
+  );
+  const selectedNewAsr = new Set(
+    (_restoreSelection?.asr || []).filter((id) => asrModels.some((m) => m.id === id && !m.ready))
+  );
+
+  const captureSnapshot = () => ({
+    groups: Array.from(selectedNewGroups),
+    asr: Array.from(selectedNewAsr),
+  });
+
+  const openRemoveAsrConfirm = (model) => {
+    const restoreSnapshot = captureSnapshot();
+    const estMb = Math.round(Number(model.estimate_mb || 0));
+    let removing = false;
+    let confirmClosed = false;
+    modal.open({
+      title: "删除已安装的 ASR 模型",
+      bodyHtml: `
+        <p style="margin:0;color:var(--text-secondary);line-height:1.55;">
+          确认删除本地模型「<strong style="color:var(--text-primary);">${escapeHtml(model.label)}</strong>」？<br />
+          删除后预计可释放约 <span class="mono" style="color:var(--accent);">${estMb > 0 ? `${estMb} MB` : "若干"}</span> 磁盘空间，后续随时可按需重新下载。
+        </p>
+      `,
+      footerButtons: [
+        {
+          id: "im-rm-cancel",
+          label: "取消",
+          className: "btn-ghost",
+          onClick: () => {
+            if (removing) return;
+            openInstallModal(null, { onInstalled, _restoreSelection: restoreSnapshot });
+          },
+        },
+        {
+          id: "im-rm-confirm",
+          label: "确认删除",
+          className: "btn-danger",
+          onClick: async ({ footer, button }) => {
+            if (removing) return;
+            removing = true;
+            const cancelBtn = footer?.querySelector("#im-rm-cancel");
+            button.disabled = true;
+            if (cancelBtn) cancelBtn.disabled = true;
+            button.textContent = "删除中…";
+            try {
+              const res = await api.post("/api/bootstrap/remove-model", { model_id: model.id });
+              if (res?.inspection && store.bootstrap) {
+                store.bootstrap = { ...store.bootstrap, inspection: res.inspection };
+              }
+              await refreshBootstrap().catch(() => {});
+              const freed = Math.round(Number(res?.freed_mb ?? estMb ?? 0));
+              toast.success(
+                freed > 0
+                  ? `已删除「${model.label}」，释放约 ${freed} MB 磁盘空间`
+                  : `已删除「${model.label}」`
+              );
+              if (!confirmClosed) {
+                openInstallModal(null, { onInstalled, _restoreSelection: restoreSnapshot });
+              }
+            } catch (err) {
+              removing = false;
+              button.disabled = false;
+              if (cancelBtn) cancelBtn.disabled = false;
+              button.textContent = "确认删除";
+              toast.error(`删除模型失败：${err.message}`);
+            }
+          },
+        },
+      ],
+      onClose: () => {
+        confirmClosed = true;
+      },
+    });
+  };
+
+  const openRemoveGroupConfirm = (group) => {
+    const restoreSnapshot = captureSnapshot();
+    const isDiarize = group.key === "diarize";
+    const targetGroup = nonSttGroups.find((g) => g.key === "target_extract");
+    const targetReady = Boolean(targetGroup?.ready);
+    const estMb = estimateGroupMb(group) + (isDiarize && targetReady && targetGroup ? estimateGroupMb(targetGroup) : 0);
+    const cascadeHtml = isDiarize
+      ? targetReady
+        ? `<br />注意：「<strong style="color:var(--text-primary);">提取人物</strong>」依赖「声纹切人」，本次删除将<strong style="color:var(--sem-partial);">一并级联清理「提取人物」</strong>相关模型。`
+        : `<br />注意：若已安装「提取人物」，删除「声纹切人」时会一并级联清理。`
+      : `<br />仅清理「提取人物」专用声纹校验模型，保留「声纹切人」底座与已安装的语音识别模型。`;
+    const spaceHtml =
+      estMb > 0
+        ? `<br />预计可释放约 <span class="mono" style="color:var(--accent);">${estMb} MB</span> 磁盘空间。`
+        : "";
+    let removing = false;
+    let confirmClosed = false;
+
+    modal.open({
+      title: `删除「${group.label}」模型组件`,
+      bodyHtml: `
+        <p style="margin:0;color:var(--text-secondary);line-height:1.6;">
+          确认删除核心模型组「<strong style="color:var(--text-primary);">${escapeHtml(group.label)}</strong>」？${cascadeHtml}${spaceHtml}<br />
+          删空本地模型后仍可正常使用纯音频审听工作台，后续随时可重新按需安装。
+        </p>
+      `,
+      footerButtons: [
+        {
+          id: "im-rm-cancel",
+          label: "取消",
+          className: "btn-ghost",
+          onClick: () => {
+            if (removing) return;
+            openInstallModal(null, { onInstalled, _restoreSelection: restoreSnapshot });
+          },
+        },
+        {
+          id: "im-rm-confirm",
+          label: "确认删除",
+          className: "btn-danger",
+          onClick: async ({ footer, button }) => {
+            if (removing) return;
+            removing = true;
+            const cancelBtn = footer?.querySelector("#im-rm-cancel");
+            button.disabled = true;
+            if (cancelBtn) cancelBtn.disabled = true;
+            button.textContent = "删除中…";
+            try {
+              const res = await api.post("/api/bootstrap/remove-group", { group_key: group.key });
+              if (res?.inspection && store.bootstrap) {
+                store.bootstrap = { ...store.bootstrap, inspection: res.inspection };
+              }
+              await refreshBootstrap().catch(() => {});
+              const freed = Math.round(Number(res?.freed_mb || 0));
+              toast.success(
+                freed > 0
+                  ? `已删除「${group.label}」，释放约 ${freed} MB 磁盘空间`
+                  : `已删除「${group.label}」模型组件`
+              );
+              if (!confirmClosed) {
+                openInstallModal(null, { onInstalled, _restoreSelection: restoreSnapshot });
+              }
+            } catch (err) {
+              removing = false;
+              button.disabled = false;
+              if (cancelBtn) cancelBtn.disabled = false;
+              button.textContent = "确认删除";
+              toast.error(`删除模型组失败：${err.message}`);
+            }
+          },
+        },
+      ],
+      onClose: () => {
+        confirmClosed = true;
+      },
+    });
+  };
+
+  const openRemoveAllModelsConfirm = () => {
+    const restoreSnapshot = captureSnapshot();
+    let removing = false;
+    let confirmClosed = false;
+
+    modal.open({
+      title: "清空全部 AI 模型",
+      bodyHtml: `
+        <p style="margin:0;color:var(--text-secondary);line-height:1.6;">
+          确认清空本地已下载的全部 AI 模型组件（包括核心声纹模型与全部语音识别模型）？<br />
+          <strong style="color:var(--text-primary);">将删除全部本地 AI 模型，仅保留零模型音频审听工作台，后续随时可重新按需安装。</strong>
+        </p>
+      `,
+      footerButtons: [
+        {
+          id: "im-rm-cancel",
+          label: "取消",
+          className: "btn-ghost",
+          onClick: () => {
+            if (removing) return;
+            openInstallModal(null, { onInstalled, _restoreSelection: restoreSnapshot });
+          },
+        },
+        {
+          id: "im-rm-confirm",
+          label: "确认清空全部模型",
+          className: "btn-danger",
+          onClick: async ({ footer, button }) => {
+            if (removing) return;
+            removing = true;
+            const cancelBtn = footer?.querySelector("#im-rm-cancel");
+            button.disabled = true;
+            if (cancelBtn) cancelBtn.disabled = true;
+            button.textContent = "清空中…";
+            try {
+              const res = await api.post("/api/bootstrap/remove-group", { group_key: "all_models" });
+              if (res?.inspection && store.bootstrap) {
+                store.bootstrap = { ...store.bootstrap, inspection: res.inspection };
+              }
+              await refreshBootstrap().catch(() => {});
+              const freed = Math.round(Number(res?.freed_mb || 0));
+              toast.success(
+                freed > 0
+                  ? `已清空全部本地 AI 模型，释放约 ${freed} MB 磁盘空间`
+                  : "已清空全部本地 AI 模型，当前为零模型纯审听工作台"
+              );
+              if (!confirmClosed) {
+                openInstallModal(null, { onInstalled, _restoreSelection: { groups: [], asr: [] } });
+              }
+            } catch (err) {
+              removing = false;
+              button.disabled = false;
+              if (cancelBtn) cancelBtn.disabled = false;
+              button.textContent = "确认清空全部模型";
+              toast.error(`清空模型失败：${err.message}`);
+            }
+          },
+        },
+      ],
+      onClose: () => {
+        confirmClosed = true;
+      },
+    });
+  };
+
+  const manualReasonText = allEverythingReady
+    ? "所有本地 AI 模型组件与语音识别模型均已就绪；可按需删除闲置模型释放磁盘空间。"
+    : !hasAnyReadyModel
+    ? "当前为零模型纯审听工作台；按需勾选要安装的功能模块或语音识别模型即可补装。"
+    : "按需勾选要补充安装的功能模块或语音识别模型，已就绪项无需重复下载；已装模型可随时清理。";
+
+  const footerButtons = [];
+  if (hasAnyReadyModel) {
+    footerButtons.push({
+      id: "im-clear-all-btn",
+      label: "清空全部 AI 模型",
+      className: "btn-ghost im-clear-all-btn",
+      onClick: () => {
+        if (installing) return;
+        openRemoveAllModelsConfirm();
+      },
+    });
+  }
+  footerButtons.push(
+    { id: "im-cancel-btn", label: "关闭", className: "btn-ghost" },
+    {
+      id: "im-install-btn",
+      label: "安装所选组件",
+      className: "btn-primary",
+      disabled: true,
+      onClick: async ({ body, footer, close, button }) => {
+        if (installing || (selectedNewGroups.size === 0 && selectedNewAsr.size === 0)) return;
+        const chosenNonStt = nonSttGroups.map((g) => g.key).filter((k) => selectedNewGroups.has(k));
+        const chosenAsr = asrModels.map((m) => m.id).filter((id) => selectedNewAsr.has(id));
+        if (!chosenNonStt.length && !chosenAsr.length) return;
+        const chosenGroups = [...chosenNonStt, ...(chosenAsr.length ? ["stt"] : [])];
+        const stats = calcGroupsDownloadStats(boot, chosenGroups, { asrModels: chosenAsr });
+
+        installing = true;
+        const cancelBtn = footer?.querySelector("#im-cancel-btn");
+        const clearAllBtn = footer?.querySelector("#im-clear-all-btn");
+        button.disabled = true;
+        if (cancelBtn) cancelBtn.disabled = true;
+        if (clearAllBtn) clearAllBtn.disabled = true;
+        body.querySelectorAll(".im-group-chk, .im-asr-chk, .im-group-remove-btn, .im-asr-remove-btn").forEach((el) => {
+          el.disabled = true;
+        });
+
+        const progWrap = body.querySelector("#im-prog-wrap");
+        const msgEl = body.querySelector("#im-prog-msg");
+        const pctEl = body.querySelector("#im-prog-pct");
+        const fillEl = body.querySelector("#im-prog-fill");
+        progWrap?.classList.remove("is-hidden");
+        if (msgEl) msgEl.textContent = "正在启动所选组件安装…";
+        if (pctEl) pctEl.textContent = "0%";
+        if (fillEl) fillEl.style.width = "0%";
+
+        const restore = () => {
+          installing = false;
+          if (cancelBtn) cancelBtn.disabled = false;
+          if (clearAllBtn) clearAllBtn.disabled = false;
+          body.querySelectorAll(".im-group-chk").forEach((el) => {
+            const g = nonSttGroups.find((item) => item.key === el.dataset.groupKey);
+            if (g && !g.ready) el.disabled = false;
+          });
+          body.querySelectorAll(".im-asr-chk").forEach((el) => {
+            const m = asrModels.find((item) => item.id === el.dataset.asrId);
+            if (m && !m.ready) el.disabled = false;
+          });
+          body.querySelectorAll(".im-group-remove-btn, .im-asr-remove-btn").forEach((el) => {
+            el.disabled = false;
+          });
+          syncManualSummary();
+        };
+
+        cleanupSub();
+        unsub = bus.on("bootstrap_progress", async (ev) => {
+          if (closed) return;
+          const pct = Math.max(0, Math.min(100, Math.round((Number(ev.progress) || 0) * 100)));
+          if (msgEl && ev.message) msgEl.textContent = ev.message;
+          if (pctEl) pctEl.textContent = `${pct}%`;
+          if (fillEl) fillEl.style.width = `${pct}%`;
+
+          if (ev.status === "complete") {
+            cleanupSub();
+            try {
+              await refreshBootstrap();
+            } catch {
+              // ignore
+            }
+            if (closed) return;
+            close();
+            toast.success("所选 AI 模型组件已安装完成");
+            if (typeof onInstalled === "function") {
+              onInstalled(ev.result);
+            }
+          } else if (ev.status === "error") {
+            cleanupSub();
+            restore();
+            const errMsg = ev.error || ev.message || "未知错误";
+            if (msgEl) msgEl.textContent = `安装失败：${errMsg}`;
+            toast.error(`组件安装失败：${errMsg}`, 6500);
+          }
+        });
+
+        try {
+          const installPayload = {
+            install_root: store.bootstrap?.install_root || "",
+            mode: "portable",
+            selected_groups: chosenGroups,
+            asr_models: chosenAsr,
+          };
+          if (stats.missingCompKeys.length > 0) {
+            installPayload.component_keys = stats.missingCompKeys;
+          }
+          await api.post("/api/bootstrap/install", installPayload);
+        } catch (err) {
+          if (closed) return;
+          cleanupSub();
+          restore();
+          if (msgEl) msgEl.textContent = `启动安装失败：${err.message}`;
+          toast.error(`启动安装失败：${err.message}`);
+        }
+      },
+    }
+  );
 
   const handle = modal.open({
     title: "管理 AI 模型组件",
+    size: "lg",
     bodyHtml: `
-      <p class="install-modal-reason">${
-        allGroupsReady
-          ? "所有本地 AI 模型组件均已就绪。"
-          : "勾选需要补充安装的功能模块，已就绪模块无需重复下载。"
-      }</p>
+      <p class="install-modal-reason">${escapeHtml(manualReasonText)}</p>
       <div class="feature-group-list" id="im-group-list">
-        ${groups
+        ${nonSttGroups
           .map((g) => {
             const ownMb = Math.round(Number(g.own_missing_mb || 0));
-            const statusPill = g.ready
-              ? `<span class="pill pill-success">已就绪</span>`
+            const estMb = estimateGroupMb(g);
+            const actionsHtml = g.ready
+              ? `<span class="pill pill-success">已就绪</span>
+                 <button type="button" class="btn btn-xs btn-ghost im-group-remove-btn" data-remove-group="${escapeHtml(g.key)}" title="${
+                   estMb > 0 ? `删除「${escapeHtml(g.label)}」释放约 ${estMb} MB 空间` : `删除「${escapeHtml(g.label)}」模型组件`
+                 }">删除</button>`
               : `<span class="pill pill-amber mono">${ownMb > 0 ? `待下载 ${ownMb} MB` : "待安装"}</span>`;
             return `
-              <label class="feature-group-item ${g.ready ? "is-ready" : ""}" data-group-row="${escapeHtml(g.key)}">
-                <div class="feature-group-main">
+              <div class="feature-group-item im-group-row ${g.ready ? "is-ready" : ""}" data-group-row="${escapeHtml(g.key)}">
+                <label class="feature-group-main">
                   <input type="checkbox" class="im-group-chk" data-group-key="${escapeHtml(g.key)}" ${g.ready ? "checked disabled" : ""} />
                   <div class="feature-group-info">
                     <span class="feature-group-title">${escapeHtml(g.label)}</span>
                     <span class="feature-group-desc">${escapeHtml(g.description)}</span>
                   </div>
-                </div>
-                ${statusPill}
-              </label>
+                </label>
+                <div class="asr-model-actions">${actionsHtml}</div>
+              </div>
             `;
           })
           .join("")}
       </div>
+
+      <div class="im-asr-section">
+        <div class="im-asr-head">
+          <span class="im-asr-title">STT 语音识别模型（按需勾选，避免冗余）</span>
+          <span class="pill mono ${readyAsrCount > 0 ? "pill-success" : ""}">已装 ${readyAsrCount} / ${asrModels.length}</span>
+        </div>
+        <div class="feature-group-list im-asr-list" id="im-asr-list">
+          ${asrModels
+            .map((m) => {
+              const dlMb = Math.round(Number(m.missing_mb || m.estimate_mb || 0));
+              const estMb = Math.round(Number(m.estimate_mb || 0));
+              return `
+                <div class="feature-group-item im-asr-row ${m.ready ? "is-ready" : ""}" data-asr-row="${escapeHtml(m.id)}">
+                  <label class="feature-group-main">
+                    <input type="checkbox" class="im-asr-chk" data-asr-id="${escapeHtml(m.id)}" ${m.ready ? "checked disabled" : ""} />
+                    <div class="feature-group-info">
+                      <div class="asr-model-title-row">
+                        <span class="feature-group-title">${escapeHtml(m.label)}</span>
+                        ${m.languages ? `<span class="asr-lang-tag">${escapeHtml(m.languages)}</span>` : ""}
+                      </div>
+                      <span class="feature-group-desc">${escapeHtml(m.description)}${estMb > 0 ? ` · 约 ${estMb} MB` : ""}</span>
+                    </div>
+                  </label>
+                  <div class="asr-model-actions">
+                    ${
+                      m.ready
+                        ? `<span class="pill pill-success">已就绪</span>
+                           <button type="button" class="btn btn-xs btn-ghost im-asr-remove-btn" data-remove-asr="${escapeHtml(m.id)}" title="删除此模型释放约 ${estMb} MB 空间">删除</button>`
+                        : `<span class="pill pill-amber mono">${dlMb > 0 ? `待下载 ${dlMb} MB` : "待安装"}</span>`
+                    }
+                  </div>
+                </div>
+              `;
+            })
+            .join("")}
+        </div>
+      </div>
+
       <div class="install-comp-summary">
         <span id="im-manual-note"></span>
         <span class="pill mono" id="im-manual-mb">0 MB</span>
@@ -1298,110 +2168,39 @@ export function openInstallModal(installSpec = null, { onInstalled } = {}) {
         <div class="progress-track"><div class="progress-fill" id="im-prog-fill"></div></div>
       </div>
     `,
-    footerButtons: [
-      { id: "im-cancel-btn", label: "关闭", className: "btn-ghost" },
-      {
-        id: "im-install-btn",
-        label: "安装所选组件",
-        className: "btn-primary",
-        disabled: true,
-        onClick: async ({ body, footer, close, button }) => {
-          if (installing || selectedNew.size === 0) return;
-          const chosen = groups.map((g) => g.key).filter((k) => selectedNew.has(k));
-          if (!chosen.length) return;
-          installing = true;
-          const cancelBtn = footer?.querySelector("#im-cancel-btn");
-          button.disabled = true;
-          if (cancelBtn) cancelBtn.disabled = true;
-          body.querySelectorAll(".im-group-chk").forEach((el) => {
-            el.disabled = true;
-          });
-
-          const progWrap = body.querySelector("#im-prog-wrap");
-          const msgEl = body.querySelector("#im-prog-msg");
-          const pctEl = body.querySelector("#im-prog-pct");
-          const fillEl = body.querySelector("#im-prog-fill");
-          progWrap?.classList.remove("is-hidden");
-          if (msgEl) msgEl.textContent = "正在启动所选组件安装…";
-          if (pctEl) pctEl.textContent = "0%";
-          if (fillEl) fillEl.style.width = "0%";
-
-          const restore = () => {
-            installing = false;
-            if (cancelBtn) cancelBtn.disabled = false;
-            body.querySelectorAll(".im-group-chk").forEach((el) => {
-              const g = groups.find((item) => item.key === el.dataset.groupKey);
-              if (g && !g.ready) el.disabled = false;
-            });
-            syncManualSummary();
-          };
-
-          cleanupSub();
-          unsub = bus.on("bootstrap_progress", async (ev) => {
-            if (closed) return;
-            const pct = Math.max(0, Math.min(100, Math.round((Number(ev.progress) || 0) * 100)));
-            if (msgEl && ev.message) msgEl.textContent = ev.message;
-            if (pctEl) pctEl.textContent = `${pct}%`;
-            if (fillEl) fillEl.style.width = `${pct}%`;
-
-            if (ev.status === "complete") {
-              cleanupSub();
-              try {
-                await refreshBootstrap();
-              } catch {
-                // ignore
-              }
-              if (closed) return;
-              close();
-              toast.success("所选 AI 模型组件已安装完成");
-              if (typeof onInstalled === "function") {
-                onInstalled(ev.result);
-              }
-            } else if (ev.status === "error") {
-              cleanupSub();
-              restore();
-              const errMsg = ev.error || ev.message || "未知错误";
-              if (msgEl) msgEl.textContent = `安装失败：${errMsg}`;
-              toast.error(`组件安装失败：${errMsg}`, 6500);
-            }
-          });
-
-          try {
-            await api.post("/api/bootstrap/install", {
-              install_root: store.bootstrap?.install_root || "",
-              mode: "portable",
-              selected_groups: chosen,
-            });
-          } catch (err) {
-            if (closed) return;
-            cleanupSub();
-            restore();
-            if (msgEl) msgEl.textContent = `启动安装失败：${err.message}`;
-            toast.error(`启动安装失败：${err.message}`);
-          }
-        },
-      },
-    ],
+    footerButtons,
     onMount: ({ body, footer }) => {
       const noteEl = body.querySelector("#im-manual-note");
       const mbEl = body.querySelector("#im-manual-mb");
       const installBtn = footer?.querySelector("#im-install-btn");
-      const readyMap = new Map(groups.map((g) => [g.key, g.ready]));
+      const readyGroupMap = new Map(nonSttGroups.map((g) => [g.key, g.ready]));
+      const readyAsrMap = new Map(asrModels.map((m) => [m.id, m.ready]));
 
       const syncManualSummary = () => {
-        const chosen = groups.map((g) => g.key).filter((k) => selectedNew.has(k));
+        const chosenNonStt = nonSttGroups.map((g) => g.key).filter((k) => selectedNewGroups.has(k));
+        const chosenAsr = asrModels.map((m) => m.id).filter((id) => selectedNewAsr.has(id));
+        const chosenGroups = [...chosenNonStt, ...(chosenAsr.length ? ["stt"] : [])];
+
         body.querySelectorAll(".im-group-chk").forEach((el) => {
           const k = el.dataset.groupKey;
-          if (!readyMap.get(k)) {
-            el.checked = selectedNew.has(k);
+          if (!readyGroupMap.get(k)) {
+            el.checked = selectedNewGroups.has(k);
           }
           const row = el.closest("[data-group-row]");
-          if (row) row.classList.toggle("is-selected", !readyMap.get(k) && selectedNew.has(k));
+          if (row) row.classList.toggle("is-selected", !readyGroupMap.get(k) && selectedNewGroups.has(k));
+        });
+        body.querySelectorAll(".im-asr-chk").forEach((el) => {
+          const id = el.dataset.asrId;
+          if (!readyAsrMap.get(id)) {
+            el.checked = selectedNewAsr.has(id);
+          }
+          const row = el.closest("[data-asr-row]");
+          if (row) row.classList.toggle("is-selected", !readyAsrMap.get(id) && selectedNewAsr.has(id));
         });
 
-        const stats = calcGroupsDownloadStats(boot, chosen);
-        if (allGroupsReady) {
-          if (noteEl) noteEl.textContent = `已就绪 ${groups.length} / ${groups.length} 组`;
+        const stats = calcGroupsDownloadStats(boot, chosenGroups, { asrModels: chosenAsr });
+        if (allEverythingReady) {
+          if (noteEl) noteEl.textContent = `全部功能组与 ${asrModels.length} 个识别模型均已就绪`;
           if (mbEl) {
             mbEl.textContent = "无需下载";
             mbEl.className = "pill pill-success mono";
@@ -1409,8 +2208,8 @@ export function openInstallModal(installSpec = null, { onInstalled } = {}) {
           if (installBtn) installBtn.disabled = true;
           return;
         }
-        if (chosen.length === 0) {
-          if (noteEl) noteEl.textContent = "请选择需要安装的未就绪组件";
+        if (chosenNonStt.length === 0 && chosenAsr.length === 0) {
+          if (noteEl) noteEl.textContent = "勾选未安装的功能组或识别模型即可补装";
           if (mbEl) {
             mbEl.textContent = "0 MB";
             mbEl.className = "pill mono";
@@ -1418,8 +2217,11 @@ export function openInstallModal(installSpec = null, { onInstalled } = {}) {
           if (installBtn) installBtn.disabled = true;
           return;
         }
+        const parts = [];
+        if (chosenNonStt.length > 0) parts.push(`${chosenNonStt.length} 个功能组`);
+        if (chosenAsr.length > 0) parts.push(`${chosenAsr.length} 个识别模型`);
         const rtNote = stats.runtimeMb > 0 ? `（含运行环境约 ${stats.runtimeMb} MB）` : "";
-        if (noteEl) noteEl.textContent = `已选 ${chosen.length} 组待安装${rtNote}`;
+        if (noteEl) noteEl.textContent = `已选 ${parts.join(" + ")}待安装${rtNote}`;
         if (mbEl) {
           mbEl.textContent = `预计下载约 ${stats.totalMb} MB`;
           mbEl.className = "pill pill-amber mono";
@@ -1435,17 +2237,47 @@ export function openInstallModal(installSpec = null, { onInstalled } = {}) {
         if (!chk || chk.disabled) return;
         const key = chk.dataset.groupKey;
         if (chk.checked) {
-          selectedNew.add(key);
-          if (key === "target_extract" && !readyMap.get("diarize")) {
-            selectedNew.add("diarize");
+          selectedNewGroups.add(key);
+          if (key === "target_extract" && !readyGroupMap.get("diarize")) {
+            selectedNewGroups.add("diarize");
           }
         } else {
-          selectedNew.delete(key);
-          if (key === "diarize" && !readyMap.get("target_extract")) {
-            selectedNew.delete("target_extract");
+          selectedNewGroups.delete(key);
+          if (key === "diarize" && !readyGroupMap.get("target_extract")) {
+            selectedNewGroups.delete("target_extract");
           }
         }
         syncManualSummary();
+      });
+
+      body.querySelector("#im-group-list")?.addEventListener("click", (ev) => {
+        const rmBtn = ev.target.closest(".im-group-remove-btn");
+        if (!rmBtn || rmBtn.disabled || installing) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        const group = nonSttGroups.find((g) => g.key === rmBtn.dataset.removeGroup);
+        if (group) openRemoveGroupConfirm(group);
+      });
+
+      body.querySelector("#im-asr-list")?.addEventListener("change", (ev) => {
+        const chk = ev.target.closest(".im-asr-chk");
+        if (!chk || chk.disabled) return;
+        const id = chk.dataset.asrId;
+        if (chk.checked) {
+          selectedNewAsr.add(id);
+        } else {
+          selectedNewAsr.delete(id);
+        }
+        syncManualSummary();
+      });
+
+      body.querySelector("#im-asr-list")?.addEventListener("click", (ev) => {
+        const rmBtn = ev.target.closest(".im-asr-remove-btn");
+        if (!rmBtn || rmBtn.disabled || installing) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        const model = asrModels.find((m) => m.id === rmBtn.dataset.removeAsr);
+        if (model) openRemoveAsrConfirm(model);
       });
 
       syncManualSummary();
@@ -1543,6 +2375,15 @@ const _ctx = {
   switchView,
   refreshBootstrap,
   getFeatureGroups,
+  getAsrModels,
+  CUSTOM_ASR_ENGINES,
+  resolveAsrEngine,
+  isAsrApiConfigured,
+  resolveEffectiveAsrModel,
+  renderInstalledAsrModelOptionsHtml,
+  renderCustomAsrEngineOptionsHtml,
+  getSttLanguages,
+  renderSttLanguageOptionsHtml,
   calcGroupsDownloadStats,
   openInstallModal,
   setUpdateIndicator,

@@ -11,6 +11,7 @@ import tempfile
 import numpy as np
 
 from .config import CACHE_ROOT
+from .languages import WHISPER_LANGUAGE_CODES, normalize_stt_language
 from .model_pool import MODEL_POOL, is_memory_error, resource_key
 
 LOGGER = logging.getLogger(__name__)
@@ -42,9 +43,15 @@ def converted_model(snapshot):
     parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix='conversion-', dir=parent))
     try:
+        copy_files = [name for name in ('tokenizer.json', 'preprocessor_config.json') if (snapshot / name).is_file()]
         _CompatTransformersConverter(
-            str(snapshot), copy_files=['tokenizer.json', 'preprocessor_config.json'], load_as_float16=True,
+            str(snapshot), copy_files=copy_files, load_as_float16=True,
         ).convert(str(staging), quantization='float16', force=True)
+        if not (staging / 'tokenizer.json').is_file():
+            from transformers import WhisperTokenizerFast
+
+            tokenizer = WhisperTokenizerFast.from_pretrained(str(snapshot), local_files_only=True)
+            tokenizer.backend_tokenizer.save(str(staging / 'tokenizer.json'))
         model = staging / 'model.bin'
         if not model.is_file() or model.stat().st_size == 0:
             raise RuntimeError('Whisper conversion did not produce weights')
@@ -179,6 +186,9 @@ class FasterWhisperBackend:
 
     def recognize_many(self, waves, language=None, **kwargs):
         """Bucket by language/length; no chunk contains two caller intervals."""
+        language = normalize_stt_language(language)
+        if language == "auto":
+            language = None
         output = [None] * len(waves)
         groups = defaultdict(list)
         if language is None:
@@ -198,7 +208,7 @@ class FasterWhisperBackend:
                 total_sample_sec = sum(len(sw) / 16000.0 for _, sw in sample_items)
                 if lang_weights and total_weight > 0 and total_sample_sec >= 3.0:
                     top_lang, top_w = max(lang_weights.items(), key=lambda kv: kv[1])
-                    if top_lang in {'ja', 'zh', 'en', 'ko', 'yue'} and (top_w / total_weight) >= 0.60:
+                    if top_lang in WHISPER_LANGUAGE_CODES and (top_w / total_weight) >= 0.60:
                         language = top_lang
         for index, wave in enumerate(waves):
             wave = np.asarray(wave, dtype=np.float32)

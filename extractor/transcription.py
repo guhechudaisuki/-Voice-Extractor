@@ -13,6 +13,7 @@ import torch
 
 from .audio import load_mono, probe_duration
 from .config import FFMPEG, PARAFORMER_MODEL, PUNC_MODEL, VAD_MODEL, whisper_snapshot
+from .languages import WHISPER_LANGUAGE_CODES, normalize_stt_language, resolve_detected_language
 from .types import CandidateSentence, TimeSpan
 
 
@@ -41,17 +42,8 @@ def _clean_text(text: str) -> str:
     return re.sub(r"\s+", "", text or "").strip()
 
 
-def infer_language(text: str, reported: str = "auto") -> str:
-    reported = (reported or "auto").lower()
-    if re.search(r"[\u3040-\u30ff]", text):
-        return "ja"
-    if reported in {"chinese", "mandarin"}:
-        return "zh"
-    if reported in {"japanese", "ja"}:
-        return "ja"
-    if re.search(r"[\u4e00-\u9fff]", text):
-        return "zh"
-    return reported
+def infer_language(text: str, reported: str = "auto", *, forced_language=None) -> str:
+    return resolve_detected_language(text, reported, forced_language=forced_language)
 
 
 def _split_timed_chunk(text: str, start: float, end: float) -> list[tuple[str, float, float]]:
@@ -105,7 +97,9 @@ def _deduplicate_timed_parts(
 
 
 class WhisperSegmenter:
-    def __init__(self, device: str = "cuda") -> None:
+    def __init__(self, device: str = "cuda", model_spec="whisper_turbo", model_path="") -> None:
+        self.model_spec = model_spec
+        self.model_path = model_path
         self.device = 0 if device == "cuda" and torch.cuda.is_available() else -1
 
     def transcribe(
@@ -254,7 +248,7 @@ class WhisperSegmenter:
             # Preserve untimed words which were not represented by a timed
             # chunk, appending them to the current window rather than dropping
             # speech at a model boundary.
-            fallback_text = _clean_text("".join(untimed))
+            fallback_text = "".join(untimed).strip()
             if fallback_text:
                 fallback_start = max(span.start, window_start)
                 fallback_end = min(span.end, window_end)
@@ -269,6 +263,7 @@ class WhisperSegmenter:
         span: TimeSpan,
         max_gap: float,
         span_index: int,
+        forced_language: str | None = None,
     ) -> list[CandidateSentence]:
         """Assemble one span only; never carry a buffer into another span."""
         if not parts:
@@ -318,14 +313,14 @@ class WhisperSegmenter:
                 buffer_parts = []
                 sentence_start = None
                 return
-            text = _clean_text("".join(buffer))
+            text = " ".join("".join(buffer).split())
             if text and previous_end > sentence_start:
                 language = max(set(buffer_languages), key=buffer_languages.count) if buffer_languages else "auto"
                 candidate = CandidateSentence(
                     start=max(span.start, sentence_start),
                     end=min(span.end, previous_end),
                     whisper_text=text,
-                    language=infer_language(text, language),
+                    language=infer_language(text, language, forced_language=forced_language),
                 )
                 candidate.diagnostics["transcription_span_index"] = span_index
                 candidate.diagnostics["timing_estimated"] = any(
@@ -377,6 +372,7 @@ class WhisperSegmenter:
         window_seconds: float = 60.0,
         overlap_seconds: float = 8.0,
         waveform: torch.Tensor | None = None,
+        language: str | None = None,
     ) -> list[CandidateSentence]:
         """Transcribe each supplied speaker span as an independent unit.
 
@@ -393,6 +389,7 @@ class WhisperSegmenter:
         """
         progress = progress or (lambda _value, _message: None)
         audio_path = Path(audio_path)
+        requested = normalize_stt_language(language)
         if not spans:
             progress(1.0, "Whisper：没有待识别的目标段")
             return []
@@ -414,7 +411,7 @@ class WhisperSegmenter:
         current_path = os.environ.get("PATH", "")
         if ffmpeg_dir not in current_path.split(os.pathsep):
             os.environ["PATH"] = ffmpeg_dir + os.pathsep + current_path
-        snapshot = whisper_snapshot()
+        snapshot = whisper_snapshot(self.model_spec, self.model_path)
         whisper_dev = 'cuda' if self.device >= 0 else 'cpu'
         if self.device >= 0:
             MODEL_POOL.evict_all_gpu(exclude=whisper_pool_key(snapshot, whisper_dev))
@@ -429,7 +426,8 @@ class WhisperSegmenter:
         }
         window_language: dict[tuple, str] = {}
         padding_retries: set[int] = set()
-        locked_language: str | None = None
+        forced_language = None if requested == "auto" else requested
+        locked_language = forced_language
         windows_per_span = {
             span_index: sum(1 for item in plan if item[0] == span_index)
             for span_index in range(len(normalised_spans))
@@ -437,7 +435,7 @@ class WhisperSegmenter:
         try:
             results = pipe.recognize_many([
                 waveform[round(start * 16000):round(end * 16000)].numpy()
-                for _, _, start, end in plan])
+                for _, _, start, end in plan], language=locked_language)
             for plan_index, (span_index, window_index, start, end) in enumerate(plan):
                 span = normalised_spans[span_index]
                 span_window_count = windows_per_span[span_index]
@@ -461,20 +459,19 @@ class WhisperSegmenter:
                 )
 
             # Short utterances do not carry enough evidence for reliable language detection.
-            longest_spans = sorted(
-                range(len(normalised_spans)),
-                key=lambda i: normalised_spans[i].duration, reverse=True)[:3]
-            votes: dict = {}
-            for span_index in longest_spans:
-                for (vote_span, _w), language in window_language.items():
-                    if vote_span == span_index and language in {"ja", "zh", "en"}:
-                        votes[language] = votes.get(language, 0) + 1
-            if votes:
-                dominant = max(votes, key=lambda k: votes[k])
-                if dominant in {"ja", "zh", "en"}:
-                    locked_language = dominant
+            if forced_language is None:
+                longest_spans = sorted(
+                    range(len(normalised_spans)),
+                    key=lambda index: normalised_spans[index].duration, reverse=True)[:3]
+                votes: dict[str, int] = {}
+                for span_index in longest_spans:
+                    for (vote_span, _window), detected in window_language.items():
+                        if vote_span == span_index and detected in WHISPER_LANGUAGE_CODES:
+                            votes[detected] = votes.get(detected, 0) + 1
+                if votes:
+                    locked_language = max(votes, key=votes.get)
             redo = []
-            if locked_language is not None:
+            if forced_language is None and locked_language is not None:
                 redo = [
                     (span_index, window_index, start, end)
                     for span_index, window_index, start, end in plan
@@ -549,7 +546,7 @@ class WhisperSegmenter:
             for window_key in sorted(parts_by_window.get(span_index, {})):
                 timed_parts.extend(parts_by_window[span_index][window_key])
             span_candidates = self._candidates_from_span_parts(
-                timed_parts, span, max_gap=max_gap, span_index=orig_span_index
+                timed_parts, span, max_gap=max_gap, span_index=orig_span_index, forced_language=forced_language
             )
             if span_index in padding_retries:
                 for candidate in span_candidates:
@@ -561,7 +558,9 @@ class WhisperSegmenter:
 
 
 class FunASRTools:
-    def __init__(self, device: str = "cuda") -> None:
+    def __init__(self, device: str = "cuda", *, model_path=PARAFORMER_MODEL, punc_path=PUNC_MODEL) -> None:
+        self.model_path = model_path
+        self.punc_path = punc_path if punc_path and (punc_path / "model.pt").is_file() else None
         self.device = "cuda" if device == "cuda" and torch.cuda.is_available() else "cpu"
 
     def vad(self, audio_path: Path, progress: Callable[[float, str], None] | None = None) -> list[TimeSpan]:
@@ -675,9 +674,10 @@ class FunASRTools:
         progress = progress or (lambda _value, _message: None)
         progress(0.0, f"中文 STT：正在加载模型（共 {len(paths)} 句）")
         from .model_pool import MODEL_POOL, resource_key
-        model = MODEL_POOL.get((resource_key('paraformer', PARAFORMER_MODEL, PUNC_MODEL), self.device), lambda: FunASRBackend(
-            model=str(PARAFORMER_MODEL),
-            punc_model=str(PUNC_MODEL),
+        paths_for_key = [self.model_path] + ([self.punc_path] if self.punc_path else [])
+        model = MODEL_POOL.get((resource_key('paraformer', *paths_for_key), self.device), lambda: FunASRBackend(
+            model=str(self.model_path),
+            punc_model=str(self.punc_path) if self.punc_path else None,
             device=self.device,
             disable_pbar=True,
             disable_update=True,
@@ -691,16 +691,20 @@ class FunASRTools:
                 result = model.generate(input=waveforms[path], fs=16000, batch_size_s=60, hotword="")
                 output[path] = _clean_text(result[0].get("text", "")) if result else ""
                 payload = result[0] if result else {}
-                stamps = payload.get('timestamp') or []
+                stamps = payload.get('timestamp') or payload.get('cif_timestamp') or []
                 tokens = payload.get('tokens') or payload.get('token') or []
                 if isinstance(tokens,str): tokens=tokens.split()
                 if not tokens:
                     tokens = re.findall(r'[\u3400-\u9fff]|[A-Za-z0-9]+',output[path])
-                if len(tokens)==len(stamps):
-                    self.word_timestamps[path] = [dict(text=str(token),start=float(pair[0])/1000.,
-                        end=float(pair[1])/1000.,timing_estimated=False)
-                        for token,pair in zip(tokens,stamps) if isinstance(pair,(list,tuple)) and len(pair)==2
-                        and all(isinstance(v,(float,int)) and math.isfinite(v) for v in pair) and pair[1]>pair[0]>=0]
+                if len(stamps) == len(tokens) + 1 and payload.get('cif_timestamp'):
+                    stamps = stamps[:-1]
+                if len(tokens) == len(stamps):
+                    self.word_timestamps[path] = [
+                        dict(text=str(token), start=float(pair[0]) / 1000, end=float(pair[1]) / 1000,
+                             timing_estimated=not bool(payload.get('timestamp')))
+                        for token, pair in zip(tokens, stamps) if isinstance(pair, (list, tuple)) and len(pair) == 2
+                        and all(isinstance(value, (float, int)) and math.isfinite(value) for value in pair)
+                        and pair[1] > pair[0] >= 0]
                 progress(index / len(paths), f"中文 STT {index}/{len(paths)}：完成")
             return output
         finally:

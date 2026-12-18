@@ -18,8 +18,20 @@ from .stages.runner import RunnerMethods
 class ExtractionPipeline(S01MediaMethods, S03GuardsMethods, IdentitySupportMethods, S06TranscriptionMethods, S07ExportMethods, SentenceRepairMethods, SentenceAssemblyMethods, LocalIslandsMethods, MultimodelRecoveryMethods, MultiSpeakerMethods, RunnerMethods):
     """Reference-conditioned, stem-authoritative extraction. State lasts one task."""
 
-    def __init__(self, options: common.PipelineOptions | None = None, device: str = "cuda") -> None:
+    def __init__(self, options: common.PipelineOptions | None = None, device: str = "cuda",
+                 llm_config: dict | None = None, asr_api_config: dict | None = None) -> None:
         self.options = options or common.PipelineOptions()
+        config = llm_config or {}
+        self._llm_config = {
+            "base_url": config.get("base_url") or "",
+            "model": config.get("model") or "",
+            "api_key": config.get("api_key") or common.os.environ.get("VOICE_EXTRACT_LLM_API_KEY", ""),
+        }
+        self._asr_api_config = None
+        if self.options.use_stt and self.options.asr_engine == "openai_api":
+            from .asr_backend import validate_asr_api_config
+
+            self._asr_api_config = validate_asr_api_config(asr_api_config or {})
         common.ensure_local_assets(self.options)
         self.device = device if device == "cuda" and common.torch.cuda.is_available() else "cpu"
         self._raw_target_waveform: common.torch.Tensor | None = None
@@ -39,6 +51,47 @@ class ExtractionPipeline(S01MediaMethods, S03GuardsMethods, IdentitySupportMetho
         self._subtitle_join_guard: common.SubtitleJoinGuard | None = None
         self._speaker_change_points: tuple[float, ...] = ()
         self._pitch_span_cache: dict[tuple[float, float], dict] = {}
+
+    def _transcribe_spans(self, audio_path, spans, **kwargs):
+        from .asr_backend import transcribe_audio_spans
+
+        return transcribe_audio_spans(
+            audio_path, spans, device=self.device, language=self.options.stt_language,
+            asr_engine=self.options.asr_engine, asr_model=self.options.asr_model,
+            asr_model_path=self.options.asr_model_path, asr_api_config=self._asr_api_config, **kwargs)
+
+    def _finish_transcripts(self, sentences, guide, progress):
+        from .llm_correction import attach_subtitle_context, correct_transcripts_with_llm
+
+        if guide is not None:
+            attach_subtitle_context(sentences, guide)
+        if not (sentences and self.options.use_stt and self.options.use_llm_correction):
+            return
+        if not all(self._llm_config.values()):
+            progress(1.0, "LLM 配置不完整，保留原文")
+            return
+        if self._llm_config["api_key"] in self._llm_config["model"]:
+            progress(1.0, "LLM 模型名称包含密钥，已跳过纠偏")
+            return
+        items = [dict(id=index, text=sentence.text or sentence.whisper_text, language=sentence.language,
+                      start=sentence.start, end=sentence.end,
+                      subtitle_context=sentence.diagnostics.get("subtitle_context"))
+                 for index, sentence in enumerate(sentences)]
+        try:
+            result = correct_transcripts_with_llm(items, progress=progress, **self._llm_config)
+        except Exception:
+            common.LOGGER.warning("LLM 纠偏失败，保留原文")
+            progress(1.0, "LLM 纠偏失败，保留原文")
+            return
+        for message in result["errors"]:
+            common.LOGGER.warning("%s", message)
+        for index, correction in result["corrections"].items():
+            if correction["changed"]:
+                sentence = sentences[index]
+                sentence.text = correction["after"]
+                sentence.diagnostics["llm_correction"] = dict(
+                    before=correction["before"], after=sentence.text, model=self._llm_config["model"],
+                    used_subtitle=correction["used_subtitle"])
 
     def _trace_spans(
         self,
