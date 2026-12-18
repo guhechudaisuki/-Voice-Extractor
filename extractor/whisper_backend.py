@@ -2,22 +2,70 @@
 from collections import defaultdict
 import gc
 import hashlib
+import inspect
 import json
 import logging
 from pathlib import Path
-import shutil
+import re
 import tempfile
+import time
 
 import numpy as np
 
 from .config import CACHE_ROOT
 from .languages import WHISPER_LANGUAGE_CODES, normalize_stt_language
-from .model_pool import MODEL_POOL, is_memory_error, resource_key
+from .model_pool import MODEL_POOL, is_cuda_runtime_error, is_memory_error, resource_key
 
 LOGGER = logging.getLogger(__name__)
 
 
-def converted_model(snapshot):
+def _is_valid_ct2_dir(directory: Path, expected_source: str) -> bool:
+    def nonempty(name):
+        path = directory / name
+        return path.is_file() and path.stat().st_size > 0
+
+    try:
+        metadata = json.loads((directory / 'conversion.json').read_text(encoding='utf-8'))
+        if not isinstance(metadata, dict) or metadata.get('source') != expected_source:
+            return False
+        checksum = metadata.get('model_sha256')
+        return (isinstance(checksum, str) and bool(checksum.strip())
+                and nonempty('model.bin') and nonempty('tokenizer.json')
+                and (nonempty('vocabulary.json') or nonempty('vocabulary.txt')))
+    except (OSError, ValueError):
+        return False
+
+
+def _major_minor(version):
+    match = re.match(r'^(\d+)\.(\d+)', str(version))
+    return (int(match[1]), int(match[2])) if match else ()
+
+
+def _clip_timestamps_in_seconds() -> bool:
+    try:
+        from faster_whisper import __version__
+    except ImportError:
+        return False
+    return _major_minor(__version__) >= (1, 2)
+
+
+def _needs_torch_dtype(model_class):
+    try:
+        parameters = inspect.signature(model_class.from_pretrained).parameters
+    except (TypeError, ValueError):
+        return False
+    if 'dtype' in parameters:
+        return False
+    if 'torch_dtype' in parameters:
+        return True
+    if any(param.kind == inspect.Parameter.VAR_KEYWORD for param in parameters.values()):
+        import transformers
+        version = _major_minor(getattr(transformers, '__version__', ''))
+        return bool(version) and version < (4, 56)
+    return False
+
+
+def converted_model(snapshot, progress=None):
     snapshot = Path(snapshot)
     if (snapshot / 'model.bin').is_file():
         return snapshot
@@ -25,24 +73,41 @@ def converted_model(snapshot):
     digest = hashlib.sha256(repr(key).encode()).hexdigest()
     parent = CACHE_ROOT / 'whisper_ct2'
     output = parent / digest
-    if (output / 'conversion.json').is_file() and (output / 'model.bin').is_file():
+    if _is_valid_ct2_dir(output, digest):
         return output
+    started = time.perf_counter()
+    if progress is not None:
+        progress(0.0, 'Whisper：首次转换 CTranslate2 加速格式（仅首次耗时，后续直接复用缓存）…')
     from ctranslate2.converters import TransformersConverter
+    try:
+        from filelock import FileLock
+    except ModuleNotFoundError as error:
+        if error.name != 'filelock':
+            raise
+        from contextlib import nullcontext as FileLock
+        LOGGER.warning('filelock is unavailable; publishing the Whisper model without a cross-process lock')
 
     class _CompatTransformersConverter(TransformersConverter):
         def load_model(self, model_class, model_name_or_path, **kwargs):
+            if 'dtype' in kwargs and 'torch_dtype' not in kwargs and _needs_torch_dtype(model_class):
+                kwargs['torch_dtype'] = kwargs.pop('dtype')
             try:
-                return super().load_model(model_class, model_name_or_path, **kwargs)
+                model = super().load_model(model_class, model_name_or_path, **kwargs)
             except TypeError as exc:
                 if 'dtype' in kwargs and 'torch_dtype' not in kwargs and 'dtype' in str(exc):
                     compat_kwargs = dict(kwargs)
                     compat_kwargs['torch_dtype'] = compat_kwargs.pop('dtype')
-                    return super().load_model(model_class, model_name_or_path, **compat_kwargs)
-                raise
+                    model = super().load_model(model_class, model_name_or_path, **compat_kwargs)
+                else:
+                    raise
+            if progress is not None:
+                progress(0.5, 'Whisper：原始权重已加载，正在转换为 CTranslate2 格式…')
+            return model
 
     parent.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix='conversion-', dir=parent))
-    try:
+    with tempfile.TemporaryDirectory(prefix='conversion-', dir=parent) as workspace:
+        staging = Path(workspace) / 'model'
+        staging.mkdir()
         copy_files = [name for name in ('tokenizer.json', 'preprocessor_config.json') if (snapshot / name).is_file()]
         _CompatTransformersConverter(
             str(snapshot), copy_files=copy_files, load_as_float16=True,
@@ -55,49 +120,92 @@ def converted_model(snapshot):
         model = staging / 'model.bin'
         if not model.is_file() or model.stat().st_size == 0:
             raise RuntimeError('Whisper conversion did not produce weights')
+        if progress is not None:
+            progress(0.9, 'Whisper：正在校验转换后的模型文件…')
         checksum = hashlib.sha256()
         with model.open('rb') as stream:
             for block in iter(lambda: stream.read(1024 * 1024), b''):
                 checksum.update(block)
         (staging / 'conversion.json').write_text(json.dumps(
             {'source': digest, 'model_sha256': checksum.hexdigest()}), encoding='utf-8')
-        if output.exists():
-            # A different worker may have completed the identical conversion.
-            if not (output / 'conversion.json').is_file():
-                raise RuntimeError('Incomplete Whisper conversion cache: ' + str(output))
-        else:
-            staging.replace(output)
-    finally:
-        if staging.exists():
-            shutil.rmtree(staging)
+        if not _is_valid_ct2_dir(staging, digest):
+            raise RuntimeError('Incomplete Whisper conversion: ' + str(staging))
+        with FileLock(str(output) + '.lock'):
+            if not _is_valid_ct2_dir(output, digest):
+                if output.exists() or output.is_symlink():
+                    output.replace(Path(workspace) / 'incomplete')
+                staging.replace(output)
+    if progress is not None:
+        elapsed = time.perf_counter() - started
+        progress(1.0, f'Whisper：CTranslate2 格式转换完成（{elapsed:.1f} 秒）')
     return output
+
+
+def _is_whisper_cuda_error(error):
+    message = str(error).lower()
+    if isinstance(error, FileNotFoundError):
+        return False
+    if isinstance(error, (RuntimeError, OSError)) and re.search(
+            r'\b(?:lib)?(?:cuda|cublas|cudnn|cudart|nvrtc)\w*\b', message):
+        return True
+    if isinstance(error, OSError) or any(term in message for term in (
+            'no such file', 'unable to open file', 'cannot open file', 'file not found',
+            'invalid model', 'invalid argument', 'invalid parameter', 'invalid path', 'invalid file')):
+        return False
+    if not isinstance(error, ValueError) and (is_memory_error(error) or is_cuda_runtime_error(error)):
+        return True
+    if 'invalid' in message:
+        return False
+    if isinstance(error, ValueError):
+        return bool(re.search(r'\brequested\s+.*?compute type\b.*?support', message, re.DOTALL))
+    if not isinstance(error, RuntimeError):
+        return False
+    return bool(re.search(
+        r'\b(?:gpu|driver|compute type)\b|'
+        r'\b(?:unsupported|no compatible|no available|failed to initialize) device\b|'
+        r'\bdevice (?:is )?(?:error|failure|unsupported|not supported|unavailable|not found)|device-side assert',
+        message))
+
+
+def _compute_type(device):
+    return 'float16' if device == 'cuda' else 'int8'
 
 
 class FasterWhisperBackend:
     _batched_pipeline = None
 
-    def __init__(self, snapshot, device):
-        from faster_whisper import WhisperModel
-        self.path = converted_model(snapshot)
+    def __init__(self, snapshot, device, progress=None):
+        def report(message):
+            if progress is not None:
+                progress(0.8, message)
+
+        conversion_progress = None if progress is None else lambda value, message: progress(0.8 * value, message)
+        self.path = converted_model(snapshot, progress=conversion_progress)
         self.device = device
         self.batch_size = 16
+        self.model = None
         self._batched_pipeline = None
         self._force_cpu_fallback = False
         self._oom_during_evict = False
-        if device == 'cuda':
-            MODEL_POOL.evict_all_gpu()
+        self._last_cuda_error = ''
+        report(f'Whisper：正在加载模型到 {device} ({_compute_type(device)})…')
+        failure = None
         try:
-            self.model = WhisperModel(str(self.path), device=device,
-                                      compute_type='float16' if device == 'cuda' else 'int8',
-                                      local_files_only=True)
-        except RuntimeError as error:
-            if device != 'cuda':
+            self.model = self._load_model(device)
+        except (RuntimeError, ValueError, MemoryError) as error:
+            if device != 'cuda' or not _is_whisper_cuda_error(error):
                 raise
             self._initialized_after_oom = is_memory_error(error)
-            reason = f'初始化：{error}'
-        else:
-            return
-        self.cpu_fallback(permanent=not self._initialized_after_oom, reason=reason)
+            failure = f'初始化：{error}'
+        if failure is not None:
+            self.cpu_fallback(permanent=not self._initialized_after_oom, reason=failure, report=report)
+        if progress is not None:
+            progress(1.0, f'Whisper：模型已就绪（{self.device} / {_compute_type(self.device)}）')
+
+    def _load_model(self, device):
+        from faster_whisper import WhisperModel
+        return WhisperModel(str(self.path), device=device, compute_type=_compute_type(device),
+                            local_files_only=True)
 
     def to_device(self, device):
         # CT2 can retain weights on the CPU when unloading GPU buffers. CPU
@@ -111,7 +219,9 @@ class FasterWhisperBackend:
                 return False  # Whisper CT2 builds may not expose offloading.
             try:
                 unload(to_cpu=True)
-            except RuntimeError as error:
+            except (RuntimeError, ValueError, MemoryError) as error:
+                if not _is_whisper_cuda_error(error):
+                    raise
                 permanent, reason = not is_memory_error(error), f'卸载：{error}'
             else:
                 self.device = 'parked'
@@ -120,38 +230,31 @@ class FasterWhisperBackend:
             self.cpu_fallback(permanent=permanent, reason=reason)
             self._oom_during_evict = not permanent
             return True
-        if device == 'cuda' and self.device == 'parked' and self.model is None:
-            self.device = 'unloaded'
-        if device == 'cuda' and self.device == 'parked':
+        if (device == 'cuda' and self.device in {'parked', 'cpu', 'unloaded'}
+                and not self._force_cpu_fallback):
             try:
-                self.model.model.load_model()
-            except RuntimeError as error:
+                if self.device == 'parked' and self.model is not None:
+                    self.model.model.load_model()
+                else:
+                    self.model = self._load_model('cuda')
+                    self._batched_pipeline = None
+            except (RuntimeError, ValueError, MemoryError) as error:
+                if not _is_whisper_cuda_error(error):
+                    raise
+                self._last_cuda_error = f'重新加载：{error}'
                 if is_memory_error(error):
                     raise
-                self.cpu_fallback(permanent=True, reason=str(error))
-                return False
-            self.device = 'cuda'
-            self._oom_during_evict = False
-            return True
-        if device == 'cuda' and self.device in {'cpu', 'unloaded'} and not self._force_cpu_fallback:
-            from faster_whisper import WhisperModel
-            try:
-                model = WhisperModel(str(self.path), device='cuda', compute_type='float16', local_files_only=True)
-            except RuntimeError as error:
-                if is_memory_error(error):
-                    raise
-                reason = f'重新初始化：{error}'
             else:
-                self._batched_pipeline = None
-                self.model = model
                 self.device = 'cuda'
+                self._last_cuda_error = ''
                 self._oom_during_evict = False
                 return True
-            self.cpu_fallback(permanent=True, reason=reason)
+            self.cpu_fallback(permanent=True, reason=self._last_cuda_error)
             return False
         return self.device == device
 
-    def cpu_fallback(self, *, permanent: bool = False, reason: str = ''):
+    def cpu_fallback(self, *, permanent: bool = False, reason: str = '', report=None):
+        self._last_cuda_error = reason or self._last_cuda_error
         if permanent:
             self._oom_during_evict = False
         if permanent and not self._force_cpu_fallback:
@@ -160,90 +263,132 @@ class FasterWhisperBackend:
         if self.device == 'cpu' and self.model is not None:
             return
         if not self._force_cpu_fallback:
-            if reason:
-                LOGGER.warning('Whisper GPU 显存不足，临时切换至 CPU int8：%s', reason)
+            if self._last_cuda_error:
+                LOGGER.warning('Whisper GPU 显存不足，临时切换至 CPU int8：%s', self._last_cuda_error)
             else:
                 LOGGER.warning('Whisper 切换至 CPU int8')
+        if report is not None:
+            report(f'Whisper：CUDA 异常，正在加载 CPU int8 模型（{self._last_cuda_error}）')
         self.device = 'unloaded'
         self._batched_pipeline = None
         self.model = None
         gc.collect()
         MODEL_POOL._release_cuda_cache()
-        from faster_whisper import WhisperModel
-        self.model = WhisperModel(str(self.path), device='cpu', compute_type='int8',
-                                  local_files_only=True)
+        self.model = self._load_model('cpu')
         self.device = 'cpu'
+        if report is not None:
+            report(f'Whisper：CUDA 异常，已回退 CPU int8（{self._last_cuda_error}）')
 
-    def _detect_language(self, wave):
+    def _detect_language(self, wave, report=None):
         try:
             return self.model.detect_language(audio=wave)
-        except RuntimeError as error:
-            if self.device != 'cuda':
+        except (RuntimeError, ValueError, MemoryError) as error:
+            if self.device != 'cuda' or not _is_whisper_cuda_error(error):
                 raise
-            permanent, reason = not is_memory_error(error), str(error)
-        self.cpu_fallback(permanent=permanent, reason=reason)
+            permanent, reason = not is_memory_error(error), f'语种探测：{error}'
+        self.cpu_fallback(permanent=permanent, reason=reason, report=report)
         return self.model.detect_language(audio=wave)
 
-    def recognize_many(self, waves, language=None, **kwargs):
+    def recognize_many(self, waves, language=None, progress=None, **kwargs):
         """Bucket by language/length; no chunk contains two caller intervals."""
         language = normalize_stt_language(language)
         if language == "auto":
             language = None
+        requested_batch = kwargs.pop('batch_size', None)
+        batch_limit = int(requested_batch or self.batch_size)
+        if batch_limit < 1:
+            raise ValueError('Whisper batch_size must be positive')
         output = [None] * len(waves)
-        groups = defaultdict(list)
-        if language is None:
-            non_empty = [(i, np.asarray(w, dtype=np.float32)) for i, w in enumerate(waves) if len(w)]
-            if len(non_empty) >= 4:
-                sample_items = sorted(non_empty, key=lambda x: len(x[1]), reverse=True)[:8]
-                lang_weights: dict[str, float] = defaultdict(float)
-                total_weight = 0.0
-                for _, swave in sample_items:
-                    det = self._detect_language(swave)
-                    if det:
-                        dlang = str(det[0]).lower()
-                        dprob = float(det[1]) if isinstance(det, (tuple, list)) and len(det) > 1 and isinstance(det[1], (int, float)) else 1.0
-                        w_dur = max(0.2, len(swave) / 16000.0) * max(0.1, dprob)
-                        lang_weights[dlang] += w_dur
-                        total_weight += w_dur
-                total_sample_sec = sum(len(sw) / 16000.0 for _, sw in sample_items)
-                if lang_weights and total_weight > 0 and total_sample_sec >= 3.0:
-                    top_lang, top_w = max(lang_weights.items(), key=lambda kv: kv[1])
-                    if top_lang in WHISPER_LANGUAGE_CODES and (top_w / total_weight) >= 0.60:
-                        language = top_lang
+        valid = []
         for index, wave in enumerate(waves):
             wave = np.asarray(wave, dtype=np.float32)
-            if not len(wave):
+            if not wave.size or not np.isfinite(wave).all():
                 output[index] = {'text': '', 'chunks': [], 'language': language or 'auto'}
-                continue
-            detected = language
-            if detected is None:
-                detected = self._detect_language(wave)[0]
+            else:
+                valid.append((index, wave))
+        total = len(valid)
+        if not total:
+            if progress is not None:
+                progress(1.0, 'Whisper：没有有效音频窗口')
+            return output
+        valid.sort(key=lambda item: len(item[1]), reverse=True)
+        fraction = 0.0
+        detection_share = 0.2 if language is None else 0.0
+        detected_cache = {}
+
+        def report(message):
+            if progress is not None:
+                progress(fraction, message)
+
+        def detect(index, wave, count):
+            nonlocal fraction
+            fraction = detection_share * len(detected_cache) / total
+            report(f'Whisper：自动探测语种 {len(detected_cache) + 1}/{count}')
+            detection = self._detect_language(wave, report=report)
+            detected_cache[index] = str(detection[0]).lower()
+            return detection
+
+        if language is None and total >= 4:
+            samples = valid[:8]
+            lang_weights: dict[str, float] = defaultdict(float)
+            total_seconds = 0.0
+            for index, wave in samples:
+                detection = detect(index, wave, len(samples))
+                probability = (float(detection[1]) if len(detection) > 1
+                               and isinstance(detection[1], (int, float, np.floating)) else 1.0)
+                seconds = len(wave) / 16000.0
+                total_seconds += seconds
+                lang_weights[detected_cache[index]] += max(0.2, seconds) * max(0.1, probability)
+            top_lang = max(lang_weights, key=lang_weights.get)
+            if (total_seconds >= 3.0 and top_lang in WHISPER_LANGUAGE_CODES
+                    and lang_weights[top_lang] / sum(lang_weights.values()) >= 0.60):
+                language = top_lang
+
+        groups = defaultdict(list)
+        for index, wave in valid:
+            if language is None and index not in detected_cache:
+                detect(index, wave, total)
+            detected = language or detected_cache[index]
             groups[detected].append((index, wave))
+
+        done = 0
+        fraction = detection_share
         for detected, group in groups.items():
-            group.sort(key=lambda item: len(item[1]), reverse=True)
             cursor = 0
             while cursor < len(group):
-                batch = group[cursor:cursor + self.batch_size]
+                effective_batch = min(batch_limit, 4) if self.device == 'cpu' else batch_limit
+                batch = group[cursor:cursor + effective_batch]
+                report(f'Whisper：正在转写 {done}/{total} 窗（语言 {detected}，设备 {self.device}，批大小 {len(batch)}）')
                 try:
-                    results = self._batch([wave for _, wave in batch], detected, **kwargs)
-                except RuntimeError as error:
-                    if self.device != 'cuda':
+                    results = self._batch([wave for _, wave in batch], detected,
+                                          batch_size=len(batch), **kwargs)
+                except (RuntimeError, ValueError, MemoryError) as error:
+                    if self.device != 'cuda' or not _is_whisper_cuda_error(error):
                         raise
                     permanent = not is_memory_error(error)
-                    if not permanent and self.batch_size > 1:
-                        self.batch_size = max(1, self.batch_size // 2)
+                    if not permanent and len(batch) > 1:
+                        batch_limit = len(batch) // 2
+                        if not requested_batch:
+                            self.batch_size = batch_limit
+                        message = f'Whisper：显存不足，批大小降至 {batch_limit} 重试（{error}）'
+                        LOGGER.warning('%s', message)
+                        report(message)
                         continue
-                    reason = str(error)
+                    reason = f'转写：{error}'
                 else:
                     for (index, _), result in zip(batch, results):
                         output[index] = result
                     cursor += len(batch)
+                    done += len(batch)
+                    fraction = detection_share + (1.0 - detection_share) * (done / total)
+                    report(f'Whisper：已完成转写和词对齐 {done}/{total} 窗')
                     continue
-                self.cpu_fallback(permanent=permanent, reason=reason)
+                self.cpu_fallback(permanent=permanent, reason=reason, report=report)
         return output
 
-    def _batch(self, waves, language, **kwargs):
+    def _batch(self, waves, language, *, batch_size=None, **kwargs):
         from faster_whisper import BatchedInferencePipeline
+        in_seconds = _clip_timestamps_in_seconds()
         packed, clips, owners = [], [], []
         offset = 0
         results = [dict(text='', chunks=[], language=language) for _ in waves]
@@ -253,7 +398,10 @@ class FasterWhisperBackend:
             for start in range(0, len(wave), 480000):
                 part = wave[start:start + 480000]
                 packed.append(part)
-                clips.append({'start': offset, 'end': offset + len(part)})
+                if in_seconds:
+                    clips.append({'start': offset / 16000.0, 'end': (offset + len(part)) / 16000.0})
+                else:
+                    clips.append({'start': offset, 'end': offset + len(part)})
                 # Use exact integer 10 ms frame index (offset // 160) to avoid
                 # IEEE-754 float truncation mismatches against segment.seek.
                 owners.append((offset // 160, owner, offset / 16000., (offset + len(part)) / 16000., start / 16000.))
@@ -277,7 +425,7 @@ class FasterWhisperBackend:
             segments, _ = self._batched_pipeline.transcribe(
                 np.concatenate(packed), language=language, task='transcribe',
                 word_timestamps=True, vad_filter=False, clip_timestamps=clips,
-                batch_size=self.batch_size, condition_on_previous_text=False,
+                batch_size=batch_size or self.batch_size, condition_on_previous_text=False,
                 **opts)
             for segment in segments:
                 ns_prob = float(getattr(segment, 'no_speech_prob', 0.0) or 0.0)
@@ -314,9 +462,13 @@ class FasterWhisperBackend:
                 self._batched_pipeline.last_speech_timestamp = 0.0
         return results
 
-    def __call__(self, audio, *, generate_kwargs=None, **unused):
+    def __call__(self, audio, *, generate_kwargs=None, batch_size=None, progress=None, **unused):
         options = dict(generate_kwargs or {})
         options.pop('task', None)
+        if batch_size is not None:
+            options['batch_size'] = batch_size
+        if progress is not None:
+            options['progress'] = progress
         if 'logprob_threshold' in options:
             options['log_prob_threshold'] = options.pop('logprob_threshold')
         return self.recognize_many([audio['raw']], **options)[0]
@@ -326,6 +478,24 @@ def whisper_pool_key(snapshot, device):
     return (resource_key('faster-whisper', snapshot), device)
 
 
-def whisper_backend(snapshot, device):
+def whisper_backend(snapshot, device, progress=None):
     key = whisper_pool_key(snapshot, device)
-    return MODEL_POOL.get(key, lambda: FasterWhisperBackend(snapshot, device), device=device)
+    if device == 'cuda':
+        MODEL_POOL.evict_all_gpu(exclude=key)
+    created = False
+
+    def create():
+        nonlocal created
+        created = True
+        return FasterWhisperBackend(snapshot, device, progress=progress)
+
+    pipe = MODEL_POOL.get(key, create, device=device)
+    if not created and progress is not None:
+        progress(0.8, f'Whisper：正在复用模型（目标 {device} / {_compute_type(device)}）…')
+        with MODEL_POOL.lease(key, device) as engine:
+            actual = engine.device
+            reason = engine._last_cuda_error
+        if actual == 'cpu' and reason:
+            progress(0.8, f'Whisper：CUDA 异常，已回退 CPU int8（{reason}）')
+        progress(1.0, f'Whisper：模型已就绪（{actual} / {_compute_type(actual)}）')
+    return pipe

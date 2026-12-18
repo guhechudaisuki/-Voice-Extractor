@@ -62,9 +62,12 @@ _FAILURES = (
     ('timeout', 'timeout|超时'), ('network', '下载|connection|network'),
 )
 _STAGES = (
-    ('export', '打包|导出|写入|生成片段'), ('transcription', '转写|语音识别|asr|whisper'),
-    ('identity', '声纹|说话人|聚类|角色|身份'), ('filter', '过滤|重叠|歌声|纯度'),
-    ('segmentation', '切分|分段|vad|静音'), ('separation', '分离|uvr'), ('input', '参考音频|读取|加载|检查|解码'),
+    ('export', '打包|导出|写入|生成片段'),
+    ('transcription', '转写|语音识别|asr|whisper|sensevoice|paraformer|ctranslate2|ct2'),
+    ('identity', '声纹|说话人|聚类|角色|身份|连续解码器|局部核验|分流检验|微窗换人|连续证据场|预计算'),
+    ('filter', '过滤|重叠|歌声|纯度'),
+    ('segmentation', '切分|分段|vad|静音'), ('separation', '分离|uvr'),
+    ('input', '参考音频|读取|加载|检查|音频解码|视频解码|解码音频|解码视频|ffmpeg|ffprobe'),
 )
 
 
@@ -140,6 +143,11 @@ def startup_error(logs, detail):
             stream.write(json.dumps(item, ensure_ascii=False) + '\n')
 
 
+def _cuda_peaks(cuda):
+    return {'peak_allocated_bytes': cuda.max_memory_allocated(),
+            'peak_reserved_bytes': cuda.max_memory_reserved()}
+
+
 def runtime_info():
     info = {'python': platform.python_version()}
     with _isolated():
@@ -150,9 +158,7 @@ def runtime_info():
         info['gpu_available'] = torch.cuda.is_available()
         if info['gpu_available']:
             device = torch.cuda.get_device_properties(torch.cuda.current_device())
-            info.update(gpu=device.name, vram_bytes=device.total_memory,
-                        peak_allocated_bytes=torch.cuda.max_memory_allocated(),
-                        peak_reserved_bytes=torch.cuda.max_memory_reserved())
+            info.update(gpu=device.name, vram_bytes=device.total_memory, **_cuda_peaks(torch.cuda))
     return info
 
 
@@ -293,9 +299,21 @@ class BatchFeedback:
         perf['elapsed_seconds'] = round(perf['elapsed_seconds'] + elapsed, 4)
         self.stage, self.stage_since = stage, now
 
+    def _update_peaks(self, info):
+        perf = self.data['performance']
+        for key, value in _numbers(info, ('peak_allocated_bytes', 'peak_reserved_bytes')).items():
+            perf[key] = max(perf.get(key, 0), value)
+
     def _flush(self):
         self._tick(self.stage)
         self.data['stage'] = self.stage
+        torch = sys.modules.get('torch')
+        if torch is not None:
+            try:
+                if torch.cuda.is_available():
+                    self._update_peaks(_cuda_peaks(torch.cuda))
+            except Exception as exc:
+                _LOGGER.debug('无法读取 CUDA 显存峰值：%s', type(exc).__name__)
         _summarize(self.data)
         _save(self.path, self.data)
         self.last_save = time.monotonic()
@@ -310,7 +328,7 @@ class BatchFeedback:
             if re.fullmatch(r'[A-Za-z0-9 .()_-]{1,96}', str(info.get('gpu') or '')):
                 env['gpu'] = info['gpu']
             env.update(_numbers(info, ('cudnn', 'vram_bytes', 'gpu_available')))
-            self.data['performance'].update(_numbers(info, ('peak_allocated_bytes', 'peak_reserved_bytes')))
+            self._update_peaks(info)
             self._flush()
 
     def progress(self, value, message):
@@ -318,10 +336,11 @@ class BatchFeedback:
             self.data['progress'] = min(1.0, max(0.0, float(value)))
             detail = message.rsplit(' · ', 1)[-1]
             stage = _category(detail, _STAGES, self.stage)
-            if stage != self.stage:
+            stage_changed = stage != self.stage
+            if stage_changed:
                 self._tick(stage)
-            self.worker_line(detail)
-            if time.monotonic() - self.last_save >= 15:
+            flushed = self.worker_line(detail)
+            if not flushed and (stage_changed or time.monotonic() - self.last_save >= 15):
                 self._flush()
 
     def _record(self, message, level):
@@ -337,10 +356,13 @@ class BatchFeedback:
             self._record(message, 'warning')
             if self.data['errors'][-1]['count'] == 1 or time.monotonic() - self.last_save >= 15:
                 self._flush()
+                return True
+        return False
 
     def worker_line(self, line):
         if re.search(r'warning|error|警告|失败|异常|降级|回退|重试|不可用|显存不足|固定至|禁用 cuDNN|NaN/Inf|gpu memory', line, re.I):
-            self.warning(line)
+            return self.warning(line)
+        return False
 
     @contextmanager
     def cli_session(self):

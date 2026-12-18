@@ -404,8 +404,10 @@ class WhisperSegmenter:
             progress(1.0, "Whisper：没有可识别的目标窗口")
             return []
 
-        from .whisper_backend import whisper_backend, whisper_pool_key
-        from .model_pool import MODEL_POOL
+        from .whisper_backend import whisper_backend
+
+        def stage_progress(start, end):
+            return lambda value, message: progress(start + (end - start) * value, message)
 
         ffmpeg_dir = str(FFMPEG.parent)
         current_path = os.environ.get("PATH", "")
@@ -413,10 +415,8 @@ class WhisperSegmenter:
             os.environ["PATH"] = ffmpeg_dir + os.pathsep + current_path
         snapshot = whisper_snapshot(self.model_spec, self.model_path)
         whisper_dev = 'cuda' if self.device >= 0 else 'cpu'
-        if self.device >= 0:
-            MODEL_POOL.evict_all_gpu(exclude=whisper_pool_key(snapshot, whisper_dev))
         progress(0.0, f"Whisper：正在加载模型（{len(normalised_spans)} 个目标段，{len(plan)} 个窗口）")
-        pipe = whisper_backend(snapshot, whisper_dev)
+        pipe = whisper_backend(snapshot, whisper_dev, progress=stage_progress(0.0, 0.15))
 
         if waveform is None:
             waveform = load_mono(audio_path, 16000)
@@ -428,22 +428,14 @@ class WhisperSegmenter:
         padding_retries: set[int] = set()
         forced_language = None if requested == "auto" else requested
         locked_language = forced_language
-        windows_per_span = {
-            span_index: sum(1 for item in plan if item[0] == span_index)
-            for span_index in range(len(normalised_spans))
-        }
         try:
             results = pipe.recognize_many([
                 waveform[round(start * 16000):round(end * 16000)].numpy()
-                for _, _, start, end in plan], language=locked_language)
+                for _, _, start, end in plan], language=locked_language,
+                progress=stage_progress(0.15, 0.88))
+            progress(0.88, f"Whisper：首轮转写完成（共 {len(plan)} 个窗口），正在整理时间戳")
             for plan_index, (span_index, window_index, start, end) in enumerate(plan):
                 span = normalised_spans[span_index]
-                span_window_count = windows_per_span[span_index]
-                progress(
-                    plan_index / max(1, len(plan)),
-                    f"Whisper 目标段 {span_index + 1}/{len(normalised_spans)}，"
-                    f"窗口 {window_index + 1}/{span_window_count}：开始（{start:.2f}-{end:.2f} 秒）",
-                )
                 result = results[plan_index]
                 if not isinstance(result, dict):
                     result = {}
@@ -452,11 +444,6 @@ class WhisperSegmenter:
                 )
                 window_language[(span_index, window_index)] = str(
                     result.get("language") or "auto").lower()
-                progress(
-                    (plan_index + 1) / max(1, len(plan)),
-                    f"Whisper 目标段 {span_index + 1}/{len(normalised_spans)}，"
-                    f"窗口 {window_index + 1}/{span_window_count}：完成",
-                )
 
             # Short utterances do not carry enough evidence for reliable language detection.
             if forced_language is None:
@@ -478,7 +465,8 @@ class WhisperSegmenter:
                     if window_language.get((span_index, window_index)) != locked_language
                 ]
             if redo:
-                progress(0.0, f"Whisper：语言锁定 {locked_language}，重转写 {len(redo)} 个短窗口")
+                progress(0.88, f"Whisper：语言锁定 {locked_language}，重转写 {len(redo)} 个短窗口")
+            redo_progress = stage_progress(0.88, 0.95)
             for redo_index, (span_index, window_index, start, end) in enumerate(redo):
                 span = normalised_spans[span_index]
                 result = pipe(
@@ -494,8 +482,8 @@ class WhisperSegmenter:
                 retried_parts = self._timed_parts_for_result(result, start, end, span)
                 if retried_parts:
                     parts_by_window[span_index][(window_index, start, end)] = retried_parts
-                progress(
-                    (redo_index + 1) / max(1, len(redo)),
+                redo_progress(
+                    (redo_index + 1) / len(redo),
                     f"Whisper：语言锁定重转写 {redo_index + 1}/{len(redo)}",
                 )
 
@@ -503,6 +491,7 @@ class WhisperSegmenter:
                 item for item in plan
                 if not parts_by_window[item[0]][(item[1], item[2], item[3])]
             ]
+            retry_progress = stage_progress(0.95, 1.0)
             for retry_index, (span_index, window_index, start, end) in enumerate(empty_windows):
                 span = normalised_spans[span_index]
                 clip_waveform = waveform[round(start * 16000):round(end * 16000)]
@@ -532,8 +521,8 @@ class WhisperSegmenter:
                             TimeSpan(start, end),
                         )
                     )
-                progress(
-                    (retry_index + 1) / max(1, len(empty_windows)),
+                retry_progress(
+                    (retry_index + 1) / len(empty_windows),
                     f"Whisper：短句静音垫重试 {retry_index + 1}/{len(empty_windows)}",
                 )
         finally:
