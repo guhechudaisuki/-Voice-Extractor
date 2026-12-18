@@ -3,9 +3,12 @@ $ErrorActionPreference = 'Stop'
 & (Join-Path $PSScriptRoot 'build_launcher.ps1') -InstallPyInstaller:$InstallPyInstaller -GptRoot $GptRoot
 $taskRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Copy-Item -LiteralPath (Join-Path $taskRoot 'README.md') -Destination (Join-Path $taskRoot 'dist\README.md') -Force
+# Both static ONNX models are permanently hosted in the v1.0 Release and bundled in VoiceExtractor_resources.zip; no re-upload is needed for later releases.
 foreach ($taskRole in @('char', 'va')) {
-    $taskModelName = "anime_speaker_${taskRole}_ecapa.onnx"
-    Copy-Item -LiteralPath (Join-Path $taskRoot "models\anime-speaker-$taskRole\$taskModelName") -Destination (Join-Path $taskRoot "dist\$taskModelName") -Force
+    $legacyModel = Join-Path $taskRoot "dist\anime_speaker_${taskRole}_ecapa.onnx"
+    if (Test-Path -LiteralPath $legacyModel -PathType Leaf) {
+        Remove-Item -LiteralPath $legacyModel -Force
+    }
 }
 $legacySums = Join-Path $taskRoot 'dist\SHA256SUMS.txt'
 if (Test-Path -LiteralPath $legacySums) {
