@@ -18,10 +18,9 @@ if str(ROOT) not in sys.path:
 from launcher.app_updater import APP_BUILD, APP_VERSION, GITHUB_REPO, SKIP_MANIFEST_SYNC_FILES
 
 DEFAULT_CHANGELOG = [
-    "全面升级语音识别与多语种支持：Whisper 开放全部 100 语种并修复粤语（yue）映射错误，移除强制普通话二次覆盖，支持按需选择 7 款官方内置 ASR 模型（Whisper large-v3-turbo/large-v3/small、Anime-Whisper、Kotoba-Whisper v2.0、SenseVoiceSmall ONNX、FunASR Paraformer），默认仅安装 Whisper turbo 避免冗余下载",
-    "新增 5 种自定义 ASR 引擎与本地目录自动探测：支持自动识别本地模型目录，及 Whisper（CT2/HF）、SenseVoice ONNX、FunASR、Transformers 通用 ASR、OpenAI 兼容转录 API（/v1/audio/transcriptions，含连接测试与密钥脱敏隔离）",
-    "新增纯文本 LLM 字幕纠偏能力：兼容任意 OpenAI Chat Completions 接口，支持提取自动纠偏与审听页手动整批/仅未审一键纠偏（结合字幕上下文修复专有名词与同音误识，API Key 脱敏存储且仅通过子进程环境变量传入）",
-    "优化模型管理与零模型纯审听工作台：提取页与设置页下拉严格仅显示已安装模型与自定义入口并附带「管理模型」快捷按钮；修复管理弹窗窄屏右侧裁切，支持独立删除声纹切人/提取人物/各 ASR 模型及一键清空全部 AI 模型，零模型下直接保留纯音频审听工作台",
+    "新增 A 卡/核显本地加速语音识别模型：Whisper large-v3-turbo（A卡/核显 Vulkan），总计仅约 594 MB，支持 AMD 独显/核显与 Intel 核显 Vulkan 硬件加速（无 Vulkan 驱动时自动回退 CPU），零 PyTorch 依赖，免装 2.6 GB CUDA 运行库",
+    "新增自定义 Whisper Vulkan（GGML .bin/.gguf）引擎与全 100 语种英文全名归一化支持，支持任意 whisper.cpp 量化模型直接接入",
+    "打通零 Python 审听单句重识别：在未安装本地 Python/PyTorch 运行库的纯审听工作台中，Whisper Vulkan 与 OpenAI 兼容 ASR API 均改由主进程直调 FFmpeg 解码转写，配合 AutoDL 云端提取 ZIP 实现零 CUDA 完整工作流",
 ]
 
 
@@ -163,7 +162,7 @@ def generate(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", default="v1.3.7", help="GitHub Release tag for asset URLs")
+    parser.add_argument("--tag", default="v1.3.8", help="GitHub Release tag for asset URLs")
     parser.add_argument("--dist", type=Path, default=ROOT / "dist")
     parser.add_argument("--runtime-cu118-zip", type=Path, help="标准版 CUDA 11.8 运行库 ZIP")
     parser.add_argument("--runtime-cu128-zip", type=Path, help="RTX 50 系 CUDA 12.8 运行库 ZIP")
