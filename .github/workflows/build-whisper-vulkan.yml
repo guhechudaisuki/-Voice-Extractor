@@ -1,0 +1,115 @@
+name: Build Windows Whisper Vulkan Runtime
+
+on:
+  workflow_dispatch:
+    inputs:
+      whisper_tag:
+        description: Upstream ggml-org/whisper.cpp tag
+        default: v1.9.6
+        required: true
+      release_tag:
+        description: Target GitHub Release tag for runtime asset
+        default: whisper-vulkan-v1
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  VULKAN_VERSION: 1.4.357.0
+
+jobs:
+  build-windows-vulkan:
+    runs-on: windows-latest
+    steps:
+      - name: Clone whisper.cpp
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.whisper_tag }}"
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw "Invalid whisper_tag: $tag" }
+          git clone --depth 1 --branch $tag https://github.com/ggml-org/whisper.cpp.git whisper.cpp
+
+      - name: Install LunarG Vulkan SDK
+        shell: pwsh
+        run: |
+          $ver = $env:VULKAN_VERSION
+          $installer = Join-Path $env:RUNNER_TEMP "VulkanSDK-Installer.exe"
+          curl.exe -fsSL -o $installer "https://sdk.lunarg.com/sdk/download/$ver/windows/vulkansdk-windows-X64-$ver.exe"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download Vulkan SDK $ver" }
+          & $installer --accept-licenses --default-answer --confirm-command install
+          if ($LASTEXITCODE -ne 0) { throw "Vulkan SDK install failed" }
+          $sdk = "C:\VulkanSDK\$ver"
+          if (-not (Test-Path (Join-Path $sdk "Bin\glslc.exe"))) { throw "glslc.exe missing in $sdk" }
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=$sdk"
+          Add-Content $env:GITHUB_PATH (Join-Path $sdk "Bin")
+
+      - name: Configure and build whisper.cpp with Vulkan + dynamic CPU backends
+        shell: pwsh
+        run: |
+          cmake -S whisper.cpp -B build -A x64 `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DBUILD_SHARED_LIBS=ON `
+            -DGGML_VULKAN=ON `
+            -DGGML_BACKEND_DL=ON `
+            -DGGML_CPU_ALL_VARIANTS=ON `
+            -DWHISPER_BUILD_EXAMPLES=ON `
+            -DWHISPER_BUILD_SERVER=ON `
+            -DWHISPER_BUILD_TESTS=OFF `
+            -DWHISPER_SDL2=OFF
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
+          cmake --build build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw "CMake build failed" }
+
+      - name: Stage, smoke-test, and package whisper-vulkan-win-x64.zip
+        shell: pwsh
+        run: |
+          $binDir = "build\bin\Release"
+          $stage = "stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item (Join-Path $binDir "whisper-server.exe") $stage -Force
+          Copy-Item (Join-Path $binDir "whisper-cli.exe") $stage -Force
+          Copy-Item (Join-Path $binDir "*.dll") $stage -Force
+          Copy-Item "whisper.cpp\LICENSE" (Join-Path $stage "LICENSE.whisper.cpp") -Force
+
+          $required = @("whisper-server.exe", "whisper-cli.exe", "ggml-vulkan.dll", "ggml.dll", "ggml-base.dll", "whisper.dll")
+          foreach ($name in $required) {
+            if (-not (Test-Path (Join-Path $stage $name))) { throw "Missing required binary: $name" }
+          }
+          $cpuDlls = @(Get-ChildItem -Path $stage -Filter "ggml-cpu*.dll")
+          if ($cpuDlls.Count -eq 0) { throw "Missing ggml-cpu*.dll fallback backends" }
+
+          & (Join-Path $stage "whisper-server.exe") --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "whisper-server.exe --help failed" }
+          & (Join-Path $stage "whisper-cli.exe") --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "whisper-cli.exe --help failed" }
+
+          $zipPath = "whisper-vulkan-win-x64.zip"
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $size = (Get-Item -LiteralPath $zipPath).Length
+          Set-Content -Path "$zipPath.sha256" -Value "$hash  $zipPath" -NoNewline -Encoding ascii
+          Write-Host "PACKAGED $zipPath size=$size sha256=$hash"
+          Get-ChildItem -Path $stage | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Publish asset to runtime release tag (never overriding latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $relTag = "${{ inputs.release_tag }}"
+          if ($relTag -notmatch '^[a-zA-Z0-9._-]+$') { throw "Invalid release_tag: $relTag" }
+          $exists = $true
+          gh release view $relTag --repo ${{ github.repository }} *> $null
+          if ($LASTEXITCODE -ne 0) { $exists = $false }
+          if (-not $exists) {
+            gh release create $relTag `
+              --repo ${{ github.repository }} `
+              --title "Whisper Vulkan Windows Runtime (${{ inputs.whisper_tag }})" `
+              --notes "Automated Windows x64 Vulkan + dynamic CPU fallback build of upstream ggml-org/whisper.cpp (${{ inputs.whisper_tag }}) for AMD/Intel/NVIDIA GPUs without CUDA/PyTorch." `
+              --latest=false `
+              whisper-vulkan-win-x64.zip whisper-vulkan-win-x64.zip.sha256
+          } else {
+            gh release upload $relTag whisper-vulkan-win-x64.zip whisper-vulkan-win-x64.zip.sha256 `
+              --repo ${{ github.repository }} --clobber
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Failed publishing runtime asset" }
