@@ -18,9 +18,10 @@ if str(ROOT) not in sys.path:
 from launcher.app_updater import APP_BUILD, APP_VERSION, GITHUB_REPO, SKIP_MANIFEST_SYNC_FILES
 
 DEFAULT_CHANGELOG = [
-    "优化「全部人物」审听视图底部判定区：将原有平铺的人物按钮墙收拢为单行 6 列复合归属下拉卡（支持快捷键 1 确认归属、2 展开人物下拉框及 Enter/Escape 自动释放焦点），修复 1024×768 窄屏底部裁切，同时保留顶部人物胶囊栏不变",
-    "修复「全部人物」下人物归属与「部分混入」互斥问题：改为正交叠加态（人物归属与部分混入同时生效、下拉换人物保留红区混入并正常裁切导出），并对无具体归属片段（如 _minor_speakers）标混入前做纯文字提示拦截",
-    "优化「全部人物」左侧片段列表去重显示（顶行绿标 ✓ 展示已归属人物，不再在底行重复打印人名），并支持在「全部人物」视图下按程序当前分类「一键信任主输出」（自动跳过 _minor_speakers，支持 Ctrl+Z 撤销）",
+    "全面升级语音识别与多语种支持：Whisper 开放全部 100 语种并修复粤语（yue）映射错误，移除强制普通话二次覆盖，支持按需选择 7 款官方内置 ASR 模型（Whisper large-v3-turbo/large-v3/small、Anime-Whisper、Kotoba-Whisper v2.0、SenseVoiceSmall ONNX、FunASR Paraformer），默认仅安装 Whisper turbo 避免冗余下载",
+    "新增 5 种自定义 ASR 引擎与本地目录自动探测：支持自动识别本地模型目录，及 Whisper（CT2/HF）、SenseVoice ONNX、FunASR、Transformers 通用 ASR、OpenAI 兼容转录 API（/v1/audio/transcriptions，含连接测试与密钥脱敏隔离）",
+    "新增纯文本 LLM 字幕纠偏能力：兼容任意 OpenAI Chat Completions 接口，支持提取自动纠偏与审听页手动整批/仅未审一键纠偏（结合字幕上下文修复专有名词与同音误识，API Key 脱敏存储且仅通过子进程环境变量传入）",
+    "优化模型管理与零模型纯审听工作台：提取页与设置页下拉严格仅显示已安装模型与自定义入口并附带「管理模型」快捷按钮；修复管理弹窗窄屏右侧裁切，支持独立删除声纹切人/提取人物/各 ASR 模型及一键清空全部 AI 模型，零模型下直接保留纯音频审听工作台",
 ]
 
 
@@ -162,7 +163,7 @@ def generate(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", default="v1.3.6", help="GitHub Release tag for asset URLs")
+    parser.add_argument("--tag", default="v1.3.7", help="GitHub Release tag for asset URLs")
     parser.add_argument("--dist", type=Path, default=ROOT / "dist")
     parser.add_argument("--runtime-cu118-zip", type=Path, help="标准版 CUDA 11.8 运行库 ZIP")
     parser.add_argument("--runtime-cu128-zip", type=Path, help="RTX 50 系 CUDA 12.8 运行库 ZIP")
