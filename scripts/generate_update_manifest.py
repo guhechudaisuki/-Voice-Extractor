@@ -21,6 +21,7 @@ DEFAULT_CHANGELOG = [
     "全面打通 Whisper 实时进度上报：首次 HF→CTranslate2 格式转换、模型加载及实际运行设备/精度、显存不足自动降批、CUDA 异常回退原因、自动语种探测与逐批转写均实时展示，彻底消除首次转换期间看似卡在「正在加载模型」的假死体验",
     "加固 Whisper 后端稳定性与效率：消除 transformers 4.43 与 CTranslate2 4.9 转换时的 dtype 二次重载；新增 CT2 缓存完整性校验与残缺目录原子自愈；自动语种探测去重提速；精确收窄 CPU 回退并限制 CPU 批大小；兼容 faster-whisper 1.2+ 时间戳单位",
     "修复诊断反馈日志（feedback.py）阶段识别与显存统计：避免「连续解码器」误归类为 input 阶段，阶段切换即时落盘，并实时记录不倒退的 CUDA 显存峰值",
+    "修复 UVR5 HP2 偶发「UVR5 output contains NaN/Inf」并误将 GPU 永久切回 CPU 的根因：消除频谱重建中未初始化内存与 *= 0 造成的 NaN 污染，隔离 GPU 前向推理与 CPU 频谱重建故障边界，并补齐静音分块防除零保护",
 ]
 
 

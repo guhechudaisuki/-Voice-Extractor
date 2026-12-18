@@ -1,32 +1,33 @@
 {
   "schema": 1,
   "version": "1.3.9",
-  "build": 2026121803,
+  "build": 2026121804,
   "release_tag": "v1.3.9",
-  "published_at": "2026-12-18T21:33:58+08:00",
-  "commit": "38752779048d",
+  "published_at": "2026-12-18T21:55:30+08:00",
+  "commit": "299b5197cbb6",
   "changelog": [
     "全面打通 Whisper 实时进度上报：首次 HF→CTranslate2 格式转换、模型加载及实际运行设备/精度、显存不足自动降批、CUDA 异常回退原因、自动语种探测与逐批转写均实时展示，彻底消除首次转换期间看似卡在「正在加载模型」的假死体验",
     "加固 Whisper 后端稳定性与效率：消除 transformers 4.43 与 CTranslate2 4.9 转换时的 dtype 二次重载；新增 CT2 缓存完整性校验与残缺目录原子自愈；自动语种探测去重提速；精确收窄 CPU 回退并限制 CPU 批大小；兼容 faster-whisper 1.2+ 时间戳单位",
-    "修复诊断反馈日志（feedback.py）阶段识别与显存统计：避免「连续解码器」误归类为 input 阶段，阶段切换即时落盘，并实时记录不倒退的 CUDA 显存峰值"
+    "修复诊断反馈日志（feedback.py）阶段识别与显存统计：避免「连续解码器」误归类为 input 阶段，阶段切换即时落盘，并实时记录不倒退的 CUDA 显存峰值",
+    "修复 UVR5 HP2 偶发「UVR5 output contains NaN/Inf」并误将 GPU 永久切回 CPU 的根因：消除频谱重建中未初始化内存与 *= 0 造成的 NaN 污染，隔离 GPU 前向推理与 CPU 频谱重建故障边界，并补齐静音分块防除零保护"
   ],
   "raw_base_url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main",
   "exe": {
     "version": "1.3.9",
-    "build": 2026121803,
+    "build": 2026121804,
     "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.3.9/VoiceExtractor.exe",
-    "sha256": "3eca3361ac80147d960b696ae2c8569ab8a4473af2fc1f5ec8bd75314eb39e24",
-    "size": 10980023
+    "sha256": "6d73fbd9dca1a621e04e3eae52c9781ba4dc1f9403fd5530124eaee97fb56de3",
+    "size": 10978134
   },
   "patch_archive": {
     "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.3.9/VoiceExtractor_patch.zip",
-    "sha256": "b94abb144ecc2abbd477bebdf3bd95806413b1d08dfda28d09f9a984eeb2bcd6",
-    "size": 3419902
+    "sha256": "85e654a5fb5bc7dfa36087bf006712ec8900371c521787107723bb7a277bfb2a",
+    "size": 3420591
   },
   "resource_archive": {
     "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.3.9/VoiceExtractor_resources.zip",
-    "sha256": "6cd43065d360dbac699c813015f7d7ba8e3aab1127e95d8ac708164899af3f9c",
-    "size": 228779941
+    "sha256": "9026d83df435a6fbb912f4fba8a68205f4b099d674b2d22c5111f0721e0deed6",
+    "size": 228780630
   },
   "files": {
     "LICENSE": {
@@ -302,8 +303,8 @@
       "in_patch": true
     },
     "dependencies/uvr5/lib/lib_v5/spec_utils.py": {
-      "sha256": "26dfbf152e9aad016c23f35fb3a12a0c6a50a84cd3c1efc309eccf2da051844e",
-      "size": 21071,
+      "sha256": "0133cb44e15615efc6ce963c6ad271ae16a842b632305576d880395b2d47db37",
+      "size": 21067,
       "in_patch": true
     },
     "dependencies/uvr5/lib/name_params.json": {
@@ -902,8 +903,8 @@
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/extractor/utterance_assembly.py"
     },
     "extractor/uvr_memory.py": {
-      "sha256": "deb13330ec1538bbc8c04b1e802d598c6f8a0fb279de3caebfc4b816337011ef",
-      "size": 5359,
+      "sha256": "5276f086262ed1e07261d689087b574f03d63d9e05f2089dae3e9a03031e0f5d",
+      "size": 8232,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/extractor/uvr_memory.py"
     },
@@ -944,7 +945,7 @@
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/app_icon.ico"
     },
     "launcher/app_updater.py": {
-      "sha256": "941e492070cff6e9e228a4ec33538a2e909b07081181216b33823b8f2866e4c5",
+      "sha256": "bbe4afe52cffeedb5e2ff78dece488bc75cd0c0625f6fca6d8c29be704b255a7",
       "size": 45688,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/app_updater.py"
