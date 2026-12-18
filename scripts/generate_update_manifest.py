@@ -18,9 +18,9 @@ if str(ROOT) not in sys.path:
 from launcher.app_updater import APP_BUILD, APP_VERSION, GITHUB_REPO, SKIP_MANIFEST_SYNC_FILES
 
 DEFAULT_CHANGELOG = [
-    "新增 A 卡/核显本地加速语音识别模型：Whisper large-v3-turbo（A卡/核显 Vulkan），总计仅约 594 MB，支持 AMD 独显/核显与 Intel 核显 Vulkan 硬件加速（无 Vulkan 驱动时自动回退 CPU），零 PyTorch 依赖，免装 2.6 GB CUDA 运行库",
-    "新增自定义 Whisper Vulkan（GGML .bin/.gguf）引擎与全 100 语种英文全名归一化支持，支持任意 whisper.cpp 量化模型直接接入",
-    "打通零 Python 审听单句重识别：在未安装本地 Python/PyTorch 运行库的纯审听工作台中，Whisper Vulkan 与 OpenAI 兼容 ASR API 均改由主进程直调 FFmpeg 解码转写，配合 AutoDL 云端提取 ZIP 实现零 CUDA 完整工作流",
+    "全面打通 Whisper 实时进度上报：首次 HF→CTranslate2 格式转换、模型加载及实际运行设备/精度、显存不足自动降批、CUDA 异常回退原因、自动语种探测与逐批转写均实时展示，彻底消除首次转换期间看似卡在「正在加载模型」的假死体验",
+    "加固 Whisper 后端稳定性与效率：消除 transformers 4.43 与 CTranslate2 4.9 转换时的 dtype 二次重载；新增 CT2 缓存完整性校验与残缺目录原子自愈；自动语种探测去重提速；精确收窄 CPU 回退并限制 CPU 批大小；兼容 faster-whisper 1.2+ 时间戳单位",
+    "修复诊断反馈日志（feedback.py）阶段识别与显存统计：避免「连续解码器」误归类为 input 阶段，阶段切换即时落盘，并实时记录不倒退的 CUDA 显存峰值",
 ]
 
 
@@ -162,7 +162,7 @@ def generate(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", default="v1.3.8", help="GitHub Release tag for asset URLs")
+    parser.add_argument("--tag", default="v1.3.9", help="GitHub Release tag for asset URLs")
     parser.add_argument("--dist", type=Path, default=ROOT / "dist")
     parser.add_argument("--runtime-cu118-zip", type=Path, help="标准版 CUDA 11.8 运行库 ZIP")
     parser.add_argument("--runtime-cu128-zip", type=Path, help="RTX 50 系 CUDA 12.8 运行库 ZIP")

@@ -1,32 +1,32 @@
 {
   "schema": 1,
-  "version": "1.3.8",
-  "build": 2026121802,
-  "release_tag": "v1.3.8",
-  "published_at": "2026-12-18T18:37:28+08:00",
-  "commit": "7e919a77fb7c",
+  "version": "1.3.9",
+  "build": 2026121803,
+  "release_tag": "v1.3.9",
+  "published_at": "2026-12-18T21:33:58+08:00",
+  "commit": "38752779048d",
   "changelog": [
-    "新增 A 卡/核显本地加速语音识别模型：Whisper large-v3-turbo（A卡/核显 Vulkan），总计仅约 594 MB，支持 AMD 独显/核显与 Intel 核显 Vulkan 硬件加速（无 Vulkan 驱动时自动回退 CPU），零 PyTorch 依赖，免装 2.6 GB CUDA 运行库",
-    "新增自定义 Whisper Vulkan（GGML .bin/.gguf）引擎与全 100 语种英文全名归一化支持，支持任意 whisper.cpp 量化模型直接接入",
-    "打通零 Python 审听单句重识别：在未安装本地 Python/PyTorch 运行库的纯审听工作台中，Whisper Vulkan 与 OpenAI 兼容 ASR API 均改由主进程直调 FFmpeg 解码转写，配合 AutoDL 云端提取 ZIP 实现零 CUDA 完整工作流"
+    "全面打通 Whisper 实时进度上报：首次 HF→CTranslate2 格式转换、模型加载及实际运行设备/精度、显存不足自动降批、CUDA 异常回退原因、自动语种探测与逐批转写均实时展示，彻底消除首次转换期间看似卡在「正在加载模型」的假死体验",
+    "加固 Whisper 后端稳定性与效率：消除 transformers 4.43 与 CTranslate2 4.9 转换时的 dtype 二次重载；新增 CT2 缓存完整性校验与残缺目录原子自愈；自动语种探测去重提速；精确收窄 CPU 回退并限制 CPU 批大小；兼容 faster-whisper 1.2+ 时间戳单位",
+    "修复诊断反馈日志（feedback.py）阶段识别与显存统计：避免「连续解码器」误归类为 input 阶段，阶段切换即时落盘，并实时记录不倒退的 CUDA 显存峰值"
   ],
   "raw_base_url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main",
   "exe": {
-    "version": "1.3.8",
-    "build": 2026121802,
-    "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.3.8/VoiceExtractor.exe",
-    "sha256": "8203fc5228e7e65b303ace851e2fe8091af467a5c9c4282a15fc43262f1b03af",
-    "size": 10979361
+    "version": "1.3.9",
+    "build": 2026121803,
+    "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.3.9/VoiceExtractor.exe",
+    "sha256": "3eca3361ac80147d960b696ae2c8569ab8a4473af2fc1f5ec8bd75314eb39e24",
+    "size": 10980023
   },
   "patch_archive": {
-    "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.3.8/VoiceExtractor_patch.zip",
-    "sha256": "448b75c8b25850311ee6eecee038368f4fe70b5c12d818d17df80e7d3c3de965",
-    "size": 3417406
+    "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.3.9/VoiceExtractor_patch.zip",
+    "sha256": "b94abb144ecc2abbd477bebdf3bd95806413b1d08dfda28d09f9a984eeb2bcd6",
+    "size": 3419902
   },
   "resource_archive": {
-    "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.3.8/VoiceExtractor_resources.zip",
-    "sha256": "4b42f848d2b8c864c1e609b57c8c0ca4331368beb371a5ee6f0fdd10548fcd30",
-    "size": 228777445
+    "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.3.9/VoiceExtractor_resources.zip",
+    "sha256": "6cd43065d360dbac699c813015f7d7ba8e3aab1127e95d8ac708164899af3f9c",
+    "size": 228779941
   },
   "files": {
     "LICENSE": {
@@ -884,8 +884,8 @@
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/extractor/transcript_finalization.py"
     },
     "extractor/transcription.py": {
-      "sha256": "e160703526a4ce81543af5f8161c9ec1f358d216f64941d7397360d439021240",
-      "size": 35433,
+      "sha256": "1ac532b81f5228a35b71bd19381517c81986e3892642625aa3377607557051ed",
+      "size": 34906,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/extractor/transcription.py"
     },
@@ -908,8 +908,8 @@
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/extractor/uvr_memory.py"
     },
     "extractor/whisper_backend.py": {
-      "sha256": "c40852cbb3930a273a7c02aba77928801330c457a221874bb0aa49f1edbb1e43",
-      "size": 15857,
+      "sha256": "d07c85eaf747d1efb26f4546ebdd15a51cc2127833f46b20da85703f83f745ff",
+      "size": 23648,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/extractor/whisper_backend.py"
     },
@@ -944,7 +944,7 @@
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/app_icon.ico"
     },
     "launcher/app_updater.py": {
-      "sha256": "8e9cf97477b04ab61ac8bcd826fe1395cd94b600b448b501f8fa18282f4e278a",
+      "sha256": "941e492070cff6e9e228a4ec33538a2e909b07081181216b33823b8f2866e4c5",
       "size": 45688,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/app_updater.py"
@@ -986,8 +986,8 @@
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/desktop_settings.py"
     },
     "launcher/feedback.py": {
-      "sha256": "cc0806f4669414cfbf596628be9ad861c658101ac0da5e2c90c0d059d19f03a4",
-      "size": 19059,
+      "sha256": "0decf33aa153fb52c99bee4435161116b7e9c967aa4ceef1a717a48de0117c87",
+      "size": 19916,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/feedback.py"
     },
