@@ -2,27 +2,29 @@
 from __future__ import annotations
 
 import http.client
-import io
 import json
 import logging
-import math
 import os
 from pathlib import Path
 import socket
 import time
 from urllib import error, parse, request
-import uuid
-import wave
 
 from .languages import normalize_stt_language, resolve_detected_language
 from .model_pool import MODEL_POOL, resource_key
 from .types import CandidateSentence, TimeSpan
+from .whisper_vulkan import (
+    WhisperVulkanServer, _multipart, _NoRedirect, _wav, parse_verbose_json, resolve_ggml_model,
+    resolve_vulkan_runtime, samples_to_wav16k_bytes,
+)
 
 
 LOGGER = logging.getLogger(__name__)
-ASR_ENGINES = ("auto", "whisper", "sensevoice_onnx", "funasr", "transformers", "openai_api")
+ASR_ENGINES = ("auto", "whisper", "whisper_vulkan", "sensevoice_onnx", "funasr", "transformers", "openai_api")
 ASR_PRESETS = {
     "whisper_turbo": dict(engine="whisper", model_id="openai/whisper-large-v3-turbo", component_key="whisper_cache"),
+    "whisper_turbo_vulkan": dict(engine="whisper_vulkan", model_id="ggerganov/whisper.cpp/ggml-large-v3-turbo-q5_0.bin",
+                                 component_key="whisper_turbo_ggml"),
     "whisper_large_v3": dict(engine="whisper", model_id="openai/whisper-large-v3", component_key="whisper_large_v3"),
     "whisper_small": dict(engine="whisper", model_id="openai/whisper-small", component_key="whisper_small"),
     "anime_whisper": dict(engine="whisper", model_id="litagin/anime-whisper", component_key="anime_whisper"),
@@ -77,7 +79,11 @@ def detect_local_asr_engine(model_path: str | Path) -> str:
             return "funasr"
         if _snapshot(directory, _hf_weights):
             return "transformers"
-    raise ValueError(f"无法识别本地 ASR 模型目录格式：{directory}，请指定 Whisper、SenseVoice、FunASR 或 HF 模型目录")
+        if any(item.is_file() for pattern in ("ggml-*.bin", "*.gguf") for item in directory.glob(pattern)):
+            return "whisper_vulkan"
+    elif model_path and directory.suffix.lower() in (".bin", ".gguf") and directory.is_file():
+        return "whisper_vulkan"
+    raise ValueError(f"无法识别本地 ASR 模型格式：{directory}，请指定 Whisper、SenseVoice、FunASR、HF 目录或 GGML 模型")
 
 
 def resolve_whisper_snapshot(model_spec: str = "whisper_turbo", model_path: str = "") -> Path:
@@ -125,14 +131,17 @@ def resolve_asr_model(engine, model, model_path=""):
     if engine == "openai_api":
         return engine, None
     if not model_path and model and model not in ASR_PRESETS and model != "custom":
-        if Path(model).expanduser().is_dir():
+        if Path(model).expanduser().exists():
             model_path = model
     if model == "custom" and not model_path:
-        raise ValueError("请指定自定义 ASR 模型目录")
+        raise ValueError("请指定自定义 ASR 模型文件或目录")
     if engine == "auto":
         engine = detect_local_asr_engine(model_path) if model_path else ASR_PRESETS.get(model, {}).get("engine")
     if engine == "whisper":
         return engine, resolve_whisper_snapshot(model, model_path)
+    if engine == "whisper_vulkan":
+        resolve_vulkan_runtime()
+        return engine, resolve_ggml_model(model, model_path)
     if engine == "funasr":
         return engine, resolve_funasr_model_paths(model, model_path)
     if engine == "sensevoice_onnx":
@@ -177,33 +186,8 @@ def validate_asr_api_config(settings):
     return dict(base_url=base_url, model=model, api_key=api_key)
 
 
-class _NoRedirect(request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
 class _ASRApiError(RuntimeError):
     pass
-
-
-def _wav(pcm):
-    stream = io.BytesIO()
-    with wave.open(stream, "wb") as output:
-        output.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
-        output.writeframes(pcm)
-    return stream.getvalue()
-
-
-def _multipart(audio, fields):
-    boundary = uuid.uuid4().hex
-    body = io.BytesIO()
-    for name, value in fields.items():
-        body.write(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode())
-    body.write(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="clip.wav"\r\n'
-               'Content-Type: audio/wav\r\n\r\n'.encode())
-    body.write(audio)
-    body.write(f"\r\n--{boundary}--\r\n".encode())
-    return body.getvalue(), f"multipart/form-data; boundary={boundary}"
 
 
 class _ASRApi:
@@ -245,24 +229,7 @@ class _ASRApi:
             raise _ASRApiError("ASR 请求参数或响应格式不正确") from None
 
     def transcribe(self, samples, language):
-        pcm = (samples.clip(-1, 1) * 32768).round().clip(-32768, 32767).astype("<i2")
-        result = self.send(_wav(pcm.tobytes()), language)
-        try:
-            reported = normalize_stt_language(result.get("language"))
-        except ValueError:
-            reported = "auto"
-        words = []
-        if isinstance(result.get("words"), list):
-            for item in result["words"]:
-                if not isinstance(item, dict) or not isinstance(item.get("word"), str):
-                    continue
-                try:
-                    start, end = float(item["start"]), float(item["end"])
-                except (KeyError, TypeError, ValueError, OverflowError):
-                    continue
-                if math.isfinite(start) and math.isfinite(end) and end > start:
-                    words.append(dict(text=item["word"], start=start, end=end))
-        return result["text"], reported, words
+        return parse_verbose_json(self.send(samples_to_wav16k_bytes(samples), language))
 
 
 def test_asr_api_connection(base_url, api_key, model, *, timeout=20.0) -> dict:
@@ -331,6 +298,10 @@ class ASRTranscriber:
             from .transcription import WhisperSegmenter
 
             self.backend = WhisperSegmenter(device, asr_model, str(source))
+        elif self.engine == "whisper_vulkan":
+            runtime = resolve_vulkan_runtime()
+            self.backend = MODEL_POOL.get(resource_key("whisper-vulkan", runtime, source),
+                                          lambda: WhisperVulkanServer(source, runtime))
         elif self.engine == "funasr":
             from .transcription import FunASRTools
 
@@ -376,9 +347,10 @@ class ASRTranscriber:
             results = self.backend.transcribe_waveforms(waves, progress=progress)
             timestamps = self.backend.word_timestamps
         else:
+            transcribe = self.backend.transcribe_pcm if self.engine == "whisper_vulkan" else self.backend.transcribe
             for number, (index, samples) in enumerate(waves.items(), 1):
                 try:
-                    results[index], languages[index], timestamps[index] = self.backend.transcribe(samples, language)
+                    results[index], languages[index], timestamps[index] = transcribe(samples, language)
                 except _ASRApiError as exc:
                     if raise_api_errors:
                         raise

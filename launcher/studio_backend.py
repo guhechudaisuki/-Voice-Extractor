@@ -35,15 +35,18 @@ except ImportError:  # Python 3.13+ no longer ships audioop.
     _signed_pcm_max = None
 
 from extractor.asr_backend import (
-    ASR_ENGINES, normalize_audio_transcriptions_url, resolve_asr_model, test_asr_api_connection,
-    validate_asr_api_config,
+    ASR_ENGINES, _ASRApi, detect_local_asr_engine, normalize_audio_transcriptions_url, resolve_asr_model,
+    test_asr_api_connection, validate_asr_api_config,
 )
-from extractor.languages import STT_LANGUAGE_CATALOG, normalize_stt_language
+from extractor.languages import STT_LANGUAGE_CATALOG, normalize_stt_language, resolve_detected_language
 from extractor.llm_correction import (
     SubtitleContextIndex, correct_transcripts_with_llm, normalize_chat_completions_url, test_llm_connection,
 )
 from extractor.subtitles import SUBTITLE_SUFFIXES, SubtitleGuide, discover_subtitle_for_target, discover_subtitles_for_target
 from extractor.types import new_batch_id
+from extractor.whisper_vulkan import (
+    WhisperVulkanServer, audio_file_to_wav16k_bytes, parse_verbose_json, resolve_ggml_model, resolve_vulkan_runtime,
+)
 from launcher.feedback import BatchFeedback, sync_reviews
 from launcher.app_updater import (
     APP_BUILD, apply_update_plan, compute_update_plan, fetch_remote_manifest,
@@ -57,7 +60,7 @@ from launcher.desktop_bootstrap import (
     APP_VERSION, ASR_BY_ID, ASR_MODELS, BootstrapContext, COMPONENTS, FEATURE_GROUPS, InstallLayout, MODULE_PACKAGES,
     components_ready, remove_asr_model as uninstall_asr_model, remove_model_group as uninstall_model_group,
     CUDA_OFFICIAL_URL, PYTORCH_OFFICIAL_URL, PYTHON_DOWNLOAD_MB, PYTHON_PORTABLE_TORCH_MB,
-    discover_python, probe_modules, scan_assets,
+    discover_python, expand_selected_components, probe_modules, python_free_selection, scan_assets,
     finalize_inspected_context, inspect_installation, install_python_runtime,
     load_cached_context, prepare_context, prepare_portable_context, quick_component_snapshot, suggested_install_root,
 )
@@ -88,6 +91,7 @@ _APPEARANCE_RANGES = (("panel_opacity", 0.45, 0.96, 0.78), ("bg_blur", 0, 24, 2)
                       ("bg_opacity", 0.05, 1.00, 0.85), ("bg_brightness", 0.20, 1.00, 0.72))
 _FILE_FIELDS = ("audio_file", "text_file", "video_file")
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_DIRECT_STT_ENGINES = ("whisper_vulkan", "openai_api")
 
 
 def _path(value):
@@ -1179,6 +1183,8 @@ class StudioBackend:
         self._stt_ready = threading.Condition(self.lock)
         self._runtime_switching = False
         self._stt_proc = self._stt_job = self._stt_replies = self._stt_thread = None
+        self._vulkan_job_lock = threading.Lock()
+        self._vulkan_server = self._vulkan_job = self._vulkan_spec = None
         self._cancelled = False
         self._last_heartbeat = None
         self._on_theme_changed = None
@@ -1571,7 +1577,8 @@ class StudioBackend:
                     context = prepare_portable_context(root, report, runtime_profile=runtime_profile, **selection)
                 elif mode in ("python", "resources"):
                     python = (install_python_runtime(root, report, runtime_profile=runtime_profile)
-                              if mode == "python" and not zero_entry else None)
+                              if mode == "python" and not zero_entry
+                              and not python_free_selection(expand_selected_components(**selection)) else None)
                     context = prepare_context(root, python, report, runtime_profile=runtime_profile, **selection)
                 else:
                     raise ValueError("未知安装方式")
@@ -1582,6 +1589,7 @@ class StudioBackend:
             scan["missing"] = [item.key for item in inspection.get("missing", [])]
             with self.lock:
                 if self.install_root != root:
+                    self._stop_stt_worker()
                     self.output_root = root / "output"
                 self.context, self.install_root, self.inspection = context, root, scan
                 self._verified_python = None
@@ -1605,10 +1613,12 @@ class StudioBackend:
             selected = next((model for model in installed if not preferred or model["id"] == preferred), None)
             if selected:
                 settings.update(asr_engine=selected["engine"], asr_model=selected["id"], asr_model_path="")
-                save_settings(settings)
             elif not installed and current:
                 settings.update(asr_model="", asr_engine="auto")
-                save_settings(settings)
+            else:
+                return
+            save_settings(settings)
+            self._stop_stt_worker()
 
     def remove_asr_model(self, data):
         model_id = str(data.get("model_id") or "")
@@ -2035,26 +2045,28 @@ class StudioBackend:
 
     def _check_runtime_and_components(self, required_component_keys: Sequence[str], *,
                                       suggested_install_keys: Sequence[str] | None = None,
-                                      reason: str = "") -> dict | None:
+                                      reason: str = "", requires_python: bool = True) -> dict | None:
         layout = InstallLayout(self.install_root)
-        ready_assets, _ = scan_assets(layout, None)
+        ready_assets, _ = scan_assets(layout, None, quick=not requires_python)
         ctx = self.context
         if ctx:
             with self.lock:
                 ctx.assets = ready_assets
-        python = ctx.python if ctx and ctx.python and ctx.python.is_file() else None
-        if python is None:
-            python = discover_python(None, install_root=self.install_root)
         runtime_mb = 0
-        if python is None or self._verified_python != python:
-            modules = probe_modules(python, [layout.packages, (ctx.source_root if ctx else layout.resource) / "vendor"]) if python else {}
-            if not (modules.get("torch") and modules.get("torchaudio")):
-                runtime_mb = PYTHON_PORTABLE_TORCH_MB if getattr(sys, "frozen", False) else PYTHON_DOWNLOAD_MB
-            elif not all(modules.get(name) for name in MODULE_PACKAGES):
-                runtime_mb = 120
-            self._verified_python = None if runtime_mb else python
-        if ctx and python:
-            ctx.python = python
+        if requires_python:
+            python = ctx.python if ctx and ctx.python and ctx.python.is_file() else None
+            if python is None:
+                python = discover_python(None, install_root=self.install_root)
+            if python is None or self._verified_python != python:
+                paths = [layout.packages, (ctx.source_root if ctx else layout.resource) / "vendor"]
+                modules = probe_modules(python, paths) if python else {}
+                if not (modules.get("torch") and modules.get("torchaudio")):
+                    runtime_mb = PYTHON_PORTABLE_TORCH_MB if getattr(sys, "frozen", False) else PYTHON_DOWNLOAD_MB
+                elif not all(modules.get(name) for name in MODULE_PACKAGES):
+                    runtime_mb = 120
+                self._verified_python = None if runtime_mb else python
+            if ctx and python:
+                ctx.python = python
         if not runtime_mb and all(k in ready_assets for k in required_component_keys):
             return None
         requested = set(suggested_install_keys or required_component_keys)
@@ -2068,11 +2080,14 @@ class StudioBackend:
             label = next(group.label for group in FEATURE_GROUPS if group.key == "stt")
             if label not in missing_groups:
                 missing_groups.append(label)
+        install_keys = missing_keys or list(dict.fromkeys(required_component_keys))
+        if runtime_mb and not missing_keys and python_free_selection(tuple(install_keys)):
+            install_keys = []
         return {"started": False, "needs_install": True, "missing_runtime": bool(runtime_mb),
                 "runtime_download_mb": runtime_mb, "missing_groups": missing_groups,
                 "missing_components": [{"key": s.key, "label": s.label, "download_mb": s.estimate_mb}
                                        for s in missing_specs],
-                "component_keys": missing_keys or list(dict.fromkeys(required_component_keys)),
+                "component_keys": install_keys,
                 "total_download_mb": runtime_mb + sum(s.estimate_mb for s in missing_specs), "reason": reason}
 
     @staticmethod
@@ -2094,18 +2109,24 @@ class StudioBackend:
     def test_asr_api(self, data):
         return test_asr_api_connection(**self._asr_api_settings(load_settings(), data))
 
-    @staticmethod
-    def _asr_components(options, settings=None):
+    def _asr_components(self, options, settings=None):
         model_id = options.get("asr_model", "whisper_turbo")
         if not model_id:
             raise ValueError("请先选择已安装的 ASR 模型或配置自定义识别引擎")
         if model_id == "custom":
             engine = options.get("asr_engine", "auto")
             if engine == "openai_api":
-                StudioBackend._asr_api_settings(settings or load_settings())
+                self._asr_api_settings(settings or load_settings())
             else:
                 try:
-                    resolve_asr_model(engine, model_id, options.get("asr_model_path"))
+                    path = options.get("asr_model_path")
+                    if engine == "auto" and path:
+                        engine = detect_local_asr_engine(path)
+                        options["asr_engine"] = engine
+                    if engine == "whisper_vulkan":
+                        self._vulkan_paths(options)
+                    else:
+                        resolve_asr_model(engine, model_id, path)
                 except OSError as exc:
                     raise ValueError(str(exc)) from exc
             return []
@@ -2116,7 +2137,8 @@ class StudioBackend:
     def _job_components(self, request):
         options = request["options"]
         required = []
-        if options["use_diarization"] or not options["use_stt"] or options.get("asr_model") != "custom":
+        if (options["use_diarization"] or not options["use_stt"]
+                or options.get("asr_model") not in ("custom", "whisper_turbo_vulkan")):
             required.append("vad_model")
         if options["use_stt"]:
             required.extend(self._asr_components(options))
@@ -2588,13 +2610,22 @@ class StudioBackend:
         required = list(model["own_component_keys"])
         return settings, required, set(required).issubset(assets)
 
+    def _stt_ffmpeg(self) -> Path:
+        ffmpeg, _ = self._audio_tools()
+        if not Path(ffmpeg).is_file():
+            raise FileNotFoundError("未找到 FFmpeg，无法解码审听音频")
+        return Path(ffmpeg)
+
     def _stt_available(self) -> bool:
         ctx = self.context
         try:
-            _, _, available = self._stt_selection()
-        except ValueError:
-            return False
-        if not available:
+            settings, _, available = self._stt_selection()
+            if not available:
+                return False
+            if settings["asr_engine"] in _DIRECT_STT_ENGINES:
+                self._stt_ffmpeg()
+                return True
+        except (OSError, ValueError):
             return False
 
         python = ctx.python if ctx and ctx.python and ctx.python.is_file() else None
@@ -2610,7 +2641,50 @@ class StudioBackend:
                 ctx.python = python
         return python is not None
 
-    def _start_stt_worker(self, settings=None):
+    def _vulkan_paths(self, settings):
+        assets = self.context.assets if self.context else scan_assets(InstallLayout(self.install_root), quick=True)[0]
+        runtime_dir = assets.get("whisper_vulkan_runtime")
+        runtime = Path(runtime_dir) / "whisper-server.exe" if runtime_dir else None
+        if not runtime or not runtime.is_file():
+            runtime = resolve_vulkan_runtime(self.install_root)
+        model_path = settings.get("asr_model_path") or ""
+        if not model_path and settings["asr_model"] == "whisper_turbo_vulkan":
+            folder = assets.get("whisper_turbo_ggml")
+            if folder:
+                model_path = str(Path(folder) / "ggml-large-v3-turbo-q5_0.bin")
+        return runtime, resolve_ggml_model(settings["asr_model"], model_path)
+
+    def _bind_vulkan_job(self, proc):
+        with self._vulkan_job_lock:
+            previous = self._vulkan_job
+            self._vulkan_job = _WorkerJob(proc)
+            if previous is not None:
+                previous.close()
+
+    def _get_vulkan_server(self, settings):
+        spec = self._vulkan_paths(settings)
+        if self._vulkan_server is None or self._vulkan_spec != spec:
+            self._stop_stt_worker()
+            runtime, model = spec
+            self._vulkan_server = WhisperVulkanServer(model, runtime, on_process_started=self._bind_vulkan_job)
+            self._vulkan_spec = spec
+        return self._vulkan_server
+
+    def _stop_vulkan_server(self):
+        with self.lock:
+            server = self._vulkan_server
+            self._vulkan_server = self._vulkan_spec = None
+            try:
+                if server is not None:
+                    server.close()
+            finally:
+                with self._vulkan_job_lock:
+                    job = self._vulkan_job
+                    self._vulkan_job = None
+                if job is not None:
+                    job.close()
+
+    def _start_stt_worker(self):
         python, resource, environment, preamble = resolve_frozen_python(self.install_root)
         if self.context and self.context.python:
             python = self.context.python
@@ -2624,9 +2698,6 @@ class StudioBackend:
             environment.update(self.context.backend_environment(self.output_root))
         environment.pop("VOICE_EXTRACT_LLM_API_KEY", None)
         environment.pop("VOICE_EXTRACT_ASR_API_KEY", None)
-        settings = settings or load_settings()
-        if settings["asr_engine"] == "openai_api":
-            environment["VOICE_EXTRACT_ASR_API_KEY"] = self._asr_api_settings(settings)["api_key"]
         environment["PYTHONIOENCODING"] = "utf-8"
         script = preamble + "from launcher.stt_worker import main; main()"
         proc = subprocess.Popen([str(python), "-B", "-X", "utf8", "-u", "-c", script],
@@ -2658,6 +2729,7 @@ class StudioBackend:
 
     def _stop_stt_worker(self):
         # Called with self.lock held. The stdout reader never takes this lock.
+        self._stop_vulkan_server()
         proc, job = self._stt_proc, self._stt_job
         self._stt_proc = self._stt_job = self._stt_replies = None
         if proc is None:
@@ -2675,31 +2747,62 @@ class StudioBackend:
         finally:
             job.close()
 
+    def _wait_for_stt(self):
+        self._stt_ready.wait_for(lambda: self.shutdown_requested.is_set() or (
+            self._activity != "extraction" and not self._runtime_switching))
+        if self.shutdown_requested.is_set():
+            raise RuntimeError("工作室已关闭")
+
+    def _request_direct_stt(self, audio, language, settings):
+        language = normalize_stt_language(language)
+        with self._stt_ready:
+            self._wait_for_stt()
+            ffmpeg = self._stt_ffmpeg()
+            server = self._get_vulkan_server(settings) if settings["asr_engine"] == "whisper_vulkan" else None
+        wav_bytes = audio_file_to_wav16k_bytes(Path(win_cli_path(audio)), ffmpeg)
+        if server is None:
+            with self._stt_ready:
+                self._wait_for_stt()
+                stored = load_settings()
+                if any(settings.get(name) != stored[name] for name in stored if name.startswith("asr_")):
+                    raise ValueError("ASR 接口配置已变更，请重新转写")
+                api = _ASRApi(self._asr_api_settings(settings))
+            text, reported, _ = parse_verbose_json(api.send(wav_bytes, language))
+            detected = resolve_detected_language(text, reported, forced_language=language)
+        else:
+            while True:
+                try:
+                    text, detected, _ = server.transcribe_wav_bytes(wav_bytes, language)
+                    break
+                except RuntimeError:
+                    with self._stt_ready:
+                        if server is self._vulkan_server:
+                            raise
+                        self._wait_for_stt()
+                        current, _, available = self._stt_selection()
+                        if not available or any(current[key] != settings[key] for key in (
+                                "asr_engine", "asr_model", "asr_model_path")):
+                            raise ValueError("ASR 模型已变更，请重新转写") from None
+                        server = self._get_vulkan_server(current)
+        return {"text": text, "language": detected.upper()}
+
     def _request_stt(self, audio, language, settings):
+        if settings["asr_engine"] in _DIRECT_STT_ENGINES:
+            return self._request_direct_stt(audio, language, settings)
         request_id = uuid.uuid4().hex
         payload = {"id": request_id, "audio_path": str(audio), "language": language,
                    "asr_engine": settings["asr_engine"], "asr_model": settings["asr_model"],
                    "asr_model_path": settings["asr_model_path"]}
-        if settings["asr_engine"] == "openai_api":
-            payload["asr_api_config"] = self._asr_public_config(settings)
-            payload["asr_model_path"] = ""
         line = json.dumps(payload) + "\n"
         failures = 0
         while True:
             proc = None
             try:
                 with self._stt_ready:
-                    self._stt_ready.wait_for(lambda: self.shutdown_requested.is_set() or (
-                        self._activity != "extraction" and not self._runtime_switching))
-                    if self.shutdown_requested.is_set():
-                        raise RuntimeError("工作室已关闭")
-                    if settings["asr_engine"] == "openai_api":
-                        stored = load_settings()
-                        if any(settings[name] != stored[name] for name in stored if name.startswith("asr_")):
-                            raise ValueError("ASR 接口配置已变更，请重新转写")
+                    self._wait_for_stt()
                     if self._stt_proc is None or self._stt_proc.poll() is not None:
                         self._stop_stt_worker()
-                        self._start_stt_worker(settings)
+                        self._start_stt_worker()
                     proc, replies = self._stt_proc, self._stt_replies
                     proc.stdin.write(line)
                     proc.stdin.flush()
@@ -2798,12 +2901,16 @@ class StudioBackend:
             self._stt_queue.put((batch, row["audio_file"]))
 
     def transcribe_batch_segments(self, identifier, data):
-        _, required, _ = self._stt_selection()
-        check = self._check_runtime_and_components(
-            required, suggested_install_keys=required,
-            reason="台词识别需要先安装 STT 语音识别组件")
-        if check is not None:
-            return check
+        settings, required, available = self._stt_selection()
+        direct = settings["asr_engine"] in _DIRECT_STT_ENGINES
+        if not direct or not available:
+            check = self._check_runtime_and_components(
+                required, suggested_install_keys=required, requires_python=not direct,
+                reason="台词识别需要先安装 STT 语音识别组件")
+            if check is not None:
+                return check
+        if direct:
+            self._stt_ffmpeg()
         scope = str(data.get("scope") or "missing_target")
         if scope not in {"current", "missing_target", "all_missing"}:
             raise ValueError("未知台词识别范围")

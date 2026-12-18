@@ -1054,6 +1054,22 @@ export const DEFAULT_ASR_MODELS = [
     missing_keys: ["whisper_cache", "vad_model"],
     missing_mb: 1550,
     default: true,
+    requires_python: true,
+  },
+  {
+    id: "whisper_turbo_vulkan",
+    engine: "whisper_vulkan",
+    label: "Whisper large-v3-turbo（A卡/核显 Vulkan）",
+    description: "AMD 独显/核显与 Intel 核显 Vulkan 加速，零 PyTorch 依赖（免装 2.6 GB 运行库）",
+    languages: "全 100 语种",
+    component_keys: ["whisper_vulkan_runtime", "whisper_turbo_ggml"],
+    own_component_keys: ["whisper_vulkan_runtime", "whisper_turbo_ggml"],
+    estimate_mb: 595,
+    ready: false,
+    missing_keys: ["whisper_vulkan_runtime", "whisper_turbo_ggml"],
+    missing_mb: 595,
+    default: false,
+    requires_python: false,
   },
   {
     id: "whisper_large_v3",
@@ -1068,6 +1084,7 @@ export const DEFAULT_ASR_MODELS = [
     missing_keys: ["whisper_large_v3", "vad_model"],
     missing_mb: 2950,
     default: false,
+    requires_python: true,
   },
   {
     id: "whisper_small",
@@ -1082,6 +1099,7 @@ export const DEFAULT_ASR_MODELS = [
     missing_keys: ["whisper_small", "vad_model"],
     missing_mb: 480,
     default: false,
+    requires_python: true,
   },
   {
     id: "anime_whisper",
@@ -1096,6 +1114,7 @@ export const DEFAULT_ASR_MODELS = [
     missing_keys: ["anime_whisper", "vad_model"],
     missing_mb: 1550,
     default: false,
+    requires_python: true,
   },
   {
     id: "kotoba_whisper_v2",
@@ -1110,6 +1129,7 @@ export const DEFAULT_ASR_MODELS = [
     missing_keys: ["kotoba_whisper_v2", "vad_model"],
     missing_mb: 1500,
     default: false,
+    requires_python: true,
   },
   {
     id: "sensevoice_small",
@@ -1124,6 +1144,7 @@ export const DEFAULT_ASR_MODELS = [
     missing_keys: ["sensevoice_small", "vad_model"],
     missing_mb: 230,
     default: false,
+    requires_python: true,
   },
   {
     id: "funasr_paraformer",
@@ -1138,12 +1159,14 @@ export const DEFAULT_ASR_MODELS = [
     missing_keys: ["paraformer_model", "punc_model", "vad_model"],
     missing_mb: 1230,
     default: false,
+    requires_python: true,
   },
 ];
 
 export const CUSTOM_ASR_ENGINES = [
   { value: "auto", label: "自动识别本地目录（推荐）" },
   { value: "whisper", label: "Whisper / CTranslate2（本地目录）" },
+  { value: "whisper_vulkan", label: "Whisper Vulkan（A卡/核显 GGML）" },
   { value: "sensevoice_onnx", label: "ONNX ASR（SenseVoice / Sherpa 本地目录）" },
   { value: "funasr", label: "FunASR（ModelScope 本地目录）" },
   { value: "transformers", label: "Transformers 通用本地 ASR（HF 目录）" },
@@ -1285,6 +1308,7 @@ export function getAsrModels(boot = store.bootstrap) {
           missing_keys: missingKeys,
           missing_mb: Number(m.missing_mb ?? (ready ? 0 : estMb)),
           default: Boolean(m.default ?? fb.default ?? false),
+          requires_python: (m.requires_python ?? fb.requires_python) !== false,
         };
       });
   }
@@ -1322,6 +1346,7 @@ export function resolveAsrEngine(modelId, currentEngine = "auto", boot = store.b
   }
   const matched = getAsrModels(boot).find((m) => m.id === id);
   if (matched?.engine) return matched.engine;
+  if (id === "whisper_turbo_vulkan") return "whisper_vulkan";
   if (id === "funasr_paraformer") return "funasr";
   if (id === "sensevoice_small") return "sensevoice_onnx";
   return "whisper";
@@ -1534,8 +1559,14 @@ export function calcGroupsDownloadStats(boot, selectedKeys, options = {}) {
     }
   }
 
+  const skipPythonRuntime =
+    nonSttChosenGroups.length === 0 &&
+    sttEffectiveSelected &&
+    hasExplicitAsr &&
+    chosenAsrObjs.length > 0 &&
+    chosenAsrObjs.every((m) => m.requires_python === false);
   const runtimeMissingMb = Number(scan.runtime_missing_mb || 0);
-  let runtimeMb = runtimeMissingMb > 0 ? runtimeMissingMb : 0;
+  let runtimeMb = skipPythonRuntime ? 0 : runtimeMissingMb > 0 ? runtimeMissingMb : 0;
   const requestedProfile = typeof options?.runtimeProfile === "string" ? options.runtimeProfile : "";
   if (runtimeMb > 0 && requestedProfile) {
     const recommendedProfile = compat?.recommended_profile || "cu118";

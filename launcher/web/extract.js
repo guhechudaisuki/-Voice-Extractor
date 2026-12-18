@@ -752,6 +752,8 @@ export function initExtractView(container, ctx) {
         hintText = "当前为日语专精模型，中文或多语种素材请改选 Whisper 通用版或 SenseVoice";
       } else if (effectiveModel === "sensevoice_small" || (isCustomAsr && curAsrEngine === "sensevoice_onnx")) {
         hintText = "SenseVoiceSmall 专精中/粤/英/日/韩 5 语种极速识别";
+      } else if (effectiveModel === "whisper_turbo_vulkan" || (isCustomAsr && curAsrEngine === "whisper_vulkan")) {
+        hintText = "Vulkan 加速版支持 AMD/Intel 独显与核显，无 Vulkan 驱动时自动回退 CPU";
       }
       paraHintEl.textContent = hintText;
       paraHintEl.classList.toggle("is-hidden", !hintText);

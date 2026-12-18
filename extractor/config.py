@@ -89,6 +89,14 @@ WHISPER_CACHE_ROOT = (
     or MODEL_ROOT / "stt" / "whisper" / "hf_cache"
 )
 WHISPER_CACHE = WHISPER_CACHE_ROOT / "models--openai--whisper-large-v3-turbo"
+WHISPER_VULKAN_BIN = (
+    _configured_path("VOICE_EXTRACT_WHISPER_VULKAN_BIN")
+    or ASSET_ROOT / "tools" / "whisper-vulkan" / "whisper-server.exe"
+)
+WHISPER_TURBO_GGML = (
+    _configured_path("VOICE_EXTRACT_WHISPER_TURBO_GGML")
+    or MODEL_ROOT / "stt" / "whisper-ggml" / "ggml-large-v3-turbo-q5_0.bin"
+)
 OVERLAP_MODEL = (
     _configured_path("VOICE_EXTRACT_OVERLAP_MODEL")
     or ASSET_ROOT / "models" / "overlap" / "model.onnx"
@@ -119,7 +127,8 @@ def ensure_local_assets(options: PipelineOptions | None = None) -> None:
     required = {"FFmpeg": FFMPEG}
     if options is not None:
         if (options.use_diarization or not options.use_stt
-                or not (options.asr_engine == "openai_api" or options.asr_model == "custom" or options.asr_model_path)):
+                or not (options.asr_engine in ("openai_api", "whisper_vulkan")
+                        or options.asr_model == "custom" or options.asr_model_path)):
             required["FSMN-VAD"] = VAD_MODEL / "model.pt"
         if options.use_diarization:
             required.update({"ERes2NetV2": SV_MODEL, "CAM++ speaker verifier": CAMPLUS_MODEL})

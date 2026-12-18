@@ -34,6 +34,8 @@ APP_NAME = "Voice Extractor"
 CACHE_SCHEMA_VERSION = 2
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 HF_MIRROR_ENDPOINT = "https://hf-mirror.com"
+WHISPER_VULKAN_ZIP_SHA256 = "22735bb743a2ceb9175d16842996ad12a071aa03a53d7b9cf8da73c636c34e64"
+PYTHON_FREE_COMPONENTS = frozenset({"whisper_vulkan_runtime", "whisper_turbo_ggml"})
 PYTHON_DOWNLOAD_MB = 28
 PYTHON_PORTABLE_TORCH_MB = PROFILES[PROFILE_CU118].estimated_download_mb
 PYTHON_INSTALLED_MB = 120
@@ -62,6 +64,8 @@ COMPONENT_ENVIRONMENT_PATHS = {
     "vad_model": ("VOICE_EXTRACT_VAD_MODEL",),
     "punc_model": ("VOICE_EXTRACT_PUNC_MODEL",),
     "whisper_cache": ("VOICE_EXTRACT_WHISPER_CACHE",),
+    "whisper_vulkan_runtime": ("VOICE_EXTRACT_WHISPER_VULKAN_BIN",),
+    "whisper_turbo_ggml": ("VOICE_EXTRACT_WHISPER_TURBO_GGML",),
     "whisper_large_v3": ("VOICE_EXTRACT_WHISPER_LARGE_V3_CACHE",),
     "whisper_small": ("VOICE_EXTRACT_WHISPER_SMALL_CACHE",),
     "anime_whisper": ("VOICE_EXTRACT_ANIME_WHISPER_CACHE",),
@@ -301,6 +305,22 @@ COMPONENTS = (
         model_id="openai/whisper-large-v3-turbo", optional=True,
     ),
     ComponentSpec(
+        "whisper_vulkan_runtime", "Whisper Vulkan 推理引擎（A卡/核显）", "tools/whisper-vulkan", "zip", 20,
+        (DirectFile(
+            "whisper-vulkan-win-x64.zip",
+            "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/whisper-vulkan-v1/whisper-vulkan-win-x64.zip",
+            WHISPER_VULKAN_ZIP_SHA256,
+        ),), check_file="whisper-server.exe", optional=True,
+    ),
+    ComponentSpec(
+        "whisper_turbo_ggml", "Whisper large-v3-turbo GGML（量化）", "model/stt/whisper-ggml", "direct", 574,
+        (DirectFile(
+            "ggml-large-v3-turbo-q5_0.bin",
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin?download=true",
+            "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2", expected_size=574041195,
+        ),), check_file="ggml-large-v3-turbo-q5_0.bin", optional=True,
+    ),
+    ComponentSpec(
         "whisper_large_v3", "Whisper large-v3（高精度全量）", "model/stt/whisper/hf_cache",
         "whisper", 2950, model_id="openai/whisper-large-v3", optional=True,
     ),
@@ -350,31 +370,37 @@ ASR_MODELS = (
     dict(id="whisper_turbo", engine="whisper", label="Whisper large-v3-turbo",
          description="全 100 语种通用，速度快、显存低（推荐）", languages="全 100 语种",
          component_keys=("whisper_cache", "vad_model"), own_component_keys=("whisper_cache",),
-         estimate_mb=1550, default=True),
+         estimate_mb=1550, default=True, requires_python=True),
+    dict(id="whisper_turbo_vulkan", engine="whisper_vulkan", label="Whisper large-v3-turbo（A卡/核显 Vulkan）",
+         description="AMD 独显/核显与 Intel 核显 Vulkan 加速，零 PyTorch 依赖（免装 2.6 GB 运行库）",
+         languages="全 100 语种",
+         component_keys=("whisper_vulkan_runtime", "whisper_turbo_ggml"),
+         own_component_keys=("whisper_vulkan_runtime", "whisper_turbo_ggml"),
+         estimate_mb=595, default=False, requires_python=False),
     dict(id="whisper_large_v3", engine="whisper", label="Whisper large-v3（高精度）",
          description="全 100 语种高精度全量版，粤语及小语种更稳", languages="全 100 语种",
          component_keys=("whisper_large_v3", "vad_model"), own_component_keys=("whisper_large_v3",),
-         estimate_mb=2950, default=False),
+         estimate_mb=2950, default=False, requires_python=True),
     dict(id="whisper_small", engine="whisper", label="Whisper small（轻量）",
          description="轻量多语种识别，适合低显存设备", languages="多语种",
          component_keys=("whisper_small", "vad_model"), own_component_keys=("whisper_small",),
-         estimate_mb=480, default=False),
+         estimate_mb=480, default=False, requires_python=True),
     dict(id="anime_whisper", engine="whisper", label="Anime-Whisper（日语动漫专精）",
          description="针对日语动画对白优化", languages="日语",
          component_keys=("anime_whisper", "vad_model"), own_component_keys=("anime_whisper",),
-         estimate_mb=1550, default=False),
+         estimate_mb=1550, default=False, requires_python=True),
     dict(id="kotoba_whisper_v2", engine="whisper", label="Kotoba-Whisper v2.0（日语极速）",
          description="日语快速识别，预转换 CT2 权重", languages="日语",
          component_keys=("kotoba_whisper_v2", "vad_model"), own_component_keys=("kotoba_whisper_v2",),
-         estimate_mb=1500, default=False),
+         estimate_mb=1500, default=False, requires_python=True),
     dict(id="sensevoice_small", engine="sensevoice_onnx", label="SenseVoiceSmall ONNX（中粤英日韩）",
          description="轻量 ONNX 识别，支持自动语种检测", languages="普通话、粤语、英语、日语、韩语",
          component_keys=("sensevoice_small", "vad_model"), own_component_keys=("sensevoice_small",),
-         estimate_mb=230, default=False),
+         estimate_mb=230, default=False, requires_python=True),
     dict(id="funasr_paraformer", engine="funasr", label="FunASR Paraformer（普通话）",
          description="纯中文普通话专精，识别极快，含标点模型", languages="中文普通话",
          component_keys=("paraformer_model", "punc_model", "vad_model"),
-         own_component_keys=("paraformer_model", "punc_model"), estimate_mb=1230, default=False),
+         own_component_keys=("paraformer_model", "punc_model"), estimate_mb=1230, default=False, requires_python=True),
 )
 ASR_BY_ID = {model["id"]: model for model in ASR_MODELS}
 _DEFAULT_ASR = next(model for model in ASR_MODELS if model["default"])
@@ -402,6 +428,10 @@ def expand_selected_components(selected_groups: Iterable[str] | None = None,
         if group.key != "stt" and group.key in selected:
             keys.update(group.component_keys)
     return tuple(spec.key for spec in COMPONENTS if spec.key in keys)
+
+
+def python_free_selection(target_keys: tuple[str, ...] | None) -> bool:
+    return bool(target_keys) and PYTHON_FREE_COMPONENTS.issuperset(target_keys)
 
 
 def components_ready(assets) -> bool:
@@ -546,6 +576,8 @@ class BootstrapContext:
             "camplus_model": "campplus_voxceleb.bin", "classifier_v2": "classifier_v2.pt",
             "wespeaker_model": "model.onnx", "overlap_model": "model.onnx",
             "panns_model": "Cnn10_mAP=0.380.pth",
+            "whisper_vulkan_runtime": "whisper-server.exe",
+            "whisper_turbo_ggml": "ggml-large-v3-turbo-q5_0.bin",
         }
         for key, names in COMPONENT_ENVIRONMENT_PATHS.items():
             for name in names:
@@ -1041,6 +1073,8 @@ def _ct2_ready(snapshot: Path, valid) -> bool:
 
 
 def _component_ready(spec: ComponentSpec, path: Path) -> bool:
+    if spec.kind == "zip":
+        return all(_valid_file(path / name) for name in (spec.check_file, "ggml-vulkan.dll", "whisper.dll"))
     if spec.kind == "whisper":
         snapshots = path / f"models--{spec.model_id.replace('/', '--')}" / "snapshots"
         for snapshot in snapshots.glob("*"):
@@ -1072,6 +1106,8 @@ def _component_ready(spec: ComponentSpec, path: Path) -> bool:
 def _component_quick_ready(spec: ComponentSpec, path: Path) -> bool:
     """Check cached file metadata without loading or hashing model weights."""
 
+    if spec.kind == "zip":
+        return _component_ready(spec, path)
     if spec.kind == "whisper":
         snapshots = path / f"models--{spec.model_id.replace('/', '--')}" / "snapshots"
         return any(
@@ -1250,8 +1286,9 @@ def _remove_components(layout, keys, *, group=False):
     return {"removed": True, "removed_keys": removed, "freed_mb": round(freed / 1048576, 2)}
 
 
-def _has_asr_weights(assets):
-    return any(model["own_component_keys"][0] in assets for model in ASR_MODELS)
+def _has_vad_dependent_asr(assets):
+    return any("vad_model" in model["component_keys"] and model["own_component_keys"][0] in assets
+               for model in ASR_MODELS)
 
 
 def remove_asr_model(install_root: Path, model_id: str) -> dict:
@@ -1262,7 +1299,8 @@ def remove_asr_model(install_root: Path, model_id: str) -> dict:
     assets, _ = scan_assets(layout, quick=True)
     keys = set(model["own_component_keys"])
     diarize = next(group for group in FEATURE_GROUPS if group.key == "diarize")
-    if not _has_asr_weights(assets.keys() - keys) and not set(diarize.component_keys).issubset(assets):
+    if ("vad_model" in model["component_keys"] and not _has_vad_dependent_asr(assets.keys() - keys)
+            and not set(diarize.component_keys).issubset(assets)):
         keys.add("vad_model")
     return {**_remove_components(layout, keys), "model_id": model_id}
 
@@ -1278,7 +1316,7 @@ def remove_model_group(install_root: Path, group_key: str) -> dict:
     elif group_key == "diarize":
         keys.update(groups["diarize"])
         assets, _ = scan_assets(layout, quick=True)
-        if _has_asr_weights(assets):
+        if _has_vad_dependent_asr(assets):
             keys.discard("vad_model")
     return {**_remove_components(layout, keys, group=True), "group_key": group_key}
 
@@ -1722,8 +1760,38 @@ def _download_whisper(
         _stream_process(command, env, reporter, progress)
 
 
+def _install_zip_component(spec: ComponentSpec, destination: Path, reporter: Reporter,
+                           base: float, span: float) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent, prefix=f".{spec.key}-") as temporary:
+        folder = Path(temporary)
+        source, = spec.files
+        archive = folder / source.filename
+        _download_file(source, archive, reporter, base, span, spec.label)
+        staging = folder / "staging"
+        extract_checked(archive, staging)
+        if not _component_ready(spec, staging):
+            children = list(staging.iterdir())
+            if len(children) != 1 or not children[0].is_dir() or not _component_ready(spec, children[0]):
+                raise RuntimeError(f"{spec.label} 压缩包缺少必要的运行文件")
+            staging = children[0]
+        previous = None
+        if destination.exists():
+            if not destination.is_dir():
+                raise NotADirectoryError(destination)
+            previous = destination.rename(folder.with_name(folder.name + "-previous"))
+        try:
+            staging.replace(destination)
+        except OSError:
+            if previous is not None:
+                previous.replace(destination)
+            raise
+        if previous is not None:
+            shutil.rmtree(previous)
+
+
 def ensure_assets(
-    python: Path,
+    python: Path | None,
     layout: InstallLayout,
     source_root: Path,
     gpt_root: Path | None,
@@ -1764,6 +1832,10 @@ def ensure_assets(
                     span / len(spec.files),
                     spec.label,
                 )
+        elif spec.kind == "zip":
+            _install_zip_component(spec, _checked_model_path(layout, destination), reporter, base, span)
+        elif python is None:
+            raise RuntimeError(f"安装 {spec.label} 需要 Python 运行环境")
         elif spec.kind == "modelscope":
             _download_modelscope(
                 python,
@@ -2145,18 +2217,19 @@ def _prepare_context(install_root, preferred_python, reporter, *, portable, sele
     groups = tuple(selected_groups) if selected_groups is not None else None
     target_keys = expand_selected_components(groups, component_keys, asr_models)
     zero_entry = groups == () and component_keys is None and not target_keys
+    skip_runtime = zero_entry or python_free_selection(target_keys)
     layout = InstallLayout(install_root.expanduser().resolve())
     layout.prepare()
-    if (zero_entry or portable) and portable_bundle_ready(layout.resource):
+    if (skip_runtime or portable) and portable_bundle_ready(layout.resource):
         source_root = layout.resource
     else:
         source_root = ensure_program_files(layout.root, reporter)
-    if not portable and not zero_entry:
+    if not portable and not skip_runtime:
         if not (source_root / "desktop_worker.py").is_file():
             raise RuntimeError("运行文件内缺少 desktop_worker.py")
         install_executable(layout)
 
-    if zero_entry:
+    if skip_runtime:
         python = discover_any_python(preferred_python, install_root=layout.root)
     else:
         reporter(0.01, "正在复核当前程序目录内的 PyTorch 运行环境")

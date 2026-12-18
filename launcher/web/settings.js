@@ -1421,6 +1421,7 @@ export function initSettingsView(container, ctx) {
       const hints = {
         auto: "自动探测本地目录结构（兼容 Whisper/CT2、SenseVoice ONNX、FunASR 与 Transformers）",
         whisper: "加载本地 faster-whisper / CTranslate2 转换目录（含 model.bin）",
+        whisper_vulkan: "加载本地 whisper.cpp GGML 模型文件或目录（.bin / .gguf），通过 Vulkan 加速（支持 AMD 独显/核显与 Intel 核显）",
         sensevoice_onnx: "加载本地 SenseVoice / Sherpa ONNX 推理目录",
         funasr: "加载本地 ModelScope FunASR 模型目录",
         transformers: "加载本地 HuggingFace Transformers 通用 ASR 目录（含 config.json）",
@@ -1492,6 +1493,8 @@ export function initSettingsView(container, ctx) {
         langHintText = "提示：当前模型为日语专精模型，中文或多语种素材建议切换 Whisper 通用版或 SenseVoice。";
       } else if (effectiveModel === "sensevoice_small" || (isCustomAsr && curAsrEngine === "sensevoice_onnx")) {
         langHintText = "提示：SenseVoiceSmall 专精中/粤/英/日/韩 5 语种极速识别。";
+      } else if (effectiveModel === "whisper_turbo_vulkan" || (isCustomAsr && curAsrEngine === "whisper_vulkan")) {
+        langHintText = "提示：当前使用 Vulkan 硬件加速引擎，支持 AMD/Intel 显卡与核显（无 Vulkan 驱动时自动回退 CPU），零 PyTorch 依赖。";
       }
       paraHint.textContent = langHintText;
       paraHint.classList.toggle("is-hidden", !langHintText);
