@@ -52,7 +52,7 @@ def _batch_themes(target_paths, audio_tracks, path, resuming, progress):
                 restored[target] = spans
             return restored
         except (OSError, ValueError, OverflowError) as exc:
-            common.LOGGER.warning("无法恢复片头片尾区间，重新检测：%s", exc)
+            common.LOGGER.warning("无法恢复跨文件重复曲目缓存，重新扫描：%s", exc)
     themes = common.detect_repeated_theme_spans(paths, audio_tracks=audio_tracks, progress=progress)
     _atomic_write_text(path, json.dumps({
         str(p): [[s.start, s.end] for s in themes.get(p, ())] for p in paths

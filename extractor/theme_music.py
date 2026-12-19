@@ -102,7 +102,7 @@ def _decode_episode(
     except (OSError, subprocess.SubprocessError, ValueError) as error:
         stderr = getattr(error, "stderr", None)
         reason = stderr.decode("utf-8", errors="replace").strip() if stderr else str(error)
-        LOGGER.warning("跳过无法解码的片头片尾音轨 %s：%s", path, reason)
+        LOGGER.warning("跨文件重复曲目扫描跳过无法解码的音轨 %s：%s", path, reason)
         return None
     shingle_len = _SHINGLE_LEN
     if min_duration < 5.0:
@@ -254,7 +254,7 @@ def detect_repeated_theme_spans(
             if fingerprint is not None and fingerprint.active.any():
                 episodes.append((path, fingerprint))
             if progress:
-                progress(0.5 * index / len(results), f"提取片头片尾指纹 {index}/{len(results)}")
+                progress(0.5 * index / len(results), f"提取跨文件重复曲目指纹 {index}/{len(results)}")
 
     if len(episodes) >= min_episodes:
         votes = [np.zeros(len(fp.active), dtype=np.int32) for _, fp in episodes]
@@ -264,7 +264,7 @@ def detect_repeated_theme_spans(
             votes[i] += a
             votes[j] += b
             if progress:
-                progress(0.5 + 0.5 * index / len(pairs), f"跨集匹配片头片尾 {index}/{len(pairs)}")
+                progress(0.5 + 0.5 * index / len(pairs), f"比对跨文件重复曲目 {index}/{len(pairs)}")
         for (path, fp), counts in zip(episodes, votes):
             starts, stops = _runs(counts >= min_episodes - 1, 2.5, min_duration, fp.shingle_len)
             results[path] = [
@@ -272,5 +272,5 @@ def detect_repeated_theme_spans(
                 for start, stop in zip(starts, stops)
             ]
     if progress:
-        progress(1.0, f"片头片尾指纹匹配完成，共 {sum(map(len, results.values()))} 段")
+        progress(1.0, f"跨文件重复曲目扫描完成，命中 {sum(map(len, results.values()))} 段")
     return results
