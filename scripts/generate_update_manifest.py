@@ -18,10 +18,9 @@ if str(ROOT) not in sys.path:
 from launcher.app_updater import APP_BUILD, APP_VERSION, GITHUB_REPO, SKIP_MANIFEST_SYNC_FILES
 
 DEFAULT_CHANGELOG = [
-    "全面打通 Whisper 实时进度上报：首次 HF→CTranslate2 格式转换、模型加载及实际运行设备/精度、显存不足自动降批、CUDA 异常回退原因、自动语种探测与逐批转写均实时展示，彻底消除首次转换期间看似卡在「正在加载模型」的假死体验",
-    "加固 Whisper 后端稳定性与效率：消除 transformers 4.43 与 CTranslate2 4.9 转换时的 dtype 二次重载；新增 CT2 缓存完整性校验与残缺目录原子自愈；自动语种探测去重提速；精确收窄 CPU 回退并限制 CPU 批大小；兼容 faster-whisper 1.2+ 时间戳单位",
-    "修复诊断反馈日志（feedback.py）阶段识别与显存统计：避免「连续解码器」误归类为 input 阶段，阶段切换即时落盘，并实时记录不倒退的 CUDA 显存峰值",
-    "修复 UVR5 HP2 偶发「UVR5 output contains NaN/Inf」并误将 GPU 永久切回 CPU 的根因：消除频谱重建中未初始化内存与 *= 0 造成的 NaN 污染，隔离 GPU 前向推理与 CPU 频谱重建故障边界，并补齐静音分块防除零保护",
+    "根治多集动画 OP/ED 歌声、纯器乐与近静音幻觉漏出：新增 256 维一阶时间差分短语指纹跨集自动定位并屏蔽重复主题曲（内置首尾跨界台词与曲中前景对白保护）；升级 PANNs 多尺度持续歌声闭合、纯器乐与人类发声表情联合终检；增加干声有效语音电平与有效时长门禁，阻断原声 VAD 误补静音及乱序片尾幻觉",
+    "重构多集零参考全说话人聚类为两阶段全局归并与跨集回捞：单集局部聚类后执行全批全局凝聚归并，引入同集局部单位中心硬否决与跨对单位中心连接度防串并，统一全季主角目录并自动回捞跨集零散台词（_minor_speakers）与小碎片",
+    "增强批末目录重整可靠性与缓存隔离：采用零拷贝硬链接重整导出文件以完整保留声学质量指标，支持 _publish.json 崩溃日志幂等恢复与 --resume 断点续跑无缝衔接，并将媒体预处理缓存升级至 Schema v7",
 ]
 
 
@@ -163,7 +162,7 @@ def generate(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", default="v1.3.9", help="GitHub Release tag for asset URLs")
+    parser.add_argument("--tag", default="v1.3.10", help="GitHub Release tag for asset URLs")
     parser.add_argument("--dist", type=Path, default=ROOT / "dist")
     parser.add_argument("--runtime-cu118-zip", type=Path, help="标准版 CUDA 11.8 运行库 ZIP")
     parser.add_argument("--runtime-cu128-zip", type=Path, help="RTX 50 系 CUDA 12.8 运行库 ZIP")
