@@ -70,7 +70,8 @@ from .subtitle_assistance import (
     restore_subtitle_sentences, retry_subtitle_vad, split_at_subtitle_pauses,
 )
 from .types import BatchPipelineResult, CandidateSentence, PipelineResult, TargetRoleSpec, TimeSpan
-from .recall import MIN_TARGET_SECONDS, recover_raw_vad, annotate_raw_recovery
+from .recall import MIN_TARGET_SECONDS, recover_raw_vad, annotate_raw_recovery, stem_has_valid_speech
+from .theme_music import detect_repeated_theme_spans, theme_spans_digest
 from .sentence_continuity import has_exact_target_certificate, merge_certified_contiguous
 
 LOGGER = logging.getLogger(__name__)

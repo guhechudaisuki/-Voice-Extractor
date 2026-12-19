@@ -9,9 +9,11 @@ class S06TranscriptionMethods:
     _HALLUCINATION_PATTERN = common.re.compile(
         r"^(?:谢谢[观看收]*|感谢[观听]*[看听]*|字幕[由提供做].*|译[制作者]*|仅供学习|请订阅|"
         r"关注[我频]*[频道]*|下[集期]再见|官方?字幕|SN?S\d+|[Ss]ub\s?[Bb]y|"
-        r"ご視聴ありがとうございました|チャンネル登録|次回もお楽しみに|"
+        r"チャンネル登録|次回もお楽しみに|"
         r"amara\.org|youtube|niconico|bilibili|[（(]?完[)）]?|[。.．…\-—~～*✦✧ ]+)$"
     )
+    _OUTRO_PUNCTUATION = common.re.compile(r"""[\s、。，．,.!！?？…・「」『』（）()【】"'“”‘’：:〜～~—\-]+""")
+    _OUTRO_TOKENS = common.re.compile(r"(?:[ご視聴]|ありがとうございました)+")
     _is_runaway_repetition = staticmethod(is_runaway_repetition)
 
     @classmethod
@@ -19,6 +21,10 @@ class S06TranscriptionMethods:
         s = str(text or "").strip()
         if not s:
             return False
+        if "視" in s or "聴" in s:
+            compact = cls._OUTRO_PUNCTUATION.sub("", s)
+            if "ありがとう" in compact and cls._OUTRO_TOKENS.fullmatch(compact):
+                return True
         return bool(cls._HALLUCINATION_PATTERN.match(s) or cls._is_runaway_repetition(s))
 
     @staticmethod

@@ -3,10 +3,12 @@ from __future__ import annotations
 import csv
 import gc
 import logging
+import math
 import sys
 from dataclasses import dataclass
+from itertools import groupby
 from pathlib import Path
-from typing import Callable
+from typing import Callable, NamedTuple
 
 import numpy as np
 import onnxruntime as ort
@@ -27,8 +29,9 @@ LOGGER = logging.getLogger(__name__)
 def _merge_spans(spans: list[TimeSpan], gap: float = 0.08) -> list[TimeSpan]:
     if not spans:
         return []
-    output = [min(spans, key=lambda item: item.start)]
-    for span in sorted(spans, key=lambda item: (item.start, item.end))[1:]:
+    ordered = sorted(spans, key=lambda item: (item.start, item.end))
+    output = [ordered[0]]
+    for span in ordered[1:]:
         previous = output[-1]
         if span.start <= previous.end + gap:
             output[-1] = TimeSpan(previous.start, max(previous.end, span.end))
@@ -356,6 +359,94 @@ class SingingDecision:
     singing_score: float
     speech_score: float
     top_labels: list[tuple[str, float]]
+    music_score: float = 0.0
+    instrument_score: float = 0.0
+
+
+class _ScoredWindow(NamedTuple):
+    start: float
+    end: float
+    singing: float
+    speech: float
+    music: float
+    instrument: float
+    expression: float = 0.0
+
+    def direct_singing(self, threshold: float) -> bool:
+        return self.singing >= threshold and self.singing >= self.speech * 0.80
+
+    def music_singing(self, threshold: float) -> bool:
+        return (
+            self.music >= 0.72 and self.speech <= 0.18
+            and self.singing >= min(threshold * 0.35, 0.075)
+            and self.singing >= self.speech * 0.60
+        ) or (self.music >= 0.82 and self.speech <= 0.12 and self.singing >= 0.055)
+
+    def pure_instrumental(self) -> bool:
+        strength = max(self.music, self.instrument)
+        return self.speech < 0.12 and strength >= 0.45 and strength >= self.speech * 3.5
+
+
+def _scan_windows(span: TimeSpan, window: float, hop: float) -> list[tuple[float, float]]:
+    """Anchor the last window at the end, without a duplicate from float drift."""
+    first = round(span.start * 32000)
+    last = round(span.end * 32000) - round(window * 32000)
+    plans = [(i / 32000, i / 32000 + window) for i in range(first, last, round(hop * 32000))]
+    plans.append((max(span.start, span.end - window), span.end))
+    return plans
+
+
+def _dialogue_guards(windows: list[_ScoredWindow]) -> list[TimeSpan]:
+    """Require consecutive positive decisions even when individual windows overlap."""
+    def is_dialogue(w: _ScoredWindow) -> bool:
+        if w.speech < w.singing * 2.0:
+            return False
+        return w.speech >= 0.42 and w.speech >= w.music * 0.75
+
+    guards = []
+    for positive, group in groupby(windows, key=is_dialogue):
+        if not positive:
+            continue
+        run = list(group)
+        if len(run) >= 2 and run[-1].end - run[0].start >= 0.60:
+            guards.append(TimeSpan(max(0.0, run[0].start - 0.05), run[-1].end + 0.05))
+    return guards
+
+
+def _singing_regions(
+    direct: list[_ScoredWindow], music: list[_ScoredWindow],
+) -> list[TimeSpan]:
+    """Weak vocals under a loud mix need support across multiple coarse windows."""
+    regions = [TimeSpan(w.start, w.end) for w in direct]
+    first = 0
+    while first < len(music):
+        start, end = music[first].start, music[first].end
+        stop = first + 1
+        while stop < len(music) and music[stop].start <= end + 3.5:
+            end = max(end, music[stop].end)
+            stop += 1
+        count = stop - first
+        if (count >= 3 and end - start >= 7.5) or (
+            count >= 2 and any(w.start < end and start < w.end for w in direct)
+        ):
+            regions.append(TimeSpan(start, end))
+        first = stop
+    return _merge_spans(regions, gap=2.0)
+
+
+def _clip_to_stem_spans(regions: list[TimeSpan], spans: list[TimeSpan]) -> list[TimeSpan]:
+    """Do not mask unscanned gaps between separate stem clips."""
+    clipped = []
+    first = 0
+    for span in _merge_spans(spans, gap=0.0):
+        while first < len(regions) and regions[first].end <= span.start:
+            first += 1
+        for index in range(first, len(regions)):
+            region = regions[index]
+            if region.start >= span.end:
+                break
+            clipped.append(TimeSpan(max(span.start, region.start), min(span.end, region.end)))
+    return clipped
 
 
 class SingingDetector:
@@ -375,6 +466,26 @@ class SingingDetector:
         "Female speech, woman speaking",
         "Child speech, kid speaking",
     }
+    VOCAL_EXPRESSION_LABELS = {
+        "Conversation", "Narration, monologue", "Whispering",
+        "Laughter", "Giggle", "Snicker", "Belly laugh", "Chuckle, chortle",
+        "Crying, sobbing", "Whimper", "Wail, moan", "Sigh", "Gasp", "Pant",
+        "Shout", "Bellow", "Whoop", "Yell", "Battle cry", "Children shouting",
+        "Screaming", "Groan", "Grunt",
+    }
+    MUSIC_LABELS = {
+        "Music", "Pop music", "Rock music", "Song", "Theme music", "Soundtrack music",
+        "Background music", "Music of Asia", "Electronic music", "Dance music",
+        "Electronic dance music", "Jazz", "Classical music", "Opera",
+    }
+    INSTRUMENT_LABELS = {
+        "Musical instrument", "Orchestra", "Brass instrument", "French horn",
+        "Trumpet", "Trombone", "Bowed string instrument", "String section",
+        "Violin, fiddle", "Cello", "Double bass", "Wind instrument, woodwind instrument",
+        "Flute", "Saxophone", "Clarinet", "Keyboard (musical)", "Piano", "Electric piano",
+        "Plucked string instrument", "Guitar", "Electric guitar", "Acoustic guitar",
+        "Bass guitar", "Harp", "Percussion", "Drum kit", "Drum", "Synthesizer",
+    }
 
     def __init__(self, device: str = "cpu") -> None:
         self.device = torch.device("cuda" if device == "cuda" and torch.cuda.is_available() else "cpu")
@@ -383,8 +494,16 @@ class SingingDetector:
         with PANNS_LABELS.open("r", encoding="utf-8") as handle:
             rows = list(csv.DictReader(handle))
         self.labels = [row["display_name"] for row in rows]
+        required = (self.SINGING_LABELS | self.SPEECH_LABELS | self.VOCAL_EXPRESSION_LABELS
+                    | self.MUSIC_LABELS | self.INSTRUMENT_LABELS)
+        missing = required.difference(self.labels)
+        if missing:
+            raise ValueError(f"PANNs 标签文件 {PANNS_LABELS} 缺少标签：{', '.join(sorted(missing))}")
         self.singing_indices = [index for index, label in enumerate(self.labels) if label in self.SINGING_LABELS]
         self.speech_indices = [index for index, label in enumerate(self.labels) if label in self.SPEECH_LABELS]
+        self.expression_indices = [i for i, label in enumerate(self.labels) if label in self.VOCAL_EXPRESSION_LABELS]
+        self.music_indices = [index for index, label in enumerate(self.labels) if label in self.MUSIC_LABELS]
+        self.instrument_indices = [index for index, label in enumerate(self.labels) if label in self.INSTRUMENT_LABELS]
         model = Cnn10(len(self.labels))
         checkpoint = torch.load(PANNS_MODEL, map_location="cpu", weights_only=False)
         model.load_state_dict(checkpoint["model"])
@@ -453,17 +572,164 @@ class SingingDetector:
     def analyze(self, path: Path, threshold: float = 0.22) -> SingingDecision:
         return self.analyze_waveform(load_mono(path, 32000), threshold)
 
+    def _metrics(self, scores: torch.Tensor) -> tuple[float, float, float, float]:
+        return (
+            float(scores[self.singing_indices].max()),
+            float(scores[self.speech_indices].max()),
+            float(scores[self.music_indices].max()),
+            float(scores[self.instrument_indices].max()),
+        )
+
     def analyze_waveform(self, waveform: torch.Tensor, threshold: float = 0.22) -> SingingDecision:
         minimum = 32000
         if waveform.numel() < minimum:
             waveform = F.pad(waveform, (0, minimum - waveform.numel()))
         scores = self._scores(waveform.unsqueeze(0))[0]
-        singing = float(scores[self.singing_indices].max())
-        speech = float(scores[self.speech_indices].max())
+        singing, speech, music, instrument = self._metrics(scores)
         top = torch.topk(scores, k=6)
         top_labels = [(self.labels[int(index)], round(float(value), 5)) for value, index in zip(top.values, top.indices)]
         rejected = singing >= threshold and singing >= speech * 0.80
-        return SingingDecision(rejected, round(singing, 5), round(speech, 5), top_labels)
+        return SingingDecision(rejected, round(singing, 5), round(speech, 5), top_labels,
+                               round(music, 5), round(instrument, 5))
+
+    @staticmethod
+    def _mono_32k(source: Path | str | torch.Tensor | np.ndarray, sample_rate: int) -> torch.Tensor:
+        if isinstance(source, (Path, str)):
+            return load_mono(Path(source), 32000)
+        waveform = torch.as_tensor(source).detach().cpu().float()
+        if waveform.ndim == 2:
+            waveform = waveform.mean(dim=0)
+        if sample_rate != 32000:
+            import torchaudio
+            waveform = torchaudio.functional.resample(waveform, int(sample_rate), 32000)
+        return waveform
+
+    def score_spans(
+        self,
+        waveform: torch.Tensor,
+        spans: list[TimeSpan],
+        *,
+        sample_rate: int = 16000,
+        include_expression: bool = False,
+    ) -> list[tuple[float, float, float, float]] | list[tuple[float, float, float, float, float]]:
+        """Peak singing, speech, music, instrument and optionally expression over 10 s clips."""
+        if not spans:
+            return []
+        waveform = self._mono_32k(waveform, sample_rate)
+        duration = waveform.numel() / 32000
+        # Bucket to one STFT hop so unrelated clips cannot change the padding.
+        buckets: dict[int, list[tuple[int, float, float]]] = {}
+        for index, span in enumerate(spans):
+            start, end = max(0.0, span.start), min(duration, span.end)
+            if start >= end:
+                continue
+            for left, right in _scan_windows(TimeSpan(start, end), 10.0, 10.0):
+                samples = round(right * 32000) - round(left * 32000)
+                ticks = max(100, (samples + 319) // 320)
+                buckets.setdefault(ticks, []).append((index, left, right))
+        results = [(0.0, 0.0, 0.0, 0.0, 0.0)] * len(spans)
+        for ticks, items in buckets.items():
+            plans = [(left, right) for _, left, right in items]
+            windows = self._window_scores(waveform, plans, ticks / 100, None)
+            for (index, _, _), window in zip(items, windows):
+                singing, speech, music, instrument, expression = results[index]
+                results[index] = (max(singing, window.singing), max(speech, window.speech),
+                                  max(music, window.music), max(instrument, window.instrument),
+                                  max(expression, window.expression))
+        return results if include_expression else [row[:4] for row in results]
+
+    def _scan_regions(
+        self,
+        waveform: torch.Tensor,
+        regions: list[TimeSpan],
+        window: float,
+        hop: float,
+        progress: Callable[[float, str], None] | None = None,
+    ) -> dict[TimeSpan, list[_ScoredWindow]]:
+        plans = []
+        slices = {}
+        for region in regions:
+            if region not in slices:
+                first = len(plans)
+                plans.extend(_scan_windows(region, window, hop))
+                slices[region] = slice(first, len(plans))
+        scores = self._window_scores(waveform, plans, window, progress)
+        return {region: scores[section] for region, section in slices.items()}
+
+    def filter_theme_spans_for_dialogue(
+        self,
+        path_or_waveform: Path | str | torch.Tensor | np.ndarray,
+        theme_spans: list[TimeSpan],
+        *,
+        sample_rate: int = 32000,
+    ) -> list[TimeSpan]:
+        """Protect dialogue at theme transitions and sustained foreground speech within the song."""
+        if not theme_spans:
+            return []
+        waveform = self._mono_32k(path_or_waveform, sample_rate)
+        duration = waveform.numel() / 32000
+        regions = _merge_spans([
+            TimeSpan(max(0.0, s.start), min(s.end, duration)) for s in theme_spans
+            if max(0.0, s.start) < min(s.end, duration)
+        ], gap=0.0)
+        window, hop = 0.8, 0.25
+        plans = []
+        sections = {}
+        for region in regions:
+            scan_span = TimeSpan(max(0.0, region.start - window), min(duration, region.end + window))
+            # Anchor the hop grid to the original start. Stepping from -0.8s would
+            # shift every interior window by 50ms. Pin just the outermost window.
+            grid_start = region.start - math.floor((region.start - scan_span.start) / hop) * hop
+            offset = len(plans)
+            if grid_start > scan_span.start:
+                plans.append((scan_span.start, min(scan_span.end, scan_span.start + window)))
+            plans.extend(_scan_windows(TimeSpan(grid_start, scan_span.end), window, hop))
+            sections[region] = slice(offset, len(plans))
+
+        scores = self._window_scores(waveform, plans, window, None)
+        masks = []
+        for region, section in sections.items():
+            # Expanded scans can overlap. Keep evidence and guards local to the original region.
+            windows = scores[section]
+            guards, music = [], []
+            previous_strong = None
+            previous_dialogue = False
+            for i, w in enumerate(windows):
+                if w.music >= 0.55 or w.singing >= 0.08:
+                    music.append(w)
+                if w.start < region.start + 4.5 or w.end > region.end - 4.5:
+                    previous_strong = None
+                    dialogue = ((w.speech >= 0.25 and w.speech >= w.singing * 1.5)
+                                or (w.expression >= 0.30 and w.singing < 0.15))
+                    # Only a normal dialogue window can carry a fade into the next weak window.
+                    tail = (w.speech >= 0.15 and w.singing < 0.03 and w.speech >= w.singing * 4.0
+                            and (previous_dialogue or any(
+                                v.speech >= 0.25 for v in windows[max(0, i - 1):i + 2]
+                            )))
+                    if dialogue or tail:
+                        padding = 0.85 if tail else 0.55
+                        guards.append(TimeSpan(max(0.0, w.start - 0.35), min(duration, w.end + padding)))
+                    previous_dialogue = dialogue
+                    continue
+
+                previous_dialogue = False
+                if w.speech >= 0.52 and w.speech >= w.singing * 2.5 and w.speech >= w.music * 0.75:
+                    # Adjacent pairs coalesce into a single guard in _subtract_spans.
+                    if previous_strong is not None:
+                        guards.append(TimeSpan(max(0.0, previous_strong.start - 0.15),
+                                               min(duration, w.end + 0.15)))
+                    previous_strong = w
+                else:
+                    previous_strong = None
+
+            # Require a full music window inside each remainder of the original region.
+            first = 0
+            for span in _subtract_spans([region], guards, minimum_seconds=3.0):
+                while first < len(music) and music[first].start < span.start:
+                    first += 1
+                if first < len(music) and music[first].end <= span.end:
+                    masks.append(span)
+        return masks
 
     def clean_spans(
         self,
@@ -475,63 +741,64 @@ class SingingDetector:
         hop_seconds: float = 1.5,
         waveform: torch.Tensor | None = None,
         sample_rate: int = 32000,
+        *,
+        source_mode: str = "auto",
+        detect_instrumental: bool = False,
     ) -> tuple[list[TimeSpan], list[TimeSpan]]:
-        """Remove local singing windows while preserving nearby dialogue."""
+        """Confirm music over coarse windows, then protect dialogue at fine resolution."""
 
         progress = progress or (lambda _value, _message: None)
         if not spans:
             return [], []
-        if waveform is None:
-            waveform = load_mono(path, 32000)
-        elif sample_rate != 32000:
-            import torchaudio
-            waveform = torchaudio.functional.resample(waveform, int(sample_rate), 32000)
-        plans: list[tuple[float, float]] = []
-        for span in spans:
-            if span.duration <= window_seconds:
-                plans.append((span.start, span.end))
-                continue
-            cursor = span.start
-            while cursor + window_seconds < span.end:
-                plans.append((cursor, cursor + window_seconds))
-                cursor += hop_seconds
-            plans.append((max(span.start, span.end - window_seconds), span.end))
-
+        if source_mode == "auto":
+            whole = len(spans) == 1 and spans[0].start <= 0.5 and spans[0].duration >= 60.0
+            source_mode = "raw" if whole else "stem"
+        if source_mode not in ("raw", "stem"):
+            raise ValueError(f"未知歌声扫描来源：{source_mode}")
+        if any(not math.isfinite(v) or round(v * 32000) <= 0 for v in (window_seconds, hop_seconds)):
+            raise ValueError("歌声扫描窗长和步长必须为正")
+        waveform = self._mono_32k(path if waveform is None else waveform, sample_rate)
+        plans = sorted({plan for span in spans if span.duration > 0
+                        for plan in _scan_windows(span, window_seconds, hop_seconds)})
         coarse_scores = self._window_scores(
             waveform, plans, window_seconds,
             lambda value, message: progress(0.65 * value, message),
         )
-        dirty = [TimeSpan(start, end) for start, end, singing, speech in coarse_scores
-                 if singing >= threshold and singing >= speech * 0.80]
-        regions = _merge_spans(dirty, gap=0.0)
-        local_plans: list[tuple[float, float]] = []
-        region_ends: list[int] = []
-        for region in regions:
-            cursor = region.start
-            while cursor + 0.8 < region.end:
-                local_plans.append((cursor, cursor + 0.8))
-                cursor += 0.2
-            local_plans.append((max(region.start, region.end - 0.8), region.end))
-            region_ends.append(len(local_plans))
-        local_scores = self._window_scores(
-            waveform, local_plans, 0.8,
+        direct = [w for w in coarse_scores if w.direct_singing(threshold)]
+        regions = _singing_regions(direct, [w for w in coarse_scores if w.music_singing(threshold)])
+        instruments = _merge_spans([
+            TimeSpan(w.start, w.end) for w in coarse_scores if detect_instrumental and w.pure_instrumental()
+        ], gap=0.0)
+        local = self._scan_regions(
+            waveform, regions + instruments, 0.8, 0.2,
             lambda value, message: progress(0.65 + 0.35 * value, message),
         )
-        dirty = []
-        first = 0
-        for region, stop in zip(regions, region_ends):
-            region_scores = local_scores[first:stop]
-            first = stop
-            confirmed = [TimeSpan(start, end) for start, end, singing, speech in region_scores
-                         if singing >= threshold and singing >= speech * 0.80]
+        dirty: list[TimeSpan] = []
+        guards: list[TimeSpan] = []
+        for region in regions:
+            windows = local[region]
+            if region.duration >= 6.0:
+                # Zero padding weakens short-window singing scores even throughout a song.
+                dirty.append(region)
+                guards.extend(_dialogue_guards(windows))
+                continue
+            confirmed = [TimeSpan(w.start, w.end) for w in windows if w.direct_singing(threshold)]
             if confirmed:
                 dirty.extend(confirmed)
                 continue
-            max_local_singing = max(singing for _, _, singing, _ in region_scores)
-            max_local_speech = max(speech for _, _, _, speech in region_scores)
-            if max_local_speech < 0.28 and max_local_singing >= max_local_speech * 0.75:
+            coarse = [w for w in direct if w.start < region.end and region.start < w.end]
+            if (coarse and max(w.singing for w in coarse) >= threshold
+                    and max(w.speech for w in coarse) < 0.25
+                    and max(w.speech for w in windows) < 0.35):
                 dirty.append(region)
+        for region in instruments:
+            speech = [TimeSpan(w.start, w.end) for w in local[region] if w.speech >= 0.22]
+            dirty.extend(_subtract_spans([region], speech, minimum_seconds=0.01))
         dirty = _merge_spans(dirty, gap=0.03)
+        if guards:
+            dirty = _subtract_spans(dirty, guards, minimum_seconds=0.01)
+        if source_mode == "stem" and dirty:
+            dirty = _clip_to_stem_spans(dirty, spans)
         progress(1.0, f"歌声扫描完成：{len(dirty)} 段局部污染")
         return _subtract_spans(spans, dirty), dirty
 
@@ -540,23 +807,23 @@ class SingingDetector:
         waveform: torch.Tensor,
         plans: list[tuple[float, float]],
         window_seconds: float,
-        progress: Callable[[float, str], None],
-    ) -> list[tuple[float, float, float, float]]:
+        progress: Callable[[float, str], None] | None,
+    ) -> list[_ScoredWindow]:
         target_samples = max(32000, int(round(window_seconds * 32000)))
-        window_scores: list[tuple[float, float, float, float]] = []
-        batch_size = 16
+        window_scores: list[_ScoredWindow] = []
+        batch_size = min(16, max(1, 48 * 32000 // target_samples))
         for offset in range(0, len(plans), batch_size):
             batch_plans = plans[offset : offset + batch_size]
             parts: list[torch.Tensor] = []
             for start, end in batch_plans:
-                part = waveform[round(start * 32000):round(end * 32000)]
+                part = waveform[max(0, round(start * 32000)):max(0, round(end * 32000))]
                 part = F.pad(part, (0, max(0, target_samples - part.numel())))
                 parts.append(part[:target_samples])
             scores = self._scores(torch.stack(parts))
-            for (start, end), values in zip(batch_plans, scores):
-                singing = float(values[self.singing_indices].max())
-                speech = float(values[self.speech_indices].max())
-                window_scores.append((start, end, singing, speech))
-            completed = min(len(plans), offset + len(batch_plans))
-            progress(completed / len(plans), f"歌声扫描 {completed}/{len(plans)}")
+            expressions = scores[:, self.expression_indices].amax(dim=1).tolist()
+            for (start, end), values, expression in zip(batch_plans, scores, expressions):
+                window_scores.append(_ScoredWindow(start, end, *self._metrics(values), expression))
+            if progress:
+                completed = offset + len(batch_plans)
+                progress(completed / len(plans), f"歌声扫描 {completed}/{len(plans)}")
         return window_scores
