@@ -102,9 +102,11 @@ OVERLAP_MODEL = (
     or ASSET_ROOT / "models" / "overlap" / "model.onnx"
 )
 PANNS_MODEL = (
-    _configured_path("VOICE_EXTRACT_PANNS_MODEL")
-    or ASSET_ROOT / "models" / "panns" / "Cnn10_mAP=0.380.pth"
+    _configured_path("VOICE_EXTRACT_SINGING_MODEL")
+    or _configured_path("VOICE_EXTRACT_PANNS_MODEL")
+    or ASSET_ROOT / "models" / "panns" / "ced_mini.safetensors"
 )
+SINGING_MODEL = PANNS_MODEL
 _panns_labels_path = Path("models/panns/class_labels_indices.csv")
 PANNS_LABELS = _configured_path("VOICE_EXTRACT_PANNS_LABELS")
 if PANNS_LABELS is None:
@@ -112,7 +114,6 @@ if PANNS_LABELS is None:
     if not PANNS_LABELS.is_file() and (TOOL_ROOT / _panns_labels_path).is_file():
         PANNS_LABELS = TOOL_ROOT / _panns_labels_path
 
-VENDOR_ROOT = TOOL_ROOT / "vendor"
 DATA_ROOT = _configured_path("VOICE_EXTRACT_DATA_ROOT") or TOOL_ROOT
 WORK_ROOT = _configured_path("VOICE_EXTRACT_WORK_ROOT") or DATA_ROOT / "work"
 OUTPUT_ROOT = _configured_path("VOICE_EXTRACT_OUTPUT_ROOT") or DATA_ROOT / "output"
@@ -137,7 +138,7 @@ def ensure_local_assets(options: PipelineOptions | None = None) -> None:
             if options.use_overlap_detector:
                 required["overlap detector"] = OVERLAP_MODEL
             if options.use_singing_detector:
-                required.update({"singing detector": PANNS_MODEL, "PANNs labels": PANNS_LABELS})
+                required.update({"singing detector": PANNS_MODEL, "AudioSet labels": PANNS_LABELS})
     missing = [f"{name}: {path}" for name, path in required.items() if not path.is_file()]
     if missing:
         raise FileNotFoundError("缺少本地资源：\n" + "\n".join(missing))

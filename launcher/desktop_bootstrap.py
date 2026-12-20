@@ -59,6 +59,7 @@ COMPONENT_ENVIRONMENT_PATHS = {
     "panns_model": (
         "VOICE_EXTRACT_PANNS_MODEL",
         "VOICE_EXTRACT_PANNS_LABELS",
+        "VOICE_EXTRACT_SINGING_MODEL",
     ),
     "paraformer_model": ("VOICE_EXTRACT_PARAFORMER_MODEL",),
     "vad_model": ("VOICE_EXTRACT_VAD_MODEL",),
@@ -209,14 +210,16 @@ COMPONENTS = (
     ),
     ComponentSpec(
         "panns_model",
-        "PANNs 歌声检测模型",
+        "歌声检测模型 (CED-Mini)",
         "models/panns",
         "direct",
-        32,
+        37,
         (
             DirectFile(
-                "Cnn10_mAP=0.380.pth",
-                "https://zenodo.org/records/3987831/files/Cnn10_mAP%3D0.380.pth?download=1",
+                "ced_mini.safetensors",
+                "https://huggingface.co/mispeech/ced-mini/resolve/main/model.safetensors?download=true",
+                "e4070d02ca53ec7a1df83bbf779a0e70bc2bbc0a9bacde6330e1dc37c990b215",
+                expected_size=38802804,
             ),
             DirectFile(
                 "class_labels_indices.csv",
@@ -224,7 +227,7 @@ COMPONENTS = (
                 fallback_urls=("https://storage.googleapis.com/us_audioset/youtube_corpus/v1/csv/class_labels_indices.csv",),
             ),
         ),
-        check_file="Cnn10_mAP=0.380.pth",
+        check_file="ced_mini.safetensors",
     ),
     ComponentSpec(
         "paraformer_model",
@@ -575,7 +578,7 @@ class BootstrapContext:
             "uvr_model": "HP2_all_vocals.pth", "sv_model": "pretrained_eres2netv2w24s4ep4.ckpt",
             "camplus_model": "campplus_voxceleb.bin", "classifier_v2": "classifier_v2.pt",
             "wespeaker_model": "model.onnx", "overlap_model": "model.onnx",
-            "panns_model": "Cnn10_mAP=0.380.pth",
+            "panns_model": "ced_mini.safetensors",
             "whisper_vulkan_runtime": "whisper-server.exe",
             "whisper_turbo_ggml": "ggml-large-v3-turbo-q5_0.bin",
         }
@@ -1253,6 +1256,8 @@ def _remove_components(layout, keys, *, group=False):
             files = [item.filename for item in spec.files]
             if spec.key == "sensevoice_small":
                 files.append("model.onnx")
+            elif spec.key == "panns_model":
+                files.append("Cnn10_mAP=0.380.pth")
             for name in files:
                 path = _checked_model_path(layout, folder / name)
                 if name == "class_labels_indices.csv" and path.relative_to(layout.resource).as_posix() in bundled:

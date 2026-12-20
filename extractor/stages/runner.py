@@ -153,7 +153,7 @@ class RunnerMethods:
                 if self.options.use_singing_detector:
                     singing_detector = common.pooled_encoder(common.SingingDetector, self.device, common.PANNS_MODEL)
                     _non_singing, pre_singing_spans = singing_detector.clean_spans(
-                        target_normalized, [common.TimeSpan(0., target_duration)],
+                        raw_original, [common.TimeSpan(0., target_duration)],
                         self.options.singing_threshold, source_mode="raw",
                         progress=lambda value, message: progress(.12 + .04 * value, message))
                     if pre_singing_spans and guide_for_tracks is not None:
@@ -468,7 +468,7 @@ class RunnerMethods:
                     else:
                         _post_clean, residual_singing = singing_detector.clean_spans(
                             stem, clean_atomic_spans, self.options.singing_threshold,
-                            source_mode="stem", detect_instrumental=True,
+                            source_mode="stem", detect_instrumental=True, raw_waveform=raw_target_waveform,
                             waveform=target_waveform, sample_rate=16000,
                             progress=lambda value, message: progress(0.49 + 0.03 * value, message))
                     singing_evidence = [*pre_singing_spans, *residual_singing]
@@ -626,7 +626,7 @@ class RunnerMethods:
                         if self.options.use_singing_detector and not reuse_evidence and singing_detector is not None:
                             _, track2_extra_singing = singing_detector.clean_spans(
                                 stem, uncovered_cues, self.options.singing_threshold,
-                                source_mode="stem", detect_instrumental=True,
+                                source_mode="stem", detect_instrumental=True, raw_waveform=raw_target_waveform,
                                 waveform=target_waveform, sample_rate=16000,
                                 progress=lambda value, message: progress(0.545 + 0.002 * value, '字幕预检：' + message),
                             )

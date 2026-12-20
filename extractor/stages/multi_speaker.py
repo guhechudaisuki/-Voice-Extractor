@@ -11,7 +11,7 @@ from typing import Iterable, Sequence
 import numpy as np
 
 from .. import pipeline_common as common
-from ..filters import _merge_spans, _subtract_spans, protect_pre_uvr_dialogue
+from ..filters import protect_pre_uvr_dialogue
 from . import discovery_clustering as discovery
 from .discovery_clustering import _DiscoveryGroup
 from .dual_track import _trim_cue_dead_silence_edges
@@ -28,36 +28,6 @@ def _atomic_write_text(dest: Path, text: str, encoding: str = "utf-8") -> None:
     tmp = dest.with_name(dest.name + ".tmp")
     tmp.write_text(text, encoding=encoding)
     os.replace(tmp, dest)
-
-
-def _batch_themes(target_paths, audio_tracks, path, resuming, progress):
-    paths = [p.resolve() for p in target_paths]
-    if resuming and path.is_file():
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict) or set(data) != {str(p) for p in paths}:
-                raise ValueError("目标媒体列表不同")
-            restored = {}
-            for target in paths:
-                ranges = data[str(target)]
-                if not isinstance(ranges, list):
-                    raise ValueError("区间列表无效")
-                spans = []
-                for pair in ranges:
-                    if (not isinstance(pair, list) or len(pair) != 2
-                            or not all(type(v) in (int, float) and common.math.isfinite(v) for v in pair)
-                            or not 0 <= pair[0] < pair[1]):
-                        raise ValueError(f"区间无效：{target.name}")
-                    spans.append(common.TimeSpan(*pair))
-                restored[target] = spans
-            return restored
-        except (OSError, ValueError, OverflowError) as exc:
-            common.LOGGER.warning("无法恢复跨文件重复曲目缓存，重新扫描：%s", exc)
-    themes = common.detect_repeated_theme_spans(paths, audio_tracks=audio_tracks, progress=progress)
-    _atomic_write_text(path, json.dumps({
-        str(p): [[s.start, s.end] for s in themes.get(p, ())] for p in paths
-    }, ensure_ascii=False, allow_nan=False))
-    return themes
 
 
 def _energy_spans(waveform, pause):
@@ -162,34 +132,33 @@ def _export_cluster(cluster_id, spans, vectors, *, minor=False):
     )
 
 
-def _review_discovery(clusters, episode_index, waveform, detector, threshold, rejected):
+def _review_discovery(clusters, episode_index, waveform, detector, threshold, rejected, raw_waveform=None):
     """Score the exact export fences once, before linking or transcribing any turns."""
     spans = [sp for cluster in clusters for sp in cluster.spans]
-    scores = None
+    decisions = None
     if detector is not None:
-        scores = iter(detector.score_spans(waveform, spans, sample_rate=16000, include_expression=True))
+        decisions = iter(detector.score_dual_view(
+            waveform, spans, raw_waveform=raw_waveform, sample_rate=16000, threshold=threshold,
+        ))
     occurrences = defaultdict(int)
     reviewed = []
     for cluster in clusters:
         kept, vectors, candidates = [], [], []
         for sp, vector in _strict_zip(cluster.spans, cluster.member_vectors):
             cand = common.CandidateSentence(sp.start, sp.end, "", diagnostics={"cluster_id": cluster.cluster_id})
-            if scores is not None:
-                singing, speech, music, instrument, expression = next(scores)
-                cand.singing_score = round(singing, 5)
-                cand.diagnostics.update(panns_speech_score=round(speech, 5),
-                                        panns_music_score=round(music, 5),
-                                        panns_instrument_score=round(instrument, 5),
-                                        panns_expression_score=round(expression, 5))
-                if singing >= max(threshold, 0.32) and singing >= speech * 1.35 and speech < 0.25:
-                    cand.reject_reason = "检测到有人唱歌"
-                elif speech < 0.10 and max(music, instrument) >= 0.35:
-                    cand.reject_reason = "检测到纯音乐或器乐残留"
-                elif speech < 0.05 and expression < 0.10 and singing >= 0.10:
-                    cand.reject_reason = "检测到有人唱歌"
-                elif speech < 0.045 and expression < 0.08:
-                    cand.reject_reason = "干声无有效人声"
-                if cand.reject_reason:
+            if decisions is not None:
+                decision = next(decisions)
+                cand.singing_score = round(max(decision.ctx.singing, decision.stem.singing), 5)
+                cand.diagnostics.update(
+                    ced_ctx_speech=round(decision.ctx.speech, 5),
+                    ced_ctx_music=round(decision.ctx.music, 5),
+                    ced_clip_speech=round(decision.clip.speech, 5),
+                    ced_stem_speech=round(decision.stem.speech, 5),
+                    ced_stem_singing=round(decision.stem.singing, 5),
+                    ced_ctx_expression=round(decision.ctx.expression, 5),
+                )
+                if decision.rejected:
+                    cand.reject_reason = decision.reason
                     rejected.append(cand)
                     continue
             key = f"{episode_index:03d}:{cand.start:.4f}:{cand.end:.4f}"
@@ -1339,14 +1308,8 @@ class MultiSpeakerMethods:
                 if chosen is not None:
                     audio_track_map[key] = int(chosen["stream_index"])
                     progress(0.0, f"[{target.name}] 多音轨媒体：自动选择音轨 #{audio_track_map[key]}")
-        theme_map = {}
         if resuming and any(audio_track_map.get(p) != index for p, index in saved_tracks.items()):
             raise ValueError("断点批次音轨与当前选择不一致，已保留现有输出")
-        if use_singing and target_count >= 3:
-            theme_map = _batch_themes(
-                target_paths, audio_track_map, batch_dir / "_theme_spans.json", resume_batch_dir is not None,
-                lambda v, m: progress(0.08 * v / target_count, m),
-            )
 
         cross_banks: dict[str, list[bootstrap_bank.BootstrapVector]] = {}
         for role in role_specs:
@@ -1501,7 +1464,6 @@ class MultiSpeakerMethods:
 
                 target_key = target.resolve()
                 audio_stream_index = audio_track_map.get(target_key)
-                raw_theme_spans = theme_map.get(target_key, [])
                 subtitle = subtitle_paths.get(target_key)
                 if target_key in disabled_subtitle_set:
                     subtitle = None
@@ -1540,7 +1502,6 @@ class MultiSpeakerMethods:
                         "uvr_model_sha256": uvr_model_sha256,
                         "overlap_threshold": self.options.overlap_threshold,
                         "audio_stream_index": audio_stream_index,
-                        "extra_mask_digest": common.theme_spans_digest(raw_theme_spans),
                     }
                     cache_args = (
                         source_sha,
@@ -1581,19 +1542,12 @@ class MultiSpeakerMethods:
                             if use_singing:
                                 singing_detector = common.pooled_encoder(common.SingingDetector, self.device, common.PANNS_MODEL)
                                 _, pre_singing_spans = singing_detector.clean_spans(
-                                    target_normalized,
+                                    raw_original,
                                     [common.TimeSpan(0.0, target_duration)],
                                     self.options.singing_threshold,
                                     progress=lambda v, m: report_ep(0.10 + 0.04 * v, m),
                                     source_mode="raw",
                                 )
-                                if raw_theme_spans:
-                                    safe_theme_spans = singing_detector.filter_theme_spans_for_dialogue(
-                                        target_normalized, raw_theme_spans,
-                                    )
-                                    # A coarse singing mask must never cover a protected line in a theme.
-                                    outside = _subtract_spans(pre_singing_spans, raw_theme_spans, minimum_seconds=0.01)
-                                    pre_singing_spans = _merge_spans([*outside, *safe_theme_spans], gap=0.0)
                                 if pre_singing_spans and guide_for_tracks is not None:
                                     pre_singing_spans = protect_pre_uvr_dialogue(pre_singing_spans, guide_for_tracks)
                                 if pre_singing_spans:
@@ -1662,7 +1616,8 @@ class MultiSpeakerMethods:
                         )
 
                     self._episode_waveform = target_waveform
-                    if diarize:
+                    raw_target_waveform = None
+                    if diarize or use_singing:
                         raw_target_waveform = common.load_mono(raw_original, 16000)
                         if abs(raw_target_waveform.numel() - target_waveform.numel()) <= 1600:
                             if raw_target_waveform.numel() < target_waveform.numel():
@@ -1671,8 +1626,8 @@ class MultiSpeakerMethods:
                                 )
                             elif raw_target_waveform.numel() > target_waveform.numel():
                                 raw_target_waveform = raw_target_waveform[: target_waveform.numel()]
-                        self._raw_target_waveform = raw_target_waveform
-
+                    self._raw_target_waveform = raw_target_waveform
+                    if diarize:
                         feature_buses = feature_context.enter_context(
                             FrameFeatureStage().run((target_waveform, raw_target_waveform))
                         )
@@ -1689,7 +1644,7 @@ class MultiSpeakerMethods:
                         else:
                             _, residual_singing = singing_detector.clean_spans(
                                 stem, clean_atomic_spans, self.options.singing_threshold,
-                                source_mode="stem", detect_instrumental=True,
+                                source_mode="stem", detect_instrumental=True, raw_waveform=raw_target_waveform,
                                 waveform=target_waveform, sample_rate=16000,
                                 progress=lambda v, m: report_ep(0.46 + 0.03 * v, m),
                             )
@@ -1766,7 +1721,7 @@ class MultiSpeakerMethods:
                             if use_singing and not reuse_evidence and singing_detector is not None:
                                 _, track2_extra_singing = singing_detector.clean_spans(
                                     stem, uncovered_cues, self.options.singing_threshold,
-                                    source_mode="stem", detect_instrumental=True,
+                                    source_mode="stem", detect_instrumental=True, raw_waveform=raw_target_waveform,
                                     waveform=target_waveform, sample_rate=16000,
                                 )
                             if use_overlap and not reuse_evidence and overlap_detector is not None:
@@ -1994,6 +1949,7 @@ class MultiSpeakerMethods:
                             discovered_clusters = _review_discovery(
                                 discovered_clusters, target_index, target_waveform, singing_detector,
                                 self.options.singing_threshold, discovery_rejected,
+                                raw_waveform=raw_target_waveform,
                             )
                             # The online gallery may join several local clusters into one preview.
                             _save_discovery_state(discovery_root, target_index, discovered_clusters)
@@ -2293,7 +2249,7 @@ class MultiSpeakerMethods:
                         and file.suffix.lower() != ".zip"
                         and not file.name.startswith("_cross_bank")
                         and not file.name.startswith("_discovered_gallery")
-                        and file.name not in {"batch_state.json", "_theme_spans.json"}
+                        and file.name != "batch_state.json"
                         and "_discovery_state" not in rel_parts
                         and "_reorg_staging" not in rel_parts
                         and "_training" not in rel_parts

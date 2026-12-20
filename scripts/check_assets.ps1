@@ -41,8 +41,8 @@ $checks = @(
         Hash='3955447B0499DC9E0A4541A895DF08B03C69098EBA4E56C02B5603E9F7F4FCBB'
     },
     @{ Name='Overlap ONNX'; Path=(Join-Path $toolRoot 'models\overlap\model.onnx') },
-    @{ Name='PANNs'; Path=(Join-Path $toolRoot 'models\panns\Cnn10_mAP=0.380.pth') },
-    @{ Name='PANNs labels'; Path=(Join-Path $toolRoot 'models\panns\class_labels_indices.csv') }
+    @{ Name='CED-Mini'; Path=(Join-Path $toolRoot 'models\panns\ced_mini.safetensors') },
+    @{ Name='AudioSet labels'; Path=(Join-Path $toolRoot 'models\panns\class_labels_indices.csv') }
 )
 if ($AsrModel -in 'sensevoice_small','all') {
     foreach ($name in 'model.int8.onnx','tokens.txt') {

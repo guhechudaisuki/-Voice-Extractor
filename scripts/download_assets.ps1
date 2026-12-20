@@ -37,7 +37,8 @@ function Fetch-File {
 
     $urls = @($Url) + $FallbackUrls
     if ($Url.StartsWith('https://huggingface.co/')) {
-        $urls = @($Url.Replace('https://huggingface.co/', 'https://hf-mirror.com/')) + $urls
+        $mirror = $Url.Replace('https://huggingface.co/', 'https://hf-mirror.com/')
+        if ($mirror -notin $FallbackUrls) { $urls = @($mirror) + $urls }
     }
     Write-Host ('DOWNLOAD {0} -> {1}' -f $urls[0], $Destination)
     if ($WhatIf) { return }
@@ -83,7 +84,7 @@ Fetch-File 'https://github.com/guhechudaisuki/-Voice-Extractor/releases/download
 
 Fetch-File 'https://huggingface.co/onnx-community/wespeaker-voxceleb-resnet34-LM/resolve/6a61a1833ff2583aabeba044f5c8221f00b67ceb/onnx/model.onnx?download=true' (Join-Path $modelRoot 'speaker\wespeaker-resnet34-lm\onnx\model.onnx') '3955447B0499DC9E0A4541A895DF08B03C69098EBA4E56C02B5603E9F7F4FCBB'
 Fetch-File 'https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/main/model.onnx?download=true' (Join-Path $toolRoot 'models\overlap\model.onnx') '220AD67CA923BEF2FA91F2390C786097BF305BCEB5E261D4AF67B38E938E1079'
-Fetch-File 'https://zenodo.org/records/3987831/files/Cnn10_mAP%3D0.380.pth?download=1' (Join-Path $toolRoot 'models\panns\Cnn10_mAP=0.380.pth')
+Fetch-File 'https://huggingface.co/mispeech/ced-mini/resolve/main/model.safetensors?download=true' (Join-Path $toolRoot 'models\panns\ced_mini.safetensors') 'e4070d02ca53ec7a1df83bbf779a0e70bc2bbc0a9bacde6330e1dc37c990b215' -FallbackUrls @('https://hf-mirror.com/mispeech/ced-mini/resolve/main/model.safetensors?download=true')
 Fetch-File 'https://github.com/guhechudaisuki/-Voice-Extractor/raw/main/models/panns/class_labels_indices.csv' (Join-Path $toolRoot 'models\panns\class_labels_indices.csv') -FallbackUrls @('https://storage.googleapis.com/us_audioset/youtube_corpus/v1/csv/class_labels_indices.csv')
 
 if ($AsrModel -in 'sensevoice_small','all') {

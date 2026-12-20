@@ -343,6 +343,7 @@ def _run_tracks_inner(value, guide, pre_singing, *, vad_tools=None,
             detector = common.pooled_encoder(common.SingingDetector,p.device,common.PANNS_MODEL)
             _,residual = detector.clean_spans(value.stem,new_singing_spans,p.options.singing_threshold,
                 source_mode="stem", detect_instrumental=True, waveform=value.waveform, sample_rate=16000,
+                raw_waveform=getattr(p, "_raw_target_waveform", None),
                 progress=lambda v,m:value.progress(.72+.02*v,'字幕第二路：'+m))
             singing_evidence.extend(residual)
     if singing_evidence:
