@@ -18,9 +18,10 @@ if str(ROOT) not in sys.path:
 from launcher.app_updater import APP_BUILD, APP_VERSION, GITHUB_REPO, SKIP_MANIFEST_SYNC_FILES
 
 DEFAULT_CHANGELOG = [
-    "歌声检测升级至 CED-Mini，单集即可识别片头、片尾和插曲。分离前保留音乐边缘的对白，分离后结合原片和干声逐句筛除歌声、器乐残留与无有效人声的片段。",
-    "重构多集零参考全说话人聚类为两阶段全局归并与跨集回捞：单集局部聚类后执行全批全局凝聚归并，引入同集局部单位中心硬否决与跨对单位中心连接度防串并，统一全季主角目录并自动回捞跨集零散台词（_minor_speakers）与小碎片",
-    "增强批末目录重整可靠性与缓存隔离：采用零拷贝硬链接重整导出文件以完整保留声学质量指标，支持 _publish.json 崩溃日志幂等恢复与 --resume 断点续跑无缝衔接，并将媒体预处理缓存升级至 Schema v8",
+    "修复 FSMN-VAD 按 60 秒无重叠分块时切断跨整分钟台词的问题。相邻滑窗改为重叠 4 秒，在重叠区中缝拼接，两侧各采用上下文更完整的窗口结果。媒体预处理缓存升级至 Schema v9。",
+    "启用「导出全部剩余单句」时，自动滤除扣减后短于最短输出时长的片段，避免导出大量不足 1 秒的碎片。",
+    "修复直通路径中同一目标角色的连续台词被微窗误切成两段后无法合并的问题，并清除过零点产生的不足 10 毫秒的虚假重叠扣减记录。",
+    "导出首尾缓冲（pad_seconds）在单角色、多角色和零参考模式下统一生效。扩边时结合障壁和音频能量确定安全范围，边界去爆音改用 3 毫秒半余弦淡入淡出，完整保留尾音和清辅音。",
 ]
 
 
@@ -162,7 +163,7 @@ def generate(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", default="v1.3.10", help="GitHub Release tag for asset URLs")
+    parser.add_argument("--tag", default="v1.3.10-bugfixed-1", help="GitHub Release tag for asset URLs")
     parser.add_argument("--dist", type=Path, default=ROOT / "dist")
     parser.add_argument("--runtime-cu118-zip", type=Path, help="标准版 CUDA 11.8 运行库 ZIP")
     parser.add_argument("--runtime-cu128-zip", type=Path, help="RTX 50 系 CUDA 12.8 运行库 ZIP")

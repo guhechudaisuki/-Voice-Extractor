@@ -80,7 +80,8 @@ def carve_tainted_spans(spans, tainted, waveform=None, minimum_seconds=.35, padd
         clean.extend(retained)
         cursor = span.start
         for part in [*retained, TimeSpan(span.end, span.end)]:
-            if part.start > cursor:
+            # Tiny shifts to a zero crossing are not separate contamination masks.
+            if part.start - cursor >= 0.01 - 1e-9:
                 removed.append(TimeSpan(cursor, part.start))
             cursor = part.end
     return clean, removed

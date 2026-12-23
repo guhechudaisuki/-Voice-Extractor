@@ -223,6 +223,7 @@ def refine_direct_selections(
 
     # Pre-collect aligned speech cues & natural single-sentence envelopes once per episode
     speech_cues: list[tuple[float, float]] = []
+    actor_cues: list[tuple[float, float, str]] = []
     cue_overlaps: list[tuple[float, float]] = []
     if guide is not None and getattr(guide, "aligned", False) and getattr(guide, "cues", None):
         cue_overlaps = [(float(s.start), float(s.end)) for s in guide.overlapping_speech_spans()]
@@ -230,6 +231,12 @@ def refine_direct_selections(
             if getattr(cue, "kind", "speech") != "speech":
                 continue
             sp = guide.cue_span(cue)
+            actor = str(getattr(cue, "actor", "") or "").strip()
+            if actor:
+                # An unsupported local offset must not provide positive evidence
+                # for joining different named actors on the aligned timeline.
+                bounds = sp or TimeSpan(cue.start + guide.offset, cue.end + guide.offset)
+                actor_cues.append((float(bounds.start), float(bounds.end), actor))
             if sp is None:
                 continue
             ca, cb = max(0.0, float(sp.start)), min(audio_duration, float(sp.end))
@@ -1268,6 +1275,21 @@ def refine_direct_selections(
 
         refined.append(candidate)
 
+    def _merge_verified_parts(left: CandidateSentence, right: CandidateSentence, fresh) -> None:
+        sources = sorted(set(left.diagnostics.get("track_sources", ())) | set(right.diagnostics.get("track_sources", ())))
+        if sources:
+            left.diagnostics["track_sources"] = sources
+            left.diagnostics["track_provenance"] = "dual_track_merged" if len(sources) > 1 else sources[0]
+        union = left.diagnostics.get("timeline_union")
+        right_parts = (right.diagnostics.get("timeline_union") or {}).get("parts")
+        if isinstance(union, dict) and right_parts:
+            union.setdefault("parts", []).extend(right_parts)
+        _apply_fresh_metrics(left, float(left.start), float(right.end), fresh)
+        freshly_verified_ids.add(id(left))
+
+    # Reserve touching turns for whole-waveform verification after score hydration.
+    touching_gap = 0.06 + 1e-9
+
     # 7. Intra-monologue gap healing: rejoin fragments of the same target parent turn across short pure interior speech
     def gap_healing_blocked(a1: float, b2: float) -> bool:
         return (
@@ -1284,7 +1306,7 @@ def refine_direct_selections(
             l_c, r_c = refined[gi], refined[gi + 1]
             ga1, gb1, ga2, gb2 = float(l_c.start), float(l_c.end), float(r_c.start), float(r_c.end)
             ggap = ga2 - gb1
-            if not (0.0 < ggap <= 2.0 and gb2 - ga1 <= effective_max_seconds):
+            if not (touching_gap < ggap <= 2.0 and gb2 - ga1 <= effective_max_seconds):
                 continue
             if not any(pa - 0.05 <= ga1 and gb2 <= pb + 0.05 for pa, pb in target_parent_turns):
                 continue
@@ -1313,7 +1335,7 @@ def refine_direct_selections(
             a1, b1 = float(left.start), float(left.end)
             a2, b2 = float(right.start), float(right.end)
             gap = a2 - b1
-            if not (0.0 < gap <= 2.0 and b2 - a1 <= effective_max_seconds):
+            if not (touching_gap < gap <= 2.0 and b2 - a1 <= effective_max_seconds):
                 idx_heal += 1
                 continue
             if not any(pa - 0.05 <= a1 and b2 <= pb + 0.05 for pa, pb in target_parent_turns):
@@ -1390,18 +1412,7 @@ def refine_direct_selections(
             if excl_res.get("excluded_role_rejected"):
                 idx_heal += 1
                 continue
-            merged_sources = sorted(
-                set(left.diagnostics.get("track_sources", ())) | set(right.diagnostics.get("track_sources", ()))
-            )
-            if merged_sources:
-                left.diagnostics["track_sources"] = merged_sources
-                left.diagnostics["track_provenance"] = "dual_track_merged" if len(merged_sources) > 1 else merged_sources[0]
-            if isinstance(left.diagnostics.get("timeline_union"), dict):
-                right_parts = (right.diagnostics.get("timeline_union") or {}).get("parts") or ()
-                if right_parts:
-                    left.diagnostics["timeline_union"].setdefault("parts", []).extend(right_parts)
-            _apply_fresh_metrics(left, a1, b2, fresh)
-            freshly_verified_ids.add(id(left))
+            _merge_verified_parts(left, right, fresh)
             left.diagnostics.setdefault("healed_monologue_gaps", []).append([round(b1, 4), round(a2, 4)])
             refinement_audit.append(
                 {
@@ -1427,7 +1438,7 @@ def refine_direct_selections(
             ga1, gb1, ga2, gb2 = float(l_c.start), float(l_c.end), float(r_c.start), float(r_c.end)
             ggap = ga2 - gb1
             if (
-                0.0 < ggap <= 0.32
+                touching_gap < ggap <= 0.32
                 and (gb1 - ga1) <= 3.0
                 and (gb2 - ga2) <= 3.0
                 and gb2 - ga1 <= short_heal_max_seconds
@@ -1453,7 +1464,7 @@ def refine_direct_selections(
             a2, b2 = float(right.start), float(right.end)
             gap = a2 - b1
             if not (
-                0.0 < gap <= 0.32
+                touching_gap < gap <= 0.32
                 and (b1 - a1) <= 3.0
                 and (b2 - a2) <= 3.0
                 and b2 - a1 <= short_heal_max_seconds
@@ -1489,18 +1500,7 @@ def refine_direct_selections(
             if excl_res.get("excluded_role_rejected"):
                 idx_heal += 1
                 continue
-            merged_sources = sorted(
-                set(left.diagnostics.get("track_sources", ())) | set(right.diagnostics.get("track_sources", ()))
-            )
-            if merged_sources:
-                left.diagnostics["track_sources"] = merged_sources
-                left.diagnostics["track_provenance"] = "dual_track_merged" if len(merged_sources) > 1 else merged_sources[0]
-            if isinstance(left.diagnostics.get("timeline_union"), dict):
-                right_parts = (right.diagnostics.get("timeline_union") or {}).get("parts") or ()
-                if right_parts:
-                    left.diagnostics["timeline_union"].setdefault("parts", []).extend(right_parts)
-            _apply_fresh_metrics(left, a1, b2, fresh)
-            freshly_verified_ids.add(id(left))
+            _merge_verified_parts(left, right, fresh)
             left.diagnostics.setdefault("healed_short_pause_gaps", []).append([round(b1, 4), round(a2, 4)])
             refinement_audit.append(
                 {
@@ -1598,4 +1598,44 @@ def refine_direct_selections(
             ):
                 _apply_fresh_metrics(cand, ca, cb, fresh)
 
-    return refined, refinement_audit
+    # 10. A change point alone can be a false alarm. Recheck the entire
+    # proposed utterance, including the gap, at every link in a touching run.
+    def verify_touching(left: CandidateSentence, right: CandidateSentence) -> bool:
+        a, b = float(left.start), float(right.end)
+        if not (left.accepted and right.accepted and 0.0 <= right.start - left.end <= touching_gap
+                and 0.0 < b - a <= min(20.0, float(max_sentence_seconds))):
+            return False
+        if any(start < b and end > a for start, end in blocks):
+            return False
+        if len({actor for start, end, actor in actor_cues if start < b and end > a}) > 1:
+            return False
+        sub = waveform[max(0, round(a * 16000)):min(len(waveform), round(b * 16000))]
+        fresh = verifier.verify_waveform(sub, profile, threshold=threshold, duration=b - a)
+        if not fresh.accepted:
+            return False
+        audit = verifier.exclusion_audit(fresh, profile, exclusions) if exclusions else {}
+        if audit is None or audit.get("excluded_role_rejected"):
+            return False
+        scores = (float(left.speaker_score), float(right.speaker_score))
+        score = float(fresh.primary.score)
+        if not np.isfinite((*scores, score)).all() or score < min(scores) - 0.05:
+            return False
+
+        parts = [[a, float(left.end)], [float(right.start), b]]
+        left.diagnostics.setdefault("merged_touching_parts", [parts[0]]).append(parts[1])
+        _merge_verified_parts(left, right, fresh)
+        union = left.diagnostics.get("timeline_union")
+        if isinstance(union, dict):
+            union["additional_validation"] = "touching_whole_waveform"
+        refinement_audit.append({
+            "decision": "merged_touching_parts", "from": parts, "span": [a, b],
+            "part_scores": list(scores), "speaker_score": left.speaker_score,
+            "speaker_threshold": left.speaker_threshold, "exclusion_audit": audit,
+        })
+        return True
+
+    joined: list[CandidateSentence] = []
+    for candidate in sorted(refined, key=lambda item: (item.start, item.end)):
+        if not joined or not verify_touching(joined[-1], candidate):
+            joined.append(candidate)
+    return joined, refinement_audit

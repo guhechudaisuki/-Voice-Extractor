@@ -450,9 +450,9 @@ def _process_and_write_clip(
             if gain_db > 0.0:
                 finite = finite * (10.0 ** (gain_db / 20.0))
             clip = np.clip(finite, -1.0, 1.0)
-    # 15ms 半余弦淡入淡出：消除裁切边界的截断爆音（De-click）。
-    fade = max(1, int(round(0.015 * sr)))
-    if clip.shape[0] > 2 * fade:
+    # 3 ms half-cosine de-click at the final sample rate. Never fade a shared master in place.
+    if clip.shape[0] >= math.ceil(0.030 * sr):
+        fade = max(1, round(0.003 * sr))
         ramp = 0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, fade, dtype=np.float32))
         clip = clip.copy()
         clip[:fade] *= ramp[:, None]

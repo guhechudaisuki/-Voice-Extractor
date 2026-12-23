@@ -546,6 +546,74 @@ class WhisperSegmenter:
         return candidates
 
 
+def _vad_window_samples(window_seconds: float, overlap_seconds: float) -> tuple[int, int]:
+    if not math.isfinite(window_seconds) or window_seconds <= 0:
+        raise ValueError("VAD 分块时长必须大于 0 秒")
+    if not 0 <= overlap_seconds < window_seconds:
+        raise ValueError("VAD 重叠时长必须非负且小于分块时长")
+    return max(1, round(window_seconds * 16000)), max(1, round((window_seconds - overlap_seconds) * 16000))
+
+
+def _vad_offsets(samples: int, window: int, step: int) -> range:
+    """Stop as soon as one window covers the last sample, including exact fits."""
+    if samples <= 0:
+        return range(0)
+    return range(0, max(0, samples - window) + step, step)
+
+
+def _vad_chunk(model, waveform, offset: int, window: int) -> tuple[float, float, list[TimeSpan]]:
+    chunk = waveform[offset:offset + window]
+    result = model.generate(input=chunk, batch_size_s=60, fs=16000)
+    values = result[0].get("value", []) if result else []
+    start = offset / 16000
+    spans = [TimeSpan(start + float(a) / 1000, start + float(b) / 1000) for a, b in values]
+    return start, (offset + len(chunk)) / 16000, spans
+
+
+def _stitch_vad_chunk_spans(
+    chunk_results: Sequence[tuple[float, float, Sequence[TimeSpan]]], duration: float,
+) -> list[TimeSpan]:
+    """Stitch in chunk order, taking the onset from the left and the offset from the right."""
+    output: list[TimeSpan] = []
+    last_chunk = -1
+    tolerance = .05
+    for index, (low, high, spans) in enumerate(chunk_results):
+        left_seam = (low + chunk_results[index - 1][1]) * .5 if index else None
+        right_seam = (high + chunk_results[index + 1][0]) * .5 if index + 1 < len(chunk_results) else None
+        owned = []
+        for span in spans:
+            if not (math.isfinite(span.start) and math.isfinite(span.end)):
+                continue
+            start, end = max(0., low, span.start), min(duration, high, span.end)
+            if (end <= start or (left_seam is not None and end <= left_seam)
+                    or (right_seam is not None and start >= right_seam)):
+                continue
+            owned.append((start, end))
+
+        owned.sort()
+        for start, end in owned:
+            previous = output[-1] if output else None
+            if left_seam is not None and last_chunk < index:
+                if previous is not None and previous.end >= left_seam - tolerance:
+                    if start <= previous.end + tolerance and end > previous.start:
+                        # The right chunk can also correct an overlong left tail.
+                        output[-1] = TimeSpan(previous.start, end)
+                        last_chunk = index
+                        continue
+                elif start <= low + tolerance or (previous is not None and start < previous.end):
+                    # Protect silence before the seam but keep isolated, non-edge onsets.
+                    start = max(start, left_seam)
+
+            # Trim duplicate coverage without joining pauses within a chunk.
+            if previous is not None:
+                start = max(start, previous.end)
+            if end <= start:
+                continue
+            output.append(TimeSpan(start, end))
+            last_chunk = index
+    return output
+
+
 class FunASRTools:
     def __init__(self, device: str = "cuda", *, model_path=PARAFORMER_MODEL, punc_path=PUNC_MODEL) -> None:
         self.model_path = model_path
@@ -560,16 +628,16 @@ class FunASRTools:
         audio_paths: list[Path],
         progress: Callable[[float, str], None] | None = None,
         window_seconds: float = 60.0,
+        overlap_seconds: float = 4.0,
     ) -> dict[Path, list[TimeSpan]]:
-        from .funasr_backend import FunASRBackend
-
+        window, step = _vad_window_samples(window_seconds, overlap_seconds)
         if not audio_paths:
             return {}
-        if window_seconds <= 0:
-            raise ValueError("VAD 分块时长必须大于 0 秒")
+        from .funasr_backend import FunASRBackend
+
         progress = progress or (lambda _value, _message: None)
         durations = [probe_duration(path) for path in audio_paths]
-        chunk_counts = [max(1, int(math.ceil(duration / window_seconds))) for duration in durations]
+        chunk_counts = [len(_vad_offsets(round(duration * 16000), window, step)) for duration in durations]
         total_chunks = sum(chunk_counts)
         completed = 0
         progress(0.0, f"VAD：正在加载模型（共 {total_chunks} 个分块）")
@@ -583,33 +651,24 @@ class FunASRTools:
         ), device=self.device)
         output: dict[Path, list[TimeSpan]] = {}
         try:
-            for file_index, (audio_path, duration, chunk_count) in enumerate(
+            for file_index, (audio_path, duration, estimated_count) in enumerate(
                 zip(audio_paths, durations, chunk_counts),
                 start=1,
             ):
-                spans: list[TimeSpan] = []
-                waveform = load_mono(audio_path, 16000).numpy()
-                for chunk_index in range(chunk_count):
-                    start_offset = chunk_index * window_seconds
-                    end_offset = min(duration, start_offset + window_seconds)
+                chunks = []
+                waveform = load_mono(audio_path, 16000).numpy()[:round(duration * 16000)]
+                offsets = _vad_offsets(len(waveform), window, step)
+                total_chunks += len(offsets) - estimated_count
+                for chunk_index, offset in enumerate(offsets):
                     label = (
                         f"VAD 文件 {file_index}/{len(audio_paths)}，"
-                        f"块 {chunk_index + 1}/{chunk_count}"
+                        f"块 {chunk_index + 1}/{len(offsets)}"
                     )
                     progress(completed / max(1, total_chunks), f"{label}：开始")
-                    chunk = waveform[round(start_offset * 16000):round(end_offset * 16000)]
-                    result = model.generate(input=chunk, batch_size_s=60, fs=16000)
-                    values = result[0].get("value", []) if result else []
-                    spans.extend(
-                        TimeSpan(
-                            start_offset + float(start) / 1000.0,
-                            min(duration, start_offset + float(end) / 1000.0),
-                        )
-                        for start, end in values
-                    )
+                    chunks.append(_vad_chunk(model, waveform, offset, window))
                     completed += 1
                     progress(completed / max(1, total_chunks), f"{label}：完成")
-                output[audio_path] = spans
+                output[audio_path] = _stitch_vad_chunk_spans(chunks, duration)
             return output
         finally:
             model.close()
@@ -622,10 +681,9 @@ class FunASRTools:
         return self.transcribe_waveforms(
             {path: load_mono(path, 16000).numpy() for path in paths}, progress=progress)
 
-    def vad_waveforms(self, waveforms, progress=None, window_seconds=60.):
+    def vad_waveforms(self, waveforms, progress=None, window_seconds: float = 60.0, overlap_seconds: float = 4.0):
         """Task-local 16 kHz arrays, with offsets relative to each supplied clip."""
-        if window_seconds <= 0:
-            raise ValueError('VAD 分块时长必须大于 0 秒')
+        window, step = _vad_window_samples(window_seconds, overlap_seconds)
         if not waveforms:
             return {}
         from .funasr_backend import FunASRBackend
@@ -635,20 +693,13 @@ class FunASRTools:
             disable_update=True, check_latest=False), device=self.device)
         progress = progress or (lambda *_: None)
         output = {}
-        chunk_size = max(1,round(window_seconds*16000))
         try:
             for index,(key,wave) in enumerate(waveforms.items()):
                 array = (wave.detach().float().cpu().numpy() if isinstance(wave,torch.Tensor)
                          else np.asarray(wave,dtype=np.float32)).reshape(-1)
-                spans = []
-                for offset in range(0,len(array),chunk_size):
-                    chunk = array[offset:offset+chunk_size]
-                    result = model.generate(input=chunk, batch_size_s=60, fs=16000)
-                    for start,end in (result[0].get('value',[]) if result else []):
-                        a,b = max(0.,float(start)/1000.), min(len(chunk)/16000,float(end)/1000.)
-                        if math.isfinite(a) and math.isfinite(b) and b>a:
-                            spans.append(TimeSpan(offset/16000+a,offset/16000+b))
-                output[key] = spans
+                chunks = [_vad_chunk(model, array, offset, window)
+                          for offset in _vad_offsets(len(array), window, step)]
+                output[key] = _stitch_vad_chunk_spans(chunks, len(array) / 16000)
                 progress((index+1)/len(waveforms),f'字幕窗内 VAD 补检 {index+1}/{len(waveforms)}')
             return output
         finally:

@@ -19,8 +19,8 @@ def _sample_intervals(spans, sample_rate):
     return sorted(set(intervals))
 
 
-def remaining_spans(clean_spans, selected_spans, blocked=(), sample_rate=16000):
-    """Subtract selected/blocked unions, preserving every remaining sample.
+def remaining_spans(clean_spans, selected_spans, blocked=(), sample_rate=16000, *, minimum_seconds: float = 0.0):
+    """Subtract selected/blocked unions, optionally discarding short remnants.
 
     Clean proposals retain their sentence boundaries when adjacent. When they
     overlap, the earlier proposal owns the shared samples; a later proposal
@@ -29,6 +29,8 @@ def remaining_spans(clean_spans, selected_spans, blocked=(), sample_rate=16000):
     """
     if type(sample_rate) is not int or sample_rate <= 0:
         raise ValueError('Sample rate must be a positive integer')
+    if not math.isfinite(minimum_seconds) or minimum_seconds < 0:
+        raise ValueError('Minimum duration must be finite and nonnegative')
     clean = _sample_intervals(clean_spans, sample_rate)
     excluded = _sample_intervals(selected_spans, sample_rate)
     excluded.extend(_sample_intervals(blocked, sample_rate))
@@ -61,4 +63,6 @@ def remaining_spans(clean_spans, selected_spans, blocked=(), sample_rate=16000):
             index += 1
         if cursor < end:
             remaining.append(TimeSpan(cursor / sample_rate, end / sample_rate))
+    if minimum_seconds > 0:
+        return [s for s in remaining if s.duration >= minimum_seconds - 1e-9]
     return remaining

@@ -1,11 +1,17 @@
 """Waveform boundary refinement, text-safe long-turn splitting and export QC."""
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
+from collections.abc import Callable, Sequence
 from copy import deepcopy
-from collections.abc import Callable
+import math
 import re
+from typing import Any, TYPE_CHECKING
 
 import numpy as np
+
+if TYPE_CHECKING:
+    import torch
 
 
 def _wave(waveform) -> np.ndarray:
@@ -39,7 +45,8 @@ def _zero_crossing(wave, index, low, high, radius):
     low, high = max(low, index - radius), min(high, index + radius)
     if high <= low:
         return int(np.clip(index, low, high))
-    points = np.arange(low, high + 1)
+    # A slice's exclusive end may be exactly one sample past the waveform.
+    points = np.arange(low, min(len(wave), high + 1))
     values = np.nan_to_num(wave[points], nan=0., posinf=0., neginf=0.)
     exact = points[np.abs(values) <= 1e-10]
     changes = points[1:][np.signbit(values[1:]) != np.signbit(values[:-1])]
@@ -48,6 +55,172 @@ def _zero_crossing(wave, index, low, high, radius):
         return int(choices[np.argmin(np.abs(choices - index))])
     # No crossing exists (e.g. a DC offset): do not invent one far away.
     return int(np.clip(index, low, high))
+
+
+def _export_intervals(spans):
+    for span in spans:
+        start, end = (span.start, span.end) if hasattr(span, "start") else span
+        start, end = float(start), float(end)
+        if not (math.isfinite(start) and math.isfinite(end) and start <= end):
+            raise ValueError("Invalid export interval")
+        yield start, end
+
+
+def _export_frame_rms(samples: np.ndarray, frame: int) -> np.ndarray:
+    """Disjoint frames, including the partial frame up to a hard stop."""
+    starts = np.arange(0, len(samples), frame)
+    energy = np.add.reduceat(np.square(samples, dtype=np.float64), starts)
+    return np.sqrt(energy / np.minimum(frame, len(samples) - starts))
+
+
+def _safe_padding_edge(wave, edge, limit, direction, inside_rms, quiet_thr, rise_thr, rate):
+    """Walk outward from one cut, stopping before any new onset after a quiet frame."""
+    if (limit - edge) * direction <= 0:
+        return edge
+    samples = wave[edge:limit] if direction > 0 else wave[limit:edge][::-1]
+    frame = max(1, round(rate * .01))
+    seen_quiet = inside_rms <= quiet_thr
+    last_quiet = 0
+    width = len(samples)
+    if seen_quiet:
+        width = min(width, round(rate * (.05 if direction > 0 else .03)))
+    for i, rms in enumerate(_export_frame_rms(samples[:width], frame)):
+        offset = i * frame
+        if offset >= width:
+            break
+        if not math.isfinite(rms):
+            width = offset
+            break
+        if rms <= quiet_thr:
+            if not seen_quiet:
+                seen_quiet = True
+                linger = (.05 if offset == 0 else .04) if direction > 0 else .03
+                width = min(width, offset + round(rate * linger))
+            last_quiet = min(width, offset + frame)
+        elif seen_quiet and rms >= rise_thr:
+            width = last_quiet
+            break
+
+    # The onset and silence limits also constrain zero-crossing search.
+    target = edge + direction * width
+    if not width:
+        return target
+    return _zero_crossing(wave, target, min(edge, target), max(edge, target), round(.005 * rate))
+
+
+def apply_safe_export_padding(
+    candidates: Sequence[Any],
+    waveform: np.ndarray | torch.Tensor,
+    *,
+    pad_seconds: float,
+    blocked_spans: Sequence[Any] = (),
+    other_speech_spans: Sequence[Any] = (),
+    sample_rate: int = 16000,
+) -> int:
+    """Extend selected cuts in place without sharing newly acquired audio."""
+    if pad_seconds <= 0 or not candidates:
+        return 0
+    wave = _wave(waveform)
+    if not len(wave):
+        return 0
+    if sample_rate <= 0 or not math.isfinite(pad_seconds):
+        raise ValueError("Invalid export sample rate or padding")
+    pad = min(.25, float(pad_seconds))
+    rate = sample_rate
+    duration = len(wave) / rate
+    frame = max(1, round(rate * .01))
+
+    # Coalesce only hard masks. Keep each speech interval intact so we can
+    # distinguish external neighbors from fragments inside the candidate.
+    blocks = []
+    for a, b in sorted(set(_export_intervals(blocked_spans))):
+        if blocks and a <= blocks[-1][1]:
+            blocks[-1] = (blocks[-1][0], max(b, blocks[-1][1]))
+        else:
+            blocks.append((a, b))
+    block_ends = [b for _, b in blocks]
+    speech = set(_export_intervals(other_speech_spans))
+    speech_by_end = sorted(speech, key=lambda item: (item[1], item[0]))
+    speech_ends = [b for _, b in speech_by_end]
+    speech_by_start = sorted(speech, key=lambda item: (item[0], item[1]))
+    speech_starts = [a for a, _ in speech_by_start]
+
+    # Snapshot all boundaries before mutating candidates. Each pair splits
+    # its gap at the same midpoint, independent of processing order.
+    ordered = sorted(candidates, key=lambda c: (c.start, c.end))
+    bounds = list(_export_intervals(ordered))
+    previous_end = None
+    changed = 0
+    for index, (candidate, (start, end)) in enumerate(zip(ordered, bounds)):
+        low = max(0., start - min(.08, pad))
+        high = min(duration, end + pad)
+        if previous_end is not None:
+            low = max(low, (previous_end + start) * .5)
+            if previous_end >= end:
+                high = end
+        previous_end = max(previous_end, end) if previous_end is not None else end
+        if index + 1 < len(bounds):
+            high = min(high, (end + bounds[index + 1][0]) * .5)
+
+        for j in range(bisect_left(block_ends, low), len(blocks)):
+            a, b = blocks[j]
+            if a >= high:
+                break
+            if b <= start + 1e-4:
+                low = max(low, b)
+            elif a >= end - 1e-4:
+                high = min(high, a)
+            elif a > start and b < end:
+                low, high = start, end
+                break
+            else:
+                if a <= start:
+                    low = start
+                if b >= end:
+                    high = end
+
+        for j in range(bisect_right(speech_ends, start + .02) - 1, -1, -1):
+            a, b = speech_by_end[j]
+            if b <= low:
+                break
+            if a < start - .02:
+                low = max(low, min(start, b + min(.02, max(0., start - b) * .5)))
+                break
+        for j in range(bisect_left(speech_starts, end - .02), len(speech_by_start)):
+            a, b = speech_by_start[j]
+            if a >= high:
+                break
+            if b > end + .02:
+                high = min(high, max(end, a - min(.02, max(0., a - end) * .5)))
+                break
+
+        first, last = max(0, round(start * rate)), min(len(wave), round(end * rate))
+        if last <= first or (low >= start and high <= end):
+            continue
+        body = wave[first:last]
+        levels = _export_frame_rms(body, frame)
+        ref_rms = float(np.percentile(levels, 80))
+        if not math.isfinite(ref_rms):
+            continue
+        quiet_thr = max(1e-4, ref_rms * 10 ** (-22 / 20))
+        rise_thr = max(quiet_thr * 2.5, ref_rms * .22)
+        # Anchor the last inside frame at the actual end, even for a partial frame.
+        tail_rms = float(np.sqrt(np.mean(np.square(body[-frame:], dtype=np.float64))))
+        new_first = _safe_padding_edge(wave, first, math.ceil(low * rate), -1,
+                                       levels[0], quiet_thr, rise_thr, rate)
+        new_last = _safe_padding_edge(wave, last, math.floor(high * rate), 1,
+                                      tail_rms, quiet_thr, rise_thr, rate)
+        if new_first == first and new_last == last:
+            continue
+        new_start = new_first / rate if new_first < first else start
+        new_end = new_last / rate if new_last > last else end
+        candidate.start, candidate.end = new_start, new_end
+        candidate.diagnostics["export_safe_pad"] = {
+            "from": [round(start, 4), round(end, 4)],
+            "to": [round(new_start, 4), round(new_end, 4)],
+        }
+        changed += 1
+    return changed
 
 
 def _valley(wave, center, low, high, rate):

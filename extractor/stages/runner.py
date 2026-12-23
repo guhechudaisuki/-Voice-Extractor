@@ -740,6 +740,14 @@ class RunnerMethods:
                 self._stage_audit['candidate_ledger'] = identity_result.ledger.to_dict()
                 self._filter_pitch_register(accepted, rejected, target_waveform)
 
+            from ..acoustic_qc import apply_safe_export_padding
+            export_blocks = [*self._raw_blocked_spans,
+                             *(common.TimeSpan(*s) for s in self.options.user_excluded_spans)]
+            apply_safe_export_padding(
+                accepted, target_waveform, pad_seconds=float(self.options.pad_seconds),
+                blocked_spans=export_blocks, other_speech_spans=review_pool,
+            )
+
             if self.options.export_all_sentences:
                 from .remainder_export import remaining_spans
                 from .export_timeline import attach_transcripts
@@ -747,10 +755,10 @@ class RunnerMethods:
                 import soundfile as sf
                 # Partition on the same sample grid used by the WAV writer.
                 # The dry master can have a higher rate than analysis audio.
-                extra_spans = remaining_spans(review_pool, accepted, blocked=[
-                    *self._raw_blocked_spans,
-                    *(common.TimeSpan(*s) for s in self.options.user_excluded_spans)],
-                    sample_rate=sf.info(str(stem)).samplerate)
+                extra_spans = remaining_spans(
+                    review_pool, accepted, blocked=export_blocks, sample_rate=sf.info(str(stem)).samplerate,
+                    minimum_seconds=max(float(self.options.min_sentence_seconds), float(self.options.min_output_seconds)),
+                )
                 remaining = [common.CandidateSentence(s.start,s.end,'',accepted=False,
                     reject_reason='剩余单句（待人工复核）',diagnostics={
                         'all_sentence_export':True, 'remaining_sentence_export':True,

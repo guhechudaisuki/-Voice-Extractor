@@ -1206,6 +1206,7 @@ class MultiSpeakerMethods:
         """Unified 0 / 1 / N character single-pass extraction + optional remaining-speaker export."""
         import gc
         from contextlib import ExitStack
+        from ..acoustic_qc import apply_safe_export_padding
         from ..nextgen import bootstrap_bank
         from ..nextgen.embedding_cache import file_digest
         from ..stages.export_timeline import attach_transcripts
@@ -1769,6 +1770,12 @@ class MultiSpeakerMethods:
                     self._episode_shared_caches = {}
                     named_outputs: dict[str, tuple[list[common.CandidateSentence], list[common.CandidateSentence]]] = {}
                     named_claimed_spans: list[common.TimeSpan] = []
+                    excluded = [common.TimeSpan(*sp) for sp in self.options.user_excluded_spans]
+                    export_blocks = [*base_raw_blocked, *(track2_extra_singing or ()), *(track2_extra_overlap or ())]
+                    export_speech = list(clean_atomic_spans)
+                    if diarize:
+                        export_speech.extend(single_speaker_parts)
+                        export_speech.extend(precomputed_cue_spans or ())
 
                     try:
                         # ── Pass 1: Named Target Characters (1 or N) ──
@@ -1850,11 +1857,13 @@ class MultiSpeakerMethods:
                                     preserve_shared_caches=True,
                                 )
                                 role_accepted = list(id_res.accepted)
-                                if self.options.user_excluded_spans:
-                                    excl_spans = [common.TimeSpan(*sp) for sp in self.options.user_excluded_spans]
+                                # The next role resets the physical masks to the acoustic track.
+                                export_blocks.extend(self._raw_blocked_spans)
+                                export_speech.extend(id_res.review_spans)
+                                if excluded:
                                     kept = []
                                     for cand in role_accepted:
-                                        if any(min(cand.end, b.end) > max(cand.start, b.start) for b in excl_spans):
+                                        if any(min(cand.end, b.end) > max(cand.start, b.start) for b in excluded):
                                             cand.accepted = False
                                             cand.reject_reason = "用户标记为非目标区间"
                                             role_rejected.append(cand)
@@ -1922,11 +1931,10 @@ class MultiSpeakerMethods:
                         if effective_export_all:
                             report_ep(0.74, "无监督发现其余人物并执行全局硬排除")
                             pool_spans = list(single_speaker_parts)
-                            if self.options.user_excluded_spans:
-                                u_excl = [common.TimeSpan(*sp) for sp in self.options.user_excluded_spans]
+                            if excluded:
                                 pool_spans = [
                                     sp for sp in pool_spans
-                                    if not any(min(sp.end, b.end) > max(sp.start, b.start) for b in u_excl)
+                                    if not any(min(sp.end, b.end) > max(sp.start, b.start) for b in excluded)
                                 ]
                             remaining_pool = self._subtract_claimed_spans(
                                 pool_spans, named_claimed_spans, self.options.min_output_seconds
@@ -1935,6 +1943,7 @@ class MultiSpeakerMethods:
                                 remaining_pool, target_waveform, verifier, guide_for_tracks, discovery_rejected,
                                 min_output_seconds=self.options.min_output_seconds,
                             )
+                            export_speech.extend(remaining_pool)
                             discovered_clusters = self._discover_remaining_speakers(
                                 remaining_pool,
                                 target_waveform,
@@ -1975,7 +1984,6 @@ class MultiSpeakerMethods:
                     # ── Pass 3: Single Batched Whisper STT on ALL Exported Clips ──
                     speaker_bundles: list[dict] = []
                     if not diarize:
-                        excluded = [common.TimeSpan(*sp) for sp in self.options.user_excluded_spans]
                         if guide_for_tracks is not None:
                             if guide_for_tracks.aligned:
                                 excluded.extend(guide_for_tracks.lyrics_spans())
@@ -2044,6 +2052,16 @@ class MultiSpeakerMethods:
                         attach_transcripts(all_stt_candidates, fragments, forced_language=self.options.stt_language)
                     self._finish_transcripts(all_stt_candidates, guide_for_tracks,
                                              lambda value, message: report_ep(.90 + .02 * value, message))
+
+                    # Pad once across all roles, including minor speakers. Discovery
+                    # keys stay tied to the original evidence during resume/regroup.
+                    export_speech.extend(c for bundle in speaker_bundles for c in bundle["rejected"])
+                    export_speech.extend(discovery_rejected)
+                    apply_safe_export_padding(
+                        all_stt_candidates, target_waveform, pad_seconds=float(self.options.pad_seconds),
+                        blocked_spans=[*export_blocks, *excluded, *discovery_rejected],
+                        other_speech_spans=export_speech,
+                    )
 
                     # ── Pass 4: Shared-Master In-Memory Parallel Export ──
                     from ..audio_mastering import prepare_masters
