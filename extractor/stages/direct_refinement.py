@@ -1,8 +1,34 @@
 """Self-calibrated boundary purification, shard filtering, and complete-sentence restoration."""
 from __future__ import annotations
 
+import math
+
 from ..sentence_policy import has_strong_meso_consensus
 from ..types import CandidateSentence
+
+
+def cropped_parent_bounds(
+    start: float, end: float, source_turns: list[tuple[float, float]],
+) -> tuple[float | None, float | None]:
+    """Return the tightest containing bound per cut, or None for a natural/unknown edge."""
+    left = [sa for sa, sb in source_turns if sa <= start + 0.02 and sb > start]
+    right = [sb for sa, sb in source_turns if sb >= end - 0.02 and sa < end]
+    low = high = None
+    if not any(abs(start - sa) <= 0.02 for sa in left):
+        low = max((sa for sa in left if sa < start - 0.02), default=None)
+    if not any(abs(end - sb) <= 0.02 for sb in right):
+        high = min((sb for sb in right if sb > end + 0.02), default=None)
+    return low, high
+
+
+def _span_pair(span) -> tuple[float, float] | None:
+    if not isinstance(span, (list, tuple)) or len(span) != 2:
+        return None
+    try:
+        a, b = float(span[0]), float(span[1])
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return (a, b) if math.isfinite(a) and math.isfinite(b) and a < b else None
 
 
 def _inter_utterance_pauses(wave_np, start: float, end: float, sr: int = 16000) -> list[float]:
@@ -107,7 +133,7 @@ def refine_direct_selections(
     from copy import deepcopy
     import numpy as np
     import torch
-    from ..acoustic_qc import snap_crop_boundaries_to_valley
+    from ..acoustic_qc import find_outward_speech_valley, snap_crop_boundaries_to_valley
     from ..audio import load_mono
     from ..extraction_guards import subtitle_atomic_spans
     from ..nextgen.pyramid_batching import anime_batch
@@ -629,9 +655,16 @@ def refine_direct_selections(
         float(getattr(getattr(profile, "primary", None), "suggested_threshold", 0.0) or 0.0),
     )
 
-    def _apply_fresh_metrics(target_cand: CandidateSentence, start_s: float, end_s: float, fresh_match) -> None:
+    def _set_candidate_span(target_cand: CandidateSentence, start_s: float, end_s: float) -> None:
         target_cand.start = start_s
         target_cand.end = end_s
+        if isinstance(target_cand.diagnostics.get("timeline_union"), dict):
+            target_cand.diagnostics["timeline_union"]["span"] = [start_s, end_s]
+        if isinstance(target_cand.diagnostics.get("timeline_selection"), dict):
+            target_cand.diagnostics["timeline_selection"]["span"] = [start_s, end_s]
+
+    def _apply_fresh_metrics(target_cand: CandidateSentence, start_s: float, end_s: float, fresh_match) -> None:
+        _set_candidate_span(target_cand, start_s, end_s)
         target_cand.speaker_score = round(float(fresh_match.primary.score), 5)
         target_cand.window_min_score = round(float(fresh_match.primary.window_min_score), 5)
         target_cand.window_p20_score = round(float(fresh_match.primary.window_p20_score), 5)
@@ -640,10 +673,6 @@ def refine_direct_selections(
         target_cand.speaker_threshold = round(threshold, 5)
         if getattr(fresh_match, "tier", None):
             target_cand.diagnostics["speaker_tier"] = fresh_match.tier
-        if isinstance(target_cand.diagnostics.get("timeline_union"), dict):
-            target_cand.diagnostics["timeline_union"]["span"] = [start_s, end_s]
-        if isinstance(target_cand.diagnostics.get("timeline_selection"), dict):
-            target_cand.diagnostics["timeline_selection"]["span"] = [start_s, end_s]
 
     all_orig_spans = [(float(c.start), float(c.end)) for c in candidates]
     effective_max_seconds = max(1.0, float(max_sentence_seconds))
@@ -1275,7 +1304,24 @@ def refine_direct_selections(
 
         refined.append(candidate)
 
+    def _trimmed_edge(cand: CandidateSentence, prefix: str) -> bool:
+        steps = ((cand.diagnostics or {}).get("direct_refinement") or {}).get("steps") or ()
+        return any(
+            isinstance(st, dict) and (
+                str(st.get("kind", "")).startswith(prefix) or st.get("kind") == "excise_interior_impostor"
+            )
+            for st in steps
+        )
+
+    # Gap healing keeps the left candidate's diagnostics but adopts the right
+    # candidate's end. Carry its trim veto through successive merges.
+    inherited_right_trims: set[int] = set()
+
     def _merge_verified_parts(left: CandidateSentence, right: CandidateSentence, fresh) -> None:
+        if id(right) in inherited_right_trims or _trimmed_edge(right, "trim_right"):
+            inherited_right_trims.add(id(left))
+        else:
+            inherited_right_trims.discard(id(left))
         sources = sorted(set(left.diagnostics.get("track_sources", ())) | set(right.diagnostics.get("track_sources", ())))
         if sources:
             left.diagnostics["track_sources"] = sources
@@ -1597,6 +1643,242 @@ def refine_direct_selections(
                 and hasattr(fresh.primary, "vote_ratio")
             ):
                 _apply_fresh_metrics(cand, ca, cb, fresh)
+
+    # 9b. Recover mechanically cropped speech only after hydrating the original
+    # identity score. All neighbours share the same pre-snap gap midpoints.
+    all_report_spans = sorted({
+        span
+        for rep in reports if rep
+        for cluster in rep.get("clusters") or ()
+        for member in cluster.get("members") or ()
+        if (span := _span_pair(member.get("span"))) is not None
+    })
+    refined.sort(key=lambda item: (item.start, item.end))
+    snap_bounds = [(float(c.start), float(c.end)) for c in refined]
+    snap_blocks = [*blocks, *cue_overlaps]
+    acf = ac_floor if ac_floor is not None else 0.32
+    avf = av_floor if av_floor is not None else 0.26
+
+    def _cropped_edge_info(cand: CandidateSentence) -> tuple[float | None, float | None]:
+        """A natural edge on either track vetoes snapping. Never undo an impostor trim."""
+        a, b = float(cand.start), float(cand.end)
+        diag = cand.diagnostics or {}
+        left_trimmed = _trimmed_edge(cand, "trim_left")
+        right_trimmed = id(cand) in inherited_right_trims or _trimmed_edge(cand, "trim_right")
+        if left_trimmed and right_trimmed:
+            return None, None
+        raw_parts = (diag.get("timeline_union") or {}).get("parts")
+        parts = []
+        if isinstance(raw_parts, list):
+            for part in raw_parts:
+                if not isinstance(part, dict):
+                    continue
+                span = _span_pair(part.get("span"))
+                if span is not None:
+                    selection = part.get("selection")
+                    parts.append((*span, selection if isinstance(selection, dict) else {}))
+        if not parts:
+            parts = [(a, b, diag)]
+
+        legacy_bounds = None
+
+        def part_bound(sel: dict, left: bool) -> float | None:
+            nonlocal legacy_bounds
+            key = "cropped_left" if left else "cropped_right"
+            side = 0 if left else 1
+            fallback = 0.0 if left else audio_duration
+            ts = sel.get("timeline_selection")
+            if isinstance(ts, dict) and key in ts:
+                if not ts[key]:
+                    return None
+                parent = _span_pair(ts.get("source_parent_span"))
+                return parent[side] if parent else fallback
+            if sel.get("cluster_cropped"):
+                parent = _span_pair(sel.get("cluster_parent_span"))
+                if parent and (a > parent[0] + 0.02 if left else b < parent[1] - 0.02):
+                    return parent[side]
+                return None
+            if sel.get("cluster_span_synthesized"):
+                return fallback
+            if isinstance(ts, dict) and ts.get("method") == "continuous_decoder":
+                if legacy_bounds is None:
+                    legacy_bounds = cropped_parent_bounds(a, b, all_report_spans)
+                return legacy_bounds[side]
+            return None
+
+        lows = [part_bound(sel, True) for pa, pb, sel in parts if pa <= a + 0.02 and pb > a]
+        highs = [part_bound(sel, False) for pa, pb, sel in parts if pb >= b - 0.02 and pa < b]
+        low = max(lows) if lows and None not in lows and not left_trimmed else None
+        high = min(highs) if highs and None not in highs and not right_trimmed else None
+        return low, high
+
+    def _outward_probe_ok(pa: float, pb: float) -> bool:
+        pm = measure_span(pa, pb)
+        if not pm.get("voiced") or pm.get("excl"):
+            return False
+        has_support = pm.get("p", 0.0) >= p_floor - 0.12 or pm.get("s", 0.0) >= s_floor - 0.10
+        if char_cent is not None:
+            p_ac, p_av, p_ac_neg, p_av_neg = measure_anime(pa, pb)
+            if (neg_char_cents and p_ac_neg - p_ac >= 0.07 and p_av_neg - p_av >= 0.07
+                    and max(p_ac_neg, p_av_neg) >= 0.25):
+                return False
+            has_support = has_support or max(p_ac, p_av) >= min(acf, avf) - 0.05
+        return has_support
+
+    def _snap_cropped_candidate(idx: int, cand: CandidateSentence) -> None:
+        parent_low, parent_high = _cropped_edge_info(cand)
+        if parent_low is None and parent_high is None:
+            return
+        orig_a, orig_b = snap_bounds[idx]
+        orig_score = float(cand.speaker_score or 0.0)
+        hard_low = max(0.0, parent_low, orig_a - 0.35) if parent_low is not None else orig_a
+        hard_high = min(audio_duration, parent_high, orig_b + 0.35) if parent_high is not None else orig_b
+        if idx:
+            hard_low = max(hard_low, (snap_bounds[idx - 1][1] + orig_a) * 0.5)
+        if idx + 1 < len(snap_bounds):
+            hard_high = min(hard_high, (orig_b + snap_bounds[idx + 1][0]) * 0.5)
+        for ba, bb in snap_blocks:
+            if bb <= orig_a + 1e-4:
+                hard_low = max(hard_low, bb)
+            elif ba >= orig_b - 1e-4:
+                hard_high = min(hard_high, ba)
+            else:
+                if ba <= orig_a:
+                    hard_low = orig_a
+                if bb >= orig_b:
+                    hard_high = orig_b
+        for cp in change_points:
+            if cp <= orig_a + 1e-4:
+                hard_low = max(hard_low, cp)
+            if cp >= orig_b - 1e-4:
+                hard_high = min(hard_high, cp)
+        for sa, sb in all_report_spans:
+            if sb <= orig_a + 0.02 and sa < orig_a - 0.02:
+                hard_low = max(hard_low, sb)
+            if sa >= orig_b - 0.02 and sb > orig_b + 0.02:
+                hard_high = min(hard_high, sa)
+        own_actors = {actor for ca, cb, actor in actor_cues if ca < orig_b and cb > orig_a}
+        if own_actors:
+            for ca, cb, actor in actor_cues:
+                if actor not in own_actors:
+                    if cb <= orig_a + 0.02:
+                        hard_low = max(hard_low, cb)
+                    if ca >= orig_b - 0.02:
+                        hard_high = min(hard_high, ca)
+        hard_low, hard_high = min(orig_a, hard_low), max(orig_b, hard_high)
+
+        def within_bounds(pa: float, pb: float) -> bool:
+            if not (hard_low <= pa < pb <= hard_high
+                    and effective_min_output - 1e-6 <= pb - pa <= effective_max_seconds + 1e-6):
+                return False
+            if any(pa < cp < pb for cp in change_points):
+                return False
+            # Only newly included samples can introduce a blocked overlap.
+            if any(min(orig_a, bb) > max(pa, ba) or min(pb, bb) > max(orig_b, ba)
+                   for ba, bb in snap_blocks):
+                return False
+            return not own_actors or not any(
+                actor not in own_actors and ca < pb and cb > pa for ca, cb, actor in actor_cues
+            )
+
+        def _verify_snap(pa: float, pb: float, is_outward: bool):
+            if not within_bounds(pa, pb):
+                return None
+            sub = waveform[max(0, round(pa * 16000)) : min(len(waveform), round(pb * 16000))]
+            fresh = verifier.verify_waveform(sub, profile, threshold=threshold, duration=pb - pa)
+            if fresh is None or getattr(fresh, "primary", None) is None:
+                return None
+            if is_outward and not getattr(fresh, "accepted", False):
+                return None
+            if exclusions and hasattr(verifier, "exclusion_audit"):
+                audit = verifier.exclusion_audit(fresh, profile, exclusions) or {}
+                if audit.get("excluded_role_rejected"):
+                    return None
+            score = float(fresh.primary.score)
+            if not math.isfinite(score) or score < max(0.38, p_floor - 0.12):
+                return None
+            if is_outward and math.isfinite(orig_score) and orig_score > 0 and score < orig_score - 0.05:
+                return None
+            return fresh
+
+        def propose(edge: float, direction: int, limit: float) -> tuple[float, str]:
+            point, mode = find_outward_speech_valley(
+                wave_np, edge, direction, body_start=orig_a, body_end=orig_b, hard_limit=limit,
+                max_shift=0.35, min_quiet_seconds=0.02, pad_seconds=0.03,
+            )
+            if mode == "outward_valley" and (point - edge) * direction > 0.005:
+                if direction < 0:
+                    probe = (point, min(orig_b, max(orig_a, point + 0.45)))
+                else:
+                    probe = (max(orig_a, min(orig_b, point - 0.45)), point)
+                if not _outward_probe_ok(*probe):
+                    return edge, "no_valley"
+            return point, mode
+
+        left = propose(orig_a, -1, hard_low) if parent_low is not None else (orig_a, "unchanged")
+        right = propose(orig_b, 1, hard_high) if parent_high is not None else (orig_b, "unchanged")
+
+        prop_a, left_mode = left
+        prop_b, right_mode = right
+        modes = (left_mode, right_mode)
+
+        def variants():
+            # Only compute inward fallbacks if a side or the whole clip failed.
+            if "no_valley" not in modes:
+                yield prop_a, prop_b
+                if "outward_valley" not in modes:
+                    return
+                if prop_a < orig_a and prop_b > orig_b:
+                    if left_mode == "outward_valley":
+                        yield prop_a, orig_b
+                    if right_mode == "outward_valley":
+                        yield orig_a, prop_b
+            in_a, in_b = snap_crop_boundaries_to_valley(
+                wave_np, orig_a, orig_b, max_shift=0.18, pad_seconds=0.03, hard_bounds=(orig_a, orig_b),
+            )
+            if left_mode not in ("no_valley", "outward_valley"):
+                in_a = orig_a
+            if right_mode not in ("no_valley", "outward_valley"):
+                in_b = orig_b
+            if left_mode == "no_valley" and prop_b != orig_b:
+                yield in_a, prop_b
+            if right_mode == "no_valley" and prop_a != orig_a:
+                yield prop_a, in_b
+            if max(abs(in_a - orig_a), abs(in_b - orig_b)) > 1e-4:
+                yield in_a, in_b
+
+        def applied_mode(point: float, original: float, proposal: tuple[float, str]) -> str:
+            if point == original:
+                return "unchanged"
+            return proposal[1] if point == proposal[0] else "inward_valley"
+
+        for final_a, final_b in variants():
+            if (final_a, final_b) == (orig_a, orig_b):
+                continue
+            final_left = applied_mode(final_a, orig_a, left)
+            final_right = applied_mode(final_b, orig_b, right)
+            if (final_left in ("unchanged", "already_quiet") and final_right in ("unchanged", "already_quiet")
+                    and max(abs(final_a - orig_a), abs(final_b - orig_b)) <= 0.005 + 1e-12):
+                if within_bounds(final_a, final_b):
+                    _set_candidate_span(cand, final_a, final_b)
+                    return
+                continue
+            fresh = _verify_snap(final_a, final_b, final_a < orig_a or final_b > orig_b)
+            if fresh is None:
+                continue
+            _apply_fresh_metrics(cand, final_a, final_b, fresh)
+            snap = {
+                "from": [round(orig_a, 4), round(orig_b, 4)],
+                "to": [round(final_a, 4), round(final_b, 4)],
+                "left_mode": final_left,
+                "right_mode": final_right,
+            }
+            cand.diagnostics["cropped_boundary_snap"] = snap
+            refinement_audit.append({"decision": "snapped_cropped_boundaries", "span": snap["to"], **snap})
+            return
+
+    for idx, cand in enumerate(refined):
+        _snap_cropped_candidate(idx, cand)
 
     # 10. A change point alone can be a false alarm. Recheck the entire
     # proposed utterance, including the gap, at every link in a touching run.

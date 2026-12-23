@@ -304,6 +304,89 @@ def snap_crop_boundaries_to_valley(
     return snapped
 
 
+def find_outward_speech_valley(
+    waveform: np.ndarray,
+    boundary: float,
+    direction: int,
+    *,
+    body_start: float,
+    body_end: float,
+    hard_limit: float,
+    sample_rate: int = 16000,
+    max_shift: float = 0.35,
+    min_quiet_seconds: float = 0.02,
+    pad_seconds: float = 0.03,
+) -> tuple[float, str]:
+    """Recover a cut syllable up to the first sustained pause on the requested side."""
+    values = (boundary, body_start, body_end, hard_limit, sample_rate, max_shift, min_quiet_seconds, pad_seconds)
+    if (not all(math.isfinite(v) for v in values) or sample_rate <= 0 or direction not in (-1, 1)
+            or max_shift < 0 or min_quiet_seconds <= 0 or pad_seconds < 0 or body_end <= body_start):
+        raise ValueError("Invalid outward valley search parameters")
+
+    boundary = float(boundary)
+    wave = _wave(waveform)
+    duration = len(wave) / sample_rate
+    if not len(wave) or not 0.0 <= boundary <= duration:
+        return boundary, "no_valley"
+    start = max(0, round(body_start * sample_rate))
+    end = min(len(wave), round(body_end * sample_rate))
+    if start >= end:
+        return boundary, "no_valley"
+    frame = max(1, round(0.01 * sample_rate))
+    levels = _export_frame_rms(wave[start:end], frame)
+    if not len(levels):
+        return boundary, "no_valley"
+    ref_rms, p10 = map(float, np.percentile(levels, (80, 10)))
+    if not math.isfinite(ref_rms) or not math.isfinite(p10) or ref_rms <= 0:
+        return boundary, "no_valley"
+    quiet_thr = max(1e-4, min(ref_rms * 0.22, max(ref_rms * 10 ** (-18 / 20), p10 * 1.35)))
+
+    # Round the hard stop toward the clip, even for a sub-sample gap midpoint.
+    if direction > 0:
+        limit_sec = min(duration, float(hard_limit), boundary + max_shift)
+        lim_idx = math.floor(limit_sec * sample_rate)
+    else:
+        limit_sec = max(0.0, float(hard_limit), boundary - max_shift)
+        lim_idx = math.ceil(limit_sec * sample_rate)
+    edge_idx = round(boundary * sample_rate)
+    local_rms = _rms_at(wave, np.array([edge_idx]), frame)[0]
+    if (limit_sec - boundary) * direction <= 1e-6 or (lim_idx - edge_idx) * direction <= 0:
+        return boundary, "already_quiet" if local_rms <= quiet_thr else "no_valley"
+
+    radius = round(0.005 * sample_rate)
+    if local_rms <= quiet_thr:
+        lo, hi = sorted((edge_idx, lim_idx))
+        snapped = _zero_crossing(wave, edge_idx, lo, hi, radius) / sample_rate
+        # Rounding a fractional-sample boundary must not turn a nudge inward.
+        if not 0.0 <= (snapped - boundary) * direction <= 0.005 + 1e-12:
+            snapped = boundary
+        return snapped, "already_quiet"
+
+    step = max(1, radius)
+    hop = direction * step
+    indices = np.arange(edge_idx + hop, lim_idx, hop, dtype=np.int64)
+    indices = np.append(indices, lim_idx)
+    rms = _rms_at(wave, indices, frame)
+    quiet = rms <= quiet_thr
+    # Each pair is a complete quiet run [first, stop), in outward order.
+    runs = np.flatnonzero(np.diff(np.r_[False, quiet, False])).reshape(-1, 2)
+    min_quiet_samples = max(1, round(min_quiet_seconds * sample_rate))
+    for first, stop in runs:
+        q_start, q_end = int(indices[first]), int(indices[stop - 1])
+        run_len = abs(q_end - q_start)
+        if min(run_len + frame, abs(lim_idx - q_start) + frame // 2) < min_quiet_samples:
+            continue
+        resumed_speech = np.any(rms[stop:] > quiet_thr)
+        max_pad_samples = run_len // 2 if resumed_speech else run_len
+        offset = min(round(pad_seconds * sample_rate), max_pad_samples)
+        target = q_start + direction * offset
+        bound_far = q_start + direction * max_pad_samples
+        lo, hi = sorted((q_start, bound_far))
+        chosen = _zero_crossing(wave, target, lo, hi, radius)
+        return chosen / sample_rate, "outward_valley"
+    return boundary, "no_valley"
+
+
 def _longest_voiced_run(mask: np.ndarray, hop: int, frame: int, rate: int) -> float:
     longest = current = 0
     for voiced in mask:

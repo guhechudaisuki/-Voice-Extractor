@@ -1045,7 +1045,8 @@ export class WaveformDeck {
         cur = b + 0.005;
       }
     }
-    return cur >= endLimit - 0.02 ? -1 : cur;
+    const jumped = cur > t;
+    return jumped ? (cur >= endLimit - 0.02 ? null : cur) : (cur >= endLimit - 1e-6 ? null : cur);
   }
 
   play(startSec = null, keepOnly = false, { previewToEdge = false, rangeStopSec = null } = {}) {
@@ -1058,7 +1059,8 @@ export class WaveformDeck {
     let target = startSec !== null ? Number(startSec) : this.effectiveStart();
     if (this._keepOnly) {
       target = this._nextAllowedTime(target);
-      if (target < 0) {
+      if (target === null) {
+        this._keepOnly = false;
         this.callbacks.onError?.("当前没有可播放的保留段");
         return;
       }
@@ -1170,35 +1172,43 @@ export class WaveformDeck {
   _startRaf() {
     this._stopRaf();
     const tick = () => {
-      if (!this._playing) return;
+      this._rafId = 0;
+      if (!this._playing || this.audio.ended) return;
       if (this.audio.seeking) {
         this._rafId = window.requestAnimationFrame(tick);
         return;
       }
       const curRel = this._audioToRel(this.audio.currentTime || 0);
+      const vStart = this.viewStart();
+      const vEnd = this.viewEnd();
       const hasRangeStop = Number.isFinite(this._rangeStopSec);
       const stopLimit = hasRangeStop
         ? this._rangeStopSec
         : this._previewContext
-        ? this.viewEnd()
+        ? vEnd
         : this.effectiveEnd();
+      const playingToMediaEnd = !hasRangeStop && Math.abs(stopLimit - vEnd) <= 1e-4;
 
-      if (this.duration > 0 && curRel >= stopLimit - 0.015) {
+      if (this.duration > 0 && !playingToMediaEnd && curRel >= stopLimit - 1e-6) {
         this.audio.pause();
+        this._keepOnly = false;
         this._previewContext = false;
         this._rangeStopSec = null;
         this._playheadSec = hasRangeStop
-          ? Math.max(this.viewStart(), Math.min(this.viewEnd(), stopLimit))
+          ? Math.max(vStart, Math.min(vEnd, stopLimit))
           : this.effectiveStart();
         this._emitTimeUpdate();
         this.render();
         return;
       }
 
-      if (this._keepOnly && this.intervals.length) {
+      if (this._keepOnly && this.intervals.length && !(playingToMediaEnd && curRel >= stopLimit - 1e-6)) {
         const jumped = this._nextAllowedTime(curRel);
-        if (jumped < 0) {
+        if (jumped === null) {
           this.audio.pause();
+          this._keepOnly = false;
+          this._previewContext = false;
+          this._rangeStopSec = null;
           this._playheadSec = this.effectiveStart();
           this._emitTimeUpdate();
           this.render();
@@ -1206,12 +1216,12 @@ export class WaveformDeck {
         }
         if (Math.abs(jumped - curRel) > 0.02) {
           this.audio.currentTime = this._relToAudio(jumped);
-          this._playheadSec = jumped;
+          this._playheadSec = Math.max(vStart, Math.min(vEnd, jumped));
         } else {
-          this._playheadSec = curRel;
+          this._playheadSec = Math.max(vStart, Math.min(vEnd, curRel));
         }
       } else {
-        this._playheadSec = curRel;
+        this._playheadSec = Math.max(vStart, Math.min(vEnd, curRel));
       }
 
       this._emitTimeUpdate();

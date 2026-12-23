@@ -346,6 +346,8 @@ class IdentitySupportMethods:
                     # but preserves observed acoustic similarity scores so
                     # downstream QC grading (Gold/Silver/Review) stays accurate.
                     import math
+                    from .direct_refinement import cropped_parent_bounds
+
                     selected = sorted(set(tuple(span) for span in
                         (cluster_result.diagnostics.get('accepted_spans') or ())))
                     if any(not all(math.isfinite(v) for v in (a,b)) or not 0 <= a < b
@@ -361,8 +363,28 @@ class IdentitySupportMethods:
                     suggested = float(getattr(primary, 'suggested_threshold', 0.0) or 0.0)
                     threshold = max(self.options.speaker_threshold, suggested)
                     previous = {(c.start,c.end) for c in accepted_turns}
+                    # Include turns that never made it into a report cluster. Only
+                    # their geometry is evidence about mechanical crop edges.
+                    source_turns = sorted({
+                        (float(sa), float(sb)) for sa, sb in spans if sb > sa
+                    } | {
+                        (float(t.start), float(t.end)) for t in cluster_turns if t.end > t.start
+                    })
                     materialized = []
                     for a, b in selected:
+                        parent_start, parent_end = cropped_parent_bounds(a, b, source_turns)
+                        timeline_selection = {
+                            'span': [a, b],
+                            'method': 'continuous_decoder',
+                            'additional_validation': 'disabled',
+                            'cropped_left': parent_start is not None,
+                            'cropped_right': parent_end is not None,
+                        }
+                        if parent_start is not None or parent_end is not None:
+                            timeline_selection['source_parent_span'] = [
+                                round(a if parent_start is None else parent_start, 4),
+                                round(b if parent_end is None else parent_end, 4),
+                            ]
                         key = (round(a, 4), round(b, 4))
                         prior = prior_by_span.get(key)
                         overlapping_turns = [
@@ -424,9 +446,7 @@ class IdentitySupportMethods:
                             window_vote_ratio=round(win_vote, 5),
                             speaker_threshold=round(threshold, 5),
                             accepted=True,
-                            diagnostics={'branch_validation':False, 'timeline_selection':{
-                                'span':[a,b], 'method':'continuous_decoder',
-                                'additional_validation':'disabled'}}))
+                            diagnostics={'branch_validation': False, 'timeline_selection': timeline_selection}))
                     accepted_turns[:] = materialized
                     selected_keys = set(selected)
                     rejected[:] = [c for c in rejected if (c.start,c.end) not in selected_keys]
