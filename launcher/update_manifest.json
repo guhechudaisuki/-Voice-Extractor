@@ -1,35 +1,36 @@
 {
   "schema": 1,
   "version": "1.3.10-bugfixed-1",
-  "build": 2026122401,
+  "build": 2026122501,
   "release_tag": "v1.3.10-bugfixed-1",
-  "published_at": "2026-12-24T12:32:55+08:00",
-  "commit": "f74f6e026618",
+  "published_at": "2026-12-25T00:22:07+08:00",
+  "commit": "eb36788d46e1",
   "changelog": [
     "修复 FSMN-VAD 按 60 秒无重叠分块时切断跨整分钟台词的问题。相邻滑窗改为重叠 4 秒，在重叠区中缝拼接，两侧各采用上下文更完整的窗口结果。媒体预处理缓存升级至 Schema v9。",
     "启用「导出全部剩余单句」时，自动滤除扣减后短于最短输出时长的片段，避免导出大量不足 1 秒的碎片。",
     "修复直通路径中同一目标角色的连续台词被微窗误切成两段后无法合并的问题，并清除过零点产生的不足 10 毫秒的虚假重叠扣减记录。",
     "导出首尾缓冲（pad_seconds）在单角色、多角色和零参考模式下统一生效。扩边时结合障壁和音频能量确定安全范围，边界去爆音改用 3 毫秒半余弦淡入淡出，完整保留尾音和清辅音。",
     "修复默认直通模式下由轨迹解码裁切出的候选片段跳过能量谷吸附的问题：记录裁切来源边界，先在硬围栏内向外寻找首个持续停顿谷并经严格双模型声纹复核恢复被截字尾，未通过时自动回退内向谷吸附。",
-    "修复桌面端试听页波形播放器提前 15–20 毫秒硬停及左扩负时间下仅播保留段被误拦截的问题，完整播放句尾并保持精确停顿。"
+    "修复桌面端试听页波形播放器提前 15–20 毫秒硬停及左扩负时间下仅播保留段被误拦截的问题，完整播放句尾并保持精确停顿。",
+    "优化导出安全缓冲与短停顿/裁切边界防护：有声边界外扩遇能量爬坡或高能平台时立即止步，不再误吃入相邻他人声；补齐 0.20–0.52 秒跨字幕短悬垂与长静音隔离短应答的四模型塌缩裁除，并完善能量谷正文深度校验与边界诊断记录。"
   ],
   "raw_base_url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main",
   "exe": {
     "version": "1.3.10-bugfixed-1",
-    "build": 2026122401,
+    "build": 2026122501,
     "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.3.10-bugfixed-1/VoiceExtractor.exe",
-    "sha256": "3ae49c84d970ed77b7ae10b4cb36ca7668530012a86a2a7ddce4d1f4c30f9fb7",
-    "size": 10992750
+    "sha256": "367b6635c51cf48f166846826357adee614ae1045bd2c4aa74f5007289e89f76",
+    "size": 10993136
   },
   "patch_archive": {
     "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.3.10-bugfixed-1/VoiceExtractor_patch.zip",
-    "sha256": "86877a8175b38eefdaa88ae95ef766c6a610fdab831eeea10a0be50b2f085cd7",
-    "size": 3448118
+    "sha256": "53a7bb77015a53db5930d47cdd0c3f36388c99e222af1bbeaf505da132d75085",
+    "size": 3450168
   },
   "resource_archive": {
     "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.3.10-bugfixed-1/VoiceExtractor_resources.zip",
-    "sha256": "a72a6da97255e04b60501457510afe77d7572c675582c13ba7d1b38db3985662",
-    "size": 228808167
+    "sha256": "f497197eff332b072e830f8fcf87269373383f7fecc48f6072082fbf92b81a7e",
+    "size": 228810217
   },
   "files": {
     "LICENSE": {
@@ -353,8 +354,8 @@
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/extractor/__init__.py"
     },
     "extractor/acoustic_qc.py": {
-      "sha256": "6f10205d9fb3c22d6d996c894db1c518aa50bd32ab98bf0d617289c4d59356ec",
-      "size": 44293,
+      "sha256": "8e479876eea740b9feccb0ed5893a0b396dfd938c7051b4965a2f55732687736",
+      "size": 46053,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/extractor/acoustic_qc.py"
     },
@@ -731,8 +732,8 @@
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/extractor/stages/base.py"
     },
     "extractor/stages/direct_refinement.py": {
-      "sha256": "997c5f29019f7920a2abf75d2d3eb85dbb34f0875bb000d6d4f856f8b45f1cc4",
-      "size": 94910,
+      "sha256": "de88b2c6a3f2260fe6286032cc5fd72b610352daaf85d60ddf815bfea66f6be9",
+      "size": 103275,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/extractor/stages/direct_refinement.py"
     },
@@ -947,7 +948,7 @@
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/app_icon.ico"
     },
     "launcher/app_updater.py": {
-      "sha256": "f1ba2d2947ba569ccdbfe3495b445e77c6bd180e371d8d24c88316ea5a7b9020",
+      "sha256": "ea453b21d7de301ea04ac6e833bbfefb3274a8ba3123aac2e74afc6708cad7b7",
       "size": 45700,
       "in_patch": true,
       "url": "https://raw.githubusercontent.com/guhechudaisuki/-Voice-Extractor/main/launcher/app_updater.py"
