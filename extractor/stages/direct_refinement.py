@@ -31,8 +31,10 @@ def _span_pair(span) -> tuple[float, float] | None:
     return (a, b) if math.isfinite(a) and math.isfinite(b) and a < b else None
 
 
-def _inter_utterance_pauses(wave_np, start: float, end: float, sr: int = 16000) -> list[float]:
-    """Locate genuine inter-utterance pauses, ignoring brief plosive dips."""
+def _inter_utterance_pause_spans(
+    wave_np, start: float, end: float, sr: int = 16000, min_edge_seconds: float = 0.52,
+) -> list[tuple[float, float, float]]:
+    """Return each sustained pause's cut and the full extent of its quiet frames."""
     import numpy as np
 
     s0, s1 = max(0, round(start * sr)), min(len(wave_np), round(end * sr))
@@ -46,7 +48,7 @@ def _inter_utterance_pauses(wave_np, start: float, end: float, sr: int = 16000) 
     p85 = float(np.percentile(rms, 85))
     quiet_thresh = max(0.0035, min(max(0.010, p10 * 1.45), p85 * 0.12))
     quiet = rms <= quiet_thresh
-    cuts: list[float] = []
+    pauses: list[tuple[float, float, float]] = []
     idx = 0
     while idx < len(quiet):
         if quiet[idx]:
@@ -54,14 +56,29 @@ def _inter_utterance_pauses(wave_np, start: float, end: float, sr: int = 16000) 
             while end_idx < len(quiet) and quiet[end_idx]:
                 end_idx += 1
             if end_idx - idx >= 10:
-                valley_idx = idx + int(np.argmin(rms[idx:end_idx]))
+                # Center the longest minimum plateau so a silent pause is shared by both utterances.
+                seg_rms = rms[idx:end_idx]
+                min_val = float(seg_rms.min())
+                minima = np.flatnonzero(seg_rms <= min_val + max(1e-10, min_val * 0.01))
+                groups = np.split(minima, np.flatnonzero(np.diff(minima) > 1) + 1)
+                group = max(groups, key=len)
+                valley_idx = idx + int(group[len(group) // 2])
                 cut_time = start + (valley_idx * hop + frame // 2) / sr
-                if start + 0.52 <= cut_time <= end - 0.52:
-                    cuts.append(round(cut_time, 4))
+                if start + min_edge_seconds <= cut_time <= end - min_edge_seconds:
+                    quiet_start = start + (idx * hop) / sr
+                    quiet_end = start + ((end_idx - 1) * hop + frame) / sr
+                    pauses.append((round(cut_time, 4), quiet_start, quiet_end))
             idx = end_idx
         else:
             idx += 1
-    return cuts
+    return pauses
+
+
+def _inter_utterance_pauses(
+    wave_np, start: float, end: float, sr: int = 16000, min_edge_seconds: float = 0.52,
+) -> list[float]:
+    """Locate genuine inter-utterance pauses, ignoring brief plosive dips."""
+    return [cut for cut, _, _ in _inter_utterance_pause_spans(wave_np, start, end, sr, min_edge_seconds)]
 
 
 def _boundary_valley_rms(wave_np, center: float, sr: int = 16000, half: float = 0.10, win: float = 0.06) -> float:
@@ -647,6 +664,28 @@ def refine_direct_selections(
             "excl": excl,
         }
 
+    def _short_pause_reason(
+        seg_a: float, seg_b: float, body_a: float, body_b: float, *, clip_abuts_block: bool, in_overhang: bool,
+    ) -> str:
+        info = eval_subspan(
+            seg_a, seg_b, body_a=body_a, body_b=body_b, clip_abuts_block=clip_abuts_block, in_overhang=in_overhang,
+        )
+        if info.get("impostor"):
+            return info["reason"]
+        pm = measure_span(seg_a, seg_b)
+        if not (pm.get("voiced") and pm["s"] < s_floor - 0.25 and pm["p"] < p_floor):
+            return ""
+        bm = measure_span(body_a, body_b)
+        if not (bm.get("voiced") and bm["p"] >= p_floor):
+            return ""
+        if char_cent is not None:
+            acf = ac_floor if ac_floor is not None else 0.32
+            avf = av_floor if av_floor is not None else 0.26
+            p_ac, p_av, _, _ = measure_anime(seg_a, seg_b)
+            if not (p_ac < acf - 0.15 and p_av < avf - 0.15):
+                return ""
+        return "short_pause_collapse"
+
     refined: list[CandidateSentence] = []
     refinement_audit: list[dict] = []
     freshly_verified_ids: set[int] = set()
@@ -929,12 +968,12 @@ def refine_direct_selections(
                     trimmed_right = True
                     break
 
-        # 3b. Cross-cue short overhang [0.20s, 0.35s) guard using 0.40s boundary-anchored acoustics
+        # 3b. Cross-cue short overhang [0.20s, 0.52s) guard using 0.40s boundary-anchored acoustics
         if len(raw_parts) > 1 and speech_cues:
             acf = ac_floor if ac_floor is not None else 0.32
             avf = av_floor if av_floor is not None else 0.26
             if not trimmed_left:
-                for cut_a in sorted({round(x[0], 4) for x in raw_parts if 0.20 <= x[0] - a < 0.35}):
+                for cut_a in sorted({round(x[0], 4) for x in raw_parts if 0.20 <= x[0] - a < 0.52}):
                     if b - cut_a < 0.60:
                         continue
                     if not any(
@@ -962,7 +1001,7 @@ def refine_direct_selections(
                         trimmed_left = True
                         break
             if not trimmed_right:
-                for cut_b in sorted({round(x[1], 4) for x in raw_parts if 0.20 <= b - x[1] < 0.35}, reverse=True):
+                for cut_b in sorted({round(x[1], 4) for x in raw_parts if 0.20 <= b - x[1] < 0.52}, reverse=True):
                     if cut_b - a < 0.60:
                         continue
                     if not any(
@@ -1047,6 +1086,64 @@ def refine_direct_selections(
                         trimmed_right = True
                         changed = True
                         break
+
+        # 4a. For edges shorter than 350 ms, extend the probe into the pause
+        # only if the full 400 ms window stays clear of the retained speech.
+        if b - a >= 1.25 and (not trimmed_left or not trimmed_right):
+            short_pauses = _inter_utterance_pause_spans(wave_np, a, b, min_edge_seconds=0.20)
+            if not trimmed_left:
+                for t, _, q_end in short_pauses:
+                    if not (a + 0.20 <= t < a + 0.52 and b - t >= 0.80):
+                        continue
+                    probe_b = t
+                    if t - a < 0.35:
+                        probe_b = a + 0.40
+                        if probe_b > q_end:
+                            continue
+                    in_ov = len(raw_parts) > 1 and t <= overhang_left_limit + 0.05
+                    reason = _short_pause_reason(a, probe_b, t, b, clip_abuts_block=abuts_block, in_overhang=in_ov)
+                    if not reason:
+                        continue
+                    # Keep the full retained body for RMS calibration and enforce duration after snapping.
+                    snapped_a, _ = snap_crop_boundaries_to_valley(
+                        wave_np, t, b, max_shift=0.14, pad_seconds=0.03, hard_bounds=(a + 0.18, b),
+                    )
+                    if not (snapped_a - a >= 0.18 and b - snapped_a >= 0.80):
+                        snapped_a = t
+                    steps.append({
+                        "kind": "trim_left_short_pause",
+                        "removed": [round(a, 4), round(snapped_a, 4)],
+                        "reason": reason,
+                    })
+                    a = snapped_a
+                    trimmed_left = True
+                    break
+            if not trimmed_right:
+                for t, q_start, _ in reversed(short_pauses):
+                    if not (b - 0.52 < t <= b - 0.20 and t - a >= 0.80):
+                        continue
+                    probe_a = t
+                    if b - t < 0.35:
+                        probe_a = b - 0.40
+                        if probe_a < q_start:
+                            continue
+                    in_ov = len(raw_parts) > 1 and t >= overhang_right_limit - 0.05
+                    reason = _short_pause_reason(probe_a, b, a, t, clip_abuts_block=abuts_block, in_overhang=in_ov)
+                    if not reason:
+                        continue
+                    _, snapped_b = snap_crop_boundaries_to_valley(
+                        wave_np, a, t, max_shift=0.14, pad_seconds=0.03, hard_bounds=(a, b - 0.18),
+                    )
+                    if not (b - snapped_b >= 0.18 and snapped_b - a >= 0.80):
+                        snapped_b = t
+                    steps.append({
+                        "kind": "trim_right_short_pause",
+                        "removed": [round(snapped_b, 4), round(b, 4)],
+                        "reason": reason,
+                    })
+                    b = snapped_b
+                    trimmed_right = True
+                    break
 
         # 4b. Interior impostor excision between disjoint raw_parts
         if len(raw_parts) >= 2 and b - a >= 2.2:
@@ -1781,14 +1878,14 @@ def refine_direct_selections(
                 actor not in own_actors and ca < pb and cb > pa for ca, cb, actor in actor_cues
             )
 
-        def _verify_snap(pa: float, pb: float, is_outward: bool):
+        def _verify_snap(pa: float, pb: float, *, is_outward: bool, trims_impostor: bool):
             if not within_bounds(pa, pb):
                 return None
             sub = waveform[max(0, round(pa * 16000)) : min(len(waveform), round(pb * 16000))]
             fresh = verifier.verify_waveform(sub, profile, threshold=threshold, duration=pb - pa)
             if fresh is None or getattr(fresh, "primary", None) is None:
                 return None
-            if is_outward and not getattr(fresh, "accepted", False):
+            if (is_outward or trims_impostor) and not getattr(fresh, "accepted", False):
                 return None
             if exclusions and hasattr(verifier, "exclusion_audit"):
                 audit = verifier.exclusion_audit(fresh, profile, exclusions) or {}
@@ -1797,85 +1894,139 @@ def refine_direct_selections(
             score = float(fresh.primary.score)
             if not math.isfinite(score) or score < max(0.38, p_floor - 0.12):
                 return None
-            if is_outward and math.isfinite(orig_score) and orig_score > 0 and score < orig_score - 0.05:
-                return None
+            if (is_outward or trims_impostor) and math.isfinite(orig_score) and orig_score > 0:
+                max_drop = 0.03 if trims_impostor else 0.05
+                if score < orig_score - max_drop:
+                    return None
             return fresh
 
-        def propose(edge: float, direction: int, limit: float) -> tuple[float, str]:
+        def propose(edge: float, direction: int, limit: float) -> tuple[float, str, str]:
             point, mode = find_outward_speech_valley(
                 wave_np, edge, direction, body_start=orig_a, body_end=orig_b, hard_limit=limit,
                 max_shift=0.35, min_quiet_seconds=0.02, pad_seconds=0.03,
             )
+            if mode == "no_valley" and (limit - edge) * direction <= 1e-6:
+                return edge, mode, "fence_blocked"
             if mode == "outward_valley" and (point - edge) * direction > 0.005:
                 if direction < 0:
                     probe = (point, min(orig_b, max(orig_a, point + 0.45)))
                 else:
                     probe = (max(orig_a, min(orig_b, point - 0.45)), point)
                 if not _outward_probe_ok(*probe):
-                    return edge, "no_valley"
-            return point, mode
+                    return edge, "no_valley", "probe_rejected"
+            return point, mode, mode
 
-        left = propose(orig_a, -1, hard_low) if parent_low is not None else (orig_a, "unchanged")
-        right = propose(orig_b, 1, hard_high) if parent_high is not None else (orig_b, "unchanged")
+        prop_a, left_mode, left_reason = (
+            propose(orig_a, -1, hard_low) if parent_low is not None else (orig_a, "unchanged", "not_cropped")
+        )
+        prop_b, right_mode, right_reason = (
+            propose(orig_b, 1, hard_high) if parent_high is not None else (orig_b, "unchanged", "not_cropped")
+        )
 
-        prop_a, left_mode = left
-        prop_b, right_mode = right
-        modes = (left_mode, right_mode)
+        def impostor_valley(edge: float, direction: int, reason: str) -> float | None:
+            if reason != "probe_rejected":
+                return None
+            # A brief dip inside an impostor can precede the first sustained pause.
+            if direction > 0:
+                limit = min(orig_b - effective_min_output, orig_a + 0.65)
+            else:
+                limit = max(orig_a + effective_min_output, orig_b - 0.65)
+            ext, ext_mode = find_outward_speech_valley(
+                wave_np, edge, direction, body_start=orig_a, body_end=orig_b, hard_limit=limit,
+                max_shift=0.65, min_quiet_seconds=0.04, pad_seconds=0.015,
+            )
+            removed = (ext - edge) * direction
+            if ext_mode != "outward_valley" or removed <= 0.05 or (ext - limit) * direction > 1e-6:
+                return None
+            if direction > 0:
+                probe = (orig_a, ext if removed >= 0.35 else min(orig_b, orig_a + 0.45))
+            else:
+                probe = (ext if removed >= 0.35 else max(orig_a, orig_b - 0.45), orig_b)
+            return None if _outward_probe_ok(*probe) else ext
+
+        def inward_options(
+            edge: float, mode: str, extended: float | None, standard: float,
+        ) -> list[tuple[float, str]]:
+            options = []
+            if extended is not None:
+                options.append((extended, "inward_impostor_valley"))
+            if mode in ("no_valley", "outward_valley") and abs(standard - edge) > 0.005:
+                # Never retry the same audio under the weaker standard guard.
+                if extended is None or round(standard * 16000) != round(extended * 16000):
+                    options.append((standard, "inward_valley"))
+            else:
+                options.append((edge, "unchanged"))
+            return options
 
         def variants():
-            # Only compute inward fallbacks if a side or the whole clip failed.
+            # Carry the mode with each coordinate so mixed inward/outward
+            # proposals use the strictest applicable identity guard.
+            modes = (left_mode, right_mode)
+            out_left = left_mode if prop_a != orig_a else "unchanged"
+            out_right = right_mode if prop_b != orig_b else "unchanged"
             if "no_valley" not in modes:
-                yield prop_a, prop_b
+                yield prop_a, prop_b, out_left, out_right
                 if "outward_valley" not in modes:
                     return
                 if prop_a < orig_a and prop_b > orig_b:
                     if left_mode == "outward_valley":
-                        yield prop_a, orig_b
+                        yield prop_a, orig_b, out_left, "unchanged"
                     if right_mode == "outward_valley":
-                        yield orig_a, prop_b
-            in_a, in_b = snap_crop_boundaries_to_valley(
+                        yield orig_a, prop_b, "unchanged", out_right
+            ext_a = impostor_valley(orig_a, 1, left_reason)
+            ext_b = impostor_valley(orig_b, -1, right_reason)
+            std_a, std_b = snap_crop_boundaries_to_valley(
                 wave_np, orig_a, orig_b, max_shift=0.18, pad_seconds=0.03, hard_bounds=(orig_a, orig_b),
             )
-            if left_mode not in ("no_valley", "outward_valley"):
-                in_a = orig_a
-            if right_mode not in ("no_valley", "outward_valley"):
-                in_b = orig_b
-            if left_mode == "no_valley" and prop_b != orig_b:
-                yield in_a, prop_b
-            if right_mode == "no_valley" and prop_a != orig_a:
-                yield prop_a, in_b
-            if max(abs(in_a - orig_a), abs(in_b - orig_b)) > 1e-4:
-                yield in_a, in_b
+            left_options = inward_options(orig_a, left_mode, ext_a, std_a)
+            right_options = inward_options(orig_b, right_mode, ext_b, std_b)
+            # Try both sustained cuts first, then one at a time, then the
+            # standard pair. A successful outward proposal stays eligible.
+            for in_a, in_left in left_options:
+                for in_b, in_right in right_options:
+                    if left_mode == "no_valley" and prop_b != orig_b:
+                        yield in_a, prop_b, in_left, out_right
+                    if right_mode == "no_valley" and prop_a != orig_a:
+                        yield prop_a, in_b, out_left, in_right
+                    if max(abs(in_a - orig_a), abs(in_b - orig_b)) > 1e-4:
+                        yield in_a, in_b, in_left, in_right
 
-        def applied_mode(point: float, original: float, proposal: tuple[float, str]) -> str:
-            if point == original:
-                return "unchanged"
-            return proposal[1] if point == proposal[0] else "inward_valley"
-
-        for final_a, final_b in variants():
+        rejected_left = rejected_right = False
+        applied_left = applied_right = "unchanged"
+        verified = False
+        for final_a, final_b, final_left, final_right in variants():
             if (final_a, final_b) == (orig_a, orig_b):
                 continue
-            final_left = applied_mode(final_a, orig_a, left)
-            final_right = applied_mode(final_b, orig_b, right)
             if (final_left in ("unchanged", "already_quiet") and final_right in ("unchanged", "already_quiet")
                     and max(abs(final_a - orig_a), abs(final_b - orig_b)) <= 0.005 + 1e-12):
                 if within_bounds(final_a, final_b):
                     _set_candidate_span(cand, final_a, final_b)
-                    return
-                continue
-            fresh = _verify_snap(final_a, final_b, final_a < orig_a or final_b > orig_b)
-            if fresh is None:
-                continue
-            _apply_fresh_metrics(cand, final_a, final_b, fresh)
-            snap = {
-                "from": [round(orig_a, 4), round(orig_b, 4)],
-                "to": [round(final_a, 4), round(final_b, 4)],
-                "left_mode": final_left,
-                "right_mode": final_right,
-            }
-            cand.diagnostics["cropped_boundary_snap"] = snap
+                    applied_left, applied_right = final_left, final_right
+                    break
+            else:
+                fresh = _verify_snap(
+                    final_a, final_b, is_outward=final_a < orig_a or final_b > orig_b,
+                    trims_impostor="inward_impostor_valley" in (final_left, final_right),
+                )
+                if fresh is not None:
+                    _apply_fresh_metrics(cand, final_a, final_b, fresh)
+                    applied_left, applied_right = final_left, final_right
+                    verified = True
+                    break
+            rejected_left |= final_a != orig_a
+            rejected_right |= final_b != orig_b
+
+        snap = {
+            "from": [round(orig_a, 4), round(orig_b, 4)],
+            "to": [round(float(cand.start), 4), round(float(cand.end), 4)],
+            "left_mode": applied_left,
+            "right_mode": applied_right,
+            "left_reason": "verify_rejected" if rejected_left and applied_left == "unchanged" else left_reason,
+            "right_reason": "verify_rejected" if rejected_right and applied_right == "unchanged" else right_reason,
+        }
+        cand.diagnostics["cropped_boundary_snap"] = snap
+        if verified:
             refinement_audit.append({"decision": "snapped_cropped_boundaries", "span": snap["to"], **snap})
-            return
 
     for idx, cand in enumerate(refined):
         _snap_cropped_candidate(idx, cand)

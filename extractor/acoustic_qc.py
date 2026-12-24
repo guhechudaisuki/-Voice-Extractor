@@ -73,15 +73,19 @@ def _export_frame_rms(samples: np.ndarray, frame: int) -> np.ndarray:
     return np.sqrt(energy / np.minimum(frame, len(samples) - starts))
 
 
-def _safe_padding_edge(wave, edge, limit, direction, inside_rms, quiet_thr, rise_thr, rate):
-    """Walk outward from one cut, stopping before any new onset after a quiet frame."""
+def _safe_padding_edge_with_reason(
+    wave, edge, limit, direction, inside_rms, quiet_thr, rise_thr, rate,
+) -> tuple[int, str]:
+    """Follow a decaying tail to quiet, stopping before a new onset or a sustained rise."""
     if (limit - edge) * direction <= 0:
-        return edge
+        return edge, "fence"
     samples = wave[edge:limit] if direction > 0 else wave[limit:edge][::-1]
     frame = max(1, round(rate * .01))
     seen_quiet = inside_rms <= quiet_thr
     last_quiet = 0
+    min_rms, min_end = inside_rms, 0
     width = len(samples)
+    reason = "quiet_cap" if seen_quiet else "decay_cap"
     if seen_quiet:
         width = min(width, round(rate * (.05 if direction > 0 else .03)))
     for i, rms in enumerate(_export_frame_rms(samples[:width], frame)):
@@ -89,23 +93,46 @@ def _safe_padding_edge(wave, edge, limit, direction, inside_rms, quiet_thr, rise
         if offset >= width:
             break
         if not math.isfinite(rms):
-            width = offset
+            width = offset if seen_quiet else min_end
+            reason = "non_finite"
             break
         if rms <= quiet_thr:
             if not seen_quiet:
                 seen_quiet = True
                 linger = (.05 if offset == 0 else .04) if direction > 0 else .03
                 width = min(width, offset + round(rate * linger))
+                reason = "reached_quiet"
             last_quiet = min(width, offset + frame)
-        elif seen_quiet and rms >= rise_thr:
-            width = last_quiet
+        elif seen_quiet:
+            if rms >= rise_thr:
+                width = last_quiet
+                reason = "onset_stop"
+                break
+        elif rms < min_rms:
+            min_rms = rms
+            min_end = min(width, offset + frame)
+        elif rms >= max(rise_thr, min_rms * 1.35) or rms >= min_rms * 1.6:
+            width = min_end
+            reason = "rising_stop"
             break
 
-    # The onset and silence limits also constrain zero-crossing search.
+    # A loud edge earns padding only up to a substantial decay, never on a plateau.
+    if not seen_quiet and reason != "non_finite":
+        flat = min_rms >= inside_rms * 0.85
+        width = 0 if flat else min_end
+        if reason != "rising_stop":
+            reason = "flat_loud_stop" if flat else "decay_min"
+
     target = edge + direction * width
     if not width:
-        return target
-    return _zero_crossing(wave, target, min(edge, target), max(edge, target), round(.005 * rate))
+        return target, reason
+    snapped = _zero_crossing(wave, target, min(edge, target), max(edge, target), round(.005 * rate))
+    return snapped, reason
+
+
+def _safe_padding_edge(wave, edge, limit, direction, inside_rms, quiet_thr, rise_thr, rate) -> int:
+    target, _ = _safe_padding_edge_with_reason(wave, edge, limit, direction, inside_rms, quiet_thr, rise_thr, rate)
+    return target
 
 
 def apply_safe_export_padding(
@@ -195,7 +222,14 @@ def apply_safe_export_padding(
                 break
 
         first, last = max(0, round(start * rate)), min(len(wave), round(end * rate))
-        if last <= first or (low >= start and high <= end):
+        if last <= first:
+            continue
+        original_span = [round(start, 4), round(end, 4)]
+        if low >= start and high <= end:
+            candidate.diagnostics["export_safe_pad"] = {
+                "from": original_span, "to": original_span.copy(),
+                "left_reason": "fence", "right_reason": "fence",
+            }
             continue
         body = wave[first:last]
         levels = _export_frame_rms(body, frame)
@@ -206,24 +240,27 @@ def apply_safe_export_padding(
         rise_thr = max(quiet_thr * 2.5, ref_rms * .22)
         # Anchor the last inside frame at the actual end, even for a partial frame.
         tail_rms = float(np.sqrt(np.mean(np.square(body[-frame:], dtype=np.float64))))
-        new_first = _safe_padding_edge(wave, first, math.ceil(low * rate), -1,
-                                       levels[0], quiet_thr, rise_thr, rate)
-        new_last = _safe_padding_edge(wave, last, math.floor(high * rate), 1,
-                                      tail_rms, quiet_thr, rise_thr, rate)
-        if new_first == first and new_last == last:
-            continue
+        new_first, left_reason = _safe_padding_edge_with_reason(
+            wave, first, math.ceil(low * rate), -1, levels[0], quiet_thr, rise_thr, rate,
+        )
+        new_last, right_reason = _safe_padding_edge_with_reason(
+            wave, last, math.floor(high * rate), 1, tail_rms, quiet_thr, rise_thr, rate,
+        )
         new_start = new_first / rate if new_first < first else start
         new_end = new_last / rate if new_last > last else end
-        candidate.start, candidate.end = new_start, new_end
         candidate.diagnostics["export_safe_pad"] = {
-            "from": [round(start, 4), round(end, 4)],
+            "from": original_span,
             "to": [round(new_start, 4), round(new_end, 4)],
+            "left_reason": left_reason,
+            "right_reason": right_reason,
         }
-        changed += 1
+        if new_first != first or new_last != last:
+            candidate.start, candidate.end = new_start, new_end
+            changed += 1
     return changed
 
 
-def _valley(wave, center, low, high, rate):
+def _valley(wave, center, low, high, rate, body_reference: float | None = None):
     """Return a deep energy valley and the contiguous quiet range around it."""
     step, frame = max(1, round(rate * .001)), max(1, round(rate * .01))
     if high < low:
@@ -235,13 +272,18 @@ def _valley(wave, center, low, high, rate):
     minimum, typical = float(rms.min()), float(np.percentile(rms, 80))
     if minimum > max(1e-5, typical * .7):
         return None
+    ref_for_quiet = typical
+    if body_reference is not None and math.isfinite(body_reference) and body_reference > 0:
+        if minimum > max(1e-5, body_reference * 0.32):
+            return None
+        ref_for_quiet = min(typical, body_reference)
     # Center the closest contiguous minimum plateau, avoiding the first-bin
     # bias that otherwise puts every cut at the leading edge of a silence.
     minima = np.flatnonzero(rms <= minimum + max(1e-10, minimum * .01))
     groups = np.split(minima, np.flatnonzero(np.diff(minima) > 1) + 1)
     group = min(groups, key=lambda g: abs(float(indices[g].mean()) - center))
     chosen = int(group[len(group) // 2])
-    quiet = rms <= max(1e-5, typical * 10 ** (-18 / 20))
+    quiet = rms <= max(1e-5, ref_for_quiet * 10 ** (-18 / 20))
     if not quiet[chosen]:
         quiet = rms <= minimum * 1.05 + 1e-10
     first = last = chosen
@@ -291,7 +333,7 @@ def snap_crop_boundaries_to_valley(
         local_rms = float(_rms_at(wave, np.array([index]), frame)[0])
         if local_rms <= quiet_threshold:
             return _zero_crossing(wave, index, lo, hi, round(.005 * rate)) / rate
-        valley = _valley(wave, index, lo, hi, rate)
+        valley = _valley(wave, index, lo, hi, rate, body_reference=reference)
         if valley is None:
             return boundary
         point, quiet_low, quiet_high = valley
