@@ -18,13 +18,13 @@ if str(ROOT) not in sys.path:
 from launcher.app_updater import APP_BUILD, APP_VERSION, GITHUB_REPO, SKIP_MANIFEST_SYNC_FILES
 
 DEFAULT_CHANGELOG = [
-    "修复 FSMN-VAD 按 60 秒无重叠分块时切断跨整分钟台词的问题。相邻滑窗改为重叠 4 秒，在重叠区中缝拼接，两侧各采用上下文更完整的窗口结果。媒体预处理缓存升级至 Schema v9。",
-    "启用「导出全部剩余单句」时，自动滤除扣减后短于最短输出时长的片段，避免导出大量不足 1 秒的碎片。",
-    "修复直通路径中同一目标角色的连续台词被微窗误切成两段后无法合并的问题，并清除过零点产生的不足 10 毫秒的虚假重叠扣减记录。",
-    "导出首尾缓冲（pad_seconds）在单角色、多角色和零参考模式下统一生效。扩边时结合障壁和音频能量确定安全范围，边界去爆音改用 3 毫秒半余弦淡入淡出，完整保留尾音和清辅音。",
-    "修复默认直通模式下由轨迹解码裁切出的候选片段跳过能量谷吸附的问题：记录裁切来源边界，先在硬围栏内向外寻找首个持续停顿谷并经严格双模型声纹复核恢复被截字尾，未通过时自动回退内向谷吸附。",
-    "修复桌面端试听页波形播放器提前 15–20 毫秒硬停及左扩负时间下仅播保留段被误拦截的问题，完整播放句尾并保持精确停顿。",
-    "优化导出安全缓冲与短停顿/裁切边界防护：有声边界外扩遇能量爬坡或高能平台时立即止步，不再误吃入相邻他人声；补齐 0.20–0.52 秒跨字幕短悬垂与长静音隔离短应答的四模型塌缩裁除，并完善能量谷正文深度校验与边界诊断记录。",
+    "修复媒体预处理缓存未绑定字幕预遮罩与前端模型版本的问题，媒体预处理缓存升级至 Schema v10，换字幕或更新模型后不再误复用旧缓存。",
+    "修复默认直通微窗解码漏传硬封锁区间（如声道几何异常/污染区间）及跨集参考库同源自证问题，进一步筑牢训练音频纯度防线。",
+    "修复多角色提取的报告归属错配、首角色切分偏置、跨角色交叠重复导出、Windows 大小写目录碰撞与续跑统计漏集，并补齐多角色剩余单句导出与 ZIP 完整性校验。",
+    "修复近静音参考音频被误报为“目标音频没有人声”及静音切分参数透传丢失问题，兼容 WavLM safetensors 权重失效检测。",
+    "修复文件夹模式导出黄金参考句崩溃、无 Python 冻结模式复核导出报错、多批合批双重淡入淡出与低分片段质量评级虚抬，统一 train.list 与 slicer_opt.list 语种标签。",
+    "修复桌面端修改无关偏好（如审听页切盲听）覆盖提取页临时参数、切页清空同批次撤销栈、断链重连后忙碌锁卡死、人物改归异步覆盖未保存字幕及边界手柄误触开播。",
+    "修复热更新换壳失败无法自愈、同版本损坏 EXE 自动修复、手动切换 CUDA 12.8 旧驱动前置拦截、旧批次双清单分裂、伪图片背景校验与 STT 子进程错误日志保留。",
 ]
 
 
@@ -166,7 +166,7 @@ def generate(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", default="v1.3.10-bugfixed-1", help="GitHub Release tag for asset URLs")
+    parser.add_argument("--tag", default="v1.3.10-bugfixed-2", help="GitHub Release tag for asset URLs")
     parser.add_argument("--dist", type=Path, default=ROOT / "dist")
     parser.add_argument("--runtime-cu118-zip", type=Path, help="标准版 CUDA 11.8 运行库 ZIP")
     parser.add_argument("--runtime-cu128-zip", type=Path, help="RTX 50 系 CUDA 12.8 运行库 ZIP")
