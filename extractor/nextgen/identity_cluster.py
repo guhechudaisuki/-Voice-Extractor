@@ -934,19 +934,22 @@ def assign_target(
                     candidate.secondary_centroid @ best.secondary_centroid), 4),
             })
     target_cluster_ids = tuple(sorted(target_ids))
-    diagnostics["target_cluster_ids"] = list(target_cluster_ids)
-    diagnostics["union_clusters"] = union_details
-
     largest_qualified = max(qualified, key=lambda c: c.total_speech_seconds)
     diagnostics["largest_qualified_cluster_id"] = largest_qualified.cluster_id
     if require_dominant and largest_qualified.cluster_id not in target_ids:
         # The caller requires the longest qualified cluster to belong to the target family.
         diagnostics["dominance_conflict"] = True
+        diagnostics["target_cluster_ids"] = []
+        diagnostics["conflicted_target_cluster_ids"] = list(target_cluster_ids)
         return AssignResult(
-            clusters=tuple(scored), target_cluster_id=None, membership=tuple(membership),
+            clusters=tuple(scored), target_cluster_id=None, target_cluster_ids=(),
+            membership=tuple(membership),
             cluster_of=tuple(cluster_of), reason="dominance_conflict",
             diagnostics=diagnostics, borderline_membership=tuple(borderline),
         )
+
+    diagnostics["target_cluster_ids"] = list(target_cluster_ids)
+    diagnostics["union_clusters"] = union_details
 
     # Exclude independently supported target registers from the impostor cohort.
     # A four-view rival outside the selected family is usable cohort evidence,
@@ -961,6 +964,8 @@ def assign_target(
         c for c in scored
         if c.cluster_id not in family_ids and eligible_competitor(c, turns)
     ]
+    diagnostics["family_cluster_ids"] = sorted(family_ids)
+    diagnostics["competitor_cluster_ids"] = [c.cluster_id for c in non_target_clusters]
     other_primary = [c.primary_centroid for c in non_target_clusters]
     other_secondary = [c.secondary_centroid for c in non_target_clusters]
     anime_competitors = [c for c in non_target_clusters if has_anime_scores(c)]

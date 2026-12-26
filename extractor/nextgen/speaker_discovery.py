@@ -44,7 +44,7 @@ def _member_windows(cluster, member):
         own = mapping.get(str(member["index"]), mapping.get(member["index"]))
     if isinstance(own, list):
         return own, "own_cluster_windows"
-    if cluster.get("is_target") or member.get("accepted_by_cluster"):
+    if cluster.get("is_target"):
         mapping = cluster.get("local_windows") or {}
         rows = mapping.get(str(member["index"]), mapping.get(member["index"], []))
         return rows if isinstance(rows, list) else [], "target_local_windows"
@@ -255,10 +255,17 @@ def select_pure_seeds(cluster: dict, subtitles: list[SubtitleCue] = (),
         return ()
     outliers = _outlier_ids(cluster)
     cues = _fold_cues(subtitles)
+    is_target = cluster.get("is_target")
+    target_spans = cluster.get("turn_clean_spans") or {}
     scored = []
     for member in cluster.get("members", []):
-        if str(member["index"]) in outliers:
+        key = str(member["index"])
+        if key in outliers:
             continue
+        # Legacy reports used accepted_by_cluster for any turn with target speech.
+        if not is_target and (member.get("contains_target_speech") or member.get("accepted_by_cluster")):
+            continue
+        forbidden = () if is_target else target_spans.get(key, target_spans.get(member["index"])) or ()
         start, end = map(float, member["span"])
         if not math.isfinite(start+end) or end <= start:
             continue
@@ -278,6 +285,8 @@ def select_pure_seeds(cluster: dict, subtitles: list[SubtitleCue] = (),
             continue
         group, evidence_source = _member_windows(cluster, member)
         for a, b, text, single in intervals:
+            if any(min(b, tb) > max(a, ta) + 1e-6 for ta, tb in forbidden):
+                continue
             duration = b-a
             if not 1.8 <= duration <= 6.:
                 continue
@@ -345,9 +354,11 @@ def discover_episode_speakers(cluster_report: dict, subtitle_path: Path | None =
             pass
     results = []
     target_ids = set(cluster_report.get("diagnostics", {}).get("target_cluster_ids", []))
+    target_spans = cluster_report.get("diagnostics", {}).get("turn_clean_spans") or {}
     target_ids.add(cluster_report.get("target_cluster_id"))
     for raw in cluster_report.get("clusters", []):
         cluster = {**raw, "is_target": bool(raw.get("is_target") or raw["cluster_id"] in target_ids),
+                   "turn_clean_spans": raw.get("turn_clean_spans", target_spans),
                    "local_windows": raw.get("local_windows", cluster_report.get("local_windows", {})),
                    "own_cluster_windows": raw.get("own_cluster_windows", cluster_report.get("own_cluster_windows", {}))}
         count = cluster.get("member_count", len(cluster.get("members", [])))

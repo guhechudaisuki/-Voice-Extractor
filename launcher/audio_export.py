@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from array import array
+from functools import lru_cache
 import hashlib
 import json
 import logging
@@ -15,7 +16,7 @@ import sys
 import wave
 
 from extractor.recall import MIN_TARGET_SECONDS
-from launcher.media_probe import win_cli_path
+from launcher.media_probe import resolve_ffprobe, win_cli_path
 
 
 def validate_export_destination(destination: Path, batches) -> None:
@@ -89,6 +90,35 @@ def _resolve_ffmpeg(ffmpeg_path: Path | str | None = None) -> Path:
     if found and Path(found).is_file():
         return Path(found)
     return FFMPEG
+
+
+def video_start_offset(source: Path, ffprobe_path=None) -> float:
+    """Translate video-relative times to FFmpeg input seek times."""
+    try:
+        info = source.stat()
+        return _video_offset(source.absolute(), resolve_ffprobe(ffprobe_path), info.st_mtime_ns, info.st_size)
+    except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError, OverflowError, AttributeError) as exc:
+        logging.getLogger(__name__).debug("无法读取视频起始偏移，保持原时间轴：%s：%s", source, exc)
+        return 0.0
+
+
+@lru_cache(maxsize=128)
+def _video_offset(source: Path, ffprobe: Path, mtime_ns: int, size: int) -> float:
+    probe = subprocess.run(
+        [str(ffprobe), "-v", "error", "-show_entries",
+         "format=start_time:stream=codec_type,start_time:stream_disposition=attached_pic",
+         "-of", "json", win_cli_path(source)],
+        stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=15,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    data = json.loads(probe.stdout)
+    video = next((s for s in data["streams"] if s.get("codec_type") == "video"
+                  and not s.get("disposition", {}).get("attached_pic")), None)
+    if video is None:
+        return 0.0
+    container = data.get("format") or {}
+    rel = round(float(video["start_time"]) - float(container.get("start_time") or 0.0), 6)
+    return rel if 0.05 < rel < 60.0 else 0.0
 
 
 def _decode_pcm(source, destination, *, start=0.0, end=None, rate=None):

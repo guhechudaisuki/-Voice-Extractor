@@ -211,6 +211,24 @@ def _export_cluster(cluster_id, spans, vectors, *, minor=False):
     )
 
 
+def _carve_discovery_track2(pool, waveform, discovery_rejected, *, track2_extra_overlap,
+                            track2_extra_singing, use_singing, min_output_seconds):
+    """Apply uncovered cue masks once, before discovery embedding and export."""
+    for masks, reason in (
+        (track2_extra_overlap, "检测到双轨多人重叠区间"),
+        (track2_extra_singing if use_singing else None, "检测到双轨歌声区间"),
+    ):
+        if not pool or not masks:
+            continue
+        pool, removed = common.carve_tainted_spans(
+            pool, masks, waveform, minimum_seconds=min_output_seconds, padding=0.0,
+        )
+        discovery_rejected.extend(
+            common.CandidateSentence(sp.start, sp.end, "", reject_reason=reason) for sp in removed
+        )
+    return pool
+
+
 def _review_discovery(clusters, episode_index, waveform, detector, threshold, rejected, raw_waveform=None):
     """Score the exact export fences once, before linking or transcribing any turns."""
     spans = [sp for cluster in clusters for sp in cluster.spans]
@@ -486,6 +504,58 @@ def _discovery_directory(parent: Path, label: str) -> Path:
     return path
 
 
+def _check_discovery_replacements(batch_dir: Path, originals: Iterable[Path]) -> None:
+    """Check every old speaker against the still-live snapshot before moving any of them."""
+    root = batch_dir.resolve()
+    pending = [path.resolve() for path in originals]
+    labels = {path.name for path in pending}
+    files = set()
+
+    def add_file(path):
+        if path.is_symlink() or path.resolve() != path or not path.is_file():
+            raise ValueError(f"旧人物清单文件缺失或路径不安全：{path}")
+        files.add(path)
+
+    try:
+        state = json.loads((batch_dir / "batch_state.json").read_text(encoding="utf-8"))
+        manifest = json.loads((batch_dir / "batch_manifest.json").read_text(encoding="utf-8"))
+        targets = [Path(p) for p in state["targets"]]
+        prefix = Path("其他人物") if state.get("target_roles") else Path(".")
+        episodes = set()
+        for row in manifest["sentences"]:
+            kind, label = row.get("speaker_kind"), row.get("speaker_label")
+            if kind not in ("discovered", "minor") or label not in labels:
+                continue
+            episode = episode_directory(row["target_index"], targets, prefix, kind, label)
+            episodes.add(root / episode)
+            for folder in ("audio", "text", "video"):
+                value = row.get(f"{folder}_file")
+                if value:
+                    relative = Path(value)
+                    if relative.parent != episode / folder or relative.name == "..":
+                        raise ValueError(f"切片路径不属于旧人物分集：{relative}")
+                    add_file(root / relative)
+        for episode in episodes:
+            child = episode / "manifest.json"
+            add_file(child)
+            metadata = json.loads(child.read_text(encoding="utf-8"))
+            for name in ("manifest.csv", "transcript.srt"):
+                if (episode / name).is_file():
+                    add_file(episode / name)
+            for report in ("stage_audit", "cluster_report"):
+                if metadata.get(f"{report}_file") == f"{report}.json":
+                    add_file(episode / f"{report}.json")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
+        raise ValueError(f"无法核实旧人物目录的原批次清单，已中止重整：{exc}") from exc
+    folders = {path.parent for path in files}
+    while pending:
+        for entry in pending.pop().iterdir():
+            if entry in folders:
+                pending.append(entry)
+            elif entry not in files:
+                raise ValueError(f"旧人物目录含清单外的文件或目录，已中止重整，请先移出：{entry}")
+
+
 def _resume_reorganization(batch_dir: Path) -> None:
     """Finish a journaled switch after interruption. Never sweep the batch root."""
     staging = batch_dir / "_reorg_staging"
@@ -509,10 +579,15 @@ def _resume_reorganization(batch_dir: Path) -> None:
         # rename, even if a new speaker with the very same label is now live.
         backup = staging / "_previous"
         backup.mkdir(exist_ok=True)
+        moves = {}
         for label in plan["old"]:
             original = _discovery_directory(root, label)
             previous = _discovery_directory(backup, label)
             if not previous.exists():
+                moves[original] = previous
+        if moves:
+            _check_discovery_replacements(batch_dir, moves)
+            for original, previous in moves.items():
                 original.rename(previous)
         for label in plan["new"]:
             source = _discovery_directory(staging, label)
@@ -609,7 +684,7 @@ def _stage_discovery_exports(batch_dir, prefix, records, assignments, speaker_st
     for (episode, label), items in sorted(groups.items()):
         items.sort(key=lambda item: (item[0]["start"], item[0]["end"]))
         kind = items[0][1].kind
-        ep_name = f"{episode:03d}_{common._safe_name(targets[episode - 1].stem, 'target')}"
+        ep_name = episode_directory(episode, targets).name
         output = staging / label / ep_name
         dest_rel = prefix / label / ep_name
         stat = pending_stats.setdefault((kind, label), {
@@ -1386,7 +1461,7 @@ class MultiSpeakerMethods:
                 raise ValueError(f"无法恢复已完成集的清单，已保留现有输出：{manifest_path}") from exc
 
         if resume_batch_dir is not None:
-            checkpoint.clean_pending()
+            checkpoint.clean_pending(target_paths)
 
         def _write_snapshot(status: str, done_idxs: list[int], *, destination: Path = batch_dir, ready=False) -> None:
             accepted_recs = [r for r in all_manifest_records if r.get("accepted")]
@@ -1480,7 +1555,7 @@ class MultiSpeakerMethods:
                     progress(target_index / target_count, f"断点恢复：跳过第 {target_index} 集 [{target.name}]")
                     continue
 
-                ep_dir_name = f"{target_index:03d}_{common._safe_name(target.stem, 'target')}"
+                ep_dir_name = episode_directory(target_index, target_paths).name
                 ep_job_id = f"{batch_id}_{target_index:03d}"
                 paths = self._job_paths(ep_job_id)
                 paths["root"].mkdir(parents=True, exist_ok=True)
@@ -1744,15 +1819,27 @@ class MultiSpeakerMethods:
                         )
                         uncovered_cues = _uncovered_spans(precomputed_cue_spans, vad_spans)
                         if uncovered_cues:
-                            if use_singing and not reuse_evidence and singing_detector is not None:
+                            # Cached evidence covers only the acoustic track's VAD spans.
+                            if use_singing:
+                                if singing_detector is None:
+                                    singing_detector = common.pooled_encoder(
+                                        common.SingingDetector, self.device, common.PANNS_MODEL,
+                                    )
                                 _, track2_extra_singing = singing_detector.clean_spans(
                                     stem, uncovered_cues, self.options.singing_threshold,
                                     source_mode="stem", detect_instrumental=True, raw_waveform=raw_target_waveform,
                                     waveform=target_waveform, sample_rate=16000,
                                 )
-                            if use_overlap and not reuse_evidence and overlap_detector is not None:
-                                _, track2_extra_overlap = overlap_detector.clean_spans(stem, uncovered_cues, self.options.overlap_threshold, padding=0.0, waveform=target_waveform)
-                        elif not reuse_evidence:
+                            if use_overlap:
+                                if overlap_detector is None:
+                                    overlap_detector = common.pooled_encoder(
+                                        common.OverlapDetector, self.device, common.OVERLAP_MODEL,
+                                    )
+                                _, track2_extra_overlap = overlap_detector.clean_spans(
+                                    stem, uncovered_cues, self.options.overlap_threshold,
+                                    padding=0.0, waveform=target_waveform,
+                                )
+                        else:
                             track2_extra_singing = [] if use_singing else None
                             track2_extra_overlap = [] if use_overlap else None
 
@@ -1863,6 +1950,7 @@ class MultiSpeakerMethods:
                                         self, target_waveform, list(single_speaker_parts), vad_spans, verifier,
                                         r_profile, r_exclusions, role_rejected, stem, r_clips,
                                         mutual_neg_clips, raw_original, source_sha, f"{ep_job_id}_{role.name}", report_ep,
+                                        source_name=target.name,
                                     ),
                                     guide_for_tracks,
                                     pre_singing_spans,
@@ -1923,6 +2011,12 @@ class MultiSpeakerMethods:
                             )
                             remaining_pool = self._prepare_discovery_pool_spans(
                                 remaining_pool, target_waveform, verifier, guide_for_tracks, discovery_rejected,
+                                min_output_seconds=self.options.min_output_seconds,
+                            )
+                            remaining_pool = _carve_discovery_track2(
+                                remaining_pool, target_waveform, discovery_rejected,
+                                track2_extra_overlap=track2_extra_overlap,
+                                track2_extra_singing=track2_extra_singing, use_singing=use_singing,
                                 min_output_seconds=self.options.min_output_seconds,
                             )
                             export_speech.extend(remaining_pool)

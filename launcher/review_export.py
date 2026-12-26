@@ -91,6 +91,25 @@ def _kaldi_speaker(speaker: str) -> str:
     return re.sub(r"\s+", "_", speaker.strip()) or "target"
 
 
+def _srt_timing(item: dict) -> dict:
+    row = item['row']
+    episode = row.get('target_index')
+    if episode is None:
+        episode = row.get('target') or row.get('episode') or row.get('source_media')
+        if episode:
+            episode = Path(str(episode).replace('\\', '/')).name
+        else:
+            parent = Path(_episode_scope(item['source_relative']) or "")
+            label = row.get("speaker_label") or (row.get("diagnostics") or {}).get("speaker_label")
+            episode = parent.parent.name if parent.name == label else parent.name
+    timing = {'episode': episode}
+    if item['keep'] is not None:
+        origin = float(row.get('start') or 0.0)
+        timing['source_start'] = max(0.0, origin + item['keep'][0])
+        timing['source_end'] = max(0.0, origin + item['keep'][1])
+    return timing
+
+
 def _write_framework_manifests(sink, records: list[dict], speaker: str, export_format: str) -> None:
     """Write extra framework-specific index files when opted into a non-standard format."""
     if export_format in {"standard", "gpt_sovits"}:
@@ -551,12 +570,13 @@ def _write_review_video(sink, batch, manifest, row, audio_name, window, whole_cl
             from extractor.audio import write_video_clip
         except ImportError:
             import subprocess
-            from launcher.audio_export import _resolve_ffmpeg
+            from launcher.audio_export import _resolve_ffmpeg, video_start_offset
             from launcher.media_probe import win_cli_path
             ffmpeg = str(_resolve_ffmpeg())
             audio_map = f"0:{int(track)}?" if track is not None else "0:a:0?"
-            subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-y", "-ss", str(max(0., base + start)),
-                            "-i", win_cli_path(source), "-t", str(end - start), "-map", "0:v:0", "-map", audio_map,
+            seek = max(0., base + start) + video_start_offset(source)
+            subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-y", "-ss", f"{seek:.6f}",
+                            "-i", win_cli_path(source), "-t", str(end - start), "-map", "0:V:0", "-map", audio_map,
                             "-c:v", "mpeg4", "-q:v", "3", "-c:a", "aac", "-shortest", win_cli_path(output)],
                            check=True, capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         else:
@@ -578,7 +598,8 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                       min_duration: float = 3.0,
                       max_duration: float = 10.0,
                       export_video_clips: bool = False,
-                      fade_ms: float = 20.0, pad_ms: float = 0.0) -> int:
+                      fade_ms: float = 20.0, pad_ms: float = 0.0,
+                      allow_empty: bool = False) -> int:
     """Export a dataset; material mode intentionally retains every reviewed label.
 
     Gold admits Gold; Silver admits Gold and Silver; Review admits all measured
@@ -604,7 +625,7 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
         raise ValueError('说话人不可为空，说话人和语言不可包含索引分隔符')
     rows = validated_rows(batch, manifest, reviews) if include_material else reviewable(batch, manifest)
     selected = [row for row in rows if reviews.get(str(row[0]), {}).get('label') in {'correct', 'partial'}]
-    if not selected and not include_material:
+    if not selected and not include_material and not allow_empty:
         raise ValueError('没有标记为目标匹配的片段')
     records = []
     skipped = {'skipped_empty_text': [], 'skipped_quality': [], 'duplicate_ordinals': [], 'skipped_partial': []}
@@ -708,7 +729,12 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                 if partial and (not wrote_piece or write_failed):
                     skipped['skipped_partial'].append(ordinal)
 
+            # Training clips can join unrelated turns. Keep the verified cues on the original timeline.
+            srt_records = None
             if condition_duration and cand_items:
+                if export_format == 'cleaned_srt':
+                    srt_records = [{**_srt_timing(item), 'duration_seconds': item['duration'], 'text': item['text']}
+                                   for item in cand_items]
                 cand_items, conditioning_report = _condition_duration_items(
                     cand_items, temporary, float(min_duration), float(max_duration)
                 )
@@ -721,7 +747,7 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                             qualified.append(item)
                     cand_items = qualified
 
-            if not cand_items:
+            if not cand_items and not allow_empty:
                 raise ValueError("筛选后没有可导出的音频片段，请检查质量门槛和部分混入区间")
 
             def _emit_to_sink(sink) -> dict:
@@ -771,20 +797,7 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                         'acoustic_qc': {key: _finite(qc.get(key)) for key in ('snr_db', 'clipping_ratio', 'effective_speech_seconds')},
                     }
                     if export_format == 'cleaned_srt':
-                        episode = row.get('target_index')
-                        if episode is None:
-                            episode = row.get('target') or row.get('episode') or row.get('source_media')
-                            if episode:
-                                episode = Path(str(episode).replace('\\', '/')).name
-                            else:
-                                parent = Path(_episode_scope(source_relative) or "")
-                                label = row.get("speaker_label") or (row.get("diagnostics") or {}).get("speaker_label")
-                                episode = parent.parent.name if parent.name == label else parent.name
-                        rec['episode'] = episode
-                    if export_format == 'cleaned_srt' and item.get('keep') is not None:
-                        origin = float(row.get('start') or 0.0)
-                        rec['source_start'] = max(0.0, origin + item['keep'][0])
-                        rec['source_end'] = max(0.0, origin + item['keep'][1])
+                        rec.update(_srt_timing(item))
                     rec['curation_features'] = acoustic_dimensions(prepared, text, language_code) if acoustic_dimensions else None
                     scope = _episode_scope(source_relative, batch.name)
                     rec.update(provenance(row, item['keep'], scope, source_relative) if provenance else
@@ -794,7 +807,7 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                     text_entry = str(Path(relative).with_suffix('.txt')).replace('\\', '/')
                     sink.writestr(text_entry, text)
                 ex_stats = write_training_manifests(sink, records, speaker, gpt_sovits_list=gpt_sovits_list)
-                _write_framework_manifests(sink, records, speaker, export_format)
+                _write_framework_manifests(sink, srt_records if srt_records is not None else records, speaker, export_format)
                 report = _dataset_report(records, skipped, gpt_sovits_list, min_quality_grade)
                 if conditioning_report is not None:
                     report['conditioning'] = conditioning_report

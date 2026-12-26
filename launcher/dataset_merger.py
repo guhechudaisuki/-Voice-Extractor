@@ -130,7 +130,7 @@ def merge_datasets(batches, destination, *, speaker='target', language='JA', tar
                 reviewed = root / f'batch_{index}.zip'
                 try:
                     export_review_zip(batch, manifest, reviews, reviewed, speaker=speaker, language=language,
-                        min_quality_grade=min_quality_grade,
+                        min_quality_grade=min_quality_grade, allow_empty=True,
                         export_format=export_format, fade_ms=0.0, pad_ms=0.0)
                 except ValueError as exc:
                     labels = '、'.join(selection.get('selected_speakers', ()))

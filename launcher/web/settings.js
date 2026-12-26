@@ -233,11 +233,139 @@ function _renderRuntimeMigrationCardHtml({
   `;
 }
 
+const _TASK_RECONCILE_DELAYS = [1500, 3000, 5000];
+
+export function createTaskReconciler({
+  bus,
+  refreshBootstrap,
+  getProbeSeq = null,
+  isActive,
+  onData,
+  onExhausted,
+}) {
+  let retryIdx = 0;
+  let retryTimer = null;
+  let probing = false;
+  let taskStarted = false;
+  let minValidProbeSeq = 0;
+  let pendingPostStartProbe = false;
+  let disposed = false;
+
+  const clearRetry = () => {
+    if (retryTimer !== null) {
+      window.clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    retryIdx = 0;
+  };
+
+  const scheduleRetry = () => {
+    if (disposed || !isActive() || !taskStarted) return;
+    if (retryTimer !== null) return;
+    if (typeof refreshBootstrap !== "function" || retryIdx >= _TASK_RECONCILE_DELAYS.length) {
+      onExhausted?.();
+      return;
+    }
+    const delay = _TASK_RECONCILE_DELAYS[retryIdx++];
+    retryTimer = window.setTimeout(async () => {
+      retryTimer = null;
+      if (disposed || !isActive() || !taskStarted || probing) return;
+      probing = true;
+      try {
+        const data = await refreshBootstrap({ fromReconnect: true });
+        if (disposed || !isActive() || !taskStarted) return;
+        clearRetry();
+        onData(data);
+      } catch {
+        if (!disposed && isActive() && taskStarted) {
+          scheduleRetry();
+        }
+      } finally {
+        probing = false;
+      }
+    }, delay);
+  };
+
+  const probeNow = async () => {
+    if (disposed || !isActive() || !taskStarted || probing) return;
+    if (typeof refreshBootstrap !== "function") {
+      onExhausted?.();
+      return;
+    }
+    clearRetry();
+    probing = true;
+    try {
+      const data = await refreshBootstrap({ fromReconnect: true });
+      if (disposed || !isActive() || !taskStarted) return;
+      onData(data);
+    } catch {
+      if (!disposed && isActive() && taskStarted) {
+        scheduleRetry();
+      }
+    } finally {
+      probing = false;
+    }
+  };
+
+  const unsubReconcile = bus.on("bootstrap:reconcile", (data) => {
+    if (disposed || !isActive()) return;
+    if (!taskStarted) {
+      pendingPostStartProbe = true;
+      return;
+    }
+    const seqInfo = typeof getProbeSeq === "function" ? getProbeSeq() : null;
+    if (
+      seqInfo &&
+      seqInfo.lastReconciled > 0 &&
+      minValidProbeSeq > 0 &&
+      seqInfo.lastReconciled <= minValidProbeSeq
+    ) {
+      probeNow();
+      return;
+    }
+    clearRetry();
+    onData(data);
+  });
+
+  const unsubReconcileErr = bus.on("bootstrap:reconcile_error", () => {
+    if (disposed || !isActive()) return;
+    if (!taskStarted) {
+      pendingPostStartProbe = true;
+      return;
+    }
+    scheduleRetry();
+  });
+
+  return {
+    markStarted() {
+      if (disposed || !isActive()) return;
+      const seqInfo = typeof getProbeSeq === "function" ? getProbeSeq() : null;
+      minValidProbeSeq = seqInfo ? seqInfo.current : 0;
+      taskStarted = true;
+      if (pendingPostStartProbe) {
+        pendingPostStartProbe = false;
+        probeNow();
+      }
+    },
+    noteLiveProgress() {
+      clearRetry();
+    },
+    dispose() {
+      disposed = true;
+      taskStarted = false;
+      pendingPostStartProbe = false;
+      clearRetry();
+      unsubReconcile?.();
+      unsubReconcileErr?.();
+    },
+  };
+}
+
 // ============================================================================
 // 0. Setup Gate (shown when /api/bootstrap/state returns status !== "ready")
 // ============================================================================
 
-let _setupBound = false;
+const _setupBoundBuses = new WeakMap();
 let _setupSelectedGroups = new Set(["diarize", "target_extract", "stt"]);
 let _setupSelectedAsrModels = new Set(["whisper_turbo"]);
 let _setupAsrSelectionTouched = false;
@@ -518,6 +646,7 @@ export function renderSetupGate(container, ctx) {
           <div class="setup-actions">
             <button class="btn btn-primary btn-lg" id="setup-install-btn" type="button">一键部署所选环境</button>
             <button class="btn" id="setup-scan-btn" type="button">重新扫描</button>
+            <button class="btn btn-accent-soft is-hidden" id="setup-resync-btn" type="button" title="重新查询本地服务初始化状态">重新同步状态</button>
             <button class="btn btn-ghost" id="setup-update-btn" type="button">检查更新</button>
             <div class="setup-links">
               ${boot.cuda_url ? `<a href="${escapeHtml(boot.cuda_url)}" target="_blank" rel="noreferrer">CUDA 官方下载</a>` : ""}
@@ -541,6 +670,7 @@ export function renderSetupGate(container, ctx) {
   const rootInput = container.querySelector("#setup-root-input");
   const btnScan = container.querySelector("#setup-scan-btn");
   const btnInstall = container.querySelector("#setup-install-btn");
+  const btnResync = container.querySelector("#setup-resync-btn");
   const progBox = container.querySelector("#setup-progress-box");
   const estPill = container.querySelector("#setup-est-pill");
   const runtimeHint = container.querySelector("#setup-runtime-hint");
@@ -723,6 +853,7 @@ export function renderSetupGate(container, ctx) {
 
   btnScan.addEventListener("click", async () => {
     setBusy(true);
+    btnResync?.classList.add("is-hidden");
     container.querySelector("#setup-prog-log").textContent = "开始扫描安装目录…\n";
     try {
       await api.post("/api/bootstrap/scan", { install_root: rootInput.value });
@@ -736,6 +867,7 @@ export function renderSetupGate(container, ctx) {
     const selectedGroups = getSelectedGroupKeys();
     const selectedAsr = getSelectedAsrIds();
     setBusy(true);
+    btnResync?.classList.add("is-hidden");
     container.querySelector("#setup-prog-log").textContent =
       selectedGroups.length === 0 ? "正在以零模型模式进入音频工作台…\n" : "正在启动所选运行环境部署…\n";
     try {
@@ -752,6 +884,31 @@ export function renderSetupGate(container, ctx) {
     }
   });
 
+  btnResync?.addEventListener("click", async () => {
+    if (btnResync.disabled) return;
+    btnResync.disabled = true;
+    btnResync.textContent = "同步中…";
+    try {
+      await refreshBootstrap({ fromReconnect: true });
+      btnResync.classList.add("is-hidden");
+    } catch (err) {
+      const msg = err?.message || "无法连接本地服务";
+      const box = container.querySelector("#setup-progress-box");
+      const msgEl = container.querySelector("#setup-prog-msg");
+      const logEl = container.querySelector("#setup-prog-log");
+      box?.classList.remove("is-hidden");
+      if (msgEl) msgEl.textContent = `状态同步失败：${msg}`;
+      if (logEl) {
+        logEl.textContent += `重新同步状态失败：${msg}\n`;
+        logEl.scrollTop = logEl.scrollHeight;
+      }
+      toast.error(`重新同步初始化状态失败：${msg}`, 6000);
+    } finally {
+      btnResync.disabled = false;
+      btnResync.textContent = "重新同步状态";
+    }
+  });
+
   container.querySelector("#setup-update-btn").addEventListener("click", () => openUpdater());
 
   const activeBootTask = boot.tasks?.bootstrap_progress;
@@ -763,17 +920,57 @@ export function renderSetupGate(container, ctx) {
     container.querySelector("#setup-prog-fill").style.width = `${pct}%`;
   }
 
-  if (!_setupBound) {
-    _setupBound = true;
+  let setupRef = _setupBoundBuses.get(bus);
+  if (!setupRef) {
+    setupRef = { container, store, toast, refreshBootstrap };
+    _setupBoundBuses.set(bus, setupRef);
+
+    const unlockSetupControls = (targetContainer) => {
+      const sBtn = targetContainer.querySelector("#setup-scan-btn");
+      const iBtn = targetContainer.querySelector("#setup-install-btn");
+      const pSel = targetContainer.querySelector("#setup-runtime-profile");
+      if (sBtn) sBtn.disabled = false;
+      if (iBtn) iBtn.disabled = false;
+      if (pSel) pSel.disabled = false;
+      targetContainer.querySelectorAll(".setup-group-chk, .setup-asr-chk").forEach((chk) => {
+        chk.disabled = false;
+      });
+    };
+
+    const handleSetupSyncFailure = (rootEl, cur, err, prefix) => {
+      unlockSetupControls(rootEl);
+      const box = rootEl.querySelector("#setup-progress-box");
+      const msgEl = rootEl.querySelector("#setup-prog-msg");
+      const logEl = rootEl.querySelector("#setup-prog-log");
+      const resyncEl = rootEl.querySelector("#setup-resync-btn");
+      const errDetail = err?.message ? `（${err.message}）` : "";
+      box?.classList.remove("is-hidden");
+      if (msgEl) msgEl.textContent = `${prefix}${errDetail}，已解除锁定，请点击「重新同步状态」或重试`;
+      if (logEl) {
+        logEl.textContent += `${prefix}${errDetail}，已解除按钮锁定，请点击「重新同步状态」。\n`;
+        logEl.scrollTop = logEl.scrollHeight;
+      }
+      if (resyncEl) {
+        resyncEl.classList.remove("is-hidden");
+        resyncEl.disabled = false;
+        resyncEl.textContent = "重新同步状态";
+      }
+      cur.toast.error(`${prefix}${errDetail}，已解除锁定，请点击「重新同步状态」或重试`, 7000);
+    };
+
     bus.on("bootstrap_progress", async (ev) => {
-      if (store.activeView !== "setup") return;
-      const box = container.querySelector("#setup-progress-box");
-      const msgEl = container.querySelector("#setup-prog-msg");
-      const pctEl = container.querySelector("#setup-prog-pct");
-      const fillEl = container.querySelector("#setup-prog-fill");
-      const logEl = container.querySelector("#setup-prog-log");
+      const cur = _setupBoundBuses.get(bus);
+      if (!cur || cur.store.activeView !== "setup") return;
+      const rootEl = cur.container;
+      const box = rootEl.querySelector("#setup-progress-box");
+      const msgEl = rootEl.querySelector("#setup-prog-msg");
+      const pctEl = rootEl.querySelector("#setup-prog-pct");
+      const fillEl = rootEl.querySelector("#setup-prog-fill");
+      const logEl = rootEl.querySelector("#setup-prog-log");
+      const resyncEl = rootEl.querySelector("#setup-resync-btn");
       if (!box) return;
 
+      resyncEl?.classList.add("is-hidden");
       box.classList.remove("is-hidden");
       const pct = Math.max(0, Math.min(100, Math.round((Number(ev.progress) || 0) * 100)));
       if (msgEl) msgEl.textContent = ev.message || "";
@@ -786,27 +983,41 @@ export function renderSetupGate(container, ctx) {
 
       if (ev.status === "complete") {
         const zeroEntry = Boolean(ev.result?.zero_model_entry);
-        toast.success(
-          zeroEntry
-            ? "已跳过模型下载，正在进入音频工作台…"
-            : ev.result?.status === "ready"
-            ? "运行环境已就绪，正在进入工作台…"
-            : "环境扫描完成"
-        );
-        await refreshBootstrap({ fromSetup: true, zeroModelEntry: zeroEntry });
+        try {
+          await cur.refreshBootstrap({ fromSetup: true, zeroModelEntry: zeroEntry });
+          cur.toast.success(
+            zeroEntry
+              ? "已跳过模型下载，正在进入音频工作台…"
+              : ev.result?.status === "ready"
+              ? "运行环境已就绪，正在进入工作台…"
+              : "环境扫描完成"
+          );
+        } catch (err) {
+          if (cur.store.activeView === "setup") {
+            handleSetupSyncFailure(rootEl, cur, err, "环境初始化已完成，但同步状态失败");
+          }
+        }
       } else if (ev.status === "error") {
-        const sBtn = container.querySelector("#setup-scan-btn");
-        const iBtn = container.querySelector("#setup-install-btn");
-        const pSel = container.querySelector("#setup-runtime-profile");
-        if (sBtn) sBtn.disabled = false;
-        if (iBtn) iBtn.disabled = false;
-        if (pSel) pSel.disabled = false;
-        container.querySelectorAll(".setup-group-chk, .setup-asr-chk").forEach((chk) => {
-          chk.disabled = false;
-        });
-        toast.error(`环境初始化失败：${ev.error || ev.message}`, 7000);
+        unlockSetupControls(rootEl);
+        if (resyncEl) {
+          resyncEl.classList.remove("is-hidden");
+          resyncEl.disabled = false;
+          resyncEl.textContent = "重新同步状态";
+        }
+        cur.toast.error(`环境初始化失败：${ev.error || ev.message}`, 7000);
       }
     });
+
+    bus.on("bootstrap:setup_reconcile_exhausted", (ev) => {
+      const cur = _setupBoundBuses.get(bus);
+      if (!cur || cur.store.activeView !== "setup") return;
+      handleSetupSyncFailure(cur.container, cur, ev?.error, "连接已恢复，但状态同步多次失败");
+    });
+  } else {
+    setupRef.container = container;
+    setupRef.store = store;
+    setupRef.toast = toast;
+    setupRef.refreshBootstrap = refreshBootstrap;
   }
 }
 
@@ -858,7 +1069,42 @@ export function initSettingsView(container, ctx) {
   let themePresets = [];
   let selectedPresetFile = "";
   let revealAsrApi = false;
-  const formDirty = { asrPath: false, asrApi: false, llm: false };
+  const formState = {
+    asrPath: { editSeq: 0, savedSeq: 0, queuedSeq: 0, inFlight: 0, chain: Promise.resolve(true) },
+    asrApi: { editSeq: 0, savedSeq: 0, queuedSeq: 0, inFlight: 0, chain: Promise.resolve(true) },
+    llm: { editSeq: 0, savedSeq: 0, queuedSeq: 0, inFlight: 0, chain: Promise.resolve(true) },
+  };
+  const markSectionDirty = (section) => {
+    const st = formState[section];
+    if (!st) return 0;
+    st.editSeq += 1;
+    return st.editSeq;
+  };
+  const isSectionDirty = (section) => {
+    const st = formState[section];
+    return Boolean(st && (st.editSeq > st.savedSeq || st.inFlight > 0));
+  };
+  const markSectionSaved = (section, submitSeq) => {
+    const st = formState[section];
+    if (!st) return;
+    st.savedSeq = Math.max(st.savedSeq, submitSeq);
+  };
+  const enqueueSectionTask = (section, taskFn) => {
+    const st = formState[section];
+    if (!st) return taskFn();
+    st.inFlight += 1;
+    const next = st.chain
+      .catch(() => false)
+      .then(async () => {
+        try {
+          return await taskFn();
+        } finally {
+          st.inFlight = Math.max(0, st.inFlight - 1);
+        }
+      });
+    st.chain = next;
+    return next;
+  };
 
   container.innerHTML = `
     <div class="settings-scroll">
@@ -1444,17 +1690,17 @@ export function initSettingsView(container, ctx) {
       asrApiWrap.classList.toggle("is-hidden", !isApiEngine);
     }
     const asrPathInput = container.querySelector("#set-asr-model-path");
-    if (shouldSyncInput(asrPathInput, formDirty.asrPath)) {
+    if (shouldSyncInput(asrPathInput, isSectionDirty("asrPath"))) {
       asrPathInput.value = String(s.asr_model_path || "");
     }
 
     // Custom ASR API inputs & status pill
     const asrApiUrlInput = container.querySelector("#set-asr-api-base-url");
-    if (shouldSyncInput(asrApiUrlInput, formDirty.asrApi)) {
+    if (shouldSyncInput(asrApiUrlInput, isSectionDirty("asrApi"))) {
       asrApiUrlInput.value = String(s.asr_api_base_url || "");
     }
     const asrApiModelInput = container.querySelector("#set-asr-api-model");
-    if (shouldSyncInput(asrApiModelInput, formDirty.asrApi)) {
+    if (shouldSyncInput(asrApiModelInput, isSectionDirty("asrApi"))) {
       asrApiModelInput.value = String(s.asr_api_model || "");
     }
     const asrApiKeyInput = container.querySelector("#set-asr-api-key");
@@ -1510,11 +1756,11 @@ export function initSettingsView(container, ctx) {
     const llmAutoChk = container.querySelector("#set-llm-auto");
     if (llmAutoChk) llmAutoChk.checked = Boolean(s.use_llm_correction);
     const llmUrlInput = container.querySelector("#set-llm-base-url");
-    if (shouldSyncInput(llmUrlInput, formDirty.llm)) {
+    if (shouldSyncInput(llmUrlInput, isSectionDirty("llm"))) {
       llmUrlInput.value = String(s.llm_base_url || "");
     }
     const llmModelInput = container.querySelector("#set-llm-model");
-    if (shouldSyncInput(llmModelInput, formDirty.llm)) {
+    if (shouldSyncInput(llmModelInput, isSectionDirty("llm"))) {
       llmModelInput.value = String(s.llm_model || "");
     }
     const llmKeyInput = container.querySelector("#set-llm-api-key");
@@ -1634,15 +1880,32 @@ export function initSettingsView(container, ctx) {
     }
   }
 
-  async function savePatch(patch, label = "设置已保存") {
-    try {
-      await updateSettings(patch);
-      toast.success(label, 1800);
-      return true;
-    } catch {
-      syncUI();
-      return false;
+  async function savePatch(patch, label = "设置已保存", { section = null, toastMs = 1800, submitSeq = null } = {}) {
+    const st = section ? formState[section] : null;
+    const targetSeq = st ? (submitSeq !== null ? submitSeq : st.editSeq) : null;
+    if (st && targetSeq !== null) {
+      st.queuedSeq = Math.max(st.queuedSeq, targetSeq);
     }
+    const exec = async () => {
+      try {
+        await updateSettings(patch);
+        if (st && targetSeq !== null) {
+          markSectionSaved(section, targetSeq);
+        }
+        toast.success(label, toastMs);
+        return true;
+      } catch {
+        if (st && targetSeq !== null && st.queuedSeq === targetSeq) {
+          st.queuedSeq = st.savedSeq;
+        }
+        return false;
+      }
+    };
+    const ok = st ? await enqueueSectionTask(section, exec) : await exec();
+    if (st || !ok) {
+      syncUI();
+    }
+    return ok;
   }
 
   const themePresetSelect = container.querySelector("#set-theme-preset-select");
@@ -2173,21 +2436,25 @@ export function initSettingsView(container, ctx) {
   });
 
   const asrPathInputEl = container.querySelector("#set-asr-model-path");
-  const syncAsrPathDirty = () => {
-    formDirty.asrPath = String(asrPathInputEl.value || "") !== String(store.settings.asr_model_path || "");
-  };
-  asrPathInputEl.addEventListener("input", syncAsrPathDirty);
+  asrPathInputEl.addEventListener("input", () => {
+    markSectionDirty("asrPath");
+  });
   const commitCustomAsrPath = async () => {
+    const st = formState.asrPath;
+    const submitSeq = st.editSeq;
     const nextPath = String(asrPathInputEl.value || "").trim();
-    if (nextPath !== String(store.settings.asr_model_path || "").trim()) {
-      const ok = await savePatch({ asr_model_path: nextPath }, "自定义模型目录已保存");
-      if (ok) {
-        formDirty.asrPath = false;
-        syncUI();
-      }
-    } else {
-      formDirty.asrPath = false;
+    const hasInFlight = st.inFlight > 0;
+    if (hasInFlight && st.queuedSeq >= submitSeq) {
+      return;
     }
+    if (!hasInFlight && nextPath === String(store.settings.asr_model_path || "").trim()) {
+      markSectionSaved("asrPath", submitSeq);
+      return;
+    }
+    await savePatch({ asr_model_path: nextPath }, "自定义模型目录已保存", {
+      section: "asrPath",
+      submitSeq,
+    });
   };
   asrPathInputEl.addEventListener("change", commitCustomAsrPath);
   asrPathInputEl.addEventListener("blur", commitCustomAsrPath);
@@ -2200,11 +2467,11 @@ export function initSettingsView(container, ctx) {
       });
       if (!folder) return;
       asrPathInputEl.value = folder;
-      const ok = await savePatch({ asr_model_path: folder }, "自定义模型目录已保存");
-      if (ok) {
-        formDirty.asrPath = false;
-        syncUI();
-      }
+      const submitSeq = markSectionDirty("asrPath");
+      await savePatch({ asr_model_path: folder }, "自定义模型目录已保存", {
+        section: "asrPath",
+        submitSeq,
+      });
     } catch (err) {
       toast.error(`选择目录失败：${err.message}`);
     }
@@ -2219,15 +2486,12 @@ export function initSettingsView(container, ctx) {
   const asrApiClearKeyBtn = container.querySelector("#set-asr-api-clear-key");
   const asrApiTestStatusEl = container.querySelector("#set-asr-api-test-status");
 
-  const syncAsrApiDirty = () => {
-    formDirty.asrApi =
-      String(asrApiUrlInputEl?.value || "") !== String(store.settings.asr_api_base_url || "") ||
-      String(asrApiModelInputEl?.value || "") !== String(store.settings.asr_api_model || "") ||
-      String(asrApiKeyInputEl?.value || "") !== "";
+  const markAsrApiDirty = () => {
+    markSectionDirty("asrApi");
   };
-  asrApiUrlInputEl?.addEventListener("input", syncAsrApiDirty);
-  asrApiModelInputEl?.addEventListener("input", syncAsrApiDirty);
-  asrApiKeyInputEl?.addEventListener("input", syncAsrApiDirty);
+  asrApiUrlInputEl?.addEventListener("input", markAsrApiDirty);
+  asrApiModelInputEl?.addEventListener("input", markAsrApiDirty);
+  asrApiKeyInputEl?.addEventListener("input", markAsrApiDirty);
 
   const setAsrApiTestStatus = (mode, text, title = "") => {
     if (!asrApiTestStatusEl) return;
@@ -2256,16 +2520,20 @@ export function initSettingsView(container, ctx) {
       patch.asr_model = "custom";
       patch.asr_engine = "openai_api";
     }
+    const submitSeq = formState.asrApi.editSeq;
     asrApiSaveBtn.disabled = true;
     try {
-      await updateSettings(patch);
-      formDirty.asrApi = false;
-      apiKeyInput.value = "";
-      syncUI();
-      setAsrApiTestStatus("", "");
-      toast.success("ASR API 配置已保存", 2000);
-    } catch {
-      syncUI();
+      const ok = await savePatch(patch, "ASR API 配置已保存", {
+        section: "asrApi",
+        toastMs: 2000,
+        submitSeq,
+      });
+      if (ok) {
+        if (formState.asrApi.editSeq === submitSeq && formState.asrApi.inFlight === 0) {
+          apiKeyInput.value = "";
+        }
+        setAsrApiTestStatus("", "");
+      }
     } finally {
       asrApiSaveBtn.disabled = false;
     }
@@ -2280,17 +2548,29 @@ export function initSettingsView(container, ctx) {
       danger: true,
     });
     if (!ok) return;
+    const submitSeq = formState.asrApi.editSeq;
     asrApiClearKeyBtn.disabled = true;
-    try {
-      await updateSettings({ asr_clear_api_key: true });
-      const apiKeyInput = container.querySelector("#set-asr-api-key");
-      if (apiKeyInput) apiKeyInput.value = "";
-      syncAsrApiDirty();
-      setAsrApiTestStatus("", "");
-      toast.success("已清除保存的 ASR API Key", 2000);
-    } catch {
-      syncUI();
-    }
+    const cleared = await enqueueSectionTask("asrApi", async () => {
+      try {
+        await updateSettings({ asr_clear_api_key: true });
+        const apiKeyInput = container.querySelector("#set-asr-api-key");
+        if (apiKeyInput && formState.asrApi.editSeq === submitSeq && formState.asrApi.inFlight <= 1) {
+          apiKeyInput.value = "";
+          if (
+            String(asrApiUrlInputEl?.value || "") === String(store.settings.asr_api_base_url || "") &&
+            String(asrApiModelInputEl?.value || "") === String(store.settings.asr_api_model || "")
+          ) {
+            markSectionSaved("asrApi", submitSeq);
+          }
+        }
+        setAsrApiTestStatus("", "");
+        toast.success("已清除保存的 ASR API Key", 2000);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    if (!cleared) syncUI();
   });
 
   asrApiTestBtn?.addEventListener("click", async () => {
@@ -2340,15 +2620,12 @@ export function initSettingsView(container, ctx) {
   const llmClearKeyBtn = container.querySelector("#set-llm-clear-key");
   const llmTestStatusEl = container.querySelector("#set-llm-test-status");
 
-  const syncLlmDirty = () => {
-    formDirty.llm =
-      String(llmUrlInputEl?.value || "") !== String(store.settings.llm_base_url || "") ||
-      String(llmModelInputEl?.value || "") !== String(store.settings.llm_model || "") ||
-      String(llmKeyInputEl?.value || "") !== "";
+  const markLlmDirty = () => {
+    markSectionDirty("llm");
   };
-  llmUrlInputEl?.addEventListener("input", syncLlmDirty);
-  llmModelInputEl?.addEventListener("input", syncLlmDirty);
-  llmKeyInputEl?.addEventListener("input", syncLlmDirty);
+  llmUrlInputEl?.addEventListener("input", markLlmDirty);
+  llmModelInputEl?.addEventListener("input", markLlmDirty);
+  llmKeyInputEl?.addEventListener("input", markLlmDirty);
 
   const setLlmTestStatus = (mode, text, title = "") => {
     if (!llmTestStatusEl) return;
@@ -2369,16 +2646,20 @@ export function initSettingsView(container, ctx) {
     if (apiKey) {
       patch.llm_api_key = apiKey;
     }
+    const submitSeq = formState.llm.editSeq;
     llmSaveBtn.disabled = true;
     try {
-      await updateSettings(patch);
-      formDirty.llm = false;
-      apiKeyInput.value = "";
-      syncUI();
-      setLlmTestStatus("", "");
-      toast.success("LLM 接口配置已保存", 2000);
-    } catch {
-      syncUI();
+      const ok = await savePatch(patch, "LLM 接口配置已保存", {
+        section: "llm",
+        toastMs: 2000,
+        submitSeq,
+      });
+      if (ok) {
+        if (formState.llm.editSeq === submitSeq && formState.llm.inFlight === 0) {
+          apiKeyInput.value = "";
+        }
+        setLlmTestStatus("", "");
+      }
     } finally {
       llmSaveBtn.disabled = false;
     }
@@ -2393,17 +2674,29 @@ export function initSettingsView(container, ctx) {
       danger: true,
     });
     if (!ok) return;
+    const submitSeq = formState.llm.editSeq;
     llmClearKeyBtn.disabled = true;
-    try {
-      await updateSettings({ llm_clear_api_key: true });
-      const apiKeyInput = container.querySelector("#set-llm-api-key");
-      if (apiKeyInput) apiKeyInput.value = "";
-      syncLlmDirty();
-      setLlmTestStatus("", "");
-      toast.success("已清除保存的 API Key", 2000);
-    } catch {
-      syncUI();
-    }
+    const cleared = await enqueueSectionTask("llm", async () => {
+      try {
+        await updateSettings({ llm_clear_api_key: true });
+        const apiKeyInput = container.querySelector("#set-llm-api-key");
+        if (apiKeyInput && formState.llm.editSeq === submitSeq && formState.llm.inFlight <= 1) {
+          apiKeyInput.value = "";
+          if (
+            String(llmUrlInputEl?.value || "") === String(store.settings.llm_base_url || "") &&
+            String(llmModelInputEl?.value || "") === String(store.settings.llm_model || "")
+          ) {
+            markSectionSaved("llm", submitSeq);
+          }
+        }
+        setLlmTestStatus("", "");
+        toast.success("已清除保存的 API Key", 2000);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    if (!cleared) syncUI();
   });
 
   llmTestBtn.addEventListener("click", async () => {
@@ -2521,7 +2814,7 @@ export function initSettingsView(container, ctx) {
 // ============================================================================
 
 export function openRuntimeSwitchModal(ctx) {
-  const { api, bus, store, toast, modal, escapeHtml, refreshBootstrap } = ctx;
+  const { api, bus, store, toast, modal, escapeHtml, refreshBootstrap, getBootstrapProbeSeq } = ctx;
   const boot = store.bootstrap || {};
   const compat = _getRuntimeCompat(boot) || _getRuntimeCompat(store.updateInfo);
   const profiles = _getRuntimeProfiles(compat);
@@ -2535,19 +2828,18 @@ export function openRuntimeSwitchModal(ctx) {
 
   let selectedProfile = "auto";
   let switching = false;
-  let taskStarted = false;
   let closed = false;
   let unsub = null;
-  let unsubReconcile = null;
+  let reconciler = null;
 
   const cleanupSub = () => {
     if (unsub) {
       unsub();
       unsub = null;
     }
-    if (unsubReconcile) {
-      unsubReconcile();
-      unsubReconcile = null;
+    if (reconciler) {
+      reconciler.dispose();
+      reconciler = null;
     }
   };
 
@@ -2731,7 +3023,6 @@ export function openRuntimeSwitchModal(ctx) {
 
           if (ev.status === "complete") {
             switching = false;
-            taskStarted = false;
             setLocked(false);
             cleanupSub();
             progWrap?.classList.add("is-complete");
@@ -2755,7 +3046,6 @@ export function openRuntimeSwitchModal(ctx) {
             }
           } else if (ev.status === "error") {
             switching = false;
-            taskStarted = false;
             setLocked(false);
             cleanupSub();
             setControlsDisabled(false);
@@ -2769,23 +3059,38 @@ export function openRuntimeSwitchModal(ctx) {
 
         cleanupSub();
         unsub = bus.on("runtime_progress", (ev) => {
+          reconciler?.noteLiveProgress();
           handleRuntimeProgress(ev);
         });
-        unsubReconcile = bus.on("bootstrap:reconcile", (data) => {
-          if (closed || !switching || !taskStarted) return;
-          const task = data?.tasks?.runtime_progress;
-          if (!task || task.status === "idle") {
+        reconciler = createTaskReconciler({
+          bus,
+          refreshBootstrap,
+          getProbeSeq: getBootstrapProbeSeq,
+          isActive: () => !closed && switching,
+          onData: (data) => {
+            const task = data?.tasks?.runtime_progress;
+            if (!task || task.status === "idle") {
+              switching = false;
+              setLocked(false);
+              cleanupSub();
+              setControlsDisabled(false);
+              syncOptionUI();
+              if (msgEl) msgEl.textContent = "连接已恢复，运行库切换任务已结束，当前环境状态已同步。";
+              toast.info("连接已恢复，运行库切换任务已结束并已解除锁定", 5000);
+              return;
+            }
+            handleRuntimeProgress(task, { skipRefresh: true });
+          },
+          onExhausted: () => {
             switching = false;
-            taskStarted = false;
             setLocked(false);
             cleanupSub();
             setControlsDisabled(false);
             syncOptionUI();
-            if (msgEl) msgEl.textContent = "连接已恢复，运行库切换任务已结束，当前环境状态已同步。";
-            toast.info("连接已恢复，运行库切换任务已结束并已解除锁定", 5000);
-            return;
-          }
-          handleRuntimeProgress(task, { skipRefresh: true });
+            progWrap?.classList.add("is-error");
+            if (msgEl) msgEl.textContent = "连接已恢复，但状态同步多次失败，已解除锁定，请刷新检查环境。";
+            toast.warn("连接恢复后无法获取运行库切换状态，已解除锁定，请检查环境或重试", 6000);
+          },
         });
       };
 
@@ -2800,7 +3105,6 @@ export function openRuntimeSwitchModal(ctx) {
         if (switching) return;
         const relaunch = Boolean(relaunchChk?.checked);
         switching = true;
-        taskStarted = false;
         setLocked(true, "运行库正在切换中，请等待完成");
         setControlsDisabled(true);
         progWrap?.classList.remove("is-hidden", "is-error", "is-complete");
@@ -2815,11 +3119,11 @@ export function openRuntimeSwitchModal(ctx) {
             target_profile: selectedProfile,
             relaunch,
           });
-          taskStarted = true;
+          if (closed || !switching) return;
+          reconciler?.markStarted();
         } catch (err) {
           if (closed) return;
           switching = false;
-          taskStarted = false;
           setLocked(false);
           cleanupSub();
           setControlsDisabled(false);
@@ -2836,7 +3140,6 @@ export function openRuntimeSwitchModal(ctx) {
       const activeTask = store.bootstrap?.tasks?.runtime_progress;
       if (activeTask && activeTask.status === "running") {
         switching = true;
-        taskStarted = true;
         setLocked(true, "运行库正在切换中，请等待完成");
         setControlsDisabled(true);
         progWrap?.classList.remove("is-hidden", "is-error", "is-complete");
@@ -2845,6 +3148,7 @@ export function openRuntimeSwitchModal(ctx) {
         if (pctEl) pctEl.textContent = `${pct}%`;
         if (fillEl) fillEl.style.width = `${pct}%`;
         attachProgressListener(Boolean(relaunchChk?.checked));
+        reconciler?.markStarted();
       }
     },
     onClose: () => {
@@ -2861,13 +3165,12 @@ export function openRuntimeSwitchModal(ctx) {
 // ============================================================================
 
 export async function openUpdaterModal(ctx) {
-  const { api, bus, store, toast, modal, escapeHtml, setUpdateIndicator, refreshBootstrap } = ctx;
+  const { api, bus, store, toast, modal, escapeHtml, setUpdateIndicator, refreshBootstrap, getBootstrapProbeSeq } = ctx;
 
   let unsub = null;
-  let unsubReconcile = null;
+  let reconciler = null;
   let closed = false;
   let applying = false;
-  let taskStarted = false;
   let checkSeq = 0;
 
   const cleanupSub = () => {
@@ -2875,9 +3178,9 @@ export async function openUpdaterModal(ctx) {
       unsub();
       unsub = null;
     }
-    if (unsubReconcile) {
-      unsubReconcile();
-      unsubReconcile = null;
+    if (reconciler) {
+      reconciler.dispose();
+      reconciler = null;
     }
   };
 
@@ -3167,7 +3470,6 @@ export async function openUpdaterModal(ctx) {
           : Boolean(rtChk && rtChk.checked && !rtChk.disabled);
 
         applying = true;
-        taskStarted = false;
         handle.setLocked(
           true,
           isRuntimeOnly ? "运行库升级正在进行中，请等待完成" : "软件更新正在下载应用中，请等待完成"
@@ -3188,7 +3490,6 @@ export async function openUpdaterModal(ctx) {
 
         const restoreOnError = () => {
           applying = false;
-          taskStarted = false;
           handle.setLocked(false);
           applyRestart.disabled = false;
           applyNoRestart.disabled = false;
@@ -3205,7 +3506,6 @@ export async function openUpdaterModal(ctx) {
 
           if (ev.status === "complete") {
             applying = false;
-            taskStarted = false;
             handle.setLocked(false);
             cleanupSub();
             wrap?.classList.add("is-complete");
@@ -3256,37 +3556,49 @@ export async function openUpdaterModal(ctx) {
 
         cleanupSub();
         unsub = bus.on("update_progress", (ev) => {
+          reconciler?.noteLiveProgress();
           handleUpdateProgress(ev);
         });
-        unsubReconcile = bus.on("bootstrap:reconcile", (data) => {
-          if (closed || !applying || !taskStarted) return;
-          const task = data?.tasks?.update_progress;
-          if (!task || task.status === "idle") {
-            cleanupSub();
-            const versionChanged = Boolean(
-              (data?.version && info?.current_version && data.version !== info.current_version) ||
-                (data?.build && info?.current_build && String(data.build) !== String(info.current_build))
-            );
-            if (versionChanged) {
-              applying = false;
-              taskStarted = false;
-              handle.setLocked(false);
-              wrap?.classList.add("is-complete");
-              if (pctEl) pctEl.textContent = "100%";
-              if (fillEl) fillEl.style.width = "100%";
-              closeBtn.disabled = false;
-              closeBtn.textContent = "完成";
-              setUpdateIndicator(false);
-              if (msgEl) msgEl.textContent = `连接已恢复，已切换至新版本 v${data.version}`;
-              toast.success(`连接已恢复，更新已生效（v${data.version}）`, 5200);
-            } else {
-              restoreOnError();
-              if (msgEl) msgEl.textContent = "连接已恢复，服务端更新任务已结束，当前状态已同步。";
-              toast.info("连接已恢复，更新任务已结束并已解除锁定", 5000);
+        reconciler = createTaskReconciler({
+          bus,
+          refreshBootstrap,
+          getProbeSeq: getBootstrapProbeSeq,
+          isActive: () => !closed && applying,
+          onData: (data) => {
+            const task = data?.tasks?.update_progress;
+            if (!task || task.status === "idle") {
+              cleanupSub();
+              const versionChanged = Boolean(
+                (data?.version && info?.current_version && data.version !== info.current_version) ||
+                  (data?.build && info?.current_build && String(data.build) !== String(info.current_build))
+              );
+              if (versionChanged) {
+                applying = false;
+                handle.setLocked(false);
+                wrap?.classList.add("is-complete");
+                if (pctEl) pctEl.textContent = "100%";
+                if (fillEl) fillEl.style.width = "100%";
+                closeBtn.disabled = false;
+                closeBtn.textContent = "完成";
+                setUpdateIndicator(false);
+                if (msgEl) msgEl.textContent = `连接已恢复，已切换至新版本 v${data.version}`;
+                toast.success(`连接已恢复，更新已生效（v${data.version}）`, 5200);
+              } else {
+                restoreOnError();
+                if (msgEl) msgEl.textContent = "连接已恢复，服务端更新任务已结束，当前状态已同步。";
+                toast.info("连接已恢复，更新任务已结束并已解除锁定", 5000);
+              }
+              return;
             }
-            return;
-          }
-          handleUpdateProgress(task, { skipRefresh: true });
+            handleUpdateProgress(task, { skipRefresh: true });
+          },
+          onExhausted: () => {
+            cleanupSub();
+            restoreOnError();
+            wrap?.classList.add("is-error");
+            if (msgEl) msgEl.textContent = "连接已恢复，但状态同步多次失败，已解除锁定，请重新检查更新。";
+            toast.warn("连接恢复后无法获取更新状态，已解除锁定，请重新检查更新", 6000);
+          },
         });
 
         try {
@@ -3294,7 +3606,8 @@ export async function openUpdaterModal(ctx) {
             relaunch,
             apply_runtime_migration: applyRuntimeMigration,
           });
-          taskStarted = true;
+          if (closed || !applying) return;
+          reconciler?.markStarted();
         } catch (err) {
           if (closed) return;
           cleanupSub();

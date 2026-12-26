@@ -13,6 +13,7 @@ $assetRoot = if ($env:VOICE_EXTRACT_ASSET_ROOT) { $env:VOICE_EXTRACT_ASSET_ROOT 
 $modelRoot = if ($env:VOICE_EXTRACT_MODEL_ROOT) { $env:VOICE_EXTRACT_MODEL_ROOT } else { Join-Path $assetRoot 'model' }
 $uvrModel = if ($env:VOICE_EXTRACT_UVR_MODEL) { $env:VOICE_EXTRACT_UVR_MODEL } else { Join-Path $assetRoot 'models\uvr5\HP2_all_vocals.pth' }
 $asrRoot = if ($env:VOICE_EXTRACT_ASR_MODELS) { $env:VOICE_EXTRACT_ASR_MODELS } else { Join-Path $modelRoot 'stt' }
+$senseVoiceRoot = if ($env:VOICE_EXTRACT_SENSEVOICE_MODEL) { $env:VOICE_EXTRACT_SENSEVOICE_MODEL } else { Join-Path $asrRoot 'sensevoice-small-onnx' }
 $whisperCache = if ($env:VOICE_EXTRACT_WHISPER_CACHE) { $env:VOICE_EXTRACT_WHISPER_CACHE } else { Join-Path $modelRoot 'stt\whisper\hf_cache' }
 
 function Fetch-File {
@@ -90,7 +91,7 @@ Fetch-File 'https://github.com/guhechudaisuki/-Voice-Extractor/raw/main/models/p
 if ($AsrModel -in 'sensevoice_small','all') {
     $senseVoice = 'https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main'
     foreach ($name in 'model.int8.onnx','tokens.txt') {
-        Fetch-File ("{0}/{1}?download=true" -f $senseVoice, $name) (Join-Path $modelRoot "stt\sensevoice-small-onnx\$name")
+        Fetch-File ("{0}/{1}?download=true" -f $senseVoice, $name) (Join-Path $senseVoiceRoot $name)
     }
 }
 

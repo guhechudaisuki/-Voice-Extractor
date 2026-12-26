@@ -341,10 +341,11 @@ class IdentitySupportMethods:
 
     def _apply_cluster_identity(self, stem, references, negative_reference_groups,
                                 verifier, profile, split_result, accepted_turns, rejected,
-                                target, job_id, progress):
+                                target, job_id, progress, *, source_name=""):
         """Audit failures are recorded; enforce failures must stop export."""
         if self.options.cluster_identity_mode == "off":
             return
+        meta = {"source_stem": str(stem), "source_name": source_name or target.name, "job_id": job_id}
         try:
             from ..nextgen.cluster_runtime import ClusterAnalyzer
             from ..nextgen.cluster_reporting import summarize
@@ -624,7 +625,7 @@ class IdentitySupportMethods:
                     mode=self.options.cluster_identity_mode, changes=changes,
                     branch_validation=getattr(self.options, 'branch_validation', True),
                     local_windows=local, provenance=analyzer.provenance(),
-                    meta={"source_stem": str(stem), "source_name": target.name, "job_id": job_id},
+                    meta=meta,
                 )
                 self._trace_spans("cluster_target_members", [
                     t for t in cluster_turns if cluster_result.membership[t.index]])
@@ -657,6 +658,6 @@ class IdentitySupportMethods:
             self._cluster_report = {
                 "mode": "audit", "reason": "audit_failed", "clusters": [],
                 "target_cluster_id": None, "error": f"{type(exc).__name__}: {exc}",
-                "meta": {"source_stem": str(stem), "source_name": target.name, "job_id": job_id},
+                "meta": meta,
             }
             progress(0.80, f"簇审计失败，继续原提取流程：{type(exc).__name__}: {exc}")

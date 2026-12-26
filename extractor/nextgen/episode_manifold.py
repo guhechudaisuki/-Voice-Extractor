@@ -80,6 +80,7 @@ class EpisodeManifold:
         self.reference_matrices = {}
         self.direction_spread = {}
         self.rival_subspaces = {}
+        self._rival_cluster_ids = ()
         self._rival_vectors = {}
         self._subspace_cache = {}
         self.calibrators = {}
@@ -197,6 +198,8 @@ class EpisodeManifold:
 
     def fit_competitors(self, turns, clusters, analyzer=None):
         """Keep each rival's register space separate, using its coherent members."""
+        clusters = tuple(clusters)
+        self._rival_cluster_ids = tuple(cluster.cluster_id for cluster in clusters)
         by_index = {turn.index: turn for turn in turns if turn.usable}
         for channel in ("primary", "secondary"):
             spaces, raw_spaces = [], []
@@ -352,7 +355,18 @@ class EpisodeManifold:
             self._subspace_cache[key] = RegisterSubspace([*references, *anchors], weights)
         return self._subspace_cache[key]
 
-    def geometry(self, primary, secondary, start, end, exclude_span=None, observations=None):
+    def geometry(self, primary, secondary, start, end, exclude_span=None, observations=None,
+                 *, excluded_cluster_ids=()):
+        excluded = set(excluded_cluster_ids)
+        keep = ([i for i, cid in enumerate(self._rival_cluster_ids) if cid not in excluded]
+                if excluded else None)
+
+        def rival_spaces(channel):
+            spaces = self.rival_subspaces[channel]
+            if keep is not None and len(spaces) == len(self._rival_cluster_ids):
+                return [spaces[i] for i in keep]
+            return spaces
+
         primary = self._geometry_vector('primary',primary)
         secondary = self._geometry_vector('secondary',secondary)
         domain = 'episode_whitened' if self.whiteners else 'original'
@@ -363,7 +377,7 @@ class EpisodeManifold:
             margins = {}
             for channel, vector in (("primary", primary), ("secondary", secondary)):
                 target = self._target_subspace(channel, ()).residual(vector)
-                rivals = self.rival_subspaces[channel]
+                rivals = rival_spaces(channel)
                 if rivals:
                     rival = min(space.residual(vector) for space in rivals)
                     margins[channel] = (rival-target) / max(rival+target, _EPS)
@@ -378,7 +392,11 @@ class EpisodeManifold:
             distances[channel] = np.maximum(0., 1. - self._geometry_anchors[channel][indexes] @ probe) / radius
             rivals = self._geometry_competitors[channel]
             if rivals is not None and len(rivals):
-                rival_distances[channel] = float(np.maximum(0., 1. - rivals @ probe).min() / radius)
+                similarities = rivals @ probe
+                if keep is not None and len(rivals) == len(self._rival_cluster_ids):
+                    similarities = similarities[keep]
+                if len(similarities):
+                    rival_distances[channel] = float(np.maximum(0., 1. - similarities).min() / radius)
             weights[channel] = self.reliability[channel]
         observations = observations or {}
         invariant = [(float(observations[c]) - self.floors[c]) / self.scales[c]
@@ -399,12 +417,15 @@ class EpisodeManifold:
         target_distance = float(affinity @ joint[selected])
         margins, projection = {}, {}
         for channel, rival in rival_distances.items():
+            spaces = rival_spaces(channel)
+            if not spaces:
+                continue
             target = float(affinity @ distances[channel][selected])
             graph_margin = (rival - target) / max(rival + target, _EPS)
             probe = primary if channel == "primary" else secondary
             target_space = self._target_subspace(channel, indexes)
             target_residual = target_space.residual(probe)
-            rival_residual = min((space.residual(probe) for space in self.rival_subspaces[channel]), default=1.)
+            rival_residual = min(space.residual(probe) for space in spaces)
             projection_margin = (rival_residual - target_residual) / max(rival_residual + target_residual, _EPS)
             margins[channel] = (graph_margin + projection_margin) / 2.
             projection[channel] = {"target_residual": target_residual, "rival_residual": rival_residual,

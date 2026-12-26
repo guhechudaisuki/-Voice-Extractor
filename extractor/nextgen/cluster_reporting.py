@@ -153,6 +153,7 @@ def summarize(result, turns, review: list[dict]) -> dict:
                 "cluster_margin_secondary": round(margin_s, 5) if nearest_s else None,
                 "nearest_cluster_primary": nearest_p[1] if nearest_p else None,
                 "nearest_cluster_secondary": nearest_s[1] if nearest_s else None}
+    target_spans = result.diagnostics.get("turn_clean_spans") or {}
     for cluster in result.clusters:
         members = [
             {
@@ -162,8 +163,9 @@ def summarize(result, turns, review: list[dict]) -> dict:
                 ],
                 "speech_seconds": round(turns[index].speech_seconds, 3),
                 **member_geometry(index, cluster),
-                "accepted_by_cluster": bool(
-                    result.membership[index] and index in set(cluster.members)
+                "accepted_by_cluster": bool(cluster.is_target and result.membership[index]),
+                "contains_target_speech": bool(
+                    not cluster.is_target and (result.membership[index] or target_spans.get(str(index)))
                 ),
             }
             for index in cluster.members

@@ -121,22 +121,30 @@ class MediaTests(Workspace):
 
     def test_alignment_uses_selected_audio_relative_to_video(self):
         self.assertEqual(media_cache.SCHEMA_VERSION, 11)
-        for video, start, expected in (
-            (7, 9, "adelay=2000:all=1"), (7, 6.5, "atrim=start=0.500000,asetpts=PTS-STARTPTS"),
-            (1000, 1000, None), (0, -0.021333, None),
+        for container, video, start, offset, expected in (
+            (5, 7, 9, 2, "adelay=2000:all=1"),
+            (6.5, 7, 6.5, .5, "asetpts=PTS-STARTPTS,atrim=start=0.500000,asetpts=PTS-STARTPTS"),
+            (1000, 1000, 1000, 0, None), (0, 0, -0.021333, 0, None),
         ):
             with self.subTest(video=video, start=start):
+                # Each probe is cached by the source path and its stat metadata.
+                source = self.root / f"ep-{start}.ts"
+                source.touch()
                 streams = [
                     dict(index=0, codec_type="video", start_time=str(video)),
-                    dict(index=1, codec_type="audio", start_time="3", disposition={"default": 1}),
+                    dict(index=1, codec_type="audio", start_time=str(container), disposition={"default": 1}),
                     dict(index=3, codec_type="audio", start_time=str(start)),
                 ]
-                probe = SimpleNamespace(stdout=json.dumps({"streams": streams}))
-                with patch.object(audio, "_run", side_effect=[probe, None]) as run:
-                    audio.normalize_audio(self.root / "ep.ts", self.root / "out.wav", audio_stream_index=3)
-                cmd = run.call_args.args[0]
+                probe = SimpleNamespace(stdout=json.dumps({"streams": streams, "format": {"start_time": str(container)}}))
+                with patch.object(audio, "_run", return_value=probe) as run:
+                    audio.normalize_audio(source, self.root / "out.wav", audio_stream_index=3)
+                    cmd = run.call_args.args[0]
+                    self.assertEqual(audio.video_start_offset(source), offset)
+                    audio.write_video_clip(source, self.root / "out.mp4", 1.25, 3)
+                    clip = run.call_args.args[0]
                 self.assertEqual(cmd[cmd.index("-map") + 1], "0:3")
                 self.assertEqual(cmd[cmd.index("-af") + 1] if "-af" in cmd else None, expected)
+                self.assertEqual(float(clip[clip.index("-ss") + 1]), 1.25 + offset)
 
     def test_embedded_mov_text_and_external_casefold(self):
         movie = self.root / "Ep01.mp4"
@@ -166,6 +174,7 @@ class MediaTests(Workspace):
                 for call in calls:
                     bound = inspect.signature(IdentityInput).bind(*call.args, **{v.arg: v.value for v in call.keywords})
                     self.assertEqual(ast.unparse(bound.arguments["target"]), "raw_original", f"{path}:{call.lineno}")
+                    self.assertEqual(ast.unparse(bound.arguments["source_name"]), "target.name", f"{path}:{call.lineno}")
                 normalized = [(n.targets[0].id, n.value) for n in ast.walk(tree) if isinstance(n, ast.Assign)
                               and isinstance(n.targets[0], ast.Name) and isinstance(n.value, ast.Call)
                               and isinstance(n.value.func, ast.Attribute) and n.value.func.attr == "normalize_audio"]
@@ -174,6 +183,33 @@ class MediaTests(Workspace):
                                             for k in expr.keywords) for key, expr in normalized))
                 self.assertTrue(any(key == "raw_original" and ast.unparse(expr.args[0]) == "target_normalized"
                                     for key, expr in normalized))
+
+    def test_cluster_report_names_media_while_analyzing_raw_track(self):
+        from extractor.nextgen import cluster_runtime
+        from extractor.nextgen.identity_cluster import AssignResult
+        from extractor.stages import s05_identity
+        from extractor.stages.identity_support import IdentitySupportMethods
+
+        pipeline = IdentitySupportMethods()
+        pipeline.options = common.PipelineOptions(cluster_cross_episode_pool=False, cluster_wavlm_channel=False,
+                                                  cluster_wespeaker_arbitration=False, branch_validation=False)
+        pipeline.device, pipeline._stage_audit, pipeline._pitch_guard = "cpu", None, None
+        pipeline._reference_sha256 = pipeline._speaker_change_points = pipeline._raw_blocked_spans = ()
+        pipeline._trace_spans = Mock()
+        spans = [TimeSpan(0, 1)]
+        value = IdentityInput(
+            pipeline=pipeline, waveform=np.ones(16000, dtype=np.float32).view(Samples), spans=spans, vad=spans,
+            verifier=Mock(), profile=SimpleNamespace(primary=SimpleNamespace(suggested_threshold=.7)),
+            exclusions=[], rejected=[], stem=self.root / "target_vocals.wav", references=[], negative_references=[],
+            target=self.root / "target_raw_16k.wav", source_sha256="a" * 64, job_id="ep01",
+            progress=common._noop_progress, source_name="ep01.mkv",
+        )
+        with patch.object(s05_identity, "resource_key", return_value=()), \
+                patch.object(cluster_runtime, "ClusterAnalyzer") as analyzer:
+            analyzer.return_value.analyze.return_value = ([], AssignResult((), None, (), (), "no_turns"), {})
+            s05_identity.ContinuousIdentityStage().run(value)
+        self.assertEqual(analyzer.call_args.kwargs["raw_stem"], value.target)
+        self.assertEqual(pipeline._cluster_report["meta"]["source_name"], "ep01.mkv")
 
     def test_windows_role_names(self):
         roles = multi._unique_role_specs([(name, ["ref.wav"]) for name in ("Con", "LPT1.wav", "con", "Connor")])
@@ -313,6 +349,9 @@ class CheckpointTests(Workspace):
         stale = cp.directory / "002_second"
         stale.mkdir()
         (stale / "stale.wav").touch()
+        backup = cp.directory / "002_人工备份" / "take.wav"
+        backup.parent.mkdir()
+        backup.write_bytes(b"manual take")
 
         def child(refs, target, **kwargs):
             self.assertEqual(target, self.targets[1])
@@ -328,6 +367,7 @@ class CheckpointTests(Workspace):
         pipeline.run.assert_called_once()
         self.assertEqual([r.output_dir for r in result.results], [folder, stale])
         self.assertFalse((stale / "stale.wav").exists())
+        self.assertEqual(backup.read_bytes(), b"manual take")
 
     def test_zip_replace_failure_preserves_finalizing_and_resumes(self):
         directory = self.root / new_batch_id()
@@ -369,6 +409,57 @@ class CheckpointTests(Workspace):
             self.assertEqual(archive.read("batch_manifest.json"), result.manifest_path.read_bytes())
         self.assertEqual(read_json(directory / "batch_state.json")["status"], "completed")
 
+    def test_cached_acoustic_evidence_still_checks_uncovered_subtitle_audio(self):
+        from extractor.stages import dual_track, s03_guards, s04_features
+
+        class Pipeline(multi.MultiSpeakerMethods, s01_media.S01MediaMethods, s03_guards.S03GuardsMethods):
+            device = "cpu"
+
+        class BeforeEmbeddings(Exception):
+            pass
+
+        pipeline = Pipeline()
+        pipeline.options = common.PipelineOptions(use_shot_boundaries=False, cluster_cross_episode_pool=False)
+        target = self.targets[0]
+        wave = np.full(64000, .1, dtype=np.float32).view(Samples)
+        sf.write(str(target), np.asarray(wave), 16000)
+        target.with_suffix(".srt").write_bytes(
+            b"1\n00:00:00,000 --> 00:00:01,000\ncovered\n\n"
+            b"2\n00:00:01,500 --> 00:00:02,500\nsong\n\n3\n00:00:03,000 --> 00:00:04,000\noverlap\n"
+        )
+        covered, song, overlap = TimeSpan(0, 1), TimeSpan(1.5, 2.5), TimeSpan(3, 4)
+        cues = [covered, song, overlap]
+        cache = dict(target_duration=4, initial_vad=[[0, 1]], raw_initial_vad=[], detector_spans=[[0, 1]],
+                     pre_singing_spans=[], residual_singing=[], overlap_evidence=[])
+        detectors = {common.PANNS_MODEL: Mock(), common.OVERLAP_MODEL: Mock()}
+        detectors[common.PANNS_MODEL].clean_spans.return_value = ([], [song])
+        detectors[common.OVERLAP_MODEL].clean_spans.return_value = ([], [overlap])
+        pipeline._merge_short_silence_same_speaker = Mock(return_value=[covered])
+        pipeline._split_micro_window_changes = Mock(return_value=[covered])
+        pipeline._prepare_discovery_pool_spans = Mock(return_value=cues)
+        pipeline._discover_remaining_speakers = Mock(side_effect=BeforeEmbeddings)
+        enter = self.stack.enter_context
+        enter(patch.dict(os.environ, VOICE_EXTRACT_PERSIST_CACHE="1"))
+        enter(patch.object(multi, "media_cache_dependencies", return_value={}))
+        enter(patch.object(common.SubtitleGuide, "load", return_value=Mock(aligned=True)))
+        enter(patch.object(dual_track, "cue_units", return_value=cues))
+        enter(patch.object(s04_features.FrameFeatureStage, "run", return_value=ExitStack()))
+        enter(patch.multiple(
+            common, media_cache_hit=Mock(return_value=self.root), load_media_cache=Mock(return_value=cache),
+            load_mono=Mock(return_value=wave),
+            DualSpeakerVerifier=Mock(), MODEL_POOL=Mock(), FunASRTools=Mock(),
+            pooled_encoder=lambda cls, device, model: detectors[model],
+        ))
+        with patch.object(multi, "_carve_discovery_track2", wraps=multi._carve_discovery_track2) as carve, \
+                self.assertRaises(BeforeEmbeddings):
+            pipeline.run_multi_many([], [target], export_all_speakers=True)
+        for detector in detectors.values():
+            detector.clean_spans.assert_called_once()
+            self.assertEqual(detector.clean_spans.call_args.args[1], [song, overlap])
+        self.assertEqual(carve.call_args.kwargs["track2_extra_singing"], [song])
+        self.assertEqual(carve.call_args.kwargs["track2_extra_overlap"], [overlap])
+        self.assertEqual(pipeline._discover_remaining_speakers.call_args.args[0], [covered])
+
     def test_uvr_failure_and_silent_stem_commit_empty_episodes_and_regroup(self):
         class Pipeline(multi.MultiSpeakerMethods, s01_media.S01MediaMethods):
             device = "cpu"
@@ -407,16 +498,51 @@ class CheckpointTests(Workspace):
         self.assertFalse(stale.exists())
         self.assertFalse((cp.directory / "_reorg_staging").exists())
 
+    def stage_speaker_replacement(self, cp):
+        root = cp.directory
+        clip = root / "speaker_01" / "001_first" / "audio" / "take.wav"
+        clip.parent.mkdir(parents=True)
+        clip.write_bytes(self.targets[0].read_bytes())
+        row = dict(speaker_kind="discovered", speaker_label="speaker_01", target_index=1,
+                   audio_file=clip.relative_to(root).as_posix(), start=0, end=1, accepted=True)
+        write_json(clip.parent.parent / "manifest.json", {"sentences": [dict(row, audio_file="audio/take.wav")]})
+        write_json(root / "batch_manifest.json", {
+            "batch_id": root.name, "mode": "zero_ref", "targets": [{"target": p.name} for p in self.targets],
+            "sentences": [row],
+        })
+        (root / "batch_manifest.csv").touch()
+        (root / "batch_transcript.srt").touch()
+        staging = root / "_reorg_staging"
+        (staging / "_snapshot").mkdir(parents=True)
+        (staging / "speaker_01").mkdir()
+        (staging / "speaker_01" / "new.wav").touch()
+        return clip
+
+    def test_regroup_refuses_to_replace_speaker_with_unmanaged_subtree(self):
+        for relative, unexpected in (("002_人工备份/keep.txt", "002_人工备份"), ("001_first/stage_audit.json", "stage_audit.json")):
+            with self.subTest(path=relative):
+                cp = self.checkpoint("zero_ref")
+                cp.save("finalizing", [1, 2])
+                clip = self.stage_speaker_replacement(cp)
+                speaker = cp.directory / "speaker_01"
+                extra = speaker / relative
+                extra.parent.mkdir(exist_ok=True)
+                extra.write_bytes(b'{"keep":true}')
+                with self.assertRaisesRegex(ValueError, "清单外") as blocked:
+                    multi._publish_reorganization(cp.directory, Path("."), {speaker.name}, {speaker.name})
+                self.assertIn(unexpected, str(blocked.exception))
+                self.assertEqual(extra.read_bytes(), b'{"keep":true}')
+                self.assertEqual(clip.read_bytes(), self.targets[0].read_bytes())
+                self.assertFalse((speaker / "new.wav").exists())
+
     @unittest.skipUnless((CLOUD / "run.py").is_file(), "Cloud checkout unavailable")
     def test_cloud_resume_replays_journal_and_accepts_only_one_uncommitted_episode(self):
         cp = self.checkpoint("zero_ref")
         root = cp.directory
         staging = root / "_reorg_staging"
         snapshot = staging / "_snapshot"
-        snapshot.mkdir(parents=True)
-        (root / "speaker_01").mkdir()
-        (staging / "speaker_01").mkdir()
-        (staging / "speaker_01" / "new.wav").touch()
+        cp.save("running", [1])
+        self.stage_speaker_replacement(cp)
         write_json(staging / "_publish.json", {"prefix": ".", "old": ["speaker_01"], "new": ["speaker_01"]})
         cp.save("running", [1], destination=snapshot)
         write_json(snapshot / "batch_manifest.json", {

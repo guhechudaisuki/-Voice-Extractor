@@ -12,6 +12,7 @@ $assetRoot = if ($env:VOICE_EXTRACT_ASSET_ROOT) { $env:VOICE_EXTRACT_ASSET_ROOT 
 $modelRoot = if ($env:VOICE_EXTRACT_MODEL_ROOT) { $env:VOICE_EXTRACT_MODEL_ROOT } else { Join-Path $assetRoot 'model' }
 $uvrModel = if ($env:VOICE_EXTRACT_UVR_MODEL) { $env:VOICE_EXTRACT_UVR_MODEL } else { Join-Path $assetRoot 'models\uvr5\HP2_all_vocals.pth' }
 $asrRoot = if ($env:VOICE_EXTRACT_ASR_MODELS) { $env:VOICE_EXTRACT_ASR_MODELS } else { Join-Path $modelRoot 'stt' }
+$senseVoiceRoot = if ($env:VOICE_EXTRACT_SENSEVOICE_MODEL) { $env:VOICE_EXTRACT_SENSEVOICE_MODEL } else { Join-Path $asrRoot 'sensevoice-small-onnx' }
 $whisperCache = if ($env:VOICE_EXTRACT_WHISPER_CACHE) { $env:VOICE_EXTRACT_WHISPER_CACHE } else { Join-Path $modelRoot 'stt\whisper\hf_cache' }
 $python = if ($env:VOICE_EXTRACT_PYTHON) { $env:VOICE_EXTRACT_PYTHON } else { Join-Path $assetRoot 'python\python.exe' }
 $ffmpeg = if ($env:VOICE_EXTRACT_FFMPEG) { $env:VOICE_EXTRACT_FFMPEG } else { Join-Path $assetRoot 'tools\ffmpeg.exe' }
@@ -52,7 +53,7 @@ $checks = @(
 )
 if ($AsrModel -in 'sensevoice_small','all') {
     foreach ($name in 'model.int8.onnx','tokens.txt') {
-        $checks += @{ Name="SenseVoice $name"; Path=(Join-Path $modelRoot "stt\sensevoice-small-onnx\$name") }
+        $checks += @{ Name="SenseVoice $name"; Path=(Join-Path $senseVoiceRoot $name) }
     }
 }
 if ($AsrModel -in 'funasr_paraformer','all') {

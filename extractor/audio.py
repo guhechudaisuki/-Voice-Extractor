@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -154,7 +155,7 @@ def has_video_stream(path: Path) -> bool:
             "-v",
             "error",
             "-select_streams",
-            "v:0",
+            "V:0",
             "-show_entries",
             "stream=index",
             "-of",
@@ -165,19 +166,44 @@ def has_video_stream(path: Path) -> bool:
     return bool(result.stdout.strip())
 
 
+@lru_cache(maxsize=32)
+def _probe_stream_starts(source: Path, mtime_ns: int, size: int) -> tuple[list[dict], dict | None, dict]:
+    probe = _run([
+        str(FFPROBE), "-v", "error", "-show_entries",
+        "format=start_time:stream=index,codec_type,start_time,channels:stream_disposition=default,attached_pic",
+        "-of", "json", win_cli_path(source),
+    ])
+    data = json.loads(probe.stdout)
+    streams = data["streams"]
+    video = next((s for s in streams if s.get("codec_type") == "video"
+                  and not s.get("disposition", {}).get("attached_pic")), None)
+    return streams, video, data.get("format") or {}
+
+
+def _stream_starts(source: Path) -> tuple[list[dict], dict | None, dict]:
+    stat = source.stat()
+    return _probe_stream_starts(source.absolute(), stat.st_mtime_ns, stat.st_size)
+
+
+def video_start_offset(source: Path) -> float:
+    """Translate video-relative clip times to FFmpeg's container-relative seek times."""
+    try:
+        _, video, container = _stream_starts(source)
+        if video is None:
+            return 0.0
+        rel = round(float(video["start_time"]) - float(container.get("start_time") or 0.0), 6)
+    except (OSError, RuntimeError, KeyError, TypeError, ValueError, OverflowError, AttributeError) as exc:
+        LOGGER.debug("无法读取视频相对容器起点，保持原切片时间：%s：%s", source, exc)
+        return 0.0
+    return rel if 0.05 < rel < 60.0 else 0.0
+
+
 def _audio_alignment_filter(source: Path, audio_stream_index: int | None) -> str | None:
     """Use the video origin, never the container's absolute time base."""
     if source.suffix.lower() == ".wav":
         return None
     try:
-        probe = _run([
-            str(FFPROBE), "-v", "error", "-show_entries",
-            "stream=index,codec_type,start_time,channels:stream_disposition=default,attached_pic",
-            "-of", "json", win_cli_path(source),
-        ])
-        streams = json.loads(probe.stdout)["streams"]
-        video = next((s for s in streams if s.get("codec_type") == "video"
-                      and not s.get("disposition", {}).get("attached_pic")), None)
+        streams, video, _ = _stream_starts(source)
         if video is None:
             return None
         audio = [s for s in streams if s.get("codec_type") == "audio"]
@@ -199,7 +225,7 @@ def _audio_alignment_filter(source: Path, audio_stream_index: int | None) -> str
     if 0.05 < delta < 60.0:
         return f"adelay={round(delta * 1000)}:all=1"
     if -60.0 < delta < -0.05:
-        return f"atrim=start={abs(delta):.6f},asetpts=PTS-STARTPTS"
+        return f"asetpts=PTS-STARTPTS,atrim=start={abs(delta):.6f},asetpts=PTS-STARTPTS"
     return None
 
 
@@ -606,13 +632,13 @@ def write_video_clip(
             "error",
             "-y",
             "-ss",
-            f"{max(0.0, start):.3f}",
+            f"{max(0.0, start) + video_start_offset(source):.6f}",
             "-i",
             win_cli_path(source),
             "-t",
             f"{duration:.3f}",
             "-map",
-            "0:v:0?",
+            "0:V:0?",
             "-map",
             audio_map,
             "-sn",

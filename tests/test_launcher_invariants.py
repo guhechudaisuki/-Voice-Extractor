@@ -102,16 +102,16 @@ class StudioTests(Workspace):
 
     def test_seed_publication_replaces_owned_files_and_rolls_back_after_manifest(self):
         role = self.root / "seeds" / "Voice"
-        manual = pcm(role / "Voice_09.wav", level=321)
-        old = pcm(role / "Voice_02.wav", level=432)
-        previous = pcm(role / "Voice_01.wav", level=543).read_bytes()
+        manual = pcm(role / "Voice_01.wav", level=321)
+        published = pcm(role / "Voice_02.wav", level=543)
+        old = pcm(role / "Voice_03.wav", level=432)
         managed = role / ".managed_seeds.json"
-        write_json(managed, {"files": ["Voice_01.wav", old.name]})
+        write_json(managed, {"files": [published.name, old.name]})
         initial = snapshot(role)
         request = {"speaker_name": "Voice", "ordinals": [1]}
 
         def fail_annotation(*args, **kwargs):
-            self.assertEqual(read_json(managed)["files"], ["Voice_01.wav"])
+            self.assertEqual(read_json(managed)["files"], [published.name])
             self.assertFalse(old.exists())
             raise PermissionError("locked annotation")
 
@@ -122,10 +122,82 @@ class StudioTests(Workspace):
         self.assertEqual(studio.read_review(self.batch), {})
         result = self.backend.export_seeds("batch", request)
         self.assertEqual(result["count"], 1)
-        self.assertEqual(read_json(managed), {"files": ["Voice_01.wav"]})
-        self.assertNotEqual(Path(result["paths"][0]).read_bytes(), previous)
+        self.assertEqual(result["paths"], [str(published)])
+        self.assertEqual(read_json(managed), {"files": [published.name]})
+        self.assertNotEqual(published.read_bytes(), initial[published.name])
         self.assertEqual(manual.read_bytes(), initial[manual.name])
         self.assertFalse(old.exists())
+
+    def test_unfinished_batches_allow_review_but_block_structural_edits(self):
+        checkpoint = self.batch / "batch_state.json"
+        write_json(checkpoint, dict(status="running", mode="zero_ref", target_count=2))
+        self.assertIs(self.backend.batch_detail("batch")["regroup_pending"], True)
+        with self.assertRaisesRegex(ValueError, "人物重整"):
+            self.backend.save_review("batch", {"reviews": {"1": review(1, revised_text="草稿")}})
+        with self.assertRaisesRegex(ValueError, "人物重整"):
+            self.backend.save_seeds("batch", {"seed_overrides": {"1": True}, "audio_file": self.rows[0]["audio_file"]})
+        self.assertEqual(studio.read_review(self.batch), {})
+
+        edits = (
+            (self.backend.split_segment, {"ordinal": 1, "split_time": 1}),
+            (self.backend.merge_segments, {"ordinals": [1, 2], "mode": "concat"}),
+            (self.backend.excise_segment_intervals, {"ordinal": 1, "intervals": [[.5, 1]]}),
+            (self.backend.change_speaker, "rename", {"old_label": "Alice", "new_label": "Carol"}),
+            (self.backend.undo_batch_edit,),
+        )
+        for status, mode, count in (("running", "zero_ref", 1), ("finalizing", "single", 2)):
+            write_json(checkpoint, dict(status=status, mode=mode, target_count=count))
+            for edit, *args in edits:
+                with self.subTest(status=status, edit=edit.__name__), self.assertRaisesRegex(ValueError, "尚未完成"):
+                    edit("batch", *args)
+            text = f"{status} 期间的人工稿"
+            self.backend.save_review("batch", {"reviews": {"1": review(1, revised_text=text)}})
+            detail = self.backend.batch_detail("batch")
+            self.assertIs(detail["batch_completed"], False)
+            self.assertIs(detail["regroup_pending"], False)
+            self.assertEqual(detail["reviews"]["1"]["revised_text"], text)
+            self.assertEqual([seg["relative"] for seg in detail["segments"]], [r["audio_file"] for r in self.rows])
+
+    def test_finalizing_resume_only_requires_python(self):
+        target = self.root / "ep01.mkv"
+        write_json(self.batch / "batch_state.json", {
+            "status": "finalizing", "targets": [str(target)], "target_count": 1, "completed_indexes": [1],
+            "options": {"use_diarization": True, "use_stt": True, "asr_engine": "openai_api", "asr_model": "custom"},
+        })
+        write_json(self.manifest, {"targets": [{"target": target.name}], "sentences": self.rows})
+        # Stop at the real runtime gate, before any worker can be launched.
+        with patch.object(studio, "discover_any_python", return_value=None) as python, \
+                patch.object(studio, "scan_assets") as scan, patch.object(self.backend, "_asr_api_settings") as keys:
+            result = self.backend.start_job({"resume_batch_dir": "batch"})
+        python.assert_called_once()
+        scan.assert_not_called()
+        keys.assert_not_called()
+        self.assertTrue(result["missing_runtime"])
+        self.assertEqual(result["component_keys"], [])
+
+    def test_rename_rejects_stale_seed_and_undo_keeps_stt_from_moved_directory(self):
+        original = self.rows[0]["audio_file"]
+        self.rows[0]["stt_pending"] = True
+        write_json(self.manifest, {"sentences": self.rows, "speakers": [{"speaker_label": "Alice", "rel_dir": "Alice"}]})
+        with patch.object(self.backend, "_stt_available", return_value=True), \
+                patch.object(self.backend, "_ensure_stt_consumer"):
+            renamed = self.backend.change_speaker("batch", "rename", {"old_label": "Alice", "new_label": "Carol"})
+        moved = renamed["segments"][0]["relative"]
+        self.assertEqual(moved, "Carol/001_ep/audio/1.wav")
+        with self.assertRaisesRegex(ValueError, "片段列表已变化"):
+            self.backend.save_seeds("batch", {"seed_overrides": {"1": True}, "audio_file": original})
+        self.assertFalse(studio.read_review(self.batch).get("seed_overrides"))
+        self.backend.save_seeds("batch", {"seed_overrides": {"1": True}, "audio_file": moved})
+        with patch.object(self.backend, "_stt_selection", return_value=({"stt_language": "zh"}, None, None)), \
+                patch.object(self.backend, "_request_stt", return_value={"text": "改名后识别"}) as transcribe:
+            self.backend._stt_queue.put(None)
+            self.backend._consume_stt()
+        self.assertEqual(transcribe.call_args.args[0], self.batch / moved)
+        detail = self.backend.undo_batch_edit("batch")["detail"]
+        seg = detail["segments"][0]
+        self.assertEqual((seg["speaker_label"], seg["relative"], seg["text"]), ("Alice", original, "改名后识别"))
+        self.assertFalse(seg["stt_pending"])
+        self.assertEqual(detail["seed_overrides"], {"1": True})
 
     def test_structural_undo_recovers_after_partial_delete_and_keeps_later_edits(self):
         for row in self.rows:
@@ -177,14 +249,15 @@ class StudioTests(Workspace):
         self.rows[0]["whisper_text"] = "旧识别"
         self.save_manifest()
         studio.write_review(self.batch, {"reviews": {"1": item}})
-        first = self.backend.excise_segment_intervals("batch", {"ordinal": 1, "intervals": [[.5, 1]]})
+        # The second cut leaves 15 ms of the original red interval behind.
+        first = self.backend.excise_segment_intervals("batch", {"ordinal": 1, "intervals": [[.5, 1], [2.015, 2.5]]})
         self.assertEqual(first["stt_queued"], 0)
         seg = first["detail"]["segments"][0]
         self.assertEqual((seg["text"], seg["row"]["whisper_text"]), ("", ""))
         self.assertNotIn("partial_text", seg["review"])
         self.assertEqual(seg["review"]["label"], "partial")
-        self.assertEqual(seg["review"]["partial_intervals"], [[1.5, 2]])
-        second = self.backend.excise_segment_intervals("batch", {"ordinal": 1, "intervals": [[1.5, 2]]})
+        self.assertEqual(seg["review"]["partial_intervals"], [[1.5, 1.515]])
+        second = self.backend.excise_segment_intervals("batch", {"ordinal": 1, "intervals": [[1.5, 1.55]]})
         final = second["detail"]["reviews"]["1"]
         self.assertEqual(final["label"], "correct")
         self.assertNotIn("partial_intervals", final)
@@ -218,14 +291,47 @@ class StudioTests(Workspace):
         for row in self.rows:
             row["text"] = ""
         self.save_manifest()
-        with patch.object(self.backend, "_stt_available", return_value=True), \
-                patch.object(self.backend, "_ensure_stt_consumer"):
+        self.enter(patch.object(self.backend, "_ensure_stt_consumer"))
+        with patch.object(self.backend, "_stt_available", return_value=True):
             result = self.backend.transcribe_batch_segments(
                 "batch", {"auto": True, "scope": "missing_target", "speaker": "Bob"})
         self.assertEqual((result["queued"], result["ordinals"]), (1, [2]))
         self.assertEqual(self.backend._stt_queue.get_nowait(), (self.batch, self.rows[1]["audio_file"]))
         self.assertTrue(self.backend._stt_queue.empty())
         self.assertFalse(read_json(self.manifest)["sentences"][0].get("stt_pending"))
+
+        # Only the transcript changes between enqueue and dequeue, not the audio edit signature.
+        relative = self.rows[0]["audio_file"]
+        item = review(1, boundary_adjust={"left_delta": .2, "right_delta": 0}, revised_text="排队时的台词")
+        signature = studio._stt_edit_signature(item)
+        edited = dict(item, revised_text="排队期间的手工稿")
+        settings = {"asr_engine": "openai_api", "stt_language": "zh"}
+        self.enter(patch.object(self.backend, "_stt_selection", return_value=(settings, [], True)))
+        self.enter(patch.object(self.backend, "_stt_ffmpeg"))
+        for retry in (False, True):
+            with self.subTest(retry=retry):
+                self.backend.save_review("batch", {"reviews": {"1": item}})
+                self.assertTrue(self.backend._enqueue_effective_stt(self.batch, relative, 1, signature))
+                self.backend.save_review("batch", {"reviews": {"1": edited}, "manual_text_ordinals": [1]})
+                events = self.backend.events.subscribe()
+                self.addCleanup(self.backend.events.unsubscribe, events)
+                if retry:
+                    self.backend.transcribe_batch_segments("batch", {"scope": "current", "ordinal": 1})
+                    queued = self.backend._effective_stt_pending[self.batch.name, relative]
+                    self.assertEqual(queued.queued_text, edited["revised_text"])
+
+                with patch.object(self.backend, "_request_stt", return_value={"text": "主动重识结果"}) as recognize:
+                    self.backend._stt_queue.put(None)
+                    self.backend._consume_stt()
+                # A superseded task exits silently so only its replacement reports progress.
+                for status in (("running", "done") if retry else ("cancelled",)):
+                    name, event = events.get_nowait()
+                    self.assertEqual((name, event["status"], event["audio_file"]), ("segment_stt", status, relative))
+                self.assertTrue(events.empty())
+                self.assertNotIn((self.batch.name, relative), self.backend._effective_stt_pending)
+                self.assertEqual(recognize.call_count, 1 if retry else 0)
+                expected = dict(edited, revised_text="主动重识结果", boundary_stt_auto=True) if retry else edited
+                self.assertEqual(studio.read_review(self.batch)["reviews"]["1"], expected)
 
     def test_corpus_work_protects_sources_without_locking_other_batches(self):
         other = self.batch.with_name("other")
@@ -251,6 +357,10 @@ class StudioTests(Workspace):
                 thread = self.backend._background
                 try:
                     self.assertTrue(started.wait(2), self.backend._task_state)
+                    with patch.object(self.backend, "_activity", "llm_correction"):
+                        state = self.backend.jobs_state()
+                    self.assertEqual(state["activity"], "llm_correction")
+                    self.assertEqual(state["export_activity"], "merge" if operation == "merge" else "export")
                     self.assertTrue(self.backend.batch_lock.acquire(timeout=.5), "Global batch lock held by exporter")
                     self.backend.batch_lock.release()
                     with self.assertRaisesRegex(ValueError, "导出或合批"):
@@ -270,6 +380,7 @@ class StudioTests(Workspace):
                     thread.join(2)
                 self.assertFalse(thread.is_alive())
                 self.assertEqual(self.backend._task_state["export_progress"]["status"], "complete")
+                self.assertIsNone(self.backend.jobs_state()["export_activity"])
                 self.assertFalse(self.backend._busy_batches)
 
     def test_frozen_worker_install_root_and_termination(self):
@@ -350,13 +461,22 @@ class StudioTests(Workspace):
         reviews = {"1": review(1), "2": review(2)}
         archive = self.root / "export.zip"
         self.enter(patch.dict(sys.modules, {"launcher.corpus_curation": None}))
-        count = review_export.export_review_zip(self.batch, manifest, reviews, archive, export_format="cleaned_srt")
+        # Two short clips become one training sample, but both cues must precede the long third line.
+        tail = dict(self.rows[1], audio_file="Bob/001_ep/audio/3.wav", start=15, end=20, text="末句")
+        pcm(self.batch / tail["audio_file"], seconds=5)
+        with patch.object(acoustic_qc, "evaluate_clip_acoustics", return_value={"quality_grade": "Review"}):
+            count = review_export.export_review_zip(
+                self.batch, dict(manifest, sentences=[*self.rows, tail]), {**reviews, "3": review(3)}, archive,
+                export_format="cleaned_srt", condition_duration=True, min_duration=4,
+            )
         self.assertEqual(count, 2)
         with zipfile.ZipFile(archive) as z:
             srt = z.read("cleaned_verified.srt").decode()
             self.assertIn("00:00:01,000 --> 00:00:04,000\n台词2", srt)
             self.assertIn("00:00:08,000 --> 00:00:11,000\n台词1", srt)
+            self.assertIn("00:00:15,000 --> 00:00:20,000\n末句", srt)
             self.assertLess(srt.index("台词2"), srt.index("台词1"))
+            self.assertLess(srt.index("台词1"), srt.index("末句"))
         review_export.export_review_zip(self.batch, manifest, reviews, archive,
                                         export_format="cosyvoice2", speaker="New Voice")
         with zipfile.ZipFile(archive) as z:
@@ -370,6 +490,33 @@ class StudioTests(Workspace):
         clip = self.batch / self.rows[0]["audio_file"]
         clip.with_suffix(".txt").write_bytes("第一行\n\n 第二行 \n".encode())
         self.assertEqual(corpus_worker.audio_sidecar_text(clip), "第一行 第二行")
+
+    def test_gold_merge_skips_filtered_batch_and_publishes_later_clips(self):
+        from launcher import corpus_curation
+
+        other = self.batch.with_name("B")
+        gold = dict(self.rows[0], text="乙批台词", diagnostics={"acoustic_qc": {"quality_grade": "Gold"}})
+        pcm(other / gold["audio_file"])
+        batches = [(self.batch, read_json(self.manifest), {"1": review(1)}),
+                   (other, {"batch_id": other.name, "sentences": [gold]}, {"1": review(1)})]
+        archive = self.root / "gold.zip"
+
+        def master(source, destination, **kwargs):
+            shutil.copyfile(source, destination)
+            return {"output_lufs": kwargs["target_lufs"], "target_reached": True}
+
+        with patch.object(dataset_merger, "master_loudness", side_effect=master), \
+                patch.object(acoustic_qc, "evaluate_clip_acoustics", return_value={"quality_grade": "Gold"}), \
+                patch.multiple(corpus_curation, load_acoustic_tools=Mock(), acoustic_dimensions=Mock(return_value={}),
+                               write_curation=Mock(return_value={})):
+            dataset_merger.merge_datasets(batches, archive, min_quality_grade="Gold")
+        with zipfile.ZipFile(archive) as z:
+            report = json.loads(z.read("dataset_report.json"))
+            self.assertEqual([(b["batch_id"], b["selected"]) for b in report["batches"]], [("batch", 0), ("B", 1)])
+            self.assertEqual(report["batches"][0]["skipped_quality"], [1])
+            clip, = report["clips"]
+            self.assertEqual((clip["batch_id"], clip["text"], clip["quality_grade"]), ("B", "乙批台词", "Gold"))
+            self.assertIn(clip["path"], z.namelist())
 
 
 class ExportTests(Workspace):
@@ -412,21 +559,27 @@ class ExportTests(Workspace):
         live = resource / "launcher" / "Main.py"
         live.parent.mkdir(parents=True)
         live.write_bytes(b"old")
+        same = live.with_name("Helper.py")
+        same.write_bytes(b"unchanged")
         obsolete = resource / "obsolete.py"
         obsolete.write_bytes(b"old module")
         old_name, new_name = "launcher/Main.py", "launcher/main.py"
-        tracked = [old_name, obsolete.name]
+        same_old, same_new = "launcher/Helper.py", "launcher/helper.py"
+        tracked = [old_name, same_old, obsolete.name]
         program, state = resource / "program_manifest.json", resource / "update_state.json"
         write_json(program, {"sha256": "a" * 64, "files": tracked})
         write_json(state, {"tracked_files": tracked, "runtime_profile": "cu118"})
         payload = b"new"
         digest = hashlib.sha256(payload).hexdigest()
-        manifest = dict(version="test", build=updater.APP_BUILD + 1,
-                        files={new_name: dict(sha256=digest, size=len(payload), url="https://offline.invalid/main")})
+        manifest = dict(version="test", build=updater.APP_BUILD + 1, files={
+            new_name: dict(sha256=digest, size=len(payload), url="https://offline.invalid/main"),
+            same_new: dict(sha256=hashlib.sha256(same.read_bytes()).hexdigest(), size=same.stat().st_size),
+        })
         with patch.object(runtime_profile, "inspect_installed_runtime", return_value={}):
             plan = updater.compute_update_plan(self.root, manifest, include_exe=False)
         self.assertEqual(plan.removed_files, [obsolete.name])
         self.assertEqual([d.path for d in plan.changed_files], [new_name])
+        self.assertCountEqual(plan.case_renames, [(same_old, same_new), (old_name, new_name)])
         # Even a stale removal list from a previous planner cannot remove the new file.
         plan.removed_files.append(old_name)
 
@@ -436,6 +589,27 @@ class ExportTests(Workspace):
 
         self.enter(patch.object(updater, "_download_verified", side_effect=download))
         initial = snapshot(resource)
+        rename = Path.rename
+        moves = []
+
+        last_publish = Path(plan.case_renames[-1][1]).name
+
+        def locked_publish(src, dst):
+            if src.parent == live.parent:
+                moves.append((src.name, dst.name))
+                if dst.name == last_publish:
+                    raise PermissionError("case publish locked")
+            return rename(src, dst)
+
+        with patch.object(Path, "rename", locked_publish), self.assertRaisesRegex(PermissionError, "case publish locked"):
+            updater._apply_code_update(self.root, plan, lambda *args: None)
+        self.assertEqual(snapshot(resource), initial)
+        # Compare spellings, since WindowsPath equality ignores case.
+        for before, after in (("Helper.py", "helper.py"), ("Main.py", "main.py")):
+            temp = next(dst for src, dst in moves if src == before)
+            self.assertNotEqual(temp.casefold(), before.casefold())
+            self.assertIn((temp, after), moves)
+
         save = updater._save_json
         for fail_path in (program, state):
             def fail_after_publish(path, data):
@@ -448,7 +622,7 @@ class ExportTests(Workspace):
                     updater._apply_code_update(self.root, plan, lambda *args: None)
                 self.assertEqual(snapshot(resource), initial)
         updater._apply_code_update(self.root, plan, lambda *args: None)
-        self.assertEqual((resource / new_name).read_bytes(), payload)
+        self.assertEqual(snapshot(live.parent), {"helper.py": b"unchanged", "main.py": payload})
         self.assertFalse(obsolete.exists())
-        self.assertEqual(read_json(program)["files"], [new_name])
-        self.assertEqual(read_json(state)["tracked_files"], [new_name])
+        self.assertEqual(read_json(program)["files"], [same_new, new_name])
+        self.assertEqual(read_json(state)["tracked_files"], [same_new, new_name])

@@ -31,6 +31,41 @@ def _scale(values, center=0.):
                math.sqrt(sys.float_info.epsilon))
 
 
+def _micro_conflict_value(row, detail):
+    """Recover opposition only for a confirmed 'other' whose score lost its sign."""
+    strengths = []
+    confirmed = (row.get("rival_resolution") or {}).get("confirmed_ids")
+    for rival in row.get("rival_evidence") or ():
+        if not rival.get("supported", True) or (
+                confirmed is not None and rival.get("cluster_id") not in confirmed):
+            continue
+        leads = [rival[c] - rival["target_" + c] for c in ("primary", "secondary")
+                 if _finite(rival.get(c)) and _finite(rival.get("target_" + c))]
+        if leads:
+            strengths.append(min(leads))
+    same_va = detail.get("same_va") or {}
+    if same_va.get("conflict"):
+        strength = same_va.get("strength")
+        if _finite(strength) and strength > 0.:
+            strengths.append(strength)
+        elif _finite(same_va.get("character_margin")):
+            strengths.append(-same_va["character_margin"])
+    exclusion = detail.get("exclusion_evidence") or {}
+    if exclusion.get("conflict"):
+        for role in exclusion.get("roles") or (exclusion,):
+            if not role.get("consensus_conflict", True):
+                continue
+            llr = role.get("llr")
+            if _finite(llr) and llr < 0.:
+                strengths.append(-llr)
+            else:
+                margins = (role["channel_margins"].values() if role.get("channel_margins")
+                           else role.get("margins") or ())
+                strengths.extend(-gap for gap in margins if _finite(gap) and gap < 0.)
+    # Keep the strongest measured conflict without adding correlated votes.
+    return -math.asinh(max((s for s in strengths if _finite(s) and s > 0.), default=1.))
+
+
 @dataclass(frozen=True)
 class _Observation:
     start: float
@@ -158,28 +193,23 @@ class IdentityTrajectory:
                     and _finite(duration_evidence) and duration_evidence > 0.):
                 fused = max(fused or 0., duration_evidence)
             if _finite(fused):
-                fused = math.asinh(float(fused))
-                if not row.get("accepted"):
-                    fused = min(0., fused)
-                self.observations.append(_Observation(*_span(row["span"]), fused, kind))
-                continue
-            evidence = []
-            for name, floor, scale in calibrated:
-                if not _finite(row.get(name)):
-                    continue
-                value = math.asinh((float(row[name]) - floor) / scale)
-                # Anime references support register changes without vetoing them.
-                if name.startswith("anime_"):
-                    value = max(0., value)
-                evidence.append(value)
-            if evidence:
-                value = sum(evidence) / len(evidence)
-                if not row.get("accepted"):
-                    value = min(0., value)
-                self.observations.append(_Observation(*_span(row["span"]), value, kind))
+                value = math.asinh(float(fused))
             else:
-                self.observations.append(_Observation(*_span(row["span"]),
-                    0., kind))  # A flag without acoustic scores is not identity evidence.
+                evidence = []
+                for name, floor, scale in calibrated:
+                    if not _finite(row.get(name)):
+                        continue
+                    score = math.asinh((float(row[name]) - floor) / scale)
+                    # Anime references support register changes without vetoing them.
+                    if name.startswith("anime_"):
+                        score = max(0., score)
+                    evidence.append(score)
+                value = sum(evidence) / len(evidence) if evidence else 0.
+            if not row.get("accepted"):
+                value = min(0., value)
+            if kind == "micro" and row.get("micro_state") == "other" and value >= -1e-6:
+                value = _micro_conflict_value(row, detail)
+            self.observations.append(_Observation(*_span(row["span"]), value, kind))
 
     def _sources(self, sources):
         frames = {}

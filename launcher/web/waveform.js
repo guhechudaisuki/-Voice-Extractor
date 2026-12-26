@@ -11,9 +11,12 @@ const _MAX_CACHE = 160;
 const _RULER_H = 22;
 const _HANDLE_HIT_PX = 11;
 const _MIN_KEEP_SEC = 0.35;
+const _MIN_DRAG_INTERVAL_SEC = 0.05;
+const _MIN_INTERVAL_SEC = 0.01;
 const _DEFAULT_MAX_PAD = 30.0;
 
-export function mergeIntervals(intervals, duration = Infinity) {
+export function mergeIntervals(intervals, duration = Infinity, { minWidth = _MIN_INTERVAL_SEC } = {}) {
+  const minW = Math.max(0, Number(minWidth) || 0);
   const clean = [];
   for (const pair of intervals || []) {
     if (!Array.isArray(pair) || pair.length < 2) continue;
@@ -23,8 +26,11 @@ export function mergeIntervals(intervals, duration = Infinity) {
     if (a > b) [a, b] = [b, a];
     a = Math.max(0, Math.min(duration, a));
     b = Math.max(0, Math.min(duration, b));
-    if (b - a < 0.04) continue;
-    clean.push([Number(a.toFixed(3)), Number(b.toFixed(3))]);
+    if (b - a < minW - 1e-6) continue;
+    const ra = Number(a.toFixed(3));
+    const rb = Number(b.toFixed(3));
+    if (rb - ra < minW - 1e-6) continue;
+    clean.push([ra, rb]);
   }
   clean.sort((x, y) => x[0] - y[0]);
   const merged = [];
@@ -814,7 +820,7 @@ export class WaveformDeck {
         const rawB = Math.max(this._dragStartSec, this._dragCurrentSec);
         const a = Math.max(0, Math.min(this.duration, rawA));
         const b = Math.max(0, Math.min(this.duration, rawB));
-        if (b - a >= 0.05) {
+        if (b - a >= _MIN_DRAG_INTERVAL_SEC) {
           const next = mergeIntervals([...this.intervals, [a, b]], this.duration);
           if (!hasValidKeepSegment(this.duration, next, this.effectiveStart(), this.effectiveEnd())) {
             this.callbacks.onError?.("保留段不足 0.35 秒或污染区间覆盖了整句，请改选 [2] 整句非目标");

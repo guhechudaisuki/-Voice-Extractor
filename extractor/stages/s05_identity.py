@@ -35,6 +35,7 @@ class IdentityInput:
     source_sha256: str
     job_id: str
     progress: Callable[[float, str], None]
+    source_name: str = ""
 
 
 @dataclass
@@ -196,7 +197,7 @@ class ContinuousIdentityStage(Stage[IdentityInput, IdentityOutput]):
         # rescue may promote a candidate around this one shared field.
         p._apply_cluster_identity(value.stem,value.references,value.negative_references,
             value.verifier,value.profile,analysis_spans,accepted,value.rejected,
-            value.target,value.job_id,value.progress)
+            value.target,value.job_id,value.progress,source_name=value.source_name)
         record_step('cluster_identity', accepted)
         if not getattr(p.options, 'branch_validation', True):
             # Selection is explicit export policy, not an invented acoustic

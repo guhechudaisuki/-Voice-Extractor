@@ -245,34 +245,47 @@ class BatchCheckpoint:
             self.state["archive_ready"] = ready
         _save_state(destination or self.directory, self.state)
 
-    def clean_pending(self):
+    def clean_pending(self, target_paths=None):
         """Remove only batch-owned episode trees, never user data behind links."""
+        if target_paths is None:
+            target_paths = [Path(p) for p in self.state["targets"]]
+        completed = set(self.completed)
+        pending = {episode_directory(idx, target_paths).name
+                   for idx in range(1, len(target_paths) + 1) if idx not in completed}
+        if not pending:
+            return
         root = self.directory.resolve()
-        roles = {r["name"] for r in self.state.get("target_roles", ())}
-        parents = {root, root / "_masters_ep", *(root / name for name in roles)}
+        mode = self.state.get("mode") or "single"
+        flat_episode = mode in ("preprocess", "stt_only") and len(target_paths) == 1
+        role_dirs = {root / r["name"] for r in self.state.get("target_roles", ())}
+        parents = set(role_dirs)
+        if mode in ("single", "preprocess", "stt_only"):
+            if not flat_episode:
+                parents.add(root)
+        else:
+            parents.add(root / "_masters_ep")
+            if mode == "multi_target" and self.state["options"].get("export_all_sentences"):
+                parents.add(root)
         discovery = set()
         if self.state.get("export_all_speakers"):
-            base = root / "其他人物" if roles else root
+            base = root / "其他人物" if role_dirs else root
             if base.is_dir():
                 _check_directory(root, base)
-                discovery = {p for p in base.iterdir() if p.is_dir()
-                             and re.fullmatch(r"speaker_[0-9]+|_minor_speakers", p.name)}
+                discovery = {p for p in base.iterdir()
+                             if re.fullmatch(r"speaker_[0-9]{2,}|_minor_speakers", p.name) and p.is_dir()}
                 parents.update(discovery)
         for parent in parents:
             if not parent.is_dir():
                 continue
             _check_directory(root, parent)
             for child in parent.iterdir():
-                match = re.match(r"^([0-9]{3,})_", child.name)
-                if (match and len(self.completed) < int(match[1]) <= self.state["target_count"]
-                        and child not in parents and child.is_dir()):
+                if child.name in pending and child not in parents and child.is_dir():
                     _check_directory(root, child)
                     shutil.rmtree(child)
-            if parent in discovery and not any(parent.iterdir()):
+            if parent in discovery and parent.name.startswith("speaker_") and not any(parent.iterdir()):
                 parent.rmdir()
         # A single undiarized episode exports directly into the batch root.
-        if (self.state["mode"] in ("preprocess", "stt_only") and self.state["target_count"] == 1
-                and not self.completed):
+        if flat_episode:
             for name in set().union(*_MEDIA_FOLDERS.values(), {"_masters"}):
                 dest = root / name
                 if dest.is_dir():
@@ -288,10 +301,10 @@ def _check_directory(root, path):
         raise ValueError(f"批次输出目录不能是链接或越界路径：{path}")
 
 
-def episode_directory(episode, targets, other_prefix, kind, label):
-    from .. import pipeline_common as common
-
-    name = f"{episode:03d}_{common._safe_name(targets[episode - 1].stem, 'target')}"
+def episode_directory(episode, targets, other_prefix=Path("."), kind="single", label=""):
+    """Keep export, cleanup and ZIP-only recovery on the same model-free naming rule."""
+    stem = re.sub(r"[^\w\-\u3040-\u30ff\u3400-\u9fff]+", "_", targets[episode - 1].stem)
+    name = f"{episode:03d}_{stem.strip('_.')[:80] or 'target'}"
     if kind == "target":
         return Path(label) / name
     if kind in ("discovered", "minor"):
@@ -922,7 +935,7 @@ class S07ExportMethods:
 
         completed_indexes: list[int] = []
         if resume_batch_dir is not None:
-            checkpoint.clean_pending()
+            checkpoint.clean_pending(target_paths)
         try:
             for target_index, target in enumerate(target_paths, start=1):
                 prefix = f"目标文件 {target_index}/{target_count} [{target.name}]"
@@ -931,7 +944,7 @@ class S07ExportMethods:
                     overall = ((target_index - 1) + min(1.0, max(0.0, value))) / target_count
                     progress(overall, f"{_prefix} · {message}")
 
-                destination_name = f"{target_index:03d}_{common._safe_name(target.stem, 'target')}"
+                destination_name = episode_directory(target_index, target_paths).name
                 destination = batch_dir / destination_name
                 if target_index in completed_state:
                     reused_result = _load_completed_child(destination, target_index)

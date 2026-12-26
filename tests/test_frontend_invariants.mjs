@@ -145,7 +145,7 @@ function moduleUrl(file, edits = []) {
     Buffer.from(source + "\n//# sourceURL=launcher/web/" + file + "\n").toString("base64");
 }
 const waveUrl = moduleUrl("waveform.js");
-const { WaveformDeck } = await import(waveUrl);
+const { WaveformDeck, computeKeepSegments } = await import(waveUrl);
 // 只隔离像素绘制和尺寸观测，保留音频加载、拖动、事件捕获和切句逻辑。
 Object.assign(WaveformDeck.prototype, {
   render() {}, _refreshColors() {}, _bindResize() {}, syncSize() { return true; },
@@ -153,8 +153,8 @@ Object.assign(WaveformDeck.prototype, {
 const reviewUrl = moduleUrl("review.js", [
   ['"./waveform.js"', JSON.stringify(waveUrl)],
   ["    saveReview: () => {",
-    "    state, deck, loadBatchDetail, selectSegment, stepSegment, applyDecision, undoLast,\n" +
-    "    splitCurrentSegment, triggerBatchStt, setCurrentSeed, exportSelectedSeeds,\n" +
+    "    state, deck, loadBatchDetail, _applyBatchDetail, selectSegment, stepSegment, applyDecision, undoLast,\n" +
+    "    splitCurrentSegment, triggerBatchStt, setCurrentSeed, flushSeedSaves, exportSelectedSeeds,\n" +
     "    openLlmCorrectionModal, openCorpusMergeModal,\n    saveReview: () => {"],
 ]);
 const extractUrl = moduleUrl("extract.js", [
@@ -169,7 +169,7 @@ const app = await import(moduleUrl("app.js", [
 ]));
 const { initReviewView } = await import(reviewUrl);
 const { initExtractView } = await import(extractUrl);
-const { initSettingsView, openRuntimeSwitchModal } = await import(settingsUrl);
+const { initSettingsView, openRuntimeSwitchModal, renderSetupGate } = await import(settingsUrl);
 
 function modalHost() {
   return {
@@ -329,6 +329,123 @@ await check("P1-11/12 保存失败留在原批次，重试切批期间冻结编�
   assertLocked(h, false);
 });
 
+function boundarySttForFirstSegment(h) {
+  h.state.reviews[1] = { ordinal: 1, filename: "1.wav", boundary_adjust: { left_delta: 0.1, right_delta: 0 } };
+  return {
+    status: "done", batch: "A", ordinal: 1, audio_file: "1.wav", target_field: "revised_text",
+    edit_sig: JSON.stringify([false, 0.1, 0, []]), text: "迟到的识别稿",
+  };
+}
+
+await check("P1-R4 首次写入失败，排队保存仍将手工稿标为人工修改", async () => {
+  const h = review();
+  const first = deferred();
+  const save = h.$("exp-save-review-btn");
+  const stt = boundarySttForFirstSegment(h);
+  await h.edit("手工台词");
+  h.routes.set(reviewPost, () => first.promise);
+  const writing = save.fire("click");
+  await tick();
+  assert.deepEqual(h.requests(reviewPost)[0].manual_text_ordinals, [1]);
+  h.routes.set(reviewPost, () => ({}));
+  const queued = save.fire("click");
+  await tick();
+  assert.equal(h.requests(reviewPost).length, 1);
+  h.ctx.bus.emit("segment_stt", stt);
+  first.reject(new Error("首次写入失败"));
+  await Promise.all([writing, queued]);
+  const posts = h.requests(reviewPost);
+  assert.equal(posts.length, 2);
+  assert.deepEqual(posts[1].manual_text_ordinals, [1]);
+  assert.equal(posts[1].reviews[1].revised_text, "手工台词");
+  assert.equal(h.state.reviews[1].revised_text, "手工台词");
+  assert.equal(h.state.pendingManualTextOrds.size, 0);
+});
+
+await check("P1-2 保存失败后切到第二句，迟到的 STT 和缓存回放均保留第一句人工稿", async () => {
+  const h = review();
+  const { state } = h;
+  const stt = boundarySttForFirstSegment(h);
+  h.routes.set(reviewPost, () => { throw new Error("写入失败"); });
+  await h.edit("第一句人工稿");
+  h.selectSegment(1, false);
+  await tick();
+  assert.deepEqual(h.requests(reviewPost)[0].manual_text_ordinals, [1]);
+  assert.ok(h.messages.some((m) => m.level === "error" && m.message.includes("写入失败")));
+  await h.edit("第二句草稿");
+  assert.equal(state.transcriptDraftOrd, 2);
+  assert.ok(state.manualTextVersions.has(1));
+  h.ctx.bus.emit("segment_stt", stt);
+  assert.equal(state.reviews[1].revised_text, "第一句人工稿");
+  const cached = state.recentSttByFile.get(stt.audio_file);
+  assert.equal(cached.blockedManual, true);
+
+  // 未带拦截标记的旧缓存也要按句检查未确认的人工稿，不能只保护当前编辑框。
+  state.recentSttByFile.set(stt.audio_file, { ...cached, blockedManual: false });
+  h._applyBatchDetail({ ...state.detail, reviews: state.reviews }, { keepSpeaker: true, keepOrdinal: 2 });
+  assert.equal(state.recentSttByFile.has(stt.audio_file), false);
+  assert.equal(state.reviews[1].revised_text, "第一句人工稿");
+  assert.ok(state.manualTextVersions.has(1));
+});
+
+await check("P1-R5/P1-4 未完成批次锁定结构编辑，待重整时只允许试听", async () => {
+  const h = review();
+  Object.assign(h.deck, { duration: 3, _playheadSec: 1, spanSelect: [0.5, 1] });
+  h.state.selectedSegIndices = new Set([0, 1]);
+  h.state.undoStack.push({ kind: "batch_edit", label: "切分片段" });
+  const buttons = ["tp-split-seg", "rev-merge-segs-btn", "btn-span-excise", "btn-span-create",
+    "spk-rename-btn", "spk-merge-btn", "rev-undo-btn"];
+  for (const completed of [true, false]) {
+    h.state.detail.batch_completed = completed;
+    h.ctx.bus.emit("settings:change", h.ctx.store.settings);
+    for (const id of buttons) assert.equal(h.$(id).disabled, !completed, id);
+    assert.equal(h.$("rev-incomplete-pill").classList.contains("is-hidden"), completed);
+    assertLocked(h, false);
+  }
+  await h.splitCurrentSegment();
+  assert.deepEqual(h.requests("POST /api/batches/A/segments/split"), []);
+  await h.edit("归档期间可编辑");
+  assert.equal(h.$("rev-undo-btn").disabled, false);
+  await h.$("exp-save-review-btn").fire("click");
+  assert.equal(h.requests(reviewPost)[0].reviews[1].revised_text, "归档期间可编辑");
+
+  h.state.detail.regroup_pending = true;
+  h.ctx.bus.emit("settings:change", h.ctx.store.settings);
+  const notice = h.$("rev-incomplete-pill");
+  assert.equal(notice.classList.contains("is-hidden"), false);
+  assert.match(notice.textContent, /重整.*试听/);
+  assert.equal(h.$("tp-next").disabled, false);
+  assert.equal(h.$("rev-transcript").readOnly, true);
+  for (const id of ["exp-save-review-btn", "tp-mark-mode", "spk-seeds-btn", "seed-reset-auto-btn", "seed-run-export-btn"]) {
+    assert.equal(h.$(id).disabled, true, id);
+  }
+  h.state.detail.segments[0].context = {
+    available: true, stem_path: "A/stem.wav", core_start: 2, core_end: 5, stem_duration: 8, max_pad: 2,
+  };
+  h.state.activeContextPad = 1;
+  const boundary = { left_delta: -0.5, right_delta: 0.4 };
+  h.state.reviews[1].boundary_adjust = { ...boundary };
+  const dirtySeq = h.state.reviewDirtySeq;
+  const pad = h.$("wave-pad-input");
+  pad.value = "0.1";
+  await pad.fire("change");
+  assert.ok(h.messages.some((m) => m.level === "warn" && /无法缩小窗口/.test(m.message)));
+  assert.equal(Number(pad.value), 1);
+  assert.equal(h.state.activeContextPad, 1);
+  assert.deepEqual(h.state.reviews[1].boundary_adjust, boundary);
+  assert.equal(h.state.reviewDirtySeq, dirtySeq);
+
+  await h.edit("禁止写入");
+  await h.applyDecision("wrong");
+  h.setCurrentSeed(false);
+  h.saveReview();
+  await tick();
+  assert.equal(h.state.reviews[1].revised_text, "归档期间可编辑");
+  assert.equal(h.state.reviews[1].label, undefined);
+  assert.equal(h.requests(reviewPost).length, 1);
+  assert.deepEqual(h.requests("POST /api/batches/A/seeds"), []);
+});
+
 await check("P1-13 LLM 只合并未冲突的文本，撤销只还原实际采纳的句子", async () => {
   const h = review();
   const { state, ctx } = h;
@@ -367,9 +484,13 @@ await check("P1-13 LLM 只合并未冲突的文本，撤销只还原实际采纳
   assert.deepEqual(state.detail.reviews, state.reviews);
 });
 
-await check("P1-14/P2-41 切分前锁定导航和参数，按实际 STT 队列提示", async () => {
+await check("P1-14/P2-41/P2-4 切分等待标注和选种落盘，锁定导航和参数并按 STT 队列提示", async () => {
   const h = review();
   const save = deferred();
+  const seed = deferred();
+  h.routes.set("POST /api/batches/A/seeds", () => seed.promise);
+  h.$("rev-autonext-chk").checked = false;
+  h.setCurrentSeed(false);
   const endpoint = "POST /api/batches/A/segments/split";
   let queued = 0;
   h.routes.set(reviewPost, () => save.promise);
@@ -388,6 +509,10 @@ await check("P1-14/P2-41 切分前锁定导航和参数，按实际 STT 队列�
   assert.equal(await h.loadBatchDetail("B"), false);
   Object.assign(h.deck, { _playheadSec: 2.5, leftDelta: 0, rightDelta: 0 });
   save.resolve({});
+  await tick();
+  assert.equal(h.requests(endpoint).length, 0);
+  assertLocked(h, true);
+  seed.resolve({});
   await splitting;
   assert.deepEqual(h.requests(endpoint), [
     { ordinal: 1, split_time: 1.2346, start_adjust: 0.1, end_adjust: -0.2 },
@@ -403,6 +528,8 @@ await check("P1-14/P2-41 切分前锁定导航和参数，按实际 STT 队列�
   assert.match(successes()[1].message, /后台.*识别/);
 });
 
+app._wireBootstrapReconnect();
+
 await check("P1-15 SSE 重连合并并发请求，已结束任务只解锁一次", async () => {
   const h = harness();
   const { bus, api, store } = app;
@@ -414,7 +541,6 @@ await check("P1-15 SSE 重连合并并发请求，已结束任务只解锁一次
     activeView: "extract", viewsReady: true,
     bootstrap: { tasks: { runtime_progress: { status: "running", progress: 0.25 } } },
   });
-  app._wireBootstrapReconnect();
   const { modal, toast } = h.ctx;
   openRuntimeSwitchModal({ ...app._ctx, modal, toast });
   const confirm = modal.handle.footer.querySelector("#rt-confirm-btn");
@@ -438,6 +564,109 @@ await check("P1-15 SSE 重连合并并发请求，已结束任务只解锁一次
   api.get = originalGet;
 });
 
+await check("P2-9 重连优先使用独立的导出状态，显式空值解除导出锁", async () => {
+  const h = review();
+  h.ctx.bus.emit("export_progress", { operation: "merge", status: "running" });
+  for (const [activity, export_activity, busy] of [["llm_correction", "merge", true], ["export", null, false]]) {
+    h.routes.set("GET /api/jobs/state", () => ({ activity, export_activity }));
+    h.ctx.bus.emit("sse:open", { reconnect: true });
+    await tick();
+    assert.equal(h.state.exportBusy, busy);
+    assert.equal(h.$("exp-run-btn").disabled, busy);
+  }
+});
+
+async function exhaustBootstrapRetries(assertBusy) {
+  const { api, bus } = app;
+  const originalGet = api.get, originalTimer = window.setTimeout;
+  const retries = [];
+  let attempts = 0;
+  try {
+    window.setTimeout = (run, delay) => { retries.push({ run, delay }); return ++timer; };
+    api.get = async (path) => {
+      if (path !== "/api/bootstrap/state") return unexpectedRequest(path);
+      attempts++;
+      throw new Error("状态接口暂不可用");
+    };
+    bus.emit("sse:open", { reconnect: true });
+    await tick();
+    let lastDelay = 0;
+    for (let i = 0; i < 3; i++) {
+      assert.equal(retries.length, 1);
+      assertBusy();
+      const retry = retries.shift();
+      assert.ok(retry.delay > lastDelay, "重试间隔应逐次增加");
+      lastDelay = retry.delay;
+      await retry.run();
+      await tick();
+    }
+    assert.equal(attempts, 4);
+    assert.equal(retries.length, 0);
+  } finally {
+    window.setTimeout = originalTimer;
+    api.get = originalGet;
+  }
+}
+
+await check("P2-10 重连探测连续失败时退避重试，耗尽后解除运行库弹窗锁定", async () => {
+  const h = harness();
+  const { modal, toast } = h.ctx;
+  const originalBoot = app.store.bootstrap;
+  try {
+    app.store.bootstrap = { tasks: { runtime_progress: { status: "running" } } };
+    openRuntimeSwitchModal({ ...app._ctx, modal, toast });
+    const confirm = modal.handle.footer.querySelector("#rt-confirm-btn");
+    await exhaustBootstrapRetries(() => {
+      assert.ok(modal.options.busyGuard());
+      assert.equal(confirm.disabled, true);
+    });
+    assert.equal(modal.options.busyGuard(), false);
+    assert.equal(confirm.disabled, false);
+    assert.deepEqual(modal.locks, [true, false]);
+    assert.ok(h.messages.some((m) => m.level === "warn" && m.message.includes("解除锁定")));
+  } finally {
+    app.store.bootstrap = originalBoot;
+    modal.handle?.close();
+  }
+});
+
+await check("P2-6 安装重连重试耗尽或完成后查询失败，恢复扫描、部署和手动同步", async () => {
+  const { store, bus } = app;
+  const { activeView, bootstrap } = store;
+  const running = { operation: "install", status: "running", progress: 0.3 };
+  try {
+    store.activeView = "setup";
+    store.bootstrap = { status: "needs_setup", tasks: { bootstrap_progress: running } };
+    for (const phase of ["reconnect", "complete"]) {
+      const h = harness();
+      renderSetupGate(h.root, {
+        ...app._ctx, toast: h.ctx.toast,
+        refreshBootstrap: async () => { throw new Error("完成后查询失败"); },
+      });
+      bus.emit("bootstrap_progress", running);
+      const controls = [h.$("setup-scan-btn"), h.$("setup-install-btn")];
+      const resync = h.$("setup-resync-btn");
+      const assertBusy = () => {
+        for (const btn of controls) assert.equal(btn.disabled, true, btn.id);
+        assert.ok(resync.classList.contains("is-hidden"));
+      };
+      if (phase === "reconnect") {
+        await exhaustBootstrapRetries(assertBusy);
+      } else {
+        assertBusy();
+        bus.emit("bootstrap_progress", { operation: "install", status: "complete", result: { status: "ready" } });
+        await tick();
+        assert.match(h.$("setup-prog-msg").textContent, /完成后查询失败/);
+      }
+      for (const btn of [...controls, resync]) assert.equal(btn.disabled, false, btn.id);
+      assert.equal(resync.classList.contains("is-hidden"), false);
+      assert.match(h.$("setup-prog-msg").textContent, /重新同步状态/);
+    }
+  } finally {
+    Object.assign(store, { activeView, bootstrap });
+  }
+});
+
 await check("P1-16/P2-39 正斜杠同名视频按目录匹配，定点拖放优先绑定指定行", async () => {
   const h = harness();
   const view = initExtractView(h.root, h.ctx);
@@ -451,7 +680,7 @@ await check("P1-16/P2-39 正斜杠同名视频按目录匹配，定点拖放优�
   assert.deepEqual(selected(), ["ext:C:/b/ep.ass", "ext:C:/b/ep.ja.srt"]);
 });
 
-await check("P2-34 切句取消波形拖拽，旧指针抬起不能修改新句", async () => {
+await check("P2-34/P2-2 切句取消旧拖拽，保留已存的 10 ms 及以上红区", async () => {
   const canvas = new Control("canvas");
   const changes = [];
   const deck = new WaveformDeck(canvas, new Control(), {
@@ -464,12 +693,16 @@ await check("P2-34 切句取消波形拖拽，旧指针抬起不能修改新句"
   await canvas.fire("pointermove", { ...pointer, clientX: 300, buttons: 1 });
   assert.equal(deck._dragKind, "select");
   assert.ok(canvas.hasPointerCapture(7));
-  await deck.load({ path: "next.wav", durationHint: 3, intervals: [[2, 2.5]] });
+  const saved = [[0.5, 0.51], [1.5, 1.515], [2, 2.5]];
+  await deck.load({ path: "next.wav", durationHint: 3, intervals: [...saved, [2.8, 2.809]] });
   assert.equal(deck._dragKind, null);
   assert.equal(canvas.hasPointerCapture(7), false);
   await canvas.fire("pointerup", { ...pointer, clientX: 400 });
   assert.deepEqual(changes, []);
-  assert.deepEqual(deck.intervals, [[2, 2.5]]);
+  assert.deepEqual(deck.intervals, saved);
+  assert.deepEqual(computeKeepSegments(3, deck.intervals), [[0, 0.5], [0.51, 1.5], [1.515, 2], [2.5, 3]]);
+  deck.setIntervals([]);
+  assert.deepEqual(computeKeepSegments(3, deck.intervals), [[0, 3]]);
 });
 
 await check("P2-35/36 补跑 STT 限定当前角色，空角色清除原有选择", async () => {
@@ -493,8 +726,11 @@ await check("P2-35/36 补跑 STT 限定当前角色，空角色清除原有选�
   assert.equal(h.deck.path, "");
 });
 
-await check("P2-37/38 已选种子取消后只前进一条，导出须等待草稿保存成功", async () => {
+await check("P2-37/38/P2-4 取消选种绑定原音频且只前进一条，导出等待草稿和选种落盘", async () => {
   const h = review();
+  const seed = deferred();
+  h.routes.set("POST /api/batches/A/seeds", () => seed.promise);
+  h.state.detail.segments[0].relative = "Alice\\001_ep\\audio\\1.wav";
   Object.assign(h.state, { filter: "seeds", seedMode: true });
   h.$("rev-autonext-chk").checked = true;
   h.setCurrentSeed(false);
@@ -507,23 +743,75 @@ await check("P2-37/38 已选种子取消后只前进一条，导出须等待草�
   h.routes.set(endpoint, () => ({ count: 2 }));
   const pending = h.exportSelectedSeeds();
   await tick();
-  assert.deepEqual(h.requests("POST /api/batches/A/seeds"), [{ seed_overrides: { 1: false } }]);
+  assert.deepEqual(h.requests("POST /api/batches/A/seeds"), [
+    { seed_overrides: { 1: false }, audio_file: "Alice/001_ep/audio/1.wav" },
+  ]);
   assert.equal(h.requests(reviewPost)[0].reviews[2].revised_text, "更新第二句");
   assert.deepEqual(h.requests(endpoint), []);
   save.reject(new Error("写入失败"));
   await pending;
   assert.deepEqual(h.requests(endpoint), []);
   h.routes.set(reviewPost, () => ({}));
-  await h.exportSelectedSeeds();
+  const retry = h.exportSelectedSeeds();
+  await tick();
   assert.equal(h.requests(reviewPost).length, 2);
+  assert.deepEqual(h.requests(endpoint), []);
+  seed.resolve({});
+  await retry;
   assert.deepEqual(h.requests(endpoint), [
     { speaker_label: "Alice", speaker_name: "Alice", ordinals: [2, 3] },
   ]);
 });
 
-await check("P2-40/28 刷新保留未提交的 ASR 和 LLM 表单，采样率提示随设置更新", async () => {
+await check("P2-5 选种队列首笔失败、末笔成功，仍拦截导出和切分", async () => {
+  const seeds = "POST /api/batches/A/seeds";
+  // 同一轮的等待者共享失败结果，各入口独立经历同一组并发操作。
+  for (const [action, endpoint] of [
+    ["flushSeedSaves", null],
+    ["exportSelectedSeeds", "POST /api/batches/A/speakers/export-seeds"],
+    ["splitCurrentSegment", "POST /api/batches/A/segments/split"],
+  ]) {
+    const h = review();
+    const first = deferred();
+    h.routes.set(seeds, ({ seed_overrides }) => seed_overrides[1] ? {} : first.promise);
+    h.$("rev-autonext-chk").checked = false;
+    h.setCurrentSeed(false);
+    h.setCurrentSeed(true);
+    Object.assign(h.deck, { duration: 3, _playheadSec: 1 });
+    const pending = endpoint ? h[action]() : Promise.all([h.flushSeedSaves(), h.flushSeedSaves()]);
+    await tick();
+    assert.equal(h.requests(seeds).length, 1);
+    first.reject(new Error("首笔选种写入失败"));
+    const result = await pending;
+    assert.equal(await h.state.seedSaveChain, true);
+    assert.deepEqual(h.requests(seeds).map((body) => body.seed_overrides[1]), [false, true]);
+    if (endpoint) {
+      assert.deepEqual(h.requests(endpoint), []);
+      assert.ok(h.messages.some((m) => m.level === "error" && /选种.*已取消/.test(m.message)), action);
+    } else {
+      assert.deepEqual(result, [false, false]);
+    }
+    assert.equal(await h.flushSeedSaves(), true);
+  }
+});
+
+function settingsWithPendingWrites(initial = {}) {
   const h = harness();
+  const writes = [];
+  Object.assign(h.ctx.store.settings, initial);
+  h.ctx.updateSettings = async (patch) => {
+    const reply = deferred();
+    writes.push({ patch, resolve: reply.resolve });
+    await reply.promise;
+    Object.assign(h.ctx.store.settings, patch);
+    h.ctx.bus.emit("settings:change", h.ctx.store.settings);
+  };
   initSettingsView(h.root, h.ctx);
+  return { ...h, writes };
+}
+
+await check("P2-40/28/P2-11 刷新和保存回包保留新草稿，采样率提示随设置更新", async () => {
+  const h = settingsWithPendingWrites();
   assert.match(h.root.innerHTML, /id="set-sr-48k-hint"[^>]*>[^<]*44\.1\s*kHz[^<]*48000[^<]*重采样/i);
   const hint = h.$("set-sr-48k-hint");
   assert.ok(hint.classList.contains("is-hidden"));
@@ -539,6 +827,83 @@ await check("P2-40/28 刷新保留未提交的 ASR 和 LLM 表单，采样率提
   assert.equal(h.$("set-sr").value, "48000");
   assert.equal(hint.classList.contains("is-hidden"), false);
   for (const key of fields) assert.equal(h.$("set-" + key).value, "草稿-" + key);
+  const save = h.$("set-llm-save");
+  const pending = save.fire("click");
+  await tick();
+  assert.equal(save.disabled, true);
+  assert.equal(h.writes[0].patch.llm_model, "草稿-llm-model");
+  const model = h.$("set-llm-model"), key = h.$("set-llm-api-key");
+  model.value = "保存期间的新模型";
+  await model.fire("input");
+  key.value = "未提交的新值";
+  await key.fire("input");
+  h.writes[0].resolve();
+  await pending;
+  assert.equal(h.ctx.store.settings.llm_model, "草稿-llm-model");
+  h.ctx.bus.emit("bootstrap:updated", h.ctx.store.bootstrap);
+  assert.equal(model.value, "保存期间的新模型");
+  assert.equal(key.value, "未提交的新值");
+  assert.equal(save.disabled, false);
+});
+
+await check("P2-7 自定义 ASR 路径在写入 B 期间改回 A，失焦后按顺序持久化", async () => {
+  const a = "C:/models/A", b = "C:/models/B";
+  const h = settingsWithPendingWrites({ asr_model_path: a });
+  const input = h.$("set-asr-model-path");
+  const submitted = () => h.writes.map(({ patch }) => patch.asr_model_path);
+  assert.equal(input.value, a);
+  input.value = b;
+  await input.fire("input");
+  const savingB = input.fire("change");
+  await tick();
+  assert.deepEqual(submitted(), [b]);
+  input.value = a;
+  await input.fire("input");
+  input.blur();
+  const savingA = input.fire("blur");
+  await tick();
+  assert.deepEqual(submitted(), [b]);
+  h.writes[0].resolve();
+  await savingB;
+  await tick();
+  assert.deepEqual(submitted(), [b, a]);
+  assert.equal(h.ctx.store.settings.asr_model_path, b);
+  assert.equal(input.value, a);
+  h.writes[1].resolve();
+  await savingA;
+  assert.equal(h.ctx.store.settings.asr_model_path, a);
+  assert.equal(input.value, a);
+});
+
+await check("P2-5 合批入口和选择路径后都需确认标注已保存", async () => {
+  const h = review();
+  const fail = () => { throw new Error("标注写入失败"); };
+  await h.edit("打开合批前的草稿");
+  h.routes.set(reviewPost, fail);
+  await h.openCorpusMergeModal();
+  assert.equal(h.requests(reviewPost).length, 1);
+  assert.deepEqual(h.requests("GET /api/batches"), []);
+  assert.equal(h.ctx.modal.handle, undefined);
+
+  h.routes.set(reviewPost, () => ({}));
+  await h.openCorpusMergeModal();
+  const { handle, options } = h.ctx.modal;
+  const selected = { checked: true, dataset: { mergeKind: "batch", batch: "A" } };
+  handle.body.querySelector("#cm-batch-list").querySelectorAll = (selector) =>
+    selector === 'input[type="checkbox"]:checked' ? [selected] : [];
+  const submit = options.footerButtons.find((btn) => btn.onClick);
+  const chooser = deferred();
+  h.routes.set("POST /api/dialog/save-file", () => chooser.promise);
+  const submitting = submit.onClick(handle);
+  await tick();
+  assert.equal(h.requests("POST /api/dialog/save-file").length, 1);
+  await h.edit("选路径期间的草稿");
+  h.routes.set(reviewPost, fail);
+  chooser.resolve("C:/out.zip");
+  await submitting;
+  assert.equal(h.requests(reviewPost)[2].reviews[1].revised_text, "选路径期间的草稿");
+  assert.deepEqual(h.requests("POST /api/corpus/merge"), []);
+  assert.equal(h.state.exportBusy, false);
 });
 
 await check("P2-6/28 合批不显示无效恢复项，提取界面说明 48kHz 仅重采样", async () => {

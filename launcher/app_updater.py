@@ -21,12 +21,13 @@ from typing import Callable
 import urllib.error
 from urllib.parse import urlsplit
 import urllib.request
+import uuid
 import zipfile
 
 from launcher.release_manifest import REQUIRED_MODEL_FILES
 
 APP_VERSION = "1.3.10-bugfixed-2"
-APP_BUILD = 2026122603
+APP_BUILD = 2026122701
 GITHUB_REPO = "guhechudaisuki/-Voice-Extractor"
 DEFAULT_MANIFEST_URLS: tuple[str, ...] = (
     f"https://github.com/{GITHUB_REPO}/releases/latest/download/update_manifest.json",
@@ -220,6 +221,7 @@ class UpdatePlan:
     manifest: dict = field(default_factory=dict)
     runtime_compat: dict = field(default_factory=dict)
     runtime_migration: RuntimeMigrationDelta | None = None
+    case_renames: list[tuple[str, str]] = field(default_factory=list)
 
     @property
     def is_newer_version(self) -> bool:
@@ -227,7 +229,8 @@ class UpdatePlan:
 
     @property
     def has_code_update(self) -> bool:
-        return bool(self.is_newer_version or self.changed_files or self.removed_files or self.exe_update)
+        return bool(self.is_newer_version or self.changed_files or self.removed_files
+                    or self.case_renames or self.exe_update)
 
     @property
     def has_update(self) -> bool:
@@ -271,6 +274,12 @@ def sha256_file(path: Path) -> str:
 
 def _resource_key(rel: str) -> str:
     return rel.replace("\\", "/").casefold()
+
+
+def _syncable_resource(rel: str) -> bool:
+    key = _resource_key(rel)
+    return (key not in SKIP_MANIFEST_SYNC_FILES and key not in PROTECTED_RESOURCE_FILES
+            and not key.startswith(PROTECTED_RESOURCE_PREFIXES))
 
 
 def _is_safe_rel_path(rel: str) -> bool:
@@ -549,11 +558,17 @@ def compute_update_plan(
     active_stat_cache: dict[str, list] = {}
     raw_base = str(manifest.get("raw_base_url") or "").rstrip("/")
     remote_files: dict[str, dict] = manifest["files"]
+    previous = {}
+    if update_resources:
+        installed = _read_json_dict(resource / "program_manifest.json")
+        for files in (installed.get("files"), state.get("tracked_files")):
+            if isinstance(files, list):
+                for old_rel in files:
+                    if isinstance(old_rel, str) and _is_safe_rel_path(old_rel) and _syncable_resource(old_rel):
+                        previous[_resource_key(old_rel)] = old_rel
 
     for rel, meta in sorted(remote_files.items()):
-        if rel in SKIP_MANIFEST_SYNC_FILES or rel in PROTECTED_RESOURCE_FILES:
-            continue
-        if any(rel.startswith(p) for p in PROTECTED_RESOURCE_PREFIXES):
+        if not _syncable_resource(rel):
             continue
         expected_sha = str(meta["sha256"]).lower()
         size = _safe_int(meta.get("size"), 0)
@@ -561,14 +576,19 @@ def compute_update_plan(
         if not file_url and raw_base:
             file_url = f"{raw_base}/{rel}"
         in_patch = bool(meta.get("in_patch", False))
-        local_file = resource / rel
+        # Casing and content are independent: unchanged files need no download.
+        old_rel = previous.pop(_resource_key(rel), None)
+        rename = old_rel is not None and old_rel != rel and (resource / old_rel).is_file()
+        if rename:
+            plan.case_renames.append((old_rel, rel))
+        local_file = resource / (old_rel if rename else rel)
         local_sha, rel_key = _cached_local_sha256(local_file, root, old_stat_cache)
         if partial_install and local_sha is None and rel in REQUIRED_MODEL_FILES:
             continue
         if local_sha is not None and rel_key in old_stat_cache:
             active_stat_cache[rel_key] = old_stat_cache[rel_key]
         if update_resources and local_sha != expected_sha:
-            if not file_url and not (in_patch and manifest.get("patch_archive")):
+            if not rename and not file_url and not (in_patch and manifest.get("patch_archive")):
                 continue
             plan.changed_files.append(
                 FileDelta(
@@ -581,29 +601,9 @@ def compute_update_plan(
                 )
             )
 
-    # Identify obsolete tracked files to remove cleanly
-    if update_resources:
-        raw_prev = state.get("tracked_files")
-        prev_tracked: set[str] = {str(x) for x in raw_prev} if isinstance(raw_prev, list) else set()
-        prog_manifest_path = resource / "program_manifest.json"
-        if prog_manifest_path.is_file():
-            try:
-                pm = json.loads(prog_manifest_path.read_text(encoding="utf-8"))
-                if isinstance(pm, dict) and isinstance(pm.get("files"), list):
-                    prev_tracked.update(str(x) for x in pm["files"])
-            except (OSError, ValueError):
-                pass
-
-        remote_keys = {_resource_key(rel) for rel in remote_files}
-        for old_rel in sorted(prev_tracked):
-            if _resource_key(old_rel) in remote_keys or not _is_safe_rel_path(old_rel):
-                continue
-            if old_rel in SKIP_MANIFEST_SYNC_FILES or old_rel in PROTECTED_RESOURCE_FILES:
-                continue
-            if any(old_rel.startswith(p) for p in PROTECTED_RESOURCE_PREFIXES):
-                continue
-            if (resource / old_rel).is_file():
-                plan.removed_files.append(old_rel)
+    for old_rel in sorted(previous.values()):
+        if (resource / old_rel).is_file():
+            plan.removed_files.append(old_rel)
 
     # Check EXE shell delta (including repairing deferred/unswapped EXE at target build)
     exe_path = root / "VoiceExtractor.exe"
@@ -774,6 +774,32 @@ def apply_update_plan(
             "runtime_method": mig_res.get("method", "")}
 
 
+def _rename_resource_case(resource: Path, renames: list[tuple[str, str]], moves: list[tuple[Path, Path]]) -> None:
+    # Rename shared package directories once, before their children. Resolving the
+    # destination on Windows would replace the requested spelling with the old one.
+    renamed = set()
+    for old_rel, new_rel in renames:
+        if (not _is_safe_rel_path(old_rel) or not _is_safe_rel_path(new_rel)
+                or _resource_key(old_rel) != _resource_key(new_rel) or not _syncable_resource(old_rel)):
+            raise RuntimeError(f"非法大小写改名：{old_rel} -> {new_rel}")
+        parent = resource
+        for old, new in zip(old_rel.split("/"), new_rel.split("/")):
+            src, dst = parent / old, parent / new
+            parent = dst
+            if old == new or dst in renamed:
+                continue
+            renamed.add(dst)
+            if not _is_within_root(src, resource) or not _is_within_root(dst, resource):
+                raise RuntimeError(f"改名路径越界：{old_rel}")
+            if os.path.lexists(dst) and (os.name != "nt" or not src.samefile(dst)):
+                raise FileExistsError(f"改名目标已存在：{dst}")
+            tmp = src.with_name(f".update_case_{uuid.uuid4().hex}")
+            src.rename(tmp)
+            moves.append((src, tmp))
+            tmp.rename(dst)
+            moves.append((tmp, dst))
+
+
 def _apply_code_update(root: Path, plan: UpdatePlan, report: Callable[[float, str], None]) -> dict[str, object]:
     """Download, verify SHA-256 in staging, and atomically commit an incremental update with rollback."""
     resource = root / "resource"
@@ -891,6 +917,7 @@ def _apply_code_update(root: Path, plan: UpdatePlan, report: Callable[[float, st
         # 4. Atomic Commit into resource/ with rollback protection
         report(0.92, "全部文件 SHA-256 校验通过，正在原子替换更新……")
         replaced_records: list[tuple[Path, Path | None]] = []
+        case_moves: list[tuple[Path, Path]] = []
 
         def backup(dst: Path) -> None:
             bak = None
@@ -901,9 +928,10 @@ def _apply_code_update(root: Path, plan: UpdatePlan, report: Callable[[float, st
             replaced_records.append((dst, bak))
 
         try:
+            _rename_resource_case(resource, plan.case_renames, case_moves)
             for delta in plan.changed_files:
                 src = staged_files_root / delta.path
-                dst = (resource / delta.path).resolve()
+                dst = resource / delta.path
                 if not _is_within_root(dst, resource):
                     raise RuntimeError(f"目标路径越界：{delta.path}")
                 dst.parent.mkdir(parents=True, exist_ok=True)
@@ -963,6 +991,13 @@ def _apply_code_update(root: Path, plan: UpdatePlan, report: Callable[[float, st
                         except OSError as check_error:
                             exc = check_error
                     failures.append(f"{dst} ({exc})")
+            # Content backups use the new spelling. Undo the two rename steps last,
+            # including a lone first step if publishing the new name failed.
+            for before, after in reversed(case_moves):
+                try:
+                    after.rename(before)
+                except OSError as exc:
+                    failures.append(f"{after} -> {before} ({exc})")
             if failures:
                 recovery = temp_root / f"recovery_{time.time_ns()}"
                 backup_root.rename(recovery)
@@ -977,7 +1012,7 @@ def _apply_code_update(root: Path, plan: UpdatePlan, report: Callable[[float, st
     return {
         "version": plan.remote_version,
         "build": plan.remote_build,
-        "updated_files": len(plan.changed_files),
+        "updated_files": len({f.path for f in plan.changed_files} | {new for _, new in plan.case_renames}),
         "removed_files": len(plan.removed_files),
         "exe_updated": bool(plan.exe_update is not None),
     }
