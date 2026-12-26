@@ -692,7 +692,7 @@ class RunnerMethods:
                 identity_result = run_tracks(IdentityInput(
                     self, target_waveform, list(clean_atomic_spans), vad_spans, verifier,
                     profile, exclusion_profiles, rejected, stem, reference_clips,
-                    negative_reference_clips, target, source_sha, job_id, progress),
+                    negative_reference_clips, raw_original, source_sha, job_id, progress),
                     guide_for_tracks, pre_singing_spans, vad_tools=vad_tools,
                     track1_singing=residual_singing if ran_track1_singing else None,
                     track1_overlap=overlap_evidence if ran_track1_overlap else None,

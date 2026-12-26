@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gc
 import json
+import logging
 import math
 import os
 import shutil
@@ -48,6 +49,7 @@ except ImportError:
 
 
 win_cli_path = _win_cli_path
+LOGGER = logging.getLogger(__name__)
 
 
 def probe_media_streams(path: Path) -> dict[str, list[dict]]:
@@ -72,6 +74,8 @@ def extract_embedded_subtitle(source: Path, destination_dir: Path, stream_index:
     ext = str(chosen.get("ext") or ".srt")
     if ext not in {".ass", ".ssa", ".srt", ".vtt"}:
         ext = ".srt"
+    codec = str(chosen.get("codec_name") or chosen.get("codec") or "").casefold()
+    subtitle_encoder = "srt" if ext == ".srt" and codec not in {"subrip", "srt"} else "copy"
     destination_dir.mkdir(parents=True, exist_ok=True)
     out_path = destination_dir / f"embedded_sub_{int(chosen['stream_index'])}{ext}"
     try:
@@ -87,7 +91,7 @@ def extract_embedded_subtitle(source: Path, destination_dir: Path, stream_index:
                 "-map",
                 f"0:{int(chosen['stream_index'])}",
                 "-c:s",
-                "copy",
+                subtitle_encoder,
                 win_cli_path(out_path),
             ]
         )
@@ -95,8 +99,10 @@ def extract_embedded_subtitle(source: Path, destination_dir: Path, stream_index:
         cues = read_subtitles(out_path)
         if cues:
             return out_path
-    except Exception:
-        out_path.unlink(missing_ok=True)
+        LOGGER.warning("内封字幕没有有效条目：%s 轨道 #%s (%s)", source, chosen["stream_index"], codec)
+    except Exception as exc:
+        LOGGER.warning("提取内封字幕失败：%s 轨道 #%s (%s)：%s", source, chosen["stream_index"], codec, exc)
+    out_path.unlink(missing_ok=True)
     return None
 
 
@@ -159,6 +165,44 @@ def has_video_stream(path: Path) -> bool:
     return bool(result.stdout.strip())
 
 
+def _audio_alignment_filter(source: Path, audio_stream_index: int | None) -> str | None:
+    """Use the video origin, never the container's absolute time base."""
+    if source.suffix.lower() == ".wav":
+        return None
+    try:
+        probe = _run([
+            str(FFPROBE), "-v", "error", "-show_entries",
+            "stream=index,codec_type,start_time,channels:stream_disposition=default,attached_pic",
+            "-of", "json", win_cli_path(source),
+        ])
+        streams = json.loads(probe.stdout)["streams"]
+        video = next((s for s in streams if s.get("codec_type") == "video"
+                      and not s.get("disposition", {}).get("attached_pic")), None)
+        if video is None:
+            return None
+        audio = [s for s in streams if s.get("codec_type") == "audio"]
+        if audio_stream_index is not None:
+            audio = [s for s in audio if int(s["index"]) == int(audio_stream_index)]
+        if not audio:
+            return None
+        # With no -map FFmpeg prefers a default stream, then the most channels.
+        selected = max(audio, key=lambda s: (s.get("disposition", {}).get("default", 0),
+                                             int(s.get("channels") or 0)))
+        delta = float(selected["start_time"]) - float(video["start_time"])
+    except (OSError, RuntimeError, KeyError, TypeError, ValueError, OverflowError, AttributeError) as exc:
+        LOGGER.debug("无法读取音画相对起点，保持原时间轴：%s：%s", source, exc)
+        return None
+    if not math.isfinite(delta):
+        return None
+    # ffprobe reports microseconds. Avoid rounding noise at the 50 ms boundary.
+    delta = round(delta, 6)
+    if 0.05 < delta < 60.0:
+        return f"adelay={round(delta * 1000)}:all=1"
+    if -60.0 < delta < -0.05:
+        return f"atrim=start={abs(delta):.6f},asetpts=PTS-STARTPTS"
+    return None
+
+
 def normalize_audio(
     source: Path,
     destination: Path,
@@ -180,6 +224,9 @@ def normalize_audio(
     ]
     if audio_stream_index is not None:
         cmd.extend(["-map", f"0:{int(audio_stream_index)}"])
+    alignment = _audio_alignment_filter(source, audio_stream_index)
+    if alignment:
+        cmd.extend(["-af", alignment])
     cmd.extend([
         "-vn",
         "-ac",
@@ -319,12 +366,19 @@ def load_mono(path: Path, sample_rate: int = 16000) -> torch.Tensor:
 
 
 def is_effectively_silent(path: Path, threshold_db: float = -55.0) -> bool:
-    wav = load_mono(path, 16000)
-    if wav.numel() == 0:
+    return is_silent_waveform(load_mono(path, 16000), threshold_db)
+
+
+def is_silent_waveform(wav: torch.Tensor, threshold_db: float = -55.0) -> bool:
+    """Check a 16 kHz mono waveform without averaging brief speech into long gaps."""
+    if not wav.numel() or float(wav.abs().max()) < 1.5e-4:
         return True
-    rms = torch.sqrt(torch.mean(wav.square()) + 1e-12)
-    db = 20.0 * torch.log10(rms + 1e-12)
-    return float(db) < threshold_db
+    window = min(4000, wav.numel())
+    power = wav.reshape(-1).square()
+    max_power = power.unfold(0, window, 2000).mean(dim=-1).max()
+    if (power.numel() - window) % 2000:
+        max_power = torch.maximum(max_power, power[-window:].mean())
+    return float(max_power) < 10.0 ** (threshold_db / 10.0)
 
 
 def _k_weight_signal(samples: np.ndarray, sample_rate: int) -> np.ndarray:

@@ -4,8 +4,11 @@ from __future__ import annotations
 import hashlib
 import json
 import io
+import logging
 import os
+import sqlite3
 import threading
+import zlib
 from collections import OrderedDict
 from pathlib import Path
 from zipfile import BadZipFile
@@ -70,6 +73,11 @@ class EmbeddingCache:
             self.store = FeatureStore(self.root / "features.sqlite3")
         return self.store
 
+    def _disable_persistence(self, exc):
+        self.persist = False
+        self.store = None
+        logging.getLogger(__name__).warning("声纹缓存不可用，本次仅使用内存缓存：%s：%s", self.root, exc)
+
     @staticmethod
     def _valid(vectors):
         if len(vectors) != 2:
@@ -109,7 +117,12 @@ class EmbeddingCache:
     def get_many(self, keys):
         result = {key: self.memory[key] for key in keys if key in self.memory}
         missing = list(dict.fromkeys(key for key in keys if key not in result))
-        blobs = self._store().get_many(missing) if self.enabled and self.persist and missing else {}
+        blobs = {}
+        if self.enabled and self.persist and missing:
+            try:
+                blobs = self._store().get_many(missing)
+            except (sqlite3.Error, OSError) as exc:
+                self._disable_persistence(exc)
         for key in missing:
             legacy = self.root / key[:2] / (key + ".npz")
             source = io.BytesIO(blobs[key]) if key in blobs else legacy
@@ -121,7 +134,7 @@ class EmbeddingCache:
                 if self._valid(vectors):
                     result[key] = vectors
                     self._remember(key, vectors)
-            except (OSError, ValueError, KeyError, EOFError, BadZipFile):
+            except (OSError, ValueError, KeyError, EOFError, BadZipFile, zlib.error):
                 continue
         self.hits += len(result)
         self.misses += len(set(keys) - result.keys())
@@ -139,7 +152,10 @@ class EmbeddingCache:
                 np.savez(stream, primary=vectors[0], secondary=vectors[1])
                 blobs.append((key, stream.getvalue()))
         if blobs:
-            self._store().put_many(blobs)
+            try:
+                self._store().put_many(blobs)
+            except (sqlite3.Error, OSError) as exc:
+                self._disable_persistence(exc)
 
     def get_or_compute(self, key: str, compute):
         cached = self.get_many([key])

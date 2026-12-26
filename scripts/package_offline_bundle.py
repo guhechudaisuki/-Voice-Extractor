@@ -16,7 +16,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from launcher.app_updater import APP_VERSION
-from launcher.desktop_bootstrap import COMPONENTS, ComponentSpec, _component_ready
+from launcher.desktop_bootstrap import (
+    ASR_MODELS, CACHE_SCHEMA_VERSION, COMPONENTS, ComponentSpec, _component_ready, components_ready,
+)
 from launcher.portable_resources import sha256
 from launcher.release_manifest import REQUIRED_MODEL_FILES, RESOURCE_SHA256
 from launcher.runtime_profile import PROFILE_CU118, PROFILE_CU128, inspect_installed_runtime
@@ -94,6 +96,13 @@ def excluded(relative: PurePosixPath) -> bool:
             or "/".join(parts) in TRAINING_WEIGHTS)
 
 
+def _bundled_asr(keys: set[str]) -> dict:
+    for model in ASR_MODELS:
+        if keys.issuperset(model["component_keys"]):
+            return model
+    raise ValueError("离线整合包至少需要一套完整的本地 ASR 模型及其依赖，请先安装并校验语音识别组件")
+
+
 def _available_components(resource: Path, *, require_all_optional: bool = False) -> tuple[ComponentSpec, ...]:
     ready = []
     for spec in COMPONENTS:
@@ -104,6 +113,7 @@ def _available_components(resource: Path, *, require_all_optional: bool = False)
             print(f"跳过未安装或校验未通过的可选组件 {spec.label}（{path}）")
         else:
             raise ValueError(f"{spec.label} 缺失或校验失败：{path}")
+    _bundled_asr({spec.key for spec in ready})
     return tuple(ready)
 
 
@@ -168,6 +178,10 @@ def runtime_entries(runtime: RuntimeSource):
 
 def bundle_entries(program: zipfile.ZipFile, dist_dir: Path, resource: Path, *,
                    runtime: RuntimeSource, split: bool = False, components: tuple[ComponentSpec, ...] | None = None):
+    if components is None:
+        components = _available_components(resource)
+    keys = {spec.key for spec in components}
+    asr = _bundled_asr(keys)
     yield "VoiceExtractor.exe", dist_dir / "VoiceExtractor.exe"
     yield "README.md", ROOT / "README.md"
     if split:
@@ -194,11 +208,19 @@ def bundle_entries(program: zipfile.ZipFile, dist_dir: Path, resource: Path, *,
         raise ValueError("基础资源包缺少必需模型：" + "、".join(sorted(missing)))
     manifest = json.dumps({"sha256": RESOURCE_SHA256, "files": files}).encode("utf-8")
     yield "resource/program_manifest.json", manifest
+    # Empty path caches are resolved relative to the unpacked EXE on first launch.
+    installation = {"version": APP_VERSION, "cache_schema": CACHE_SCHEMA_VERSION, "complete": True,
+                    "runtime_profile": runtime.profile, "partial_install": not components_ready(keys), "assets": {}}
+    yield "resource/voice_extractor_installation.json", json.dumps(installation).encode("utf-8")
+    if not asr["default"]:
+        defaults = {"asr_engine": asr["engine"], "asr_model": asr["id"]}
+        yield "resource/voice_extractor_settings.json", json.dumps(defaults).encode("utf-8")
     for path in installed_files(resource, components):
         relative = path.relative_to(resource)
         name = relative.as_posix()
         if excluded(relative) or name.casefold() in seen:
             continue
+        seen.add(name.casefold())
         # Read the blob under its snapshot name; never store a symlink in the ZIP.
         source = path.resolve(strict=True) if path.is_symlink() else path
         if not source.is_relative_to(resource) or not source.is_file():

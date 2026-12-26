@@ -1,6 +1,6 @@
-param([switch]$InstallPyInstaller, [string]$GptRoot)
+param([switch]$InstallPyInstaller, [string]$GptRoot, [switch]$SkipTests)
 $ErrorActionPreference = 'Stop'
-& (Join-Path $PSScriptRoot 'build_launcher.ps1') -InstallPyInstaller:$InstallPyInstaller -GptRoot $GptRoot
+& (Join-Path $PSScriptRoot 'build_launcher.ps1') -InstallPyInstaller:$InstallPyInstaller -GptRoot $GptRoot -SkipTests:$SkipTests
 $taskRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Copy-Item -LiteralPath (Join-Path $taskRoot 'README.md') -Destination (Join-Path $taskRoot 'dist\README.md') -Force
 # Both static ONNX models are permanently hosted in the v1.0 Release and bundled in VoiceExtractor_resources.zip; no re-upload is needed for later releases.

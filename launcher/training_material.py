@@ -33,6 +33,25 @@ def training_text(row: dict, review: dict | None = None) -> str:
     return ''
 
 
+def aligned_words(row: dict, text: str, start: float, end: float) -> list[dict]:
+    """Require complete, ordered ASR words matching the effective transcript and clip."""
+    from extractor.timed_text import complete_timing
+
+    diagnostics = row.get("diagnostics") or {}
+    if row.get("timing_estimated") or diagnostics.get("timing_estimated"):
+        return []
+    words = diagnostics.get("word_timestamps") or row.get("word_timestamps")
+    if not isinstance(words, list):
+        return []
+    selected = []
+    for word in words:
+        if not isinstance(word, dict) or not all(isinstance(word.get(k), (int, float)) for k in ("start", "end")):
+            return []
+        if word["end"] > start and word["start"] < end:
+            selected.append(word)
+    return complete_timing(text, selected, (start, end))
+
+
 def _fade_edges(samples, rate, fade_ms, *, linear=False):
     import numpy as np
 
@@ -227,11 +246,13 @@ def _speaker_manifest(root: Path, folder: Path):
     return (json.loads(path.read_text(encoding='utf-8')), path.parent) if path else ({}, folder)
 
 
-def _speaker_operation_worker(batch: Path, operation: str, cluster_ids=None):
+def _speaker_operation_worker(batch: Path, operation: str, cluster_ids=None, *, install_root=None):
     """Use the same installed runtime as desktop audio export, outside the frozen UI."""
     from launcher.portable_resources import resolve_frozen_python
 
-    python, resource, environment, preamble = resolve_frozen_python()
+    python, resource, environment, preamble = resolve_frozen_python(install_root)
+    if not python.is_file():
+        raise RuntimeError("尚未安装便携 Python 运行环境，请先在设置页完成运行库安装")
     script = (
         preamble
         + 'import json,sys; from pathlib import Path; '
@@ -568,10 +589,10 @@ def _export_manifest_speaker_seeds(
             warnings.append(f"{label or speaker['key']} 没有可导出的纯净切片种子")
 
 
-def discover_batch_speakers(batch: Path) -> list[dict]:
+def discover_batch_speakers(batch: Path, *, install_root=None) -> list[dict]:
     """Adapt the public discovery contract for both UI clients, scoped by episode."""
     if getattr(sys, 'frozen', False):
-        return _speaker_operation_worker(batch, 'discover')
+        return _speaker_operation_worker(batch, 'discover', install_root=install_root)
     root = batch.resolve()
     speakers = []
     report_paths = [
@@ -704,10 +725,10 @@ def _resolve_stem_for_row(batch: Path, row: dict, source_audio: Path) -> Path | 
     return None
 
 
-def export_batch_seeds(batch: Path, cluster_ids=None) -> dict:
+def export_batch_seeds(batch: Path, cluster_ids=None, *, install_root=None) -> dict:
     """Export selected episode-scoped roles; recover available seeds from clips."""
     if getattr(sys, 'frozen', False):
-        return _speaker_operation_worker(batch, 'export', cluster_ids)
+        return _speaker_operation_worker(batch, 'export', cluster_ids, install_root=install_root)
     root = batch.resolve()
     speakers = discover_batch_speakers(root)
     selected = speakers
@@ -840,7 +861,8 @@ def review_candidate(row: dict) -> bool:
     diagnostics = row.get('diagnostics')
     if not isinstance(diagnostics, dict):
         diagnostics = {}
-    return bool(row.get('audio_file') and (row.get('accepted') or diagnostics.get('cluster_removed')
+    return bool(row.get('audio_file') and (row.get('accepted') or row.get('speaker_kind') == 'remaining'
+                or diagnostics.get('cluster_removed')
                 or diagnostics.get('cluster_tier') == 'B' or diagnostics.get('remaining_sentence_export') is True))
 
 

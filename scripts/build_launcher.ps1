@@ -1,6 +1,7 @@
 param(
     [switch]$InstallPyInstaller,
-    [string]$GptRoot
+    [string]$GptRoot,
+    [switch]$SkipTests
 )
 
 $ErrorActionPreference = 'Stop'
@@ -46,6 +47,10 @@ if ($InstallPyInstaller) {
 if ($LASTEXITCODE -ne 0) { throw 'PyInstaller is not installed. Run .\scripts\build_launcher.ps1 -InstallPyInstaller' }
 Push-Location $root
 try {
+    if (-not $SkipTests) {
+        & $runtime -B (Join-Path $root 'tests\run_all.py')
+        if ($LASTEXITCODE -ne 0) { throw 'Regression tests failed. Build stopped.' }
+    }
     & $runtime -B (Join-Path $root 'scripts\package_resources.py') @pkgArgs
     if ($LASTEXITCODE -ne 0) { throw 'Resource package build failed' }
     & $runtime -m PyInstaller --noconfirm --clean (Join-Path $root 'VoiceExtractor.spec')

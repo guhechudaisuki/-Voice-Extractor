@@ -122,6 +122,11 @@ export class WaveformDeck {
     // Pointer interaction state
     this._dragKind = null; // 'left' | 'right' | 'select' | 'pending' | 'rpending' | 'lpending_span' | 'span_select'
     this._dragButton = -1;
+    this._dragPointerId = null;
+    this._dragSeq = 0;
+    this._activeDragSeq = -1;
+    this._activeDragLoadSeq = -1;
+    this._interactionLocked = false;
     this._dragStartX = 0;
     this._dragStartY = 0;
     this._dragStartSec = 0;
@@ -131,6 +136,7 @@ export class WaveformDeck {
     this._hoverX = -1;
     this._hoverHandle = null; // 'left' | 'right' | null
     this._intervalCloseBoxes = []; // [{ index, x, y, w, h }]
+    this._onWindowBlur = null;
 
     this._stageEl = this.canvas.parentElement || this.canvas;
     this._width = 640;
@@ -504,6 +510,10 @@ export class WaveformDeck {
       this._hoverX = x;
 
       if (!this._dragKind) {
+        if (this._interactionLocked) {
+          this.canvas.style.cursor = "default";
+          return;
+        }
         const hitBox = this._hitCloseBox(x, y) >= 0;
         const hitH = !hitBox && !this.markMode && !this.spanMode ? this._hitHandle(x) : null;
         const hitNb = !hitBox && !hitH ? this._hitNeighbor(x, y) : null;
@@ -533,6 +543,16 @@ export class WaveformDeck {
         } else {
           this.canvas.style.cursor = this.markMode || this.spanMode ? "crosshair" : "pointer";
         }
+        return;
+      }
+
+      if (
+        this._interactionLocked ||
+        this._activeDragSeq !== this._dragSeq ||
+        this._activeDragLoadSeq !== this._loadSeq ||
+        (this._dragPointerId !== null && ev.pointerId !== this._dragPointerId)
+      ) {
+        this.cancelDrag({ restoreBoundary: false });
         return;
       }
 
@@ -592,12 +612,15 @@ export class WaveformDeck {
     });
 
     this.canvas.addEventListener("pointerdown", (ev) => {
-      if (this.duration <= 0) return;
+      if (this.duration <= 0 || this._interactionLocked) return;
       const { x, y } = this._clientToLocal(ev);
 
       if (ev.button === 2) {
         if (this.canvas.title) this.canvas.title = "";
         this._dragButton = 2;
+        this._dragPointerId = ev.pointerId;
+        this._activeDragSeq = ++this._dragSeq;
+        this._activeDragLoadSeq = this._loadSeq;
         this._dragStartX = x;
         this._dragStartY = y;
         this._dragStartSec = this._xToSec(x);
@@ -621,6 +644,9 @@ export class WaveformDeck {
 
       this.canvas.setPointerCapture(ev.pointerId);
       this._dragButton = 0;
+      this._dragPointerId = ev.pointerId;
+      this._activeDragSeq = ++this._dragSeq;
+      this._activeDragLoadSeq = this._loadSeq;
       this._dragStartX = x;
       this._dragStartY = y;
       this._dragStartSec = this._xToSec(x);
@@ -656,16 +682,30 @@ export class WaveformDeck {
 
     const finishDrag = (ev) => {
       if (!this._dragKind) return;
+      if (this._dragPointerId !== null && ev.pointerId !== this._dragPointerId) return;
       const kind = this._dragKind;
       const dragButton = this._dragButton;
+      const dragSeq = this._activeDragSeq;
+      const dragLoadSeq = this._activeDragLoadSeq;
       this._dragKind = null;
       this._dragButton = -1;
+      this._dragPointerId = null;
+      this._activeDragSeq = -1;
+      this._activeDragLoadSeq = -1;
       try {
         if (this.canvas.hasPointerCapture(ev.pointerId)) {
           this.canvas.releasePointerCapture(ev.pointerId);
         }
       } catch {
         // ignore
+      }
+
+      if (this._interactionLocked || dragSeq !== this._dragSeq || dragLoadSeq !== this._loadSeq) {
+        if (kind === "rpending" || (kind === "span_select" && (ev.button === 2 || dragButton === 2))) {
+          suppressNextContextMenu();
+        }
+        this.render();
+        return;
       }
 
       if (ev.type === "pointercancel") {
@@ -804,6 +844,56 @@ export class WaveformDeck {
         this.render();
       }
     });
+
+    this._onWindowBlur = () => {
+      if (this._dragKind) {
+        this.cancelDrag({ restoreBoundary: true });
+      }
+    };
+    window.addEventListener("blur", this._onWindowBlur);
+  }
+
+  cancelDrag({ restoreBoundary = false } = {}) {
+    this._dragSeq += 1;
+    const kind = this._dragKind;
+    const pointerId = this._dragPointerId;
+    this._dragKind = null;
+    this._dragButton = -1;
+    this._dragPointerId = null;
+    this._activeDragSeq = -1;
+    this._activeDragLoadSeq = -1;
+    this._dragStartX = 0;
+    this._dragStartY = 0;
+    this._dragStartSec = 0;
+    this._dragCurrentSec = 0;
+    if (pointerId !== null) {
+      try {
+        if (this.canvas.hasPointerCapture(pointerId)) {
+          this.canvas.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    if (restoreBoundary && (kind === "left" || kind === "right")) {
+      this.leftDelta = this._dragOrigLeft ?? this.leftDelta;
+      this.rightDelta = this._dragOrigRight ?? this.rightDelta;
+      this._hoverHandle = null;
+      this.callbacks.onBoundaryPreview?.(this.leftDelta, this.rightDelta);
+      this._emitTimeUpdate();
+    } else if (kind) {
+      this._hoverHandle = null;
+    }
+    if (kind) {
+      this.render();
+    }
+  }
+
+  setInteractionLocked(locked) {
+    this._interactionLocked = Boolean(locked);
+    if (this._interactionLocked && this._dragKind) {
+      this.cancelDrag({ restoreBoundary: true });
+    }
   }
 
   setNeighbors(neighbors) {
@@ -889,6 +979,9 @@ export class WaveformDeck {
   }
 
   setBoundaryDeltas(leftDelta, rightDelta) {
+    if (this._dragKind === "left" || this._dragKind === "right") {
+      this.cancelDrag({ restoreBoundary: false });
+    }
     this.leftDelta = Number(leftDelta) || 0;
     this.rightDelta = Number(rightDelta) || 0;
     if (!this._playing) {
@@ -903,6 +996,9 @@ export class WaveformDeck {
   }
 
   setIntervals(intervals) {
+    if (this._dragKind === "select") {
+      this.cancelDrag({ restoreBoundary: false });
+    }
     this.intervals = mergeIntervals(intervals, this.duration || Infinity);
     this.render();
   }
@@ -918,6 +1014,7 @@ export class WaveformDeck {
     autoPlay = false,
   }) {
     const seq = ++this._loadSeq;
+    this.cancelDrag({ restoreBoundary: false });
     this.stop();
     this._hoveredNeighborOrd = null;
     if (this.canvas.title) this.canvas.title = "";
@@ -1816,6 +1913,8 @@ export class WaveformDeck {
   }
 
   destroy() {
+    this._loadSeq += 1;
+    this.cancelDrag({ restoreBoundary: false });
     this.stop();
     if (this._resizeRafId) {
       window.cancelAnimationFrame(this._resizeRafId);
@@ -1829,6 +1928,10 @@ export class WaveformDeck {
     if (this._onWindowResize) {
       window.removeEventListener("resize", this._onWindowResize);
       this._onWindowResize = null;
+    }
+    if (this._onWindowBlur) {
+      window.removeEventListener("blur", this._onWindowBlur);
+      this._onWindowBlur = null;
     }
     if (this._onVisibilityChange) {
       document.removeEventListener("visibilitychange", this._onVisibilityChange);

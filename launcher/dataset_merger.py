@@ -8,6 +8,7 @@ import re
 import subprocess
 import tempfile
 import zipfile
+from launcher.audio_export import validate_export_destination
 from launcher.corpus_worker import (
     _row_speaker as _row_speaker,
     parse_merge_entry as parse_merge_entry,
@@ -93,19 +94,22 @@ def master_loudness(source, destination, *, target_lufs=-23., true_peak=-1.):
 
 
 def merge_datasets(batches, destination, *, speaker='target', language='JA', target_lufs=-23.,
-                   true_peak=-1., min_quality_grade=None, restore_high_frequencies=False,
+                   true_peak=-1., min_quality_grade=None, restore_high_frequencies: bool = False,
                    export_format='standard', output_mode='zip', progress=None,
                    fade_ms: float = 20.0, pad_ms: float = 0.0):
     """Each batch contains (directory, manifest, effective reviews[, selection metadata])."""
-    import numpy as np
-    import soundfile as sf
     import shutil
+    batches = list(batches or ())
     if not batches:
         raise ValueError('请选择至少一个批次')
     if export_format not in VALID_EXPORT_FORMATS:
         raise ValueError(f'不支持的导出格式：{export_format}')
     if output_mode not in {'zip', 'folder'}:
         raise ValueError('output_mode 必须为 zip 或 folder')
+    if output_mode == 'folder':
+        validate_export_destination(destination, (entry[0] for entry in batches))
+    import numpy as np
+    import soundfile as sf
     progress = progress or (lambda _: None)
     fade_ms = max(0.0, min(200.0, float(fade_ms)))
     pad_ms = max(0.0, min(500.0, float(pad_ms)))
@@ -126,7 +130,7 @@ def merge_datasets(batches, destination, *, speaker='target', language='JA', tar
                 reviewed = root / f'batch_{index}.zip'
                 try:
                     export_review_zip(batch, manifest, reviews, reviewed, speaker=speaker, language=language,
-                        min_quality_grade=min_quality_grade, restore_high_frequencies=restore_high_frequencies,
+                        min_quality_grade=min_quality_grade,
                         export_format=export_format, fade_ms=0.0, pad_ms=0.0)
                 except ValueError as exc:
                     labels = '、'.join(selection.get('selected_speakers', ()))

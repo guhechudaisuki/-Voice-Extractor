@@ -98,6 +98,12 @@ export function initExtractView(container, ctx) {
   const _normAsrModel = (v) => String(v ?? "").trim();
   const _normAsrEngine = (v) => String(v || "auto").trim() || "auto";
   const _normAsrPath = (v) => String(v || "");
+  const _normPathKey = (p) =>
+    String(p || "")
+      .trim()
+      .replace(/\\/g, "/")
+      .replace(/\/{2,}/g, (m, offset) => (offset === 0 ? "//" : "/"))
+      .toLowerCase();
 
   const lastSyncedPrefs = {
     use_diarization: _normBool(store.settings.use_diarization, true),
@@ -357,6 +363,7 @@ export function initExtractView(container, ctx) {
                   <option value="44100">44100 Hz</option>
                   <option value="48000">48000 Hz</option>
                 </select>
+                <div class="stt-paraformer-hint is-hidden" id="ext-sr-48k-hint">默认 UVR 人声分离最高输出 44.1kHz，选 48000 Hz 仅作重采样</div>
               </div>
             </div>
           </section>
@@ -513,7 +520,7 @@ export function initExtractView(container, ctx) {
 
     if (
       state.selectedTargetPath &&
-      !state.targets.some((t) => t.path.toLowerCase() === state.selectedTargetPath.toLowerCase())
+      !state.targets.some((t) => _normPathKey(t.path) === _normPathKey(state.selectedTargetPath))
     ) {
       state.selectedTargetPath = "";
     }
@@ -521,7 +528,7 @@ export function initExtractView(container, ctx) {
     listEl.innerHTML = state.targets
       .map((item, idx) => {
         const isSelected = Boolean(
-          state.selectedTargetPath && item.path.toLowerCase() === state.selectedTargetPath.toLowerCase()
+          state.selectedTargetPath && _normPathKey(item.path) === _normPathKey(state.selectedTargetPath)
         );
         const tracks = Array.isArray(item.audio) ? item.audio : [];
         const multiTrack = tracks.length > 1;
@@ -834,6 +841,7 @@ export function initExtractView(container, ctx) {
     container.querySelector("#opt-thresh-wrap")?.classList.toggle("is-disabled", !useDiarize);
     container.querySelector("#opt-thresh-val").textContent = thr.toFixed(2);
     container.querySelector("#opt-sr").value = String(state.options.export_sample_rate || 16000);
+    _syncSampleRateHint();
 
     const hintEl = container.querySelector("#ext-pipeline-hint");
     if (hintEl) {
@@ -854,6 +862,12 @@ export function initExtractView(container, ctx) {
         hintEl.className = "pill is-hidden";
       }
     }
+  }
+
+  function _syncSampleRateHint() {
+    const hintEl = container.querySelector("#ext-sr-48k-hint");
+    if (!hintEl) return;
+    hintEl.classList.toggle("is-hidden", Number(state.options.export_sample_rate) !== 48000);
   }
 
   function renderJobMonitor() {
@@ -963,12 +977,13 @@ export function initExtractView(container, ctx) {
       state.roles.push(role);
       state.activeRoleId = role.id;
     }
-    const existing = new Set(role.references.map((p) => p.toLowerCase()));
+    const existing = new Set(role.references.map((p) => _normPathKey(p)));
     let added = 0;
     for (const p of clean) {
-      if (!existing.has(p.toLowerCase())) {
+      const key = _normPathKey(p);
+      if (!existing.has(key)) {
         role.references.push(p);
-        existing.add(p.toLowerCase());
+        existing.add(key);
         added++;
       }
     }
@@ -1017,12 +1032,13 @@ export function initExtractView(container, ctx) {
     }
 
     state.activeRoleId = role.id;
-    const existing = new Set(role.references.map((p) => p.toLowerCase()));
+    const existing = new Set(role.references.map((p) => _normPathKey(p)));
     let added = 0;
     for (const p of cleanFiles) {
-      if (!existing.has(p.toLowerCase())) {
+      const key = _normPathKey(p);
+      if (!existing.has(key)) {
         role.references.push(p);
-        existing.add(p.toLowerCase());
+        existing.add(key);
         added++;
       }
     }
@@ -1051,12 +1067,13 @@ export function initExtractView(container, ctx) {
     }
     state.selectedNegGroupId = grp.id;
 
-    const seen = new Set(grp.files.map((p) => p.toLowerCase()));
+    const seen = new Set(grp.files.map((p) => _normPathKey(p)));
     let added = 0;
     for (const p of cleanFiles) {
-      if (!seen.has(p.toLowerCase())) {
+      const key = _normPathKey(p);
+      if (!seen.has(key)) {
         grp.files.push(p);
-        seen.add(p.toLowerCase());
+        seen.add(key);
         added++;
       }
     }
@@ -1093,12 +1110,13 @@ export function initExtractView(container, ctx) {
     }
     state.selectedNegGroupId = grp.id;
 
-    const seen = new Set(grp.files.map((p) => p.toLowerCase()));
+    const seen = new Set(grp.files.map((p) => _normPathKey(p)));
     let added = 0;
     for (const p of clean) {
-      if (!seen.has(p.toLowerCase())) {
+      const key = _normPathKey(p);
+      if (!seen.has(key)) {
         grp.files.push(p);
-        seen.add(p.toLowerCase());
+        seen.add(key);
         added++;
       }
     }
@@ -1114,10 +1132,11 @@ export function initExtractView(container, ctx) {
   async function addTargets(paths, { notify = false } = {}) {
     const clean = (paths || []).map((p) => String(p || "").trim()).filter(Boolean);
     if (!clean.length) return 0;
-    const existing = new Set(state.targets.map((t) => t.path.toLowerCase()));
+    const existing = new Set(state.targets.map((t) => _normPathKey(t.path)));
     const fresh = [];
     for (const p of clean) {
-      if (!existing.has(p.toLowerCase())) {
+      const key = _normPathKey(p);
+      if (!existing.has(key)) {
         const entry = {
           path: p,
           probing: true,
@@ -1132,7 +1151,7 @@ export function initExtractView(container, ctx) {
         };
         state.targets.push(entry);
         fresh.push(entry);
-        existing.add(p.toLowerCase());
+        existing.add(key);
       }
     }
     if (!fresh.length) {
@@ -1149,9 +1168,15 @@ export function initExtractView(container, ctx) {
       const chunk = fresh.slice(i, i + 8);
       try {
         const probed = await api.post("/api/media/probe", { paths: chunk.map((c) => c.path) });
-        const byPath = new Map((probed || []).map((item) => [item.path.toLowerCase(), item]));
-        for (const entry of chunk) {
-          const info = byPath.get(entry.path.toLowerCase()) || (probed || []).find((x) => basename(x.path) === basename(entry.path));
+        const probedList = Array.isArray(probed) ? probed : [];
+        const byPath = new Map(
+          probedList.filter((item) => item && item.path).map((item) => [_normPathKey(item.path), item])
+        );
+        for (let j = 0; j < chunk.length; j++) {
+          const entry = chunk[j];
+          const normEntry = _normPathKey(entry.path);
+          const indexedInfo = probedList.length === chunk.length ? probedList[j] : null;
+          const info = byPath.get(normEntry) || indexedInfo || null;
           entry.probing = false;
           if (info) {
             entry.path = info.path || entry.path;
@@ -1185,8 +1210,8 @@ export function initExtractView(container, ctx) {
                 entry.selectedSub = "none";
               }
             } else if (entry.selectedSub.startsWith("ext:")) {
-              const curExt = entry.selectedSub.slice(4).toLowerCase();
-              const canonical = cands.find((p) => p.toLowerCase() === curExt);
+              const curExtKey = _normPathKey(entry.selectedSub.slice(4));
+              const canonical = cands.find((p) => _normPathKey(p) === curExtKey);
               if (canonical) entry.selectedSub = `ext:${canonical}`;
             }
           } else if (entry.selectedSub === null) {
@@ -1248,7 +1273,7 @@ export function initExtractView(container, ctx) {
       for (const raw of list) {
         const p = String(raw || "").trim();
         if (!p) continue;
-        const key = p.toLowerCase();
+        const key = _normPathKey(p);
         if (!seen.has(key)) {
           seen.add(key);
           merged.push(p);
@@ -1261,8 +1286,8 @@ export function initExtractView(container, ctx) {
   function _bindExternalSubtitle(target, subPath) {
     const cleanPath = String(subPath || "").trim();
     if (!target || !cleanPath) return;
-    const key = cleanPath.toLowerCase();
-    const existing = _allExtSubtitles(target).find((p) => p.toLowerCase() === key);
+    const key = _normPathKey(cleanPath);
+    const existing = _allExtSubtitles(target).find((p) => _normPathKey(p) === key);
     if (existing) {
       target.selectedSub = `ext:${existing}`;
     } else {
@@ -1272,32 +1297,62 @@ export function initExtractView(container, ctx) {
     }
   }
 
-  function _findTargetForSubtitle(subPath, allowFallback, dropContext) {
-    const subStem = _fileStem(subPath);
-    // 1. Exact stem match (e.g. EP01.ass -> EP01.mkv)
-    const exact = state.targets.find((t) => _fileStem(t.path) === subStem);
-    if (exact) return exact;
+  function _stemMatchesTarget(subStem, target) {
+    const tStem = _fileStem(target?.path || "");
+    return Boolean(tStem && (tStem === subStem || subStem.startsWith(`${tStem}.`)));
+  }
 
-    // 2. Language/tag suffix match (e.g. EP01.chs.ass -> EP01.mkv)
+  function _findStemTarget(candidates, subStem) {
+    const exact = candidates.find((t) => _fileStem(t.path) === subStem);
+    if (exact) return exact;
     let bestPrefixTarget = null;
     let bestPrefixLen = -1;
-    for (const t of state.targets) {
+    for (const t of candidates) {
       const tStem = _fileStem(t.path);
       if (tStem && subStem.startsWith(`${tStem}.`) && tStem.length > bestPrefixLen) {
         bestPrefixTarget = t;
         bestPrefixLen = tStem.length;
       }
     }
-    if (bestPrefixTarget) return bestPrefixTarget;
+    return bestPrefixTarget;
+  }
+
+  function _findTargetForSubtitle(subPath, allowFallback, dropContext, { preferExplicitRow = false, isMultiSub = false } = {}) {
+    const subStem = _fileStem(subPath);
+    const explicitRow =
+      preferExplicitRow && Number.isInteger(dropContext?.targetIdx) && state.targets[dropContext.targetIdx]
+        ? state.targets[dropContext.targetIdx]
+        : null;
+
+    // 0. Explicitly dropped onto a specific media row: bind directly to that row first
+    if (explicitRow) {
+      if (!isMultiSub || _stemMatchesTarget(subStem, explicitRow)) {
+        return explicitRow;
+      }
+    }
+
+    // 1. Prefer same-directory stem match before global stem scan
+    const subDirKey = _normPathKey(dirname(subPath));
+    if (subDirKey) {
+      const sameDirTargets = state.targets.filter((t) => _normPathKey(dirname(t.path)) === subDirKey);
+      const sameDirHit = _findStemTarget(sameDirTargets, subStem);
+      if (sameDirHit) return sameDirHit;
+    }
+
+    // 2. Global exact / language-suffix stem match
+    const globalHit = _findStemTarget(state.targets, subStem);
+    if (globalHit) return globalHit;
 
     if (!allowFallback) return null;
 
-    // 3. Dropped directly onto a target row, or selected target, or single target
+    // 3. Fallback: dropped row, selected row, or single target
+    if (explicitRow) return explicitRow;
     if (Number.isInteger(dropContext?.targetIdx) && state.targets[dropContext.targetIdx]) {
       return state.targets[dropContext.targetIdx];
     }
     if (state.selectedTargetPath) {
-      const sel = state.targets.find((t) => t.path.toLowerCase() === state.selectedTargetPath.toLowerCase());
+      const selKey = _normPathKey(state.selectedTargetPath);
+      const sel = state.targets.find((t) => _normPathKey(t.path) === selKey);
       if (sel) return sel;
     }
     if (state.targets.length === 1) {
@@ -1306,14 +1361,19 @@ export function initExtractView(container, ctx) {
     return null;
   }
 
-  function _bindDroppedSubtitles(subtitleFiles, dropContext) {
+  function _bindDroppedSubtitles(subtitleFiles, dropContext, { hasDroppedMedia = false } = {}) {
     if (!subtitleFiles.length) return;
     const bound = [];
     const unbound = [];
-    const allowFallback = subtitleFiles.length === 1 || Number.isInteger(dropContext?.targetIdx);
+    const preferExplicitRow = !hasDroppedMedia && Number.isInteger(dropContext?.targetIdx);
+    const allowFallback = subtitleFiles.length === 1 || preferExplicitRow;
+    const isMultiSub = subtitleFiles.length > 1;
 
     for (const subPath of subtitleFiles) {
-      const target = _findTargetForSubtitle(subPath, allowFallback, dropContext);
+      const target = _findTargetForSubtitle(subPath, allowFallback, dropContext, {
+        preferExplicitRow,
+        isMultiSub,
+      });
       if (target) {
         _bindExternalSubtitle(target, subPath);
         bound.push({ target, subPath });
@@ -1364,7 +1424,7 @@ export function initExtractView(container, ctx) {
       for (const raw of paths || []) {
         const p = String(raw || "").trim();
         if (!p) continue;
-        const key = p.toLowerCase();
+        const key = _normPathKey(p);
         if (!seenInBatch.has(key)) {
           seenInBatch.add(key);
           clean.push(p);
@@ -1440,7 +1500,7 @@ export function initExtractView(container, ctx) {
           }
           if (allSubtitles.length > 0) {
             handledAny = true;
-            _bindDroppedSubtitles(allSubtitles, dropContext);
+            _bindDroppedSubtitles(allSubtitles, dropContext, { hasDroppedMedia: allVideos.length > 0 });
           }
           if (!handledAny) {
             if (emptyDirCount > 0) {
@@ -1482,7 +1542,7 @@ export function initExtractView(container, ctx) {
           }
           if (allSubtitles.length > 0) {
             handledAny = true;
-            _bindDroppedSubtitles(allSubtitles, dropContext);
+            _bindDroppedSubtitles(allSubtitles, dropContext, { hasDroppedMedia: allVideos.length > 0 });
           }
           if (!handledAny) {
             if (emptyDirCount > 0) {
@@ -1502,7 +1562,7 @@ export function initExtractView(container, ctx) {
           addTargets(mediaFiles, { notify: true });
         }
         if (allSubtitles.length > 0) {
-          _bindDroppedSubtitles(allSubtitles, dropContext);
+          _bindDroppedSubtitles(allSubtitles, dropContext, { hasDroppedMedia: mediaFiles.length > 0 });
         }
         if (mediaFiles.length === 0 && allSubtitles.length === 0) {
           if (emptyDirCount > 0) {
@@ -1544,7 +1604,11 @@ export function initExtractView(container, ctx) {
       }
 
       if (subtitleFiles.length > 0) {
-        _bindDroppedSubtitles(subtitleFiles, dropContext);
+        const droppedTargets =
+          zone === "references" || zone === "exclusions"
+            ? videoFiles.length > 0
+            : audioFiles.length > 0 || videoFiles.length > 0;
+        _bindDroppedSubtitles(subtitleFiles, dropContext, { hasDroppedMedia: droppedTargets });
       }
     } catch (err) {
       toast.error(`导入拖入内容失败：${err.message}`);
@@ -1856,9 +1920,13 @@ export function initExtractView(container, ctx) {
       try {
         const picked = await api.post("/api/dialog/pick-files", { kind: "audio", title: `为 ${grp.name} 选择参考音频`, multiple: true });
         if (picked && picked.length) {
-          const seen = new Set(grp.files.map((p) => p.toLowerCase()));
+          const seen = new Set(grp.files.map((p) => _normPathKey(p)));
           for (const p of picked) {
-            if (!seen.has(p.toLowerCase())) grp.files.push(p);
+            const key = _normPathKey(p);
+            if (!seen.has(key)) {
+              grp.files.push(p);
+              seen.add(key);
+            }
           }
           renderNegGroups();
         }
@@ -1893,7 +1961,8 @@ export function initExtractView(container, ctx) {
     if (targetRow && !ev.target.closest("button, select, input")) {
       const item = state.targets[Number(targetRow.dataset.targetIdx)];
       if (item) {
-        state.selectedTargetPath = state.selectedTargetPath === item.path ? "" : item.path;
+        state.selectedTargetPath =
+          _normPathKey(state.selectedTargetPath) === _normPathKey(item.path) ? "" : item.path;
         renderTargets();
       }
       return;
@@ -2228,6 +2297,7 @@ export function initExtractView(container, ctx) {
   });
   container.querySelector("#opt-sr").addEventListener("change", (ev) => {
     state.options.export_sample_rate = Number(ev.target.value);
+    _syncSampleRateHint();
   });
 
   // Start / Cancel / CTA / Log Drawer

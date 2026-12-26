@@ -8,12 +8,15 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import wave
 
 from launcher.training_material import LABELS, reviewable
 
 
 _EXPORTABLE_LABELS = {"correct", "partial"}
+_active_workers: set[subprocess.Popen] = set()
+_workers_lock = threading.Lock()
 
 
 def manifest_path(batch: Path) -> Path:
@@ -27,13 +30,16 @@ def load_batch_manifest(batch: Path, fallback: dict | None = None) -> dict:
         return json.loads(path.read_text(encoding="utf-8"))
     if isinstance(fallback, dict) and isinstance(fallback.get("sentences"), list):
         return fallback
+    return wav_batch_manifest(batch)
+
+
+def wav_batch_manifest(batch: Path) -> dict:
     wavs = sorted(Path(batch).glob("*.wav"), key=lambda p: p.name)
     if not wavs:
         raise FileNotFoundError(f"未找到批次清单或 WAV 音频：{batch}")
     sentences = []
     for wav in wavs:
-        txt_path = wav.with_suffix(".txt")
-        text = txt_path.read_text(encoding="utf-8").strip() if txt_path.is_file() else ""
+        text = audio_sidecar_text(wav)
         duration = 0.0
         try:
             with wave.open(str(wav), "rb") as sound:
@@ -51,6 +57,19 @@ def load_batch_manifest(batch: Path, fallback: dict | None = None) -> dict:
             }
         )
     return {"sentences": sentences}
+
+
+def audio_sidecar_text(audio: Path) -> str:
+    from launcher.training_material import _is_link_or_junction
+
+    for suffix in (".txt", ".lab"):
+        sidecar = audio.with_suffix(suffix)
+        if sidecar.is_file() and not _is_link_or_junction(sidecar):
+            lines = sidecar.read_text(encoding="utf-8-sig").splitlines()
+            text = " ".join(line.strip() for line in lines if line.strip())
+            if text:
+                return text
+    return ""
 
 
 def _row_speaker(row: dict) -> str:
@@ -187,38 +206,55 @@ def resolve_batch_merge_reviews(batch: Path, manifest: dict, raw_reviews: dict,
     return effective, resolved, trusted
 
 
-def invoke(operation: str, payload: dict) -> dict:
+def terminate_active_workers() -> None:
+    with _workers_lock:
+        workers = tuple(_active_workers)
+    for process in workers:
+        try:
+            if process.poll() is None:
+                process.terminate()
+        except ProcessLookupError:
+            continue  # The worker exited between poll() and terminate().
+    for process in workers:
+        try:
+            process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def invoke(operation: str, payload: dict, *, install_root=None, cancel_event=None) -> dict:
     from launcher.portable_resources import resolve_frozen_python
 
-    python_exe, resource, environment, preamble = resolve_frozen_python()
+    python_exe, resource, environment, preamble = resolve_frozen_python(install_root)
     script = (
         preamble
         + "import json,sys; from launcher.corpus_worker import execute; "
         + "print(json.dumps(execute(sys.argv[1],json.loads(sys.stdin.read())),ensure_ascii=False))"
     )
-    result = subprocess.run(
-        [
-            str(python_exe),
-            "-B",
-            "-X",
-            "utf8",
-            "-c",
-            script,
-            operation,
-        ],
-        input=json.dumps(payload, ensure_ascii=False),
-        cwd=resource,
-        env=environment,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        timeout=7200,
-    )
-    if result.returncode:
-        raise RuntimeError("批次处理失败：" + (result.stderr or result.stdout)[-1500:])
-    return json.loads(result.stdout.strip().splitlines()[-1])
+    request = json.dumps(payload, ensure_ascii=False)
+    with _workers_lock:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("工作室正在关闭")
+        process = subprocess.Popen(
+            [str(python_exe), "-B", "-X", "utf8", "-c", script, operation],
+            cwd=resource, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        _active_workers.add(process)
+    try:
+        try:
+            stdout, stderr = process.communicate(request, timeout=7200)
+        except BaseException:
+            process.kill()
+            process.communicate()
+            raise
+    finally:
+        with _workers_lock:
+            _active_workers.discard(process)
+    if process.returncode:
+        raise RuntimeError("批次处理失败：" + (stderr or stdout or "操作已终止")[-1500:])
+    return json.loads(stdout.strip().splitlines()[-1])
 
 
 def execute(operation: str, payload: dict) -> dict:

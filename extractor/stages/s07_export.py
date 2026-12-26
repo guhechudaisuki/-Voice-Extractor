@@ -1,37 +1,395 @@
 """s07 export responsibilities; composed by ExtractionPipeline."""
 from __future__ import annotations
 
-from .. import pipeline_common as common
-from .identity_support import CrossEpisodeBank
+from pathlib import Path
+from typing import TYPE_CHECKING
+import json
+import logging
+import os
+import re
+import shutil
+import zipfile
+
+if TYPE_CHECKING:
+    from .. import pipeline_common as common
 
 _UNSET = object()
+_BATCH_FILES = ("batch_manifest.json", "batch_manifest.csv", "batch_transcript.srt")
+_EPISODE_FILES = ("manifest.json", "manifest.csv", "transcript.srt", "remaining_manifest.json",
+                  "stage_audit.json", "cluster_report.json")
+_MEDIA_FOLDERS = {
+    "audio_file": {"audio", "remaining_audio", "rejected_audio"},
+    "text_file": {"text", "remaining_text"},
+    "video_file": {"video"},
+}
 
 
-def write_batch_archive(batch_dir, archive_path):
+def _atomic_write_text(dest: Path, text: str, encoding: str = "utf-8") -> None:
+    tmp = dest.with_name(dest.name + ".tmp")
+    tmp.write_text(text, encoding=encoding)
+    os.replace(tmp, dest)
+
+
+def _save_state(directory, state):
+    _atomic_write_text(directory / "batch_state.json", json.dumps(state, ensure_ascii=False, indent=2))
+
+
+def load_batch_checkpoint(directory: Path) -> tuple[dict, dict]:
+    """The state commits a contiguous prefix. A manifest rename may be one episode ahead."""
+    staging = directory / "_reorg_staging"
+    if staging.exists() or staging.is_symlink():
+        from .multi_speaker import _resume_reorganization
+        _resume_reorganization(directory)
+    try:
+        state = json.loads((directory / "batch_state.json").read_text(encoding="utf-8"))
+        targets = state["targets"]
+        done = state["completed_indexes"]
+        mode = state.get("mode") or "single"
+        if (state["batch_id"] != directory.name or state["status"] not in ("running", "finalizing")
+                or mode not in ("single", "multi_target", "target_plus_all", "zero_ref", "stt_only", "preprocess")
+                or not isinstance(targets, list) or not targets
+                or not all(isinstance(p, str) and p for p in targets)
+                or type(state["target_count"]) is not int or state["target_count"] != len(targets)
+                or not isinstance(done, list) or len(done) > len(targets)
+                or any(type(idx) is not int or idx != i for i, idx in enumerate(done, 1))
+                or (state["status"] == "finalizing" and len(done) != len(targets))):
+            raise ValueError("批次编号、模式、状态或完成索引无效")
+        sources = [Path(p).resolve() for p in targets]
+        target_set = set(sources)
+        tracks = _track_map(state.get("audio_tracks", {}), target_set)
+        _track_map(state.get("subtitle_tracks", {}), target_set)
+        if (not isinstance(state.get("references"), list)
+                or not isinstance(state.get("negative_groups"), list)
+                or not isinstance(state.get("subtitles"), dict)
+                or not isinstance(state.get("options"), dict)
+                or not isinstance(state.get("disabled_subtitles", []), list)
+                or not all(isinstance(group, list) for group in state["negative_groups"])
+                or (mode == "single" and not state["references"])
+                or (mode != "single" and not isinstance(state.get("target_roles"), list))
+                or any(not isinstance(role.get("name"), str) or not isinstance(role.get("references"), list)
+                       for role in state.get("target_roles", ()))
+                or any(Path(p).resolve() not in target_set for p in
+                       (*state["subtitles"], *state.get("disabled_subtitles", ())))):
+            raise ValueError("批次参考音频、提取选项或字幕绑定无效")
+        path = directory / "batch_manifest.json"
+        if not done and not path.exists():
+            return state, {}
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        summaries = manifest["targets"]
+        if (manifest["batch_id"] != directory.name or (manifest.get("mode") or "single") != mode
+                or manifest.get("target_count", len(targets)) != len(targets)
+                or not isinstance(summaries, list) or not isinstance(manifest["sentences"], list)
+                or not len(done) <= len(summaries) <= min(len(done) + 1, len(targets))
+                or any(item["target"] != Path(targets[i - 1]).name or item.get("target_index", i) != i
+                       for i, item in enumerate(summaries, 1))):
+            raise ValueError("批次清单与已提交集的顺序或数量不符")
+        for row in manifest["sentences"]:
+            idx = row.get("target_index")
+            if idx is None and mode == "single":  # legacy single-role manifests
+                continue
+            if (type(idx) is not int or not 1 <= idx <= len(summaries)
+                    or row.get("target") != summaries[idx - 1]["target"]):
+                raise ValueError("批次句子清单的集号或来源无效")
+            source = sources[idx - 1]
+            if row.get("source_media") and Path(row["source_media"]) != source:
+                raise ValueError(f"第 {idx} 集的源媒体与断点记录不符")
+            if (source in tracks and row.get("audio_stream_index") is not None
+                    and row["audio_stream_index"] != tracks[source]):
+                raise ValueError(f"第 {idx} 集的音轨与断点记录不符")
+        return state, manifest
+    except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
+        raise ValueError(f"无法恢复批次进度，已保留现有输出：{directory}（{exc}）") from exc
+
+
+def archive_ready(state):
+    # The last per-episode commit precedes global speaker regrouping.
+    return state["status"] == "finalizing" and (
+        state.get("archive_ready") is True or state["target_count"] == 1
+        or (state.get("mode") or "single") not in ("zero_ref", "target_plus_all")
+    )
+
+
+def _input_fingerprints(state):
+    from ..media_cache import quick_file_fingerprint
+
+    files = [*state["targets"], *state["references"], *state["subtitles"].values()]
+    for role in state.get("target_roles", ()):
+        files.extend(role["references"])
+    for group in state["negative_groups"]:
+        files.extend(group)
+    return {str(p): quick_file_fingerprint(p) for p in dict.fromkeys(Path(f).resolve() for f in files)}
+
+
+def validate_batch_fingerprints(state):
+    current = _input_fingerprints(state)
+    if "input_fingerprints" not in state:
+        logging.getLogger(__name__).warning("旧批次缺少输入指纹，无法核实中断前的文件内容")
+        return current
+    saved = state["input_fingerprints"]
+    if not isinstance(saved, dict) or not saved:
+        raise ValueError("断点批次的输入指纹损坏，拒绝覆盖原批次")
+    if current != saved:
+        changed = next(p for p in current.keys() | saved.keys() if current.get(p, _UNSET) != saved.get(p, _UNSET))
+        raise ValueError(f"素材、参考音频或字幕的内容指纹已变更，拒绝混用断点结果：{changed}")
+    return current
+
+
+def _track_map(tracks, targets):
+    result = {}
+    for name, index in tracks.items():
+        path = Path(name).resolve()
+        if path not in targets or type(index) is not int or index < 0:
+            raise ValueError(f"音轨或字幕轨绑定无效：{name} #{index}")
+        result[path] = index
+    return result
+
+
+class BatchCheckpoint:
+    """One input contract for single-role, discovery and transcription batches."""
+
+    def __init__(self, mode, targets, references, negative_groups, options, progress, *,
+                 resume_batch_dir, reserved_batch_id, subtitles, audio_tracks, subtitle_tracks,
+                 disabled_subtitles, roles=None, export_all=False):
+        from .. import pipeline_common as common
+        from ..types import new_batch_id
+
+        self.manifest = {}
+        saved = {}
+        if resume_batch_dir is not None:
+            self.directory = Path(resume_batch_dir).resolve()
+            saved, self.manifest = load_batch_checkpoint(self.directory)
+            if ((saved.get("mode") or "single") != mode
+                    or [Path(p).resolve() for p in saved["targets"]] != [p.resolve() for p in targets]):
+                raise ValueError("断点批次与当前目标顺序或提取模式不一致，已保留现有输出")
+        else:
+            self.directory = common.OUTPUT_ROOT / new_batch_id(reserved_batch_id)
+
+        target_set = {p.resolve() for p in targets}
+        try:
+            old_audio = _track_map(saved.get("audio_tracks", {}), target_set)
+            old_subs = _track_map(saved.get("subtitle_tracks", {}), target_set)
+            self.audio_tracks = old_audio.copy() if audio_tracks is None else _track_map(audio_tracks, target_set)
+            self.subtitle_tracks = old_subs if subtitle_tracks is None else _track_map(subtitle_tracks, target_set)
+            self.disabled = {Path(p).resolve() for p in (
+                saved.get("disabled_subtitles", ()) if disabled_subtitles is None else disabled_subtitles
+            )}
+            if not self.disabled <= target_set:
+                raise ValueError("禁用字幕的目标不在本批次中")
+            self.subtitles = common.validate_subtitle_bindings(
+                targets, saved.get("subtitles") if subtitles is None else subtitles,
+            )
+        except (TypeError, AttributeError) as exc:
+            raise ValueError("批次音轨或字幕绑定损坏，已保留现有输出") from exc
+        for target in targets:
+            key = target.resolve()
+            if key not in self.subtitles and key not in self.subtitle_tracks and key not in self.disabled:
+                external = common.discover_subtitle_for_target(target)
+                if external is not None:
+                    self.subtitles[key] = external.resolve()
+            if key not in self.audio_tracks and target.suffix.lower() in {
+                ".mkv", ".mp4", ".m4v", ".mov", ".webm", ".avi", ".ts", ".m2ts",
+            }:
+                streams = common.probe_media_streams(target).get("audio") or []
+                if len(streams) > 1:
+                    selected = common.select_default_audio_stream(streams)
+                    if selected is not None:
+                        self.audio_tracks[key] = int(selected["stream_index"])
+                        progress(0.0, f"[{target.name}] 多音轨媒体：自动选择音轨 #{self.audio_tracks[key]}")
+
+        def paths(items):
+            return [str(Path(p).resolve()) for p in items]
+
+        self.completed = list(saved.get("completed_indexes", ()))
+        self.ready = bool(saved and archive_ready(saved))
+        self.state = {
+            "batch_id": self.directory.name, "mode": mode, "target_count": len(targets),
+            "targets": paths(targets), "references": paths(references),
+            "negative_groups": [paths(group) for group in negative_groups],
+            "subtitles": {str(k): str(v) for k, v in self.subtitles.items()},
+            "subtitle_tracks": {str(k): v for k, v in self.subtitle_tracks.items()},
+            "disabled_subtitles": sorted(paths(self.disabled)),
+            "audio_tracks": {str(k): v for k, v in self.audio_tracks.items()},
+            "options": common.asdict(options),
+        }
+        if roles is not None:
+            self.state["target_roles"] = [{"name": r.name, "references": paths(r.references)} for r in roles]
+            self.state["export_all_speakers"] = export_all
+        if saved:
+            legacy = "input_fingerprints" not in saved
+            if (old_audio != self.audio_tracks and not (
+                    legacy and mode == "single" and not old_audio and not audio_tracks)):
+                raise ValueError("断点批次音轨与当前选择不一致，已保留现有输出")
+            if old_subs != self.subtitle_tracks or set(saved.get("disabled_subtitles", ())) != set(self.state["disabled_subtitles"]):
+                raise ValueError("断点批次的字幕轨或禁用字幕设置不一致")
+            try:
+                if (paths(saved["references"]) != self.state["references"]
+                        or [paths(g) for g in saved["negative_groups"]] != self.state["negative_groups"]
+                        or [{"name": r["name"], "references": paths(r["references"])}
+                            for r in saved.get("target_roles", ())] != self.state.get("target_roles", [])):
+                    raise ValueError("断点批次的角色或正负参考音频不一致")
+                bindings = {Path(k).resolve(): Path(v).resolve() for k, v in saved["subtitles"].items()}
+                if bindings != self.subtitles and (not legacy or not bindings.items() <= self.subtitles.items()):
+                    raise ValueError("断点批次的外挂字幕绑定不一致")
+                self.state["input_fingerprints"] = validate_batch_fingerprints(saved)
+            except (KeyError, TypeError, AttributeError) as exc:
+                raise ValueError("断点批次的输入记录损坏，已保留现有输出") from exc
+        if not saved or self.state["subtitles"] != saved.get("subtitles"):
+            self.state["input_fingerprints"] = _input_fingerprints(self.state)
+        if not saved:
+            self.directory.mkdir(parents=True, exist_ok=False)
+            self.save("running", [])
+
+    def save(self, status, done, *, destination=None, ready=False):
+        self.state.update(status=status, completed_indexes=list(done))
+        if status == "finalizing" and self.state["target_count"] > 1 and self.state.get("export_all_speakers"):
+            self.state["archive_ready"] = ready
+        _save_state(destination or self.directory, self.state)
+
+    def clean_pending(self):
+        """Remove only batch-owned episode trees, never user data behind links."""
+        root = self.directory.resolve()
+        roles = {r["name"] for r in self.state.get("target_roles", ())}
+        parents = {root, root / "_masters_ep", *(root / name for name in roles)}
+        discovery = set()
+        if self.state.get("export_all_speakers"):
+            base = root / "其他人物" if roles else root
+            if base.is_dir():
+                _check_directory(root, base)
+                discovery = {p for p in base.iterdir() if p.is_dir()
+                             and re.fullmatch(r"speaker_[0-9]+|_minor_speakers", p.name)}
+                parents.update(discovery)
+        for parent in parents:
+            if not parent.is_dir():
+                continue
+            _check_directory(root, parent)
+            for child in parent.iterdir():
+                match = re.match(r"^([0-9]{3,})_", child.name)
+                if (match and len(self.completed) < int(match[1]) <= self.state["target_count"]
+                        and child not in parents and child.is_dir()):
+                    _check_directory(root, child)
+                    shutil.rmtree(child)
+            if parent in discovery and not any(parent.iterdir()):
+                parent.rmdir()
+        # A single undiarized episode exports directly into the batch root.
+        if (self.state["mode"] in ("preprocess", "stt_only") and self.state["target_count"] == 1
+                and not self.completed):
+            for name in set().union(*_MEDIA_FOLDERS.values(), {"_masters"}):
+                dest = root / name
+                if dest.is_dir():
+                    _check_directory(root, dest)
+                    shutil.rmtree(dest)
+            for name in _EPISODE_FILES:
+                (root / name).unlink(missing_ok=True)
+
+
+def _check_directory(root, path):
+    path.relative_to(root)
+    if path.is_symlink() or path.resolve() != path:
+        raise ValueError(f"批次输出目录不能是链接或越界路径：{path}")
+
+
+def episode_directory(episode, targets, other_prefix, kind, label):
+    from .. import pipeline_common as common
+
+    name = f"{episode:03d}_{common._safe_name(targets[episode - 1].stem, 'target')}"
+    if kind == "target":
+        return Path(label) / name
+    if kind in ("discovered", "minor"):
+        return other_prefix / label / name
+    if kind == "preprocess" and len(targets) == 1:
+        return Path(".")
+    return Path(name)
+
+
+def _archive_members(directory, state, manifest):
+    """Collect only media explicitly named in the committed sentence list."""
+    targets = [Path(p) for p in state["targets"]]
+    single = (state.get("mode") or "single") == "single"
+    prefix = Path("其他人物") if state.get("target_roles") else Path(".")
+    episodes = set()
+    files = {Path(name) for name in _BATCH_FILES}
+    if single:
+        for index, summary in enumerate(manifest["targets"], 1):
+            episode = Path(summary["output_dir"])
+            if len(episode.parts) != 1 or not episode.name.startswith(f"{index:03d}_"):
+                raise ValueError(f"分集输出目录无效：{episode}")
+            episodes.add(episode)
+    for row in manifest["sentences"]:
+        if row.get("speaker_kind") == "excluded":
+            continue
+        if single:
+            index = row.get("target_index")
+            episode = Path(manifest["targets"][index - 1]["output_dir"]) if index is not None else None
+        else:
+            label = row.get("speaker_label", "")
+            kind = row.get("speaker_kind") or ("target" if label else "preprocess")
+            if label and (Path(label).name != label or label in (".", "..")):
+                raise ValueError(f"角色目录无效：{label}")
+            episode = episode_directory(row["target_index"], targets, prefix, kind, label)
+            episodes.add(episode)
+        for field, folders in _MEDIA_FOLDERS.items():
+            if not row.get(field):
+                continue
+            file = Path(row[field])
+            owner = file.parent.parent
+            if (file.is_absolute() or ".." in file.parts or file.parent.name not in folders
+                    or owner not in episodes or (episode is not None and owner != episode)):
+                raise ValueError(f"切片路径不属于已提交的分集：{file}")
+            files.add(file)
+    for episode in episodes:
+        for name in _EPISODE_FILES:
+            relative = episode / name
+            if name == "manifest.json" or (directory / relative).is_file():
+                files.add(relative)
+    root = directory.resolve()
+    for relative in sorted(files):
+        file = root / relative
+        if file.is_symlink() or file.resolve() != file or not file.is_file():
+            raise ValueError(f"归档文件缺失或路径不安全：{relative}")
+        yield file, relative
+
+
+def write_batch_archive(batch_dir, archive_path, *, checkpoint=None):
     """Publish only a complete, CRC-checked archive without internal batch state."""
+    state, manifest = checkpoint or load_batch_checkpoint(batch_dir)
+    if not archive_ready(state):
+        raise ValueError("批次尚未完成分集提交或人物重整，不能归档")
     temporary = archive_path.with_suffix(".zip.tmp")
-    private_dirs = {"_training", "_masters", "_masters_ep", "_discovery_state", "_reorg_staging"}
     temporary.unlink(missing_ok=True)
     try:
-        with common.zipfile.ZipFile(temporary, "w", compression=common.zipfile.ZIP_DEFLATED) as archive:
-            for file in batch_dir.rglob("*"):
-                relative = file.relative_to(batch_dir)
-                if (file.is_file() and file.suffix.lower() != ".zip"
-                        and file.name != "batch_state.json"
-                        and not file.name.startswith(("_cross_bank", "_discovered_gallery"))
-                        and private_dirs.isdisjoint(relative.parts)):
-                    archive.write(file, relative)
-        with common.zipfile.ZipFile(temporary, "r") as check:
+        with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for file, relative in _archive_members(batch_dir, state, manifest):
+                archive.write(file, relative)
+        with zipfile.ZipFile(temporary, "r") as check:
             bad_entry = check.testzip()
             if bad_entry is not None:
                 raise RuntimeError(f"批次压缩包校验失败：{bad_entry}")
         temporary.replace(archive_path)
+        _save_state(batch_dir, {**state, "status": "completed"})
     except BaseException:
         try:
             temporary.unlink(missing_ok=True)
         except OSError as exc:
-            common.LOGGER.warning("无法清理临时压缩包 %s：%s", temporary, exc)
+            logging.getLogger(__name__).warning("无法清理临时压缩包 %s：%s", temporary, exc)
         raise
+
+
+def resume_archive(directory, output_root, state, manifest):
+    """Re-publish an already prepared snapshot without loading ASR models or keys."""
+    from ..types import BatchPipelineResult
+
+    state = {**state, "mode": state.get("mode") or "single",
+             "input_fingerprints": validate_batch_fingerprints(state)}
+    archive = output_root / f"{directory.name}.zip"
+    if output_root.resolve() != directory.parent.resolve() and archive.exists():
+        raise FileExistsError(f"拒绝覆盖其他批次的压缩包：{archive}")
+    output_root.mkdir(parents=True, exist_ok=True)
+    write_batch_archive(directory, archive, checkpoint=(state, manifest))
+    return BatchPipelineResult(
+        directory.name, directory, archive, [], directory / "batch_manifest.json",
+        directory / "batch_transcript.srt", speakers=tuple(manifest.get("speakers", ())),
+        mode=state.get("mode") or "single",
+    )
 
 
 class S07ExportMethods:
@@ -53,6 +411,8 @@ class S07ExportMethods:
         cluster_report=_UNSET,
         stage_audit=_UNSET,
     ) -> tuple[common.Path, common.Path, common.Path]:
+        from .. import pipeline_common as common
+
         # Recovery can move the same object through several pools. Normalize
         # that state before any audio is written, so a stale accepted flag in
         # a rejected row cannot masquerade as an actual exported sentence.
@@ -383,7 +743,8 @@ class S07ExportMethods:
         reserved_batch_id: str | None = None,
     ) -> common.BatchPipelineResult:
         """Process target files sequentially with cross-episode memory and incremental checkpoints."""
-        import os
+        from .. import pipeline_common as common
+        from .identity_support import CrossEpisodeBank
 
         progress = progress or common._noop_progress
         reference_paths = [common.Path(path) for path in references if path]
@@ -402,36 +763,15 @@ class S07ExportMethods:
         missing = [str(path) for path in target_paths if not path.exists()]
         if missing:
             raise FileNotFoundError("待提取音频不存在：" + "，".join(missing))
-        subtitle_paths = common.validate_subtitle_bindings(target_paths, subtitles)
-        subtitle_track_map: dict[common.Path, int] = {
-            common.Path(path).resolve(): int(index) for path, index in (subtitle_tracks or {}).items()
-        }
-        disabled_subtitle_set: set[common.Path] = {common.Path(path).resolve() for path in (disabled_subtitles or ())}
-        audio_track_map: dict[common.Path, int] = {}
-        for k, v in (audio_tracks or {}).items():
-            if k is not None and v is not None:
-                audio_track_map[common.Path(k).resolve()] = int(v)
-
-        resuming = False
-        completed_state: dict[int, dict] = {}
-        if resume_batch_dir is not None:
-            batch_dir = common.Path(resume_batch_dir).resolve()
-            batch_id = batch_dir.name
-            batch_dir.mkdir(parents=True, exist_ok=True)
-            state_path = batch_dir / "batch_state.json"
-            if state_path.is_file():
-                resuming = True
-                try:
-                    saved_state = common.json.loads(state_path.read_text(encoding="utf-8"))
-                    for idx_val in saved_state.get("completed_indexes") or ():
-                        completed_state[int(idx_val)] = {}
-                except (OSError, ValueError):
-                    completed_state = {}
-        else:
-            from ..types import new_batch_id
-            batch_id = new_batch_id(reserved_batch_id)
-            batch_dir = common.OUTPUT_ROOT / batch_id
-            batch_dir.mkdir(parents=True, exist_ok=False)
+        checkpoint = BatchCheckpoint(
+            "single", target_paths, reference_paths, negative_reference_groups, self.options, progress,
+            resume_batch_dir=resume_batch_dir, reserved_batch_id=reserved_batch_id, subtitles=subtitles,
+            audio_tracks=audio_tracks, subtitle_tracks=subtitle_tracks, disabled_subtitles=disabled_subtitles,
+        )
+        batch_dir = checkpoint.directory
+        batch_id = batch_dir.name
+        completed_state = set(checkpoint.completed)
+        audio_track_map = checkpoint.audio_tracks
 
         results: list[common.PipelineResult] = []
         source_media_map = {target.name: str(target.resolve()) for target in target_paths}
@@ -439,25 +779,20 @@ class S07ExportMethods:
         manifest_path = batch_dir / "batch_manifest.json"
         csv_path = batch_dir / "batch_manifest.csv"
         transcript_path = batch_dir / "batch_transcript.srt"
-        state_path = batch_dir / "batch_state.json"
         cross_bank = None
-
-        def _atomic_write_text(dest: common.Path, text: str, encoding: str = "utf-8") -> None:
-            tmp = dest.with_name(dest.name + ".tmp")
-            tmp.write_text(text, encoding=encoding)
-            os.replace(tmp, dest)
 
         def _write_batch_snapshot(status: str, completed_indexes: list[int]) -> tuple[list[dict], list[dict]]:
             records: list[dict] = []
             target_summaries: list[dict] = []
             srt_parts: list[str] = []
             srt_index = 1
-            for target_item, res in zip(target_paths, results):
+            for episode, (target_item, res) in enumerate(zip(target_paths, results), 1):
                 source_path = target_item.resolve()
                 selected_track = audio_track_map.get(source_path)
                 target_summaries.append(
                     {
                         "target": target_item.name,
+                        "target_index": episode,
                         "output_dir": res.output_dir.name,
                         "accepted_count": len(res.accepted),
                         "remaining_count": sum(bool(c.diagnostics.get('remaining_sentence_export'))
@@ -472,6 +807,7 @@ class S07ExportMethods:
                 for sentence in [*res.accepted, *res.rejected]:
                     record = common._manifest_record(sentence)
                     record["target"] = target_item.name
+                    record["target_index"] = episode
                     record["source_media"] = str(source_path)
                     track = sentence.diagnostics.get("audio_stream_index", selected_track)
                     if track is not None:
@@ -488,6 +824,7 @@ class S07ExportMethods:
                 common.json.dumps(
                     {
                         "batch_id": batch_id,
+                        "mode": "single",
                         "target_count": target_count,
                         "accepted_count": sum(len(r.accepted) for r in results),
                         "remaining_count": sum(
@@ -518,43 +855,23 @@ class S07ExportMethods:
                 writer.writerows(records)
             os.replace(csv_tmp, csv_path)
             _atomic_write_text(transcript_path, "\n".join(srt_parts))
-            _atomic_write_text(
-                state_path,
-                common.json.dumps(
-                    {
-                        "batch_id": batch_id,
-                        "status": status,
-                        "target_count": target_count,
-                        "completed_indexes": completed_indexes,
-                        "references": [str(p) for p in reference_paths],
-                        "targets": [str(p) for p in target_paths],
-                        "subtitles": {str(k): str(v) for k, v in subtitle_paths.items()},
-                        "subtitle_tracks": {str(path): index for path, index in subtitle_track_map.items()},
-                        "disabled_subtitles": sorted(str(path) for path in disabled_subtitle_set),
-                        "negative_groups": [[str(p) for p in grp] for grp in negative_reference_groups],
-                        "audio_tracks": {str(k): v for k, v in audio_track_map.items()},
-                        "options": common.asdict(self.options),
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-            )
+            checkpoint.save(status, completed_indexes)
             return records, target_summaries
 
-        def _load_completed_child(destination: common.Path, target_index: int) -> common.PipelineResult | None:
+        def _load_completed_child(destination: common.Path, target_index: int) -> common.PipelineResult:
             child_manifest = destination / "manifest.json"
-            if not child_manifest.is_file():
-                return None
             try:
                 data = common.json.loads(child_manifest.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                return None
+                if (not isinstance(data.get("sentences"), list)
+                        or data.get("target") != target_paths[target_index - 1].name
+                        or not all(isinstance(row, dict) for row in data["sentences"])):
+                    raise ValueError("分集清单的来源或句子记录异常")
+            except (OSError, ValueError, AttributeError) as exc:
+                raise ValueError(f"已提交集的清单丢失或损坏，拒绝覆盖：{child_manifest}") from exc
             dest_name = destination.name
             accepted_list: list[common.CandidateSentence] = []
             rejected_list: list[common.CandidateSentence] = []
-            for row in data.get("sentences") or ():
-                if not isinstance(row, dict):
-                    continue
+            for row in data["sentences"]:
                 af = str(row.get("audio_file") or "")
                 tf = str(row.get("text_file") or "")
                 vf = str(row.get("video_file") or "")
@@ -604,6 +921,8 @@ class S07ExportMethods:
             )
 
         completed_indexes: list[int] = []
+        if resume_batch_dir is not None:
+            checkpoint.clean_pending()
         try:
             for target_index, target in enumerate(target_paths, start=1):
                 prefix = f"目标文件 {target_index}/{target_count} [{target.name}]"
@@ -614,12 +933,8 @@ class S07ExportMethods:
 
                 destination_name = f"{target_index:03d}_{common._safe_name(target.stem, 'target')}"
                 destination = batch_dir / destination_name
-                reused_result = (
-                    _load_completed_child(destination, target_index)
-                    if target_index in completed_state
-                    else None
-                )
-                if reused_result is not None:
+                if target_index in completed_state:
+                    reused_result = _load_completed_child(destination, target_index)
                     results.append(reused_result)
                     completed_indexes.append(target_index)
                     report_target(1.0, f"断点恢复：跳过已完成，保留 {len(reused_result.accepted)} 句")
@@ -627,6 +942,13 @@ class S07ExportMethods:
 
                 report_target(0.0, "准备处理")
                 child_job_id = f"{batch_id}_{target_index:03d}"
+                # An interrupted child can still exist outside the batch, before its move.
+                child_output = common.OUTPUT_ROOT / child_job_id
+                if child_output.exists():
+                    if resume_batch_dir is None or child_output.parent.resolve() != batch_dir.parent.resolve():
+                        raise FileExistsError(f"拒绝覆盖其他任务的分集目录：{child_output}")
+                    _check_directory(common.OUTPUT_ROOT.resolve(), child_output.absolute())
+                    common.shutil.rmtree(child_output)
                 target_key = target.resolve()
                 if self.options.cluster_cross_episode_pool and cross_bank is None:
                     cross_bank = CrossEpisodeBank(batch_dir / "_cross_bank.npz",
@@ -638,14 +960,14 @@ class S07ExportMethods:
                     progress=report_target,
                     job_id=child_job_id,
                     create_archive=False,
-                    subtitle=subtitle_paths.get(target_key),
-                    subtitle_stream_index=subtitle_track_map.get(target_key),
-                    disable_subtitle=(target_key in disabled_subtitle_set),
+                    subtitle=checkpoint.subtitles.get(target_key),
+                    subtitle_stream_index=checkpoint.subtitle_tracks.get(target_key),
+                    disable_subtitle=(target_key in checkpoint.disabled),
                     cross_bank=cross_bank or (),
                     audio_stream_index=audio_track_map.get(target_key),
                 )
-                if destination.exists():
-                    common.shutil.rmtree(destination)
+                if destination.exists() or destination.is_symlink():
+                    raise FileExistsError(f"拒绝覆盖未清理的分集目录：{destination}")
                 common.shutil.move(str(result.output_dir), str(destination))
 
                 old_output_dir = result.output_dir
@@ -689,7 +1011,6 @@ class S07ExportMethods:
                             common.json.dumps(child_data, ensure_ascii=False, indent=2), encoding='utf-8')
                     except (OSError, ValueError):
                         pass
-                result.archive_path.unlink(missing_ok=True)
                 results.append(result)
                 completed_indexes.append(target_index)
 
@@ -727,7 +1048,8 @@ class S07ExportMethods:
                     })
                 report_target(1.0, f"文件完成，保留 {len(result.accepted)} 句")
 
-            _write_batch_snapshot("completed", completed_indexes)
+            if len(completed_state) == target_count and not checkpoint.ready:
+                checkpoint.save("finalizing", completed_indexes)
             archive_path = common.OUTPUT_ROOT / f"{batch_id}.zip"
             write_batch_archive(batch_dir, archive_path)
             progress(1.0, f"批次完成：{target_count} 个目标文件")
@@ -739,9 +1061,8 @@ class S07ExportMethods:
                 manifest_path=manifest_path,
                 transcript_path=transcript_path,
             )
-        except Exception:
-            if not results and not resuming:
-                common.shutil.rmtree(batch_dir, ignore_errors=True)
+        except OSError as exc:
+            common.LOGGER.error("批次文件操作失败，已保留断点目录 %s：%s", batch_dir, exc)
             raise
 
     def _deduplicate_content_clips(

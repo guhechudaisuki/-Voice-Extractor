@@ -154,6 +154,7 @@ export function initReviewView(container, ctx) {
     lastAnchorSegIdx: -1,
     hoveredNeighborSegIdx: -1,
     segmentOpBusy: false,
+    batchSwitching: false,
     videoPreviewEnabled: true,
     loadedVideoSrc: "",
     videoTimeOffset: 0,
@@ -162,6 +163,8 @@ export function initReviewView(container, ctx) {
     transcriptDraftSeq: 0,
     transcriptSavedSeq: 0,
     detailReqSeq: 0,
+    reviewDirtySeq: 0,
+    reviewSavedSeq: 0,
     reviewSaveSeq: 0,
     recentSavedTranscripts: new Map(),
     pendingManualTextOrds: new Set(),
@@ -683,24 +686,72 @@ export function initReviewView(container, ctx) {
     return String(ord).padStart(3, "0");
   }
 
+  function _isInteractionLocked() {
+    return Boolean(state.segmentOpBusy || state.batchSwitching);
+  }
+
+  function _markReviewDirty() {
+    state.reviewDirtySeq += 1;
+  }
+
+  function _isReviewDirty() {
+    return state.reviewDirtySeq > state.reviewSavedSeq;
+  }
+
   function _syncSegmentOpButtons() {
+    const locked = _isInteractionLocked();
+    deck.setInteractionLocked(locked);
     const curSeg = _seg();
+    const curRev = _rev(curSeg);
+    const adj = curRev?.boundary_adjust && typeof curRev.boundary_adjust === "object" ? curRev.boundary_adjust : null;
+    const hasBounds = Boolean(
+      curSeg &&
+        ((adj && (Math.abs(Number(adj.left_delta || 0)) > 1e-4 || Math.abs(Number(adj.right_delta || 0)) > 1e-4)) ||
+          Math.abs(deck.leftDelta || 0) > 1e-4 ||
+          Math.abs(deck.rightDelta || 0) > 1e-4)
+    );
+    const hasPartial = Boolean(curSeg && curRev?.label === "partial" && _getIntervals(curRev).length > 0);
+
+    const batchSel = container.querySelector("#rev-batch-sel");
+    if (batchSel) batchSel.disabled = locked;
+    const refreshBtn = container.querySelector("#rev-refresh-btn");
+    if (refreshBtn) refreshBtn.disabled = locked;
+    const prevBtn = container.querySelector("#tp-prev");
+    if (prevBtn) prevBtn.disabled = locked;
+    const nextBtn = container.querySelector("#tp-next");
+    if (nextBtn) nextBtn.disabled = locked;
+    const markBtn = container.querySelector("#tp-mark-mode");
+    if (markBtn) markBtn.disabled = locked;
+    const spanBtn = container.querySelector("#tp-span-mode");
+    if (spanBtn) spanBtn.disabled = locked;
+    const resetBoundsBtn = container.querySelector("#tp-reset-bounds");
+    if (resetBoundsBtn) resetBoundsBtn.disabled = locked || !hasBounds;
+    const clearPartialBtn = container.querySelector("#tp-clear-partial");
+    if (clearPartialBtn) clearPartialBtn.disabled = locked || !hasPartial;
+
     const splitBtn = container.querySelector("#tp-split-seg");
-    if (splitBtn) splitBtn.disabled = state.segmentOpBusy || !curSeg;
+    if (splitBtn) splitBtn.disabled = locked || !curSeg;
     const mergeBtn = container.querySelector("#rev-merge-segs-btn");
-    if (mergeBtn) mergeBtn.disabled = state.segmentOpBusy || state.selectedSegIndices.size < 2;
+    if (mergeBtn) mergeBtn.disabled = locked || state.selectedSegIndices.size < 2;
     const allSpkSel = container.querySelector("#rev-allspk-select");
     if (allSpkSel) {
       const hasSelectable = _concreteSpeakers().length > 0 || _hasConcreteSpeakerAttribution(curSeg);
-      allSpkSel.disabled = state.segmentOpBusy || !hasSelectable;
+      allSpkSel.disabled = locked || !hasSelectable;
     }
+    container
+      .querySelectorAll("#rev-decision-grid button[data-label], #rev-decision-grid button[data-seed-action], #rev-decision-grid button[data-allspk-confirm], #rev-decision-grid button[data-allspk-pick]")
+      .forEach((btn) => {
+        btn.disabled = locked;
+      });
     const transcriptEl = container.querySelector("#rev-transcript");
     if (transcriptEl) {
-      transcriptEl.readOnly = Boolean(state.segmentOpBusy);
-      transcriptEl.setAttribute("aria-busy", state.segmentOpBusy ? "true" : "false");
+      transcriptEl.readOnly = locked;
+      transcriptEl.setAttribute("aria-busy", locked ? "true" : "false");
     }
     _syncUndoButton();
     _syncLlmCorrectButton();
+    _syncTrustMainButton();
+    _syncSttButton();
     _renderSpanBar();
   }
 
@@ -1007,7 +1058,7 @@ export function initReviewView(container, ctx) {
   function _syncUndoButton() {
     const undoBtn = container.querySelector("#rev-undo-btn");
     if (undoBtn) {
-      undoBtn.disabled = state.undoStack.length === 0 || state.segmentOpBusy;
+      undoBtn.disabled = state.undoStack.length === 0 || _isInteractionLocked();
       const top = state.undoStack[state.undoStack.length - 1];
       undoBtn.title =
         top?.kind === "jump_back"
@@ -1081,7 +1132,7 @@ export function initReviewView(container, ctx) {
   }
 
   async function undoLast() {
-    if (!state.undoStack.length || state.segmentOpBusy || !state.currentBatch) return;
+    if (!state.undoStack.length || _isInteractionLocked() || !state.currentBatch) return;
 
     while (state.undoStack.length > 0 && state.undoStack[state.undoStack.length - 1]?.kind === "jump_back") {
       const jumpTop = state.undoStack[state.undoStack.length - 1];
@@ -1111,71 +1162,83 @@ export function initReviewView(container, ctx) {
     const top = state.undoStack[state.undoStack.length - 1];
 
     if (top.kind === "jump_back") {
+      deck.cancelDrag?.();
       deck.pause();
-      await flushPendingSave();
-      if (state.undoStack[state.undoStack.length - 1] !== top) return;
-      state.undoStack.pop();
-      _syncUndoButton();
+      state.segmentOpBusy = true;
+      _syncSegmentOpButtons();
+      try {
+        const saved = await flushPendingSave();
+        if (!saved) return;
+        if (state.undoStack[state.undoStack.length - 1] !== top) return;
+        state.undoStack.pop();
+        _syncUndoButton();
 
-      if (top.prevSpeaker !== undefined) {
-        state.activeSpeaker =
-          top.prevSpeaker && _isValidActiveSpeaker(top.prevSpeaker, state.detail) ? top.prevSpeaker : "";
-      }
-      if (top.prevSeedMode !== undefined) {
-        state.seedMode = Boolean(top.prevSeedMode && !_isNonSeedableSpeaker(state.activeSpeaker));
-      }
-      if (top.prevFilter !== undefined) {
-        state.filter = top.prevFilter === "seeds" && !state.seedMode ? "all" : top.prevFilter;
-      }
-      if (top.prevSearch !== undefined) {
-        state.search = top.prevSearch;
-        const searchInput = container.querySelector("#rev-search-input");
-        if (searchInput) searchInput.value = top.prevSearch;
-      }
+        if (top.prevSpeaker !== undefined) {
+          state.activeSpeaker =
+            top.prevSpeaker && _isValidActiveSpeaker(top.prevSpeaker, state.detail) ? top.prevSpeaker : "";
+        }
+        if (top.prevSeedMode !== undefined) {
+          state.seedMode = Boolean(top.prevSeedMode && !_isNonSeedableSpeaker(state.activeSpeaker));
+        }
+        if (top.prevFilter !== undefined) {
+          state.filter = top.prevFilter === "seeds" && !state.seedMode ? "all" : top.prevFilter;
+        }
+        if (top.prevSearch !== undefined) {
+          state.search = top.prevSearch;
+          const searchInput = container.querySelector("#rev-search-input");
+          if (searchInput) searchInput.value = top.prevSearch;
+        }
 
-      _clearMultiSelection({ render: false });
-      _syncExportSpeakerState();
-      if (state.seedMode) _syncSeedExportName();
-      _renderSpeakerStrip();
-      _renderFilterChips();
-      _renderDecisionGrid();
-      _renderExportFooter();
-      _rebuildFiltered(false);
+        _clearMultiSelection({ render: false });
+        _syncExportSpeakerState();
+        if (state.seedMode) _syncSeedExportName();
+        _renderSpeakerStrip();
+        _renderFilterChips();
+        _renderDecisionGrid();
+        _renderExportFooter();
+        _rebuildFiltered(false);
 
-      const targetIdx = (state.detail?.segments || []).findIndex(
-        (s) => Number(s.ordinal) === Number(top.targetOrdinal)
-      );
-      if (top.prevContextPadCustomized !== undefined) {
-        state.contextPadCustomized = top.prevContextPadCustomized;
-      }
-      if (targetIdx >= 0) {
-        selectSegment(targetIdx, false, {
-          overridePad: top.prevContextPad !== undefined ? top.prevContextPad : null,
-        });
+        const targetIdx = (state.detail?.segments || []).findIndex(
+          (s) => Number(s.ordinal) === Number(top.targetOrdinal)
+        );
         if (top.prevContextPadCustomized !== undefined) {
           state.contextPadCustomized = top.prevContextPadCustomized;
         }
-      }
+        if (targetIdx >= 0) {
+          selectSegment(targetIdx, false, {
+            overridePad: top.prevContextPad !== undefined ? top.prevContextPad : null,
+            force: true,
+          });
+          if (top.prevContextPadCustomized !== undefined) {
+            state.contextPadCustomized = top.prevContextPadCustomized;
+          }
+        }
 
-      const nextTop = state.undoStack[state.undoStack.length - 1];
-      if (nextTop?.kind === "batch_edit") {
-        toast.info(`已退回原句位置（再按 Ctrl+Z 撤销${nextTop.label || "上一次修改"}）`);
-      } else if (nextTop?.kind === "review") {
-        toast.info("已退回原句位置（再按 Ctrl+Z 撤销标注修改）");
-      } else if (nextTop?.kind === "seeds") {
-        toast.info("已退回原句位置（再按 Ctrl+Z 撤销选种修改）");
-      } else {
-        toast.info("已退回原句位置");
+        const nextTop = state.undoStack[state.undoStack.length - 1];
+        if (nextTop?.kind === "batch_edit") {
+          toast.info(`已退回原句位置（再按 Ctrl+Z 撤销${nextTop.label || "上一次修改"}）`);
+        } else if (nextTop?.kind === "review") {
+          toast.info("已退回原句位置（再按 Ctrl+Z 撤销标注修改）");
+        } else if (nextTop?.kind === "seeds") {
+          toast.info("已退回原句位置（再按 Ctrl+Z 撤销选种修改）");
+        } else {
+          toast.info("已退回原句位置");
+        }
+      } finally {
+        state.segmentOpBusy = false;
+        _syncSegmentOpButtons();
       }
       return;
     }
 
     if (top.kind === "batch_edit") {
+      const batchId = state.currentBatch;
       const curSeg = _seg();
       const curOrd = curSeg?.ordinal ?? null;
       const curPath = curSeg ? curSeg.path || curSeg.file || curSeg.audio_file || "" : "";
       const activeDeckPath = deck.path || "";
 
+      deck.cancelDrag?.();
       deck.pause();
       state.segmentOpBusy = true;
       _syncSegmentOpButtons();
@@ -1183,7 +1246,7 @@ export function initReviewView(container, ctx) {
         const saved = await flushPendingSave();
         if (!saved) return;
         _clearAllAutoEditSttTimers({ clearTracking: true });
-        const res = await api.post(`/api/batches/${encodeURIComponent(state.currentBatch)}/undo-edit`, {});
+        const res = await api.post(`/api/batches/${encodeURIComponent(batchId)}/undo-edit`, {});
         state.undoStack.pop();
 
         const ver = Date.now();
@@ -1347,6 +1410,7 @@ export function initReviewView(container, ctx) {
     if (state.detail) {
       state.detail.reviews = JSON.parse(JSON.stringify(state.reviews));
     }
+    _markReviewDirty();
     _syncUndoButton();
     _rebuildFiltered(false);
     if (item.segIndex >= 0 && item.segIndex < (state.detail?.segments.length || 0)) {
@@ -1387,6 +1451,7 @@ export function initReviewView(container, ctx) {
     const payloadReviews = JSON.parse(JSON.stringify(state.reviews || {}));
     const manualTextOrdinals = [...state.pendingManualTextOrds];
     state.pendingManualTextOrds.clear();
+    const dirtySeq = state.reviewDirtySeq;
     const draftSeq = state.transcriptDraftSeq;
     const savedOrdRaw = state.transcriptDraftOrd ?? state.transcriptDirtyOrd;
     let savedTranscriptSnapshot = null;
@@ -1421,12 +1486,13 @@ export function initReviewView(container, ctx) {
           reviews: payloadReviews,
           manual_text_ordinals: manualTextOrdinals,
         });
-        state.transcriptSavedSeq = Math.max(state.transcriptSavedSeq, draftSeq);
-        if (state.transcriptDraftSeq === state.transcriptSavedSeq) {
-          state.transcriptDirtyOrd = null;
-          state.transcriptDraftOrd = null;
-        }
         if (state.currentBatch === batchName) {
+          state.reviewSavedSeq = Math.max(state.reviewSavedSeq, dirtySeq);
+          state.transcriptSavedSeq = Math.max(state.transcriptSavedSeq, draftSeq);
+          if (state.transcriptDraftSeq === state.transcriptSavedSeq) {
+            state.transcriptDirtyOrd = null;
+            state.transcriptDraftOrd = null;
+          }
           state.reviewSaveSeq += 1;
           if (savedTranscriptSnapshot) {
             const recentKey = `${savedTranscriptSnapshot.ordinal}\0${savedTranscriptSnapshot.filename}`;
@@ -1447,7 +1513,7 @@ export function initReviewView(container, ctx) {
             }
           }
         }
-        if (!state.saveTimer && pendingReviewSaves <= 1) {
+        if (!state.saveTimer && pendingReviewSaves <= 1 && !_isReviewDirty()) {
           _setSaveIndicator("saved", "已自动保存");
         }
         if (!silent) toast.success("标注已保存");
@@ -1458,7 +1524,7 @@ export function initReviewView(container, ctx) {
             state.pendingManualTextOrds.add(ord);
           }
         }
-        _setSaveIndicator("", "保存失败");
+        _setSaveIndicator("error", "保存失败");
         toast.error(`保存标注失败：${err.message}`);
         return false;
       } finally {
@@ -1472,15 +1538,24 @@ export function initReviewView(container, ctx) {
   }
 
   async function flushPendingSave() {
+    if (!state.currentBatch) return true;
     if (state.saveTimer) {
       return await saveReviewsNow(true);
     }
     if (pendingReviewSaves > 0) {
+      let ok = false;
       try {
-        return await reviewSaveChain;
+        ok = await reviewSaveChain;
       } catch {
-        return false;
+        ok = false;
       }
+      if (!ok) return false;
+      if (state.saveTimer) {
+        return await saveReviewsNow(true);
+      }
+    }
+    if (_isReviewDirty()) {
+      return await saveReviewsNow(true);
     }
     return true;
   }
@@ -1543,6 +1618,7 @@ export function initReviewView(container, ctx) {
       state.transcriptDirtyOrd = null;
       state.transcriptDraftOrd = null;
       state.transcriptSavedSeq = state.transcriptDraftSeq;
+      state.reviewSavedSeq = state.reviewDirtySeq;
       state.detailReqSeq += 1;
       state.recentSavedTranscripts.clear();
       state.pendingManualTextOrds.clear();
@@ -1953,7 +2029,7 @@ export function initReviewView(container, ctx) {
       return;
     }
     btn.classList.remove("is-hidden");
-    btn.disabled = sttTriggerBusy;
+    btn.disabled = sttTriggerBusy || _isInteractionLocked();
     if (missingCount > 1) {
       btn.textContent = `补跑 STT (${missingCount}句)`;
       btn.title = "自动识别当前未填台词的保留片段；按住 Shift 仅识别当前句";
@@ -1967,10 +2043,14 @@ export function initReviewView(container, ctx) {
   }
 
   async function triggerBatchStt(scope = "missing_target", ordinal = null) {
-    if (!state.currentBatch || sttTriggerBusy) return;
+    if (!state.currentBatch || sttTriggerBusy || _isInteractionLocked()) return;
     const batchName = state.currentBatch;
+    const activeSpeaker = String(state.activeSpeaker || "").trim();
     const targetOrd = scope === "current" && ordinal != null ? Number(ordinal) : null;
     const body = { scope };
+    if (scope === "missing_target" && activeSpeaker && activeSpeaker !== REMAINING_SPEAKER_KEY) {
+      body.speaker = activeSpeaker;
+    }
     const initialTargetSeg =
       targetOrd != null ? (state.detail?.segments || []).find((s) => Number(s.ordinal) === targetOrd) : null;
     let targetKey = initialTargetSeg ? _segSttKey(initialTargetSeg) : "";
@@ -1991,7 +2071,8 @@ export function initReviewView(container, ctx) {
       }
     };
     try {
-      await flushPendingSave();
+      const saved = await flushPendingSave();
+      if (!saved) return;
       const requestDraftSeq = state.transcriptDraftSeq;
       if (targetOrd != null && state.currentBatch === batchName && state.detail) {
         const targetSeg =
@@ -2085,8 +2166,17 @@ export function initReviewView(container, ctx) {
     }
   }
 
+  function _syncBatchSelectValue() {
+    const sel = container.querySelector("#rev-batch-sel");
+    if (!sel) return;
+    const cur = state.currentBatch || "";
+    if (sel.value !== cur) {
+      sel.value = cur;
+    }
+  }
+
   async function loadBatchDetail(batchName, options = {}) {
-    if (!batchName) return;
+    if (!batchName) return false;
     const opts = options && typeof options === "object" ? options : {};
     const {
       keepSpeaker = false,
@@ -2097,22 +2187,48 @@ export function initReviewView(container, ctx) {
       preserveSelection = false,
       ensureVisible = false,
     } = opts;
-    if (batchName !== state.currentBatch) {
-      _clearAllAutoEditSttTimers({ clearTracking: true });
-    }
-    await flushPendingSave();
-    deck.stop();
-    const reqId = ++state.detailReqSeq;
-    const saveSeqAtStart = state.reviewSaveSeq;
     const staleRetry = Number.isFinite(Number(opts._staleRetry)) ? Number(opts._staleRetry) : 0;
+    const ownedLock = staleRetry === 0;
+    if (ownedLock && _isInteractionLocked()) {
+      _syncBatchSelectValue();
+      return false;
+    }
+
+    const isBatchSwitch = Boolean(state.currentBatch && batchName !== state.currentBatch);
+    if (ownedLock) {
+      state.batchSwitching = true;
+      _closeWaveCtxMenu();
+      deck.cancelDrag?.();
+      deck.pause();
+      _syncSegmentOpButtons();
+    }
+
+    let reqId = 0;
     try {
+      const saved = await flushPendingSave();
+      if (!saved) {
+        _syncBatchSelectValue();
+        toast.error(
+          isBatchSwitch
+            ? "当前批次标注尚未保存成功，已阻止切换批次，请先重试保存"
+            : "当前批次标注保存失败，已取消刷新以免丢失修改",
+          5200
+        );
+        return false;
+      }
+      if (batchName !== state.currentBatch) {
+        _clearAllAutoEditSttTimers({ clearTracking: true });
+      }
+      deck.stop();
+      reqId = ++state.detailReqSeq;
+      const saveSeqAtStart = state.reviewSaveSeq;
       const detail = await api.get(`/api/batches/${encodeURIComponent(batchName)}`);
-      if (reqId !== state.detailReqSeq) return;
+      if (reqId !== state.detailReqSeq) return false;
       if (batchName === state.currentBatch && state.reviewSaveSeq !== saveSeqAtStart) {
         if (staleRetry < 2) {
-          return loadBatchDetail(batchName, { ...opts, _staleRetry: staleRetry + 1 });
+          return await loadBatchDetail(batchName, { ...opts, _staleRetry: staleRetry + 1 });
         }
-        return;
+        return false;
       }
       _applyBatchDetail(detail, {
         keepSpeaker,
@@ -2124,9 +2240,19 @@ export function initReviewView(container, ctx) {
         ensureVisible,
         _fromLoadDetail: true,
       });
+      _syncBatchSelectValue();
+      return true;
     } catch (err) {
-      if (reqId !== state.detailReqSeq) return;
+      if (reqId && reqId !== state.detailReqSeq) return false;
+      _syncBatchSelectValue();
       toast.error(`加载批次「${batchName}」失败：${err.message}`);
+      return false;
+    } finally {
+      if (ownedLock) {
+        state.batchSwitching = false;
+        _syncBatchSelectValue();
+        _syncSegmentOpButtons();
+      }
     }
   }
 
@@ -2244,6 +2370,7 @@ export function initReviewView(container, ctx) {
     if (batchChanged || discardLocalDraft) {
       state.transcriptDraftOrd = null;
       state.transcriptSavedSeq = state.transcriptDraftSeq;
+      state.reviewSavedSeq = state.reviewDirtySeq;
       state.recentSavedTranscripts.clear();
       state.pendingManualTextOrds.clear();
     }
@@ -2331,6 +2458,7 @@ export function initReviewView(container, ctx) {
           if (Number.isFinite(pendingDraft.ordinal)) {
             state.pendingManualTextOrds.add(pendingDraft.ordinal);
           }
+          _markReviewDirty();
           scheduleSaveReviews(350);
         } else if (pendingDraft.hasUnsavedTranscript) {
           state.transcriptSavedSeq = Math.max(state.transcriptSavedSeq, pendingDraft.draftSeq);
@@ -2573,7 +2701,7 @@ export function initReviewView(container, ctx) {
     state.currentSegIndex = nextIdx;
     _renderAll();
     if (nextIdx >= 0) {
-      selectSegment(nextIdx, autoPlay, { overridePad: preserveContextPad });
+      selectSegment(nextIdx, autoPlay, { overridePad: preserveContextPad, force: true });
     } else {
       deck.setNeighbors([]);
       deck.load({ path: "" });
@@ -3330,7 +3458,7 @@ export function initReviewView(container, ctx) {
 
     const resetBtn = container.querySelector("#tp-reset-bounds");
     if (resetBtn) {
-      resetBtn.disabled = !hasBounds;
+      resetBtn.disabled = !hasBounds || _isInteractionLocked();
       resetBtn.classList.toggle("is-modified", hasBounds);
     }
 
@@ -3407,6 +3535,7 @@ export function initReviewView(container, ctx) {
   }
 
   function _setContextPad(rawPad, { forceReload = false } = {}) {
+    if (_isInteractionLocked()) return;
     const seg = _seg();
     if (!seg || !seg.context?.available || !seg.context.stem_path) return;
     const ctxInfo = seg.context;
@@ -3484,6 +3613,7 @@ export function initReviewView(container, ctx) {
       } else {
         rev.boundary_adjust = { left_delta: lDel, right_delta: rDel };
       }
+      _markReviewDirty();
       scheduleSaveReviews(150);
       if (lDel !== 0 || rDel !== 0 || state.reviews[ordStr]?.label === "partial") {
         _scheduleAutoEditStt(seg);
@@ -3500,12 +3630,51 @@ export function initReviewView(container, ctx) {
     }
   }
 
-  function selectSegment(segIdx, autoPlay = true, { overridePad = null } = {}) {
+  function _clearCurrentSelection() {
+    _closeWaveCtxMenu();
+    if (state.saveTimer || _isReviewDirty()) saveReviewsNow(true);
+    state.currentSegIndex = -1;
+    state.hoveredNeighborSegIdx = -1;
+    state.transcriptDirtyOrd = null;
+    deck.setNeighbors([]);
+    deck.load({ path: "" });
+    _syncVideoSource(null);
+    _renderDeck();
+    _renderSpanBar();
+    if (!state.saveTimer && pendingReviewSaves === 0) {
+      if (_isReviewDirty()) {
+        _setSaveIndicator("error", "存在未保存标注");
+      } else {
+        _setSaveIndicator("", "就绪");
+      }
+    }
+  }
+
+  function _syncSelectionToFiltered({ autoPlay = false } = {}) {
+    if (!state.filteredIndices.length) {
+      if (state.currentSegIndex !== -1 || deck.path || deck.contextActive) {
+        _clearCurrentSelection();
+      } else {
+        _renderDeck();
+        _renderSpanBar();
+      }
+      return;
+    }
+    if (!state.filteredIndices.includes(state.currentSegIndex)) {
+      selectSegment(state.filteredIndices[0], autoPlay);
+    } else {
+      _renderDeck();
+      _renderSpanBar();
+    }
+  }
+
+  function selectSegment(segIdx, autoPlay = true, { overridePad = null, force = false } = {}) {
+    if (!force && _isInteractionLocked()) return;
     const segs = state.detail?.segments || [];
     if (segIdx < 0 || segIdx >= segs.length) return;
     _closeWaveCtxMenu();
-    // Flush any pending transcript save before switching
-    if (state.saveTimer) saveReviewsNow(true);
+    // Flush any pending transcript/review save before switching
+    if (state.saveTimer || _isReviewDirty()) saveReviewsNow(true);
 
     state.currentSegIndex = segIdx;
     state.hoveredNeighborSegIdx = -1;
@@ -3538,8 +3707,12 @@ export function initReviewView(container, ctx) {
     _syncVideoSource(seg);
     if (seg.stt_pending) {
       _setSaveIndicator("stt", "STT 识别中…");
-    } else if (!state.saveTimer) {
-      _setSaveIndicator("", "就绪");
+    } else if (!state.saveTimer && pendingReviewSaves === 0) {
+      if (_isReviewDirty()) {
+        _setSaveIndicator("error", "存在未保存标注");
+      } else {
+        _setSaveIndicator("", "就绪");
+      }
     }
   }
 
@@ -3562,6 +3735,8 @@ export function initReviewView(container, ctx) {
         if (emptySub) emptySub.textContent = "请先在左上角选择批次，或直接拖入本地音频文件夹导入。";
         if (emptyBtn) emptyBtn.classList.remove("is-hidden");
       }
+      const taEmpty = container.querySelector("#rev-transcript");
+      if (taEmpty) taEmpty.value = "";
       _syncPartialFullHint(null, null, null);
       _syncVideoSource(null);
       _syncSegmentOpButtons();
@@ -3752,7 +3927,7 @@ export function initReviewView(container, ctx) {
 
   function _handleBoundaryChange(leftDelta, rightDelta) {
     const seg = _seg();
-    if (!seg) return;
+    if (!seg || _isInteractionLocked()) return;
     const ordStr = String(seg.ordinal);
     _pushUndo([ordStr]);
     const prev = state.reviews[ordStr];
@@ -3787,6 +3962,7 @@ export function initReviewView(container, ctx) {
       };
       state.reviews[ordStr] = entry;
     }
+    _markReviewDirty();
     _rebuildFiltered(true);
     _renderDeck();
     if (!(state.detail?.speakers || []).some((s) => s.speaker_label)) {
@@ -3803,7 +3979,7 @@ export function initReviewView(container, ctx) {
 
   async function _resetBoundaryAdjust() {
     const seg = _seg();
-    if (!seg) return;
+    if (!seg || _isInteractionLocked()) return;
     const ordStr = String(seg.ordinal);
     const prev = state.reviews[ordStr];
     const adj = prev?.boundary_adjust && typeof prev.boundary_adjust === "object" ? prev.boundary_adjust : null;
@@ -3835,6 +4011,7 @@ export function initReviewView(container, ctx) {
         delete state.reviews[ordStr];
       }
     }
+    _markReviewDirty();
     const stillPartial = Boolean(state.reviews[ordStr]?.label === "partial");
     if (!stillPartial) {
       _clearPendingEditSttState(seg);
@@ -3858,7 +4035,7 @@ export function initReviewView(container, ctx) {
 
   function _handleIntervalsChange(intervals) {
     const seg = _seg();
-    if (!seg) return;
+    if (!seg || _isInteractionLocked()) return;
     const ordStr = String(seg.ordinal);
     if (!intervals || !intervals.length) {
       _clearPartialIntervals();
@@ -3896,6 +4073,7 @@ export function initReviewView(container, ctx) {
       partial_start: merged[0][0],
       partial_end: merged[0][1],
     };
+    _markReviewDirty();
     deck.setIntervals(merged);
     _rebuildFiltered(true);
     _renderDeck();
@@ -3906,7 +4084,7 @@ export function initReviewView(container, ctx) {
 
   function _clearPartialIntervals() {
     const seg = _seg();
-    if (!seg) return;
+    if (!seg || _isInteractionLocked()) return;
     const ordStr = String(seg.ordinal);
     const prev = state.reviews[ordStr];
     _cancelAutoEditStt(seg);
@@ -3927,6 +4105,7 @@ export function initReviewView(container, ctx) {
       } else {
         state.reviews[ordStr] = next;
       }
+      _markReviewDirty();
       _clearPendingEditSttState(seg);
       scheduleSaveReviews(150);
     } else if (!_sttEditSignature(prev)) {
@@ -3943,7 +4122,7 @@ export function initReviewView(container, ctx) {
 
   async function applyDecision(label) {
     const seg = _seg();
-    if (!seg) return;
+    if (!seg || _isInteractionLocked()) return;
     const ordStr = String(seg.ordinal);
     const prev = state.reviews[ordStr] || {};
 
@@ -3975,6 +4154,7 @@ export function initReviewView(container, ctx) {
     if (prev.boundary_adjust) entry.boundary_adjust = prev.boundary_adjust;
     if (prev.notes !== undefined && prev.notes !== null) entry.notes = prev.notes;
     state.reviews[ordStr] = entry;
+    _markReviewDirty();
     const shouldRetranscribeBoundary = Boolean(
       prev.label === "partial" && !REJECT_LABELS.has(label) && _sttEditSignature(entry)
     );
@@ -4001,16 +4181,14 @@ export function initReviewView(container, ctx) {
       } else if (state.filteredIndices.length > 0) {
         selectSegment(state.filteredIndices[0], true);
       } else {
-        state.currentSegIndex = -1;
-        deck.load({ path: "" });
-        _renderDeck();
+        _clearCurrentSelection();
       }
     }
   }
 
   function clearCurrentDecisionLabel() {
     const seg = _seg();
-    if (!seg) return;
+    if (!seg || _isInteractionLocked()) return;
     const ordStr = String(seg.ordinal);
     const prev = state.reviews[ordStr];
     if (!prev?.label) return;
@@ -4032,6 +4210,7 @@ export function initReviewView(container, ctx) {
     } else {
       state.reviews[ordStr] = next;
     }
+    _markReviewDirty();
     if (wasPartial || !hasNonZeroBoundary) {
       _clearPendingEditSttState(seg);
     }
@@ -4048,7 +4227,7 @@ export function initReviewView(container, ctx) {
   async function assignOrConfirmSpeakerInAllView(targetSpeaker) {
     const seg = _seg();
     const target = String(targetSpeaker || "").trim();
-    if (!state.currentBatch || state.segmentOpBusy || !seg || !target) {
+    if (!state.currentBatch || _isInteractionLocked() || !seg || !target) {
       _syncDecisionGridState();
       return;
     }
@@ -4072,13 +4251,20 @@ export function initReviewView(container, ctx) {
       return;
     }
 
-    const prevOrd = seg.ordinal;
-    const prevSpeaker = state.activeSpeaker;
-    const prevFilter = state.filter;
-    const prevSearch = state.search;
-    const prevSeedMode = state.seedMode;
-    const savedPad = state.activeContextPad;
-    const savedCust = state.contextPadCustomized;
+    const opSnap = {
+      batchId: state.currentBatch,
+      ordinal: seg.ordinal,
+      target,
+      affectedPath: seg.path || seg.file || seg.audio_file || "",
+      prevOrd: seg.ordinal,
+      prevSpeaker: state.activeSpeaker,
+      prevFilter: state.filter,
+      prevSearch: state.search,
+      prevSeedMode: state.seedMode,
+      savedPad: state.activeContextPad,
+      savedCust: state.contextPadCustomized,
+      isPartial,
+    };
 
     const isRemainingView = _isRemainingSpeakerActive();
     const posBefore = state.filteredIndices.indexOf(state.currentSegIndex);
@@ -4092,8 +4278,9 @@ export function initReviewView(container, ctx) {
     const nextKeepOrd =
       shouldAdvance && nextSegIdx >= 0 && state.detail?.segments?.[nextSegIdx]
         ? state.detail.segments[nextSegIdx].ordinal
-        : seg.ordinal;
+        : opSnap.ordinal;
 
+    deck.cancelDrag?.();
     state.segmentOpBusy = true;
     _syncSegmentOpButtons();
     try {
@@ -4103,33 +4290,33 @@ export function initReviewView(container, ctx) {
         return;
       }
       const requestSaveSeq = state.reviewSaveSeq;
-      const res = await api.post(`/api/batches/${encodeURIComponent(state.currentBatch)}/segments/reassign`, {
-        ordinals: [seg.ordinal],
-        target_speaker: target,
+      const res = await api.post(`/api/batches/${encodeURIComponent(opSnap.batchId)}/segments/reassign`, {
+        ordinals: [opSnap.ordinal],
+        target_speaker: opSnap.target,
       });
       const updated = res?.detail || res;
       _pushBatchEditUndo({
-        label: isPartial ? `改归 ${target}（保留混入）` : `归入 ${target}`,
-        prevOrdinal: prevOrd,
-        prevSpeaker,
-        prevFilter,
-        prevSearch,
-        prevSeedMode,
-        prevContextPad: savedPad,
-        prevContextPadCustomized: savedCust,
-        affectedPaths: [seg.path || seg.file || seg.audio_file || ""].filter(Boolean),
+        label: opSnap.isPartial ? `改归 ${opSnap.target}（保留混入）` : `归入 ${opSnap.target}`,
+        prevOrdinal: opSnap.prevOrd,
+        prevSpeaker: opSnap.prevSpeaker,
+        prevFilter: opSnap.prevFilter,
+        prevSearch: opSnap.prevSearch,
+        prevSeedMode: opSnap.prevSeedMode,
+        prevContextPad: opSnap.savedPad,
+        prevContextPadCustomized: opSnap.savedCust,
+        affectedPaths: [opSnap.affectedPath].filter(Boolean),
       });
       if (updated) {
         _applyBatchDetail(updated, {
           keepSpeaker: true,
           keepOrdinal: nextKeepOrd,
           preserveUndo: true,
-          autoPlay: Boolean(!isPartial && store.settings.auto_next_on_rate && nextKeepOrd !== seg.ordinal),
+          autoPlay: Boolean(!opSnap.isPartial && store.settings.auto_next_on_rate && nextKeepOrd !== opSnap.ordinal),
           requestSaveSeq,
         });
       }
       toast.success(
-        isPartial ? `已改归「${target}」（保留部分混入）` : `已确认为「${target}」`,
+        opSnap.isPartial ? `已改归「${opSnap.target}」（保留部分混入）` : `已确认为「${opSnap.target}」`,
         1800
       );
     } catch (err) {
@@ -4169,6 +4356,7 @@ export function initReviewView(container, ctx) {
           label: "应用标记",
           className: "btn-primary",
           onClick: ({ body, close }) => {
+            if (_isInteractionLocked()) return;
             const raw = body.querySelector("#pm-intervals").value.trim();
             const pText = body.querySelector("#pm-text").value;
             if (!raw) {
@@ -4245,6 +4433,7 @@ export function initReviewView(container, ctx) {
               }
             }
             state.reviews[ordStr] = nextReview;
+            _markReviewDirty();
 
             const ordNum = Number(seg.ordinal);
             const segKey = _segSttKey(seg);
@@ -4283,7 +4472,7 @@ export function initReviewView(container, ctx) {
   }
 
   function stepSegment(delta) {
-    if (!state.filteredIndices.length) return;
+    if (_isInteractionLocked() || !state.filteredIndices.length) return;
     const pos = state.filteredIndices.indexOf(state.currentSegIndex);
     if (pos < 0) {
       selectSegment(state.filteredIndices[0], true);
@@ -4303,7 +4492,7 @@ export function initReviewView(container, ctx) {
     const btn = container.querySelector("#rev-llm-correct-btn");
     if (!btn) return;
     const hasBatch = Boolean(state.currentBatch && state.detail && (state.detail.segments || []).length > 0);
-    btn.disabled = !hasBatch || state.segmentOpBusy || llmCorrectBusy;
+    btn.disabled = !hasBatch || _isInteractionLocked() || llmCorrectBusy;
     btn.textContent = llmCorrectBusy ? "LLM 纠偏中…" : "LLM 字幕纠偏";
   }
 
@@ -4338,55 +4527,182 @@ export function initReviewView(container, ctx) {
       const updatedCount = Number(res.updated_count ?? 0);
       const unchangedCount = Number(res.unchanged_count ?? 0);
       const failedBatches = Number(res.failed_batches ?? 0);
+      let mergedHere = false;
+      let appliedCount = 0;
+      let preservedLocalCount = 0;
 
       if (job && state.currentBatch === job.batchName && res.reviews && typeof res.reviews === "object") {
-        const nextReviews = JSON.parse(JSON.stringify(res.reviews));
-        const prevReviews = job.preReviews || {};
-        const allKeys = new Set([...Object.keys(prevReviews), ...Object.keys(nextReviews)]);
+        mergedHere = true;
+        const serverReviews = res.reviews;
+        const baseReviews = job.baselineReviews || {};
+        const baseTexts = job.baselineTextByOrd || {};
+        const segByOrd = new Map(
+          (state.detail?.segments || [])
+            .filter((s) => s && s.ordinal != null)
+            .map((s) => [String(s.ordinal), s])
+        );
+
+        const mergedReviews = JSON.parse(JSON.stringify(state.reviews || {}));
         const undoSnapshot = {};
-        let changedAny = false;
+        const appliedOrds = new Set();
+        let needsResave = false;
+
+        const allKeys = new Set([
+          ...Object.keys(baseReviews),
+          ...Object.keys(mergedReviews),
+          ...Object.keys(serverReviews),
+        ]);
+
         for (const k of allKeys) {
-          const prevVal = Object.prototype.hasOwnProperty.call(prevReviews, k) ? prevReviews[k] : undefined;
-          const nextVal = Object.prototype.hasOwnProperty.call(nextReviews, k) ? nextReviews[k] : undefined;
-          if (JSON.stringify(prevVal) !== JSON.stringify(nextVal)) {
-            changedAny = true;
+          const seg = segByOrd.get(k);
+          const baseRev = Object.prototype.hasOwnProperty.call(baseReviews, k) ? baseReviews[k] : undefined;
+          const localRev = Object.prototype.hasOwnProperty.call(mergedReviews, k) ? mergedReviews[k] : undefined;
+          const srvRev = Object.prototype.hasOwnProperty.call(serverReviews, k) ? serverReviews[k] : undefined;
+
+          const baseInfo = baseTexts[k] || {
+            isPartial: baseRev?.label === "partial",
+            text:
+              baseRev?.label === "partial"
+                ? String(baseRev?.partial_text ?? "")
+                : baseRev && baseRev.revised_text !== undefined && baseRev.revised_text !== null
+                ? String(baseRev.revised_text)
+                : String(seg?.text ?? seg?.raw_text ?? ""),
+          };
+
+          let srvField = "";
+          let srvTextVal = undefined;
+          if (srvRev && typeof srvRev === "object") {
+            if (
+              baseInfo.isPartial &&
+              srvRev.partial_text !== undefined &&
+              srvRev.partial_text !== null &&
+              String(srvRev.partial_text) !== baseInfo.text
+            ) {
+              srvField = "partial_text";
+              srvTextVal = String(srvRev.partial_text);
+            } else if (
+              !baseInfo.isPartial &&
+              srvRev.revised_text !== undefined &&
+              srvRev.revised_text !== null &&
+              String(srvRev.revised_text) !== baseInfo.text
+            ) {
+              srvField = "revised_text";
+              srvTextVal = String(srvRev.revised_text);
+            }
           }
-          undoSnapshot[k] = prevVal;
+
+          const localIsPartial = localRev?.label === "partial";
+          const localText = localIsPartial
+            ? String(localRev?.partial_text ?? "")
+            : localRev && localRev.revised_text !== undefined && localRev.revised_text !== null
+            ? String(localRev.revised_text)
+            : String(seg?.text ?? seg?.raw_text ?? "");
+          const segKey = seg ? _segSttKey(seg) : "";
+          const segManualSeq = (segKey && state.manualEditSeqBySeg.get(segKey)) || 0;
+          const ordNum = Number(k);
+          const isActivelyEditingOrd =
+            (state.transcriptDirtyOrd !== null && Number(state.transcriptDirtyOrd) === ordNum) ||
+            (state.transcriptDraftSeq > state.transcriptSavedSeq &&
+              state.transcriptDraftOrd !== null &&
+              Number(state.transcriptDraftOrd) === ordNum);
+          const localTextDeviated =
+            localIsPartial !== baseInfo.isPartial ||
+            localText !== baseInfo.text ||
+            segManualSeq > (job.startDraftSeq ?? 0) ||
+            isActivelyEditingOrd;
+
+          if (srvField) {
+            if (localTextDeviated) {
+              if (srvTextVal !== localText) {
+                preservedLocalCount += 1;
+                needsResave = true;
+              }
+            } else {
+              undoSnapshot[k] = localRev !== undefined ? JSON.parse(JSON.stringify(localRev)) : undefined;
+              const nextEntry =
+                localRev && typeof localRev === "object"
+                  ? { ...localRev }
+                  : {
+                      ordinal: seg ? seg.ordinal : Number(k),
+                      filename: seg?.filename || srvRev?.filename || "",
+                    };
+              if (!nextEntry.filename && (seg?.filename || srvRev?.filename)) {
+                nextEntry.filename = seg?.filename || srvRev?.filename;
+              }
+              if (srvField === "partial_text") {
+                nextEntry.partial_text = srvTextVal;
+                delete nextEntry.partial_texts;
+                delete nextEntry.partial_stt_auto;
+              } else {
+                nextEntry.revised_text = srvTextVal;
+                delete nextEntry.boundary_stt_auto;
+              }
+              mergedReviews[k] = nextEntry;
+              appliedOrds.add(k);
+              appliedCount += 1;
+            }
+          }
+
+          if (JSON.stringify(mergedReviews[k] ?? null) !== JSON.stringify(srvRev ?? null)) {
+            needsResave = true;
+          }
         }
-        if (changedAny || updatedCount > 0) {
+
+        if (appliedCount > 0) {
           state.undoStack.push({
             kind: "review",
             label: "LLM 字幕纠偏",
             snapshot: undoSnapshot,
-            segIndex: job.segIndex,
+            segIndex: state.currentSegIndex >= 0 ? state.currentSegIndex : job.segIndex,
           });
           if (state.undoStack.length > MAX_UNDO) state.undoStack.shift();
           _syncUndoButton();
         }
-        state.reviews = nextReviews;
+
+        state.reviews = mergedReviews;
         if (state.detail) {
-          state.detail.reviews = JSON.parse(JSON.stringify(nextReviews));
+          state.detail.reviews = JSON.parse(JSON.stringify(mergedReviews));
         }
-        state.transcriptDirtyOrd = null;
-        state.transcriptDraftOrd = null;
-        state.transcriptSavedSeq = state.transcriptDraftSeq;
-        state.detailReqSeq += 1;
-        state.recentSavedTranscripts.clear();
-        state.pendingManualTextOrds.clear();
-        state.recentSttByFile.clear();
+        for (const ordKey of appliedOrds) {
+          const seg = segByOrd.get(ordKey);
+          const sKey = seg ? _segSttKey(seg) : "";
+          if (sKey) state.recentSttByFile.delete(sKey);
+          state.recentSttByFile.delete(`ord:${ordKey}`);
+        }
+        if (needsResave) {
+          _markReviewDirty();
+          scheduleSaveReviews(150);
+        }
         _rebuildFiltered(true);
-        _renderDeck();
+        const curSeg = _seg();
+        const ta = container.querySelector("#rev-transcript");
+        const curKey = curSeg ? String(curSeg.ordinal) : "";
+        const keepFocusedTranscript = Boolean(
+          ta && document.activeElement === ta && curKey && !appliedOrds.has(curKey)
+        );
+        if (!keepFocusedTranscript) {
+          _renderDeck();
+        } else {
+          _syncSttButton();
+          _syncUndoButton();
+          _syncLlmCorrectButton();
+        }
       }
 
       if (refs) {
         refs.closeModal();
       }
 
+      const displayUpdated = mergedHere ? appliedCount : updatedCount;
       const failNote = failedBatches > 0 ? `（${failedBatches} 批失败）` : "";
-      if (updatedCount > 0) {
-        toast.success(`已纠偏 ${updatedCount} 句，未变化 ${unchangedCount} 句${failNote}（按 Ctrl+Z 可撤销）`, 5200);
+      const keptNote = preservedLocalCount > 0 ? `，保留 ${preservedLocalCount} 句人工修改` : "";
+      if (displayUpdated > 0) {
+        toast.success(
+          `已纠偏 ${displayUpdated} 句${keptNote}，未变化 ${unchangedCount} 句${failNote}（按 Ctrl+Z 可撤销）`,
+          5200
+        );
       } else {
-        toast.info(`已纠偏 0 句，未变化 ${unchangedCount} 句${failNote}`, 4200);
+        toast.info(`已纠偏 0 句${keptNote}，未变化 ${unchangedCount} 句${failNote}`, 4200);
       }
       return;
     }
@@ -4406,7 +4722,7 @@ export function initReviewView(container, ctx) {
   }
 
   function openLlmCorrectionModal() {
-    if (!state.currentBatch || !state.detail) return;
+    if (!state.currentBatch || !state.detail || _isInteractionLocked()) return;
     if (llmCorrectBusy) {
       toast.info("当前已有 LLM 字幕纠偏任务正在后台运行，请稍候");
       return;
@@ -4559,10 +4875,29 @@ export function initReviewView(container, ctx) {
             };
 
             // Flush any pending unsaved transcript / label edits before server reads reviews
-            await flushPendingSave();
+            const saved = await flushPendingSave();
+            if (!saved) {
+              toast.error("当前标注尚未保存成功，无法启动 LLM 字幕纠偏");
+              return;
+            }
 
             const batchName = state.currentBatch;
-            const preReviews = JSON.parse(JSON.stringify(state.reviews || {}));
+            const baselineReviews = JSON.parse(JSON.stringify(state.reviews || {}));
+            const baselineTextByOrd = {};
+            for (const sItem of state.detail?.segments || []) {
+              if (!sItem || sItem.ordinal == null) continue;
+              const k = String(sItem.ordinal);
+              const revItem = baselineReviews[k];
+              const isPartial = revItem?.label === "partial";
+              baselineTextByOrd[k] = {
+                isPartial,
+                text: isPartial
+                  ? String(revItem?.partial_text ?? "")
+                  : revItem && revItem.revised_text !== undefined && revItem.revised_text !== null
+                  ? String(revItem.revised_text)
+                  : String(sItem.text ?? sItem.raw_text ?? ""),
+              };
+            }
             const segIndex = state.currentSegIndex;
             const payload = { scope: selectedScope };
             if (selectedScope === "speaker" && activeSpk) {
@@ -4596,7 +4931,9 @@ export function initReviewView(container, ctx) {
             };
             activeLlmCorrectJob = {
               batchName,
-              preReviews,
+              baselineReviews,
+              baselineTextByOrd,
+              startDraftSeq: state.transcriptDraftSeq,
               segIndex,
               modalRefs,
             };
@@ -4685,6 +5022,7 @@ export function initReviewView(container, ctx) {
     const isRemainingSelected = hasSpeakers && _isRemainingSpeakerActive();
     const isMinorSelected =
       hasSpeakers && Boolean(state.activeSpeaker) && !isRemainingSelected && _isMinorSpeakerLabel(state.activeSpeaker);
+    btn.disabled = _isInteractionLocked() || !state.detail;
     btn.classList.toggle("is-needs-speaker", isMinorSelected || isRemainingSelected);
     btn.textContent = "一键信任主输出";
     if (isAllView) {
@@ -4701,7 +5039,7 @@ export function initReviewView(container, ctx) {
   }
 
   async function trustMainOutput() {
-    if (!state.detail) return;
+    if (!state.detail || _isInteractionLocked()) return;
     if (_isAllSpeakersView()) {
       const pending = state.detail.segments.filter(
         (seg) =>
@@ -4746,6 +5084,7 @@ export function initReviewView(container, ctx) {
           label: "correct",
         };
       }
+      _markReviewDirty();
       _rebuildFiltered(true);
       _renderDeck();
       await saveReviewsNow(true);
@@ -4795,6 +5134,7 @@ export function initReviewView(container, ctx) {
         label: "correct",
       };
     }
+    _markReviewDirty();
     _rebuildFiltered(true);
     _renderDeck();
     await saveReviewsNow(true);
@@ -4811,7 +5151,7 @@ export function initReviewView(container, ctx) {
       !state.activeSpeaker ||
       _isRemainingSpeakerActive() ||
       state.activeSpeaker === "_minor_speakers" ||
-      state.segmentOpBusy
+      _isInteractionLocked()
     ) {
       return;
     }
@@ -4822,19 +5162,21 @@ export function initReviewView(container, ctx) {
       value: state.activeSpeaker,
       confirmText: "重命名",
     });
-    if (!next || !next.trim() || next.trim() === state.activeSpeaker || state.segmentOpBusy) return;
+    if (!next || !next.trim() || next.trim() === state.activeSpeaker || _isInteractionLocked()) return;
+    const batchId = state.currentBatch;
     const prevSpeaker = state.activeSpeaker;
     const prevOrd = _seg()?.ordinal ?? null;
     const prevSpeakers = new Set(
       (state.detail?.speakers || []).map((s) => String(s?.speaker_label || "").trim()).filter(Boolean)
     );
+    deck.cancelDrag?.();
     state.segmentOpBusy = true;
     _syncSegmentOpButtons();
     try {
       const saved = await flushPendingSave();
       if (!saved) return;
       const requestSaveSeq = state.reviewSaveSeq;
-      const updated = await api.post(`/api/batches/${encodeURIComponent(state.currentBatch)}/speakers/rename`, {
+      const updated = await api.post(`/api/batches/${encodeURIComponent(batchId)}/speakers/rename`, {
         old_label: prevSpeaker,
         new_label: next.trim(),
       });
@@ -4874,7 +5216,7 @@ export function initReviewView(container, ctx) {
   }
 
   async function mergeActiveSpeaker() {
-    if (!state.currentBatch || !state.activeSpeaker || _isRemainingSpeakerActive() || !state.detail || state.segmentOpBusy) {
+    if (!state.currentBatch || !state.activeSpeaker || _isRemainingSpeakerActive() || !state.detail || _isInteractionLocked()) {
       return;
     }
     const others = (state.detail.speakers || [])
@@ -4898,18 +5240,20 @@ export function initReviewView(container, ctx) {
           label: "确认合并",
           className: "btn-primary",
           onClick: async ({ body, close }) => {
-            if (state.segmentOpBusy) return;
+            if (_isInteractionLocked()) return;
+            const batchId = state.currentBatch;
             const target = body.querySelector("#spk-merge-target").value;
             const prevSpeaker = state.activeSpeaker;
             const prevOrd = _seg()?.ordinal ?? null;
             close();
+            deck.cancelDrag?.();
             state.segmentOpBusy = true;
             _syncSegmentOpButtons();
             try {
               const saved = await flushPendingSave();
               if (!saved) return;
               const requestSaveSeq = state.reviewSaveSeq;
-              const updated = await api.post(`/api/batches/${encodeURIComponent(state.currentBatch)}/speakers/merge`, {
+              const updated = await api.post(`/api/batches/${encodeURIComponent(batchId)}/speakers/merge`, {
                 source_label: prevSpeaker,
                 target_label: target,
               });
@@ -4930,7 +5274,7 @@ export function initReviewView(container, ctx) {
   }
 
   function exitSeedMode() {
-    if (!state.seedMode) return;
+    if (!state.seedMode || _isInteractionLocked()) return;
     state.seedMode = false;
     if (state.filter === "seeds") state.filter = "all";
     _renderSpeakerStrip();
@@ -4938,15 +5282,11 @@ export function initReviewView(container, ctx) {
     _renderDecisionGrid();
     _renderExportFooter();
     _rebuildFiltered(false);
-    if (state.filteredIndices.length && !state.filteredIndices.includes(state.currentSegIndex)) {
-      selectSegment(state.filteredIndices[0], false);
-    } else {
-      _renderDeck();
-    }
+    _syncSelectionToFiltered({ autoPlay: false });
   }
 
   function toggleSeedMode() {
-    if (!state.currentBatch || !state.detail) return;
+    if (!state.currentBatch || !state.detail || _isInteractionLocked()) return;
     if (state.seedMode) {
       exitSeedMode();
       return;
@@ -4979,17 +5319,13 @@ export function initReviewView(container, ctx) {
     _renderDecisionGrid();
     _renderExportFooter();
     _rebuildFiltered(false);
-    if (state.filteredIndices.length && !state.filteredIndices.includes(state.currentSegIndex)) {
-      selectSegment(state.filteredIndices[0], false);
-    } else {
-      _renderDeck();
-    }
+    _syncSelectionToFiltered({ autoPlay: false });
     _updateSeedStats();
   }
 
   function setCurrentSeed(isSeed) {
     const seg = _seg();
-    if (!seg || !state.currentBatch) return;
+    if (!seg || !state.currentBatch || _isInteractionLocked()) return;
 
     const posBefore = state.filteredIndices.indexOf(state.currentSegIndex);
     const nextCandidate =
@@ -5020,19 +5356,6 @@ export function initReviewView(container, ctx) {
     }
     state.seedOverrides[ordKey] = nextVal;
 
-    seg.is_seed = nextVal;
-    _rebuildFiltered(true);
-    if (state.filteredIndices.length && !state.filteredIndices.includes(state.currentSegIndex)) {
-      selectSegment(state.filteredIndices[0], false);
-    } else if (!state.filteredIndices.length && state.currentSegIndex >= 0) {
-      state.currentSegIndex = -1;
-      deck.load({ path: "" });
-      _renderDeck();
-    } else {
-      _renderDeck();
-    }
-    _updateSeedStats();
-
     const batchName = state.currentBatch;
     seedSaveChain = seedSaveChain
       .catch(() => {})
@@ -5045,23 +5368,32 @@ export function initReviewView(container, ctx) {
         toast.error(`保存选种状态失败：${err.message}`);
       });
 
-    if (container.querySelector("#rev-autonext-chk")?.checked) {
-      if (state.filteredIndices.includes(state.currentSegIndex)) {
-        stepSegment(1);
-      } else if (nextCandidate >= 0 && state.filteredIndices.includes(nextCandidate)) {
-        selectSegment(nextCandidate, true);
-      } else if (state.filteredIndices.length > 0) {
-        selectSegment(state.filteredIndices[0], true);
-      } else {
-        state.currentSegIndex = -1;
-        deck.load({ path: "" });
-        _renderDeck();
-      }
+    seg.is_seed = nextVal;
+    _rebuildFiltered(true);
+    const stillVisible = state.filteredIndices.includes(state.currentSegIndex);
+    const autoNext = Boolean(container.querySelector("#rev-autonext-chk")?.checked);
+
+    if (!state.filteredIndices.length) {
+      _clearCurrentSelection();
+    } else if (!stillVisible) {
+      // Removed from the active filter (e.g., un-seeding under "已选种子"):
+      // the next item shifted into posBefore, so select nextCandidate once without double-stepping.
+      const targetIdx =
+        nextCandidate >= 0 && state.filteredIndices.includes(nextCandidate)
+          ? nextCandidate
+          : state.filteredIndices[0];
+      selectSegment(targetIdx, autoNext);
+    } else if (autoNext) {
+      _renderDeck();
+      stepSegment(1);
+    } else {
+      _renderDeck();
     }
+    _updateSeedStats();
   }
 
   function resetScopedSeedsToAuto() {
-    if (!state.currentBatch || !state.detail) return;
+    if (!state.currentBatch || !state.detail || _isInteractionLocked()) return;
     const scoped = _scopedSegments();
     if (!scoped.length) return;
     const prevIsSeed = {};
@@ -5096,15 +5428,7 @@ export function initReviewView(container, ctx) {
       overrides[ordKey] = null;
     }
     _rebuildFiltered(true);
-    if (state.filteredIndices.length && !state.filteredIndices.includes(state.currentSegIndex)) {
-      selectSegment(state.filteredIndices[0], false);
-    } else if (!state.filteredIndices.length && state.currentSegIndex >= 0) {
-      state.currentSegIndex = -1;
-      deck.load({ path: "" });
-      _renderDeck();
-    } else {
-      _renderDeck();
-    }
+    _syncSelectionToFiltered({ autoPlay: false });
     _updateSeedStats();
 
     const batchName = state.currentBatch;
@@ -5123,7 +5447,7 @@ export function initReviewView(container, ctx) {
   }
 
   async function exportSelectedSeeds() {
-    if (!state.currentBatch || !state.detail || state.seedExportBusy) return;
+    if (!state.currentBatch || !state.detail || state.seedExportBusy || _isInteractionLocked()) return;
     const ordinals = _scopedSegments()
       .filter((s) => s.is_seed === true)
       .map((s) => Number(s.ordinal))
@@ -5135,6 +5459,8 @@ export function initReviewView(container, ctx) {
       return;
     }
 
+    const batchName = state.currentBatch;
+    const speakerLabel = _isRemainingSpeakerActive() ? "" : state.activeSpeaker || "";
     const nameInput = container.querySelector("#seed-exp-name");
     const speakerName =
       nameInput?.value.trim() ||
@@ -5148,9 +5474,14 @@ export function initReviewView(container, ctx) {
       btn.textContent = "导出中…";
     }
     try {
+      const saved = await flushPendingSave();
+      if (!saved) {
+        toast.error("当前标注尚未保存成功，已取消导出种子，请先重试保存");
+        return;
+      }
       await seedSaveChain.catch(() => {});
-      const res = await api.post(`/api/batches/${encodeURIComponent(state.currentBatch)}/speakers/export-seeds`, {
-        speaker_label: _isRemainingSpeakerActive() ? "" : state.activeSpeaker || "",
+      const res = await api.post(`/api/batches/${encodeURIComponent(batchName)}/speakers/export-seeds`, {
+        speaker_label: speakerLabel,
         speaker_name: speakerName,
         ordinals,
       });
@@ -5985,7 +6316,6 @@ export function initReviewView(container, ctx) {
             </select>
           </div>
         </div>
-        <label class="check-label"><input type="checkbox" id="cm-restore-hf" /><span>高频声学修复</span></label>
       `,
       onMount: ({ body }) => {
         const cmLangSel = body.querySelector("#cm-lang");
@@ -6100,7 +6430,6 @@ export function initReviewView(container, ctx) {
             const minQuality = body.querySelector("#cm-quality").value || null;
             const fadeMs = Number(body.querySelector("#cm-fade-ms").value);
             const padMs = Number(body.querySelector("#cm-pad-ms").value);
-            const restoreHf = body.querySelector("#cm-restore-hf").checked;
 
             let dest = null;
             try {
@@ -6136,7 +6465,6 @@ export function initReviewView(container, ctx) {
                   target_lufs: targetLufs,
                   true_peak: -1.0,
                   min_quality_grade: minQuality,
-                  restore_high_frequencies: restoreHf,
                   export_format: exportFormat,
                   output_mode: outputMode,
                   fade_ms: fadeMs,
@@ -6156,7 +6484,7 @@ export function initReviewView(container, ctx) {
 
   async function splitCurrentSegment() {
     const seg = _seg();
-    if (!seg || !state.currentBatch || state.segmentOpBusy) return;
+    if (!seg || !state.currentBatch || _isInteractionLocked()) return;
 
     const coreDur = deck.duration > 0 ? deck.duration : _getSegmentCoreDuration(seg);
     const splitTime = Number(deck.currentTime || 0);
@@ -6168,9 +6496,17 @@ export function initReviewView(container, ctx) {
       return;
     }
 
-    const prevOrd = seg.ordinal;
-    const prevSpeaker = state.activeSpeaker;
+    const opSnap = {
+      batchId: state.currentBatch,
+      ordinal: seg.ordinal,
+      splitTime: Number(splitTime.toFixed(4)),
+      startAdjust: Number((deck.leftDelta || 0).toFixed(4)),
+      endAdjust: Number((deck.rightDelta || 0).toFixed(4)),
+      prevOrd: seg.ordinal,
+      prevSpeaker: state.activeSpeaker,
+    };
 
+    deck.cancelDrag?.();
     deck.pause();
     state.segmentOpBusy = true;
     _syncSegmentOpButtons();
@@ -6178,22 +6514,23 @@ export function initReviewView(container, ctx) {
       const saved = await flushPendingSave();
       if (!saved) return;
       const requestSaveSeq = state.reviewSaveSeq;
-      const res = await api.post(`/api/batches/${encodeURIComponent(state.currentBatch)}/segments/split`, {
-        ordinal: seg.ordinal,
-        split_time: Number(splitTime.toFixed(4)),
-        start_adjust: Number((deck.leftDelta || 0).toFixed(4)),
-        end_adjust: Number((deck.rightDelta || 0).toFixed(4)),
+      const res = await api.post(`/api/batches/${encodeURIComponent(opSnap.batchId)}/segments/split`, {
+        ordinal: opSnap.ordinal,
+        split_time: opSnap.splitTime,
+        start_adjust: opSnap.startAdjust,
+        end_adjust: opSnap.endAdjust,
       });
       const created = Array.isArray(res?.created_ordinals) ? res.created_ordinals : [];
-      const keepOrd = created.length ? created[0] : seg.ordinal;
+      const keepOrd = created.length ? created[0] : opSnap.ordinal;
       if (res?.detail) {
         _applyBatchDetail(res.detail, { keepSpeaker: true, keepOrdinal: keepOrd, preserveUndo: true, requestSaveSeq });
       }
-      _pushBatchEditUndo({ label: "切分片段", prevOrdinal: prevOrd, prevSpeaker });
+      _pushBatchEditUndo({ label: "切分片段", prevOrdinal: opSnap.prevOrd, prevSpeaker: opSnap.prevSpeaker });
+      const sttHint = Number(res?.stt_queued || 0) > 0 ? "，后台正在静默识别台词…" : "";
       if (created.length >= 2) {
-        toast.success(`已切分为 #${_padOrd(created[0])} 与 #${_padOrd(created[1])}，后台正在静默识别台词…`, 4200);
+        toast.success(`已切分为 #${_padOrd(created[0])} 与 #${_padOrd(created[1])}${sttHint}`, 4200);
       } else {
-        toast.success("片段已切分，后台正在静默识别台词…", 4000);
+        toast.success(`片段已切分${sttHint}`, 4000);
       }
     } catch (err) {
       toast.error(`切分片段失败：${err.message}`);
@@ -6204,7 +6541,7 @@ export function initReviewView(container, ctx) {
   }
 
   async function mergeSelectedSegments() {
-    if (!state.currentBatch || !state.detail || state.segmentOpBusy) return;
+    if (!state.currentBatch || !state.detail || _isInteractionLocked()) return;
     const segs = state.detail.segments || [];
     const ordinalSet = new Set();
     for (const idx of state.selectedSegIndices) {
@@ -6214,9 +6551,14 @@ export function initReviewView(container, ctx) {
     const ordinals = [...ordinalSet].filter(Number.isFinite).sort((a, b) => a - b);
     if (ordinals.length < 2) return;
 
-    const prevOrd = _seg()?.ordinal ?? ordinals[0];
-    const prevSpeaker = state.activeSpeaker;
+    const opSnap = {
+      batchId: state.currentBatch,
+      ordinals,
+      prevOrd: _seg()?.ordinal ?? ordinals[0],
+      prevSpeaker: state.activeSpeaker,
+    };
 
+    deck.cancelDrag?.();
     deck.pause();
     state.segmentOpBusy = true;
     _syncSegmentOpButtons();
@@ -6224,23 +6566,24 @@ export function initReviewView(container, ctx) {
       const saved = await flushPendingSave();
       if (!saved) return;
       const requestSaveSeq = state.reviewSaveSeq;
-      const res = await api.post(`/api/batches/${encodeURIComponent(state.currentBatch)}/segments/merge`, {
-        ordinals,
+      const res = await api.post(`/api/batches/${encodeURIComponent(opSnap.batchId)}/segments/merge`, {
+        ordinals: opSnap.ordinals,
       });
-      const mergedOrd = res?.merged_ordinal ?? ordinals[0];
+      const mergedOrd = res?.merged_ordinal ?? opSnap.ordinals[0];
       state.selectedSegIndices.clear();
       _renderMultiSelectBar();
       if (res?.detail) {
         _applyBatchDetail(res.detail, { keepSpeaker: true, keepOrdinal: mergedOrd, preserveUndo: true, requestSaveSeq });
       }
-      _pushBatchEditUndo({ label: "合并片段", prevOrdinal: prevOrd, prevSpeaker });
-      const n = ordinals.length;
+      _pushBatchEditUndo({ label: "合并片段", prevOrdinal: opSnap.prevOrd, prevSpeaker: opSnap.prevSpeaker });
+      const n = opSnap.ordinals.length;
+      const sttHint = Number(res?.stt_queued || 0) > 0 ? "，后台正在静默识别台词…" : "";
       if (res?.fallback_reason) {
-        toast.success(`已合并为 #${_padOrd(mergedOrd)}（${res.fallback_reason}），后台正在静默识别台词…`, 4800);
+        toast.success(`已合并为 #${_padOrd(mergedOrd)}（${res.fallback_reason}）${sttHint}`, 4800);
       } else if (res?.actual_mode === "timeline") {
-        toast.success(`已按时间轴合并 ${n} 段为 #${_padOrd(mergedOrd)}，后台正在静默识别台词…`, 4200);
+        toast.success(`已按时间轴合并 ${n} 段为 #${_padOrd(mergedOrd)}${sttHint}`, 4200);
       } else {
-        toast.success(`已直接拼接 ${n} 段为 #${_padOrd(mergedOrd)}，后台正在静默识别台词…`, 4200);
+        toast.success(`已直接拼接 ${n} 段为 #${_padOrd(mergedOrd)}${sttHint}`, 4200);
       }
     } catch (err) {
       toast.error(`合并片段失败：${err.message}`);
@@ -6279,13 +6622,13 @@ export function initReviewView(container, ctx) {
   }
 
   function _openWaveCtxMenu(nb, pos) {
-    if (!nb || !state.detail) return;
+    if (!nb || !state.detail || _isInteractionLocked()) return;
     const menu = _ensureWaveCtxMenu();
     const hasMultiSpeakers = _hasMultiSpeakers();
     const targetRole = _resolveSpanTargetSpeaker(_seg());
     const hasConcreteActiveRole = hasMultiSpeakers && Boolean(targetRole);
     const alreadyInActiveRole = hasConcreteActiveRole && nb.speaker_label === targetRole;
-    const canReassign = !state.segmentOpBusy && hasConcreteActiveRole && !alreadyInActiveRole;
+    const canReassign = !_isInteractionLocked() && hasConcreteActiveRole && !alreadyInActiveRole;
 
     const reassignLabel = hasConcreteActiveRole
       ? alreadyInActiveRole
@@ -6390,40 +6733,47 @@ export function initReviewView(container, ctx) {
   }
 
   async function reassignNeighborToActiveSpeaker(nb) {
-    if (!nb || !state.currentBatch || state.segmentOpBusy) return;
+    if (!nb || !state.currentBatch || _isInteractionLocked()) return;
     const targetRole = _resolveSpanTargetSpeaker(_seg());
     if (!_hasMultiSpeakers() || !targetRole) return;
     if (nb.speaker_label === targetRole) return;
 
     const curOrd = _seg()?.ordinal ?? null;
-    const prevOrd = curOrd;
-    const prevSpeaker = state.activeSpeaker;
-    const savedPad = state.activeContextPad;
-    const savedCust = state.contextPadCustomized;
+    const opSnap = {
+      batchId: state.currentBatch,
+      ordinal: nb.ordinal,
+      targetRole,
+      curOrd,
+      prevOrd: curOrd,
+      prevSpeaker: state.activeSpeaker,
+      savedPad: state.activeContextPad,
+      savedCust: state.contextPadCustomized,
+    };
 
+    deck.cancelDrag?.();
     state.segmentOpBusy = true;
     _syncSegmentOpButtons();
     try {
       const saved = await flushPendingSave();
       if (!saved) return;
       const requestSaveSeq = state.reviewSaveSeq;
-      const res = await api.post(`/api/batches/${encodeURIComponent(state.currentBatch)}/segments/reassign`, {
-        ordinals: [nb.ordinal],
-        target_speaker: targetRole,
+      const res = await api.post(`/api/batches/${encodeURIComponent(opSnap.batchId)}/segments/reassign`, {
+        ordinals: [opSnap.ordinal],
+        target_speaker: opSnap.targetRole,
       });
       if (res?.detail) {
         _applyBatchDetail(res.detail, {
           keepSpeaker: true,
-          keepOrdinal: curOrd,
-          preserveContextPad: savedPad,
+          keepOrdinal: opSnap.curOrd,
+          preserveContextPad: opSnap.savedPad,
           autoPlay: false,
           preserveUndo: true,
           requestSaveSeq,
         });
-        state.contextPadCustomized = savedCust;
+        state.contextPadCustomized = opSnap.savedCust;
       }
-      _pushBatchEditUndo({ label: "归入角色", prevOrdinal: prevOrd, prevSpeaker });
-      toast.success(`已将 #${_padOrd(nb.ordinal)} 归入「${targetRole}」`);
+      _pushBatchEditUndo({ label: "归入角色", prevOrdinal: opSnap.prevOrd, prevSpeaker: opSnap.prevSpeaker });
+      toast.success(`已将 #${_padOrd(opSnap.ordinal)} 归入「${opSnap.targetRole}」`);
     } catch (err) {
       toast.error(`归入角色失败：${err.message}`);
     } finally {
@@ -6493,8 +6843,9 @@ export function initReviewView(container, ctx) {
       infoEl.textContent = `选区 ${sA >= 0 ? "+" : ""}${sA.toFixed(2)}s ~ ${sB >= 0 ? "+" : ""}${sB.toFixed(2)}s（${spanDur.toFixed(2)}s）`;
     }
 
+    const locked = _isInteractionLocked();
     const playBtn = container.querySelector("#btn-span-play");
-    if (playBtn) playBtn.disabled = state.segmentOpBusy;
+    if (playBtn) playBtn.disabled = locked;
 
     const createBtn = container.querySelector("#btn-span-create");
     if (createBtn) {
@@ -6510,9 +6861,9 @@ export function initReviewView(container, ctx) {
       if (hasMultiSpeakers) {
         if (targetSpeaker) {
           createBtn.textContent = `+ 收录到 ${targetSpeaker}`;
-          const enabled = !state.segmentOpBusy && hasAudioSource && longEnough;
+          const enabled = !locked && hasAudioSource && longEnough;
           createBtn.disabled = !enabled;
-          if (state.segmentOpBusy) {
+          if (locked) {
             createBtn.title = "正在处理片段操作，请稍候";
           } else if (!hasAudioSource) {
             createBtn.title = "当前片段无可用音频源，无法收录为新句";
@@ -6530,9 +6881,9 @@ export function initReviewView(container, ctx) {
         }
       } else {
         createBtn.textContent = "+ 收录为新句";
-        const enabled = !state.segmentOpBusy && hasAudioSource && longEnough;
+        const enabled = !locked && hasAudioSource && longEnough;
         createBtn.disabled = !enabled;
-        if (state.segmentOpBusy) {
+        if (locked) {
           createBtn.title = "正在处理片段操作，请稍候";
         } else if (!hasAudioSource) {
           createBtn.title = "当前片段无可用音频源，无法收录为新句";
@@ -6552,9 +6903,9 @@ export function initReviewView(container, ctx) {
       const effEnd = deck.effectiveEnd();
       const ov = Math.max(0, Math.min(sB, effEnd) - Math.max(sA, effStart));
       const rem = deck.activeDuration() - ov;
-      const canExcise = !state.segmentOpBusy && ov >= 0.03 - 1e-6 && rem >= 0.20 - 1e-6;
+      const canExcise = !locked && ov >= 0.03 - 1e-6 && rem >= 0.20 - 1e-6;
       exciseBtn.disabled = !canExcise;
-      if (state.segmentOpBusy) {
+      if (locked) {
         exciseBtn.title = "正在处理片段操作，请稍候";
       } else if (ov < 0.03 - 1e-6) {
         exciseBtn.title = "选区未覆盖当前片段有效区间（至少需重叠 0.03 秒）";
@@ -6569,7 +6920,7 @@ export function initReviewView(container, ctx) {
   async function createSegmentFromSpan() {
     const seg = _seg();
     const span = Array.isArray(deck.spanSelect) && deck.spanSelect.length >= 2 ? deck.spanSelect : null;
-    if (!seg || !span || !state.currentBatch || state.segmentOpBusy) return;
+    if (!seg || !span || !state.currentBatch || _isInteractionLocked()) return;
 
     const sA = Number(span[0]);
     const sB = Number(span[1]);
@@ -6589,27 +6940,35 @@ export function initReviewView(container, ctx) {
     const targetSpeaker = _resolveSpanTargetSpeaker(seg);
     if (hasMultiSpeakers && !targetSpeaker) return;
 
-    const prevOrd = seg.ordinal;
-    const prevSpeaker = state.activeSpeaker;
-    const prevFilter = state.filter;
-    const prevSearch = state.search;
-    const prevSeedMode = state.seedMode;
+    const opSnap = {
+      batchId: state.currentBatch,
+      anchorOrdinal: seg.ordinal,
+      relStart: Number(relStart.toFixed(4)),
+      relEnd: Number(relEnd.toFixed(4)),
+      targetSpeaker,
+      hasMultiSpeakers,
+      prevOrd: seg.ordinal,
+      prevSpeaker: state.activeSpeaker,
+      prevFilter: state.filter,
+      prevSearch: state.search,
+      prevSeedMode: state.seedMode,
+      savedPad: state.activeContextPad,
+      savedCust: state.contextPadCustomized,
+    };
 
+    deck.cancelDrag?.();
     deck.pause();
-    const savedPad = state.activeContextPad;
-    const savedCust = state.contextPadCustomized;
-
     state.segmentOpBusy = true;
     _syncSegmentOpButtons();
     try {
       const saved = await flushPendingSave();
       if (!saved) return;
       const requestSaveSeq = state.reviewSaveSeq;
-      const res = await api.post(`/api/batches/${encodeURIComponent(state.currentBatch)}/segments/create`, {
-        anchor_ordinal: seg.ordinal,
-        rel_start: Number(relStart.toFixed(4)),
-        rel_end: Number(relEnd.toFixed(4)),
-        target_speaker: targetSpeaker,
+      const res = await api.post(`/api/batches/${encodeURIComponent(opSnap.batchId)}/segments/create`, {
+        anchor_ordinal: opSnap.anchorOrdinal,
+        rel_start: opSnap.relStart,
+        rel_end: opSnap.relEnd,
+        target_speaker: opSnap.targetSpeaker,
       });
       deck.clearSpanSelect(false);
       _renderSpanBar();
@@ -6619,50 +6978,50 @@ export function initReviewView(container, ctx) {
         ? res.created_ordinal
         : res?.anchor_ordinal != null
         ? res.anchor_ordinal
-        : seg.ordinal;
+        : opSnap.anchorOrdinal;
       const createdSeg =
         res?.created_ordinal != null
           ? (res?.detail?.segments || []).find((s) => Number(s.ordinal) === Number(res.created_ordinal))
           : null;
       const createdPath = createdSeg ? createdSeg.path || createdSeg.file || createdSeg.audio_file || "" : "";
       if (res?.detail) {
-        state.contextPadCustomized = savedCust;
+        state.contextPadCustomized = opSnap.savedCust;
         _applyBatchDetail(res.detail, {
           keepSpeaker: true,
           keepOrdinal: keepOrd,
-          preserveContextPad: shouldJump ? null : savedPad,
+          preserveContextPad: shouldJump ? null : opSnap.savedPad,
           autoPlay: shouldJump,
           preserveUndo: true,
           ensureVisible: shouldJump,
           requestSaveSeq,
         });
-        state.contextPadCustomized = savedCust;
+        state.contextPadCustomized = opSnap.savedCust;
       }
       _pushBatchEditUndo({
         label: "收录新句",
-        prevOrdinal: prevOrd,
-        prevSpeaker,
-        prevFilter,
-        prevSearch,
-        prevSeedMode,
-        prevContextPad: savedPad,
-        prevContextPadCustomized: savedCust,
+        prevOrdinal: opSnap.prevOrd,
+        prevSpeaker: opSnap.prevSpeaker,
+        prevFilter: opSnap.prevFilter,
+        prevSearch: opSnap.prevSearch,
+        prevSeedMode: opSnap.prevSeedMode,
+        prevContextPad: opSnap.savedPad,
+        prevContextPadCustomized: opSnap.savedCust,
         affectedPaths: createdPath ? [createdPath] : [],
       });
       if (shouldJump && res?.detail) {
         _pushJumpBackUndo({
-          targetOrdinal: res?.anchor_ordinal != null ? res.anchor_ordinal : prevOrd,
-          prevSpeaker,
-          prevFilter,
-          prevSearch,
-          prevSeedMode,
-          prevContextPad: savedPad,
-          prevContextPadCustomized: savedCust,
+          targetOrdinal: res?.anchor_ordinal != null ? res.anchor_ordinal : opSnap.prevOrd,
+          prevSpeaker: opSnap.prevSpeaker,
+          prevFilter: opSnap.prevFilter,
+          prevSearch: opSnap.prevSearch,
+          prevSeedMode: opSnap.prevSeedMode,
+          prevContextPad: opSnap.savedPad,
+          prevContextPadCustomized: opSnap.savedCust,
         });
       }
       if (res?.created_ordinal != null) {
-        const roleHint = hasMultiSpeakers && targetSpeaker ? `到「${targetSpeaker}」` : "";
-        const sttHint = res?.stt_queued ? "，后台正在静默识别台词…" : "";
+        const roleHint = opSnap.hasMultiSpeakers && opSnap.targetSpeaker ? `到「${opSnap.targetSpeaker}」` : "";
+        const sttHint = Number(res?.stt_queued || 0) > 0 ? "，后台正在静默识别台词…" : "";
         toast.success(`已收录新句 #${_padOrd(res.created_ordinal)}${roleHint}${sttHint}`, 4200);
       } else {
         toast.success("已收录为新句", 3600);
@@ -6677,7 +7036,7 @@ export function initReviewView(container, ctx) {
 
   async function exciseIntervals(intervals) {
     const seg = _seg();
-    if (!seg || !state.currentBatch || state.segmentOpBusy) return;
+    if (!seg || !state.currentBatch || _isInteractionLocked()) return;
     const clean = (Array.isArray(intervals) ? intervals : [])
       .filter((pair) => Array.isArray(pair) && pair.length >= 2)
       .map(([a, b]) => [Number(a), Number(b)])
@@ -6685,57 +7044,67 @@ export function initReviewView(container, ctx) {
       .map(([a, b]) => (a <= b ? [Number(a.toFixed(4)), Number(b.toFixed(4))] : [Number(b.toFixed(4)), Number(a.toFixed(4))]));
     if (!clean.length) return;
 
-    const prevOrd = seg.ordinal;
-    const prevSpeaker = state.activeSpeaker;
+    const opSnap = {
+      batchId: state.currentBatch,
+      ordinal: seg.ordinal,
+      intervals: clean,
+      startAdjust: Number((deck.leftDelta || 0).toFixed(4)),
+      endAdjust: Number((deck.rightDelta || 0).toFixed(4)),
+      oldPath: seg.path || seg.file || seg.audio_file || "",
+      segKey: _segSttKey(seg),
+      prevOrd: seg.ordinal,
+      prevSpeaker: state.activeSpeaker,
+    };
 
+    deck.cancelDrag?.();
     deck.pause();
-    const startAdjust = Number((deck.leftDelta || 0).toFixed(4));
-    const endAdjust = Number((deck.rightDelta || 0).toFixed(4));
-    const oldPath = seg.path || seg.file || seg.audio_file || "";
-
     state.segmentOpBusy = true;
     _syncSegmentOpButtons();
     try {
       _cancelAutoEditStt(seg);
       _clearPendingEditSttState(seg);
+      if (opSnap.segKey) state.recentSttByFile.delete(opSnap.segKey);
+      state.recentSttByFile.delete(`ord:${opSnap.ordinal}`);
       const saved = await flushPendingSave();
       if (!saved) return;
       const requestSaveSeq = state.reviewSaveSeq;
-      const res = await api.post(`/api/batches/${encodeURIComponent(state.currentBatch)}/segments/excise`, {
-        ordinal: seg.ordinal,
-        intervals: clean,
-        start_adjust: startAdjust,
-        end_adjust: endAdjust,
+      const res = await api.post(`/api/batches/${encodeURIComponent(opSnap.batchId)}/segments/excise`, {
+        ordinal: opSnap.ordinal,
+        intervals: opSnap.intervals,
+        start_adjust: opSnap.startAdjust,
+        end_adjust: opSnap.endAdjust,
       });
       deck.clearSpanSelect(false);
       _renderSpanBar();
       const ver = Date.now();
-      if (oldPath) {
-        state.mediaVersions.set(oldPath, ver);
-        deck.invalidateCache(oldPath);
+      if (opSnap.oldPath) {
+        state.mediaVersions.set(opSnap.oldPath, ver);
+        deck.invalidateCache(opSnap.oldPath);
       }
-      const keepOrd = res?.ordinal != null ? res.ordinal : seg.ordinal;
+      const keepOrd = res?.ordinal != null ? res.ordinal : opSnap.ordinal;
       let nextPath = "";
       if (res?.detail) {
         const nextSeg = (res.detail.segments || []).find((s) => Number(s.ordinal) === Number(keepOrd));
         nextPath = nextSeg ? nextSeg.path || nextSeg.file || nextSeg.audio_file || "" : "";
-        if (nextPath && nextPath !== oldPath) {
+        if (nextPath && nextPath !== opSnap.oldPath) {
           state.mediaVersions.set(nextPath, ver);
           deck.invalidateCache(nextPath);
         }
+        // Trust server-projected label & partial_intervals in res.detail verbatim
         _applyBatchDetail(res.detail, {
           keepSpeaker: true,
           keepOrdinal: keepOrd,
           autoPlay: true,
           preserveUndo: true,
+          discardLocalDraft: true,
           requestSaveSeq,
         });
       }
       _pushBatchEditUndo({
         label: "剪除选区",
-        prevOrdinal: prevOrd,
-        prevSpeaker,
-        affectedPaths: [oldPath, nextPath].filter(Boolean),
+        prevOrdinal: opSnap.prevOrd,
+        prevSpeaker: opSnap.prevSpeaker,
+        affectedPaths: [opSnap.oldPath, nextPath].filter(Boolean),
       });
       const newDur = Number(res?.duration ?? _seg()?.duration ?? 0);
       const sttHint = Number(res?.stt_queued || 0) > 0 ? "，正在后台重新识别台词…" : "";
@@ -7067,6 +7436,10 @@ export function initReviewView(container, ctx) {
 
   container.querySelector("#rev-batch-sel").addEventListener("change", (ev) => {
     const val = ev.target.value;
+    if (_isInteractionLocked()) {
+      ev.target.value = state.currentBatch || "";
+      return;
+    }
     if (val === "__import__") {
       ev.target.value = state.currentBatch || "";
       pickAndImportFolder();
@@ -7113,6 +7486,7 @@ export function initReviewView(container, ctx) {
   // Speaker strip clicks & horizontal mouse-wheel glide
   const spkCapsEl = container.querySelector("#rev-speaker-capsules");
   spkCapsEl.addEventListener("click", (ev) => {
+    if (_isInteractionLocked()) return;
     const cap = ev.target.closest("[data-spk]");
     if (!cap) return;
     const nextSpk = cap.dataset.spk || "";
@@ -7131,12 +7505,7 @@ export function initReviewView(container, ctx) {
     _renderDecisionGrid();
     _renderExportFooter();
     _rebuildFiltered(false);
-    if (state.filteredIndices.length && !state.filteredIndices.includes(state.currentSegIndex)) {
-      selectSegment(state.filteredIndices[0], false);
-    } else {
-      _renderDeck();
-      _renderSpanBar();
-    }
+    _syncSelectionToFiltered({ autoPlay: false });
   });
   spkCapsEl.addEventListener(
     "wheel",
@@ -7161,20 +7530,25 @@ export function initReviewView(container, ctx) {
 
   // Filter chips
   container.querySelector("#rev-filter-chips").addEventListener("click", (ev) => {
+    if (_isInteractionLocked()) return;
     const chip = ev.target.closest("[data-filter]");
     if (!chip) return;
     state.filter = chip.dataset.filter;
     container.querySelectorAll(".filter-chip").forEach((c) => c.classList.toggle("is-active", c === chip));
     _rebuildFiltered(false);
+    _syncSelectionToFiltered({ autoPlay: false });
   });
 
   // Instant search & sort
   container.querySelector("#rev-search-input").addEventListener("input", (ev) => {
+    if (_isInteractionLocked()) return;
     state.search = ev.target.value;
     _rebuildFiltered(false);
+    _syncSelectionToFiltered({ autoPlay: false });
   });
 
   container.querySelector("#rev-sort-sel").addEventListener("change", (ev) => {
+    if (_isInteractionLocked()) return;
     state.sort = ev.target.value || "ordinal";
     _rebuildFiltered(false);
   });
@@ -7212,6 +7586,7 @@ export function initReviewView(container, ctx) {
   window.addEventListener("blur", _closeWaveCtxMenu);
 
   vViewport.addEventListener("click", (ev) => {
+    if (_isInteractionLocked()) return;
     const row = ev.target.closest("[data-seg-idx]");
     if (!row) return;
     const segIdx = Number(row.dataset.segIdx);
@@ -7309,6 +7684,7 @@ export function initReviewView(container, ctx) {
 
   // Interval pill delete buttons
   container.querySelector("#wave-interval-tags").addEventListener("click", (ev) => {
+    if (_isInteractionLocked()) return;
     const btn = ev.target.closest("[data-del-interval]");
     if (!btn) return;
     const idx = Number(btn.dataset.delInterval);
@@ -7382,10 +7758,12 @@ export function initReviewView(container, ctx) {
   container.querySelector("#tp-clear-partial").addEventListener("click", _clearPartialIntervals);
 
   container.querySelector("#tp-mark-mode").addEventListener("click", () => {
+    if (_isInteractionLocked()) return;
     _setToolMode(state.markMode ? null : "mark");
   });
 
   container.querySelector("#tp-span-mode").addEventListener("click", () => {
+    if (_isInteractionLocked()) return;
     _setToolMode(state.spanMode ? null : "span");
   });
 
@@ -7402,7 +7780,7 @@ export function initReviewView(container, ctx) {
   // Transcript editor (400ms debounced auto-save to revised_text / partial_text; never auto-assigns label)
   const transcriptEl = container.querySelector("#rev-transcript");
   transcriptEl.addEventListener("input", (ev) => {
-    if (state.segmentOpBusy) return;
+    if (_isInteractionLocked()) return;
     _autoGrowTextarea(ev.target);
     const seg = _seg();
     if (!seg) return;
@@ -7433,6 +7811,7 @@ export function initReviewView(container, ctx) {
       rev.revised_text = ev.target.value;
       delete rev.boundary_stt_auto;
     }
+    _markReviewDirty();
     _renderVirtualRows();
     _syncSttButton();
     if (!state.seedMode) {
@@ -7449,6 +7828,7 @@ export function initReviewView(container, ctx) {
   // Decision / Seed Hotkey Cards
   const decisionGridEl = container.querySelector("#rev-decision-grid");
   decisionGridEl.addEventListener("click", (ev) => {
+    if (_isInteractionLocked()) return;
     if (ev.target.closest("#rev-allspk-select")) {
       ev.stopPropagation();
       return;
@@ -7480,6 +7860,10 @@ export function initReviewView(container, ctx) {
     applyDecision(pad.dataset.label);
   });
   decisionGridEl.addEventListener("change", (ev) => {
+    if (_isInteractionLocked()) {
+      _syncDecisionGridState();
+      return;
+    }
     const sel = ev.target.closest("#rev-allspk-select");
     if (!sel) return;
     const targetSpeaker = String(sel.value || "").trim();
@@ -7581,6 +7965,22 @@ export function initReviewView(container, ctx) {
     );
 
     const key = ev.key.toLowerCase();
+
+    if (_isInteractionLocked()) {
+      const isReviewShortcut =
+        ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey && key === "z") ||
+        (!ev.ctrlKey &&
+          !ev.metaKey &&
+          !ev.altKey &&
+          (["1", "2", "3", "4", "5", "6", "0", "w", "s", "r", " ", "arrowup", "arrowdown", "backspace"].includes(
+            key
+          ) ||
+            ev.code === "Space"));
+      if (isReviewShortcut && !isTextEditing && tag !== "SELECT") {
+        ev.preventDefault();
+      }
+      return;
+    }
 
     // Ctrl+Z / Cmd+Z Undo
     if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey && key === "z") {
@@ -7803,7 +8203,9 @@ export function initReviewView(container, ctx) {
   _syncLlmCorrectButton();
 
   return {
-    saveReview: () => saveReviewsNow(false),
+    saveReview: () => {
+      if (!_isInteractionLocked()) saveReviewsNow(false);
+    },
     handleNativeDrop,
     onActivate: (options = {}) => {
       loadBatches(options.batchName || "", null, {
@@ -7825,10 +8227,11 @@ export function initReviewView(container, ctx) {
       _clearAllSpkSelectBlur();
       _clearAllAutoEditSttTimers({ clearTracking: false });
       _closeWaveCtxMenu();
+      deck.cancelDrag?.();
       deck.pause();
       const v = _getVideoEl();
       if (v) v.pause();
-      if (state.saveTimer) saveReviewsNow(true);
+      if (state.saveTimer || _isReviewDirty()) saveReviewsNow(true);
     },
   };
 }

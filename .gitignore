@@ -6,11 +6,11 @@
 !/scripts/
 !/vendor/
 !/themes/
+!/tests/
 !/model/
 !/models/
 
-# Tests, evaluation outputs, and development notes
-/tests/
+# Evaluation outputs, scratch data, and development notes
 /evaluation/
 /docs/
 /output/
@@ -18,9 +18,6 @@
 /temp/
 /logs/
 /training/
-/scripts/check_global_workbench.py
-/scripts/check_peripheral_*.py
-/scripts/check_peripheral_*.cjs
 *.md
 !/README.md
 !**/LICENSE.md

@@ -269,6 +269,10 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _resource_key(rel: str) -> str:
+    return rel.replace("\\", "/").casefold()
+
+
 def _is_safe_rel_path(rel: str) -> bool:
     if not rel or "\\" in rel or ":" in rel or "\0" in rel:
         return False
@@ -304,9 +308,12 @@ def load_update_state(install_root: Path) -> dict:
 
 
 def save_update_state(install_root: Path, state: dict) -> Path:
-    path = update_state_path(install_root)
+    return _save_json(update_state_path(install_root), state)
+
+
+def _save_json(path: Path, state: dict) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".update_state_", suffix=".tmp", dir=path.parent)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.stem}_", suffix=".tmp", dir=path.parent)
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
@@ -587,9 +594,9 @@ def compute_update_plan(
             except (OSError, ValueError):
                 pass
 
-        remote_keys = set(remote_files.keys())
-        for old_rel in sorted(prev_tracked - remote_keys):
-            if not _is_safe_rel_path(old_rel):
+        remote_keys = {_resource_key(rel) for rel in remote_files}
+        for old_rel in sorted(prev_tracked):
+            if _resource_key(old_rel) in remote_keys or not _is_safe_rel_path(old_rel):
                 continue
             if old_rel in SKIP_MANIFEST_SYNC_FILES or old_rel in PROTECTED_RESOURCE_FILES:
                 continue
@@ -884,6 +891,15 @@ def _apply_code_update(root: Path, plan: UpdatePlan, report: Callable[[float, st
         # 4. Atomic Commit into resource/ with rollback protection
         report(0.92, "全部文件 SHA-256 校验通过，正在原子替换更新……")
         replaced_records: list[tuple[Path, Path | None]] = []
+
+        def backup(dst: Path) -> None:
+            bak = None
+            if dst.is_file():
+                bak = backup_root / dst.relative_to(root)
+                bak.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(dst, bak)
+            replaced_records.append((dst, bak))
+
         try:
             for delta in plan.changed_files:
                 src = staged_files_root / delta.path
@@ -891,60 +907,45 @@ def _apply_code_update(root: Path, plan: UpdatePlan, report: Callable[[float, st
                 if not _is_within_root(dst, resource):
                     raise RuntimeError(f"目标路径越界：{delta.path}")
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                if dst.is_file():
-                    bak = backup_root / delta.path
-                    bak.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(dst, bak)
-                    replaced_records.append((dst, bak))
-                else:
-                    replaced_records.append((dst, None))
+                backup(dst)
                 os.replace(src, dst)
 
+            retained = {_resource_key(rel) for rel in plan.manifest["files"]}
             for rem_rel in plan.removed_files:
+                if _resource_key(rem_rel) in retained:
+                    continue
                 rem_target = (resource / rem_rel).resolve()
                 if _is_within_root(rem_target, resource) and rem_target.is_file():
-                    bak = backup_root / "_removed" / rem_rel
-                    bak.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(rem_target, bak)
-                    replaced_records.append((rem_target, bak))
+                    backup(rem_target)
                     rem_target.unlink(missing_ok=True)
-
-            # Clear bytecode caches so updated .py files take effect immediately
-            for sub in ("extractor", "launcher"):
-                sub_dir = resource / sub
-                if sub_dir.is_dir():
-                    for pyc in list(sub_dir.rglob("__pycache__")):
-                        shutil.rmtree(pyc, ignore_errors=True)
 
             exe_swapped = False
             pending_exe_rel: str | None = None
             if staged_exe is not None and staged_exe.is_file():
                 live_exe = root / "VoiceExtractor.exe"
                 if live_exe.exists():
-                    old_bak = temp_root / f"prev_VoiceExtractor_{int(time.time())}.bak"
+                    old_bak = temp_root / f"prev_VoiceExtractor_{time.time_ns()}.bak"
                     try:
                         os.replace(live_exe, old_bak)
-                        try:
-                            os.replace(staged_exe, live_exe)
-                            replaced_records.append((live_exe, old_bak))
-                            exe_swapped = True
-                        except OSError:
-                            # Immediately restore original EXE so installation is never left without VoiceExtractor.exe!
-                            if not live_exe.exists() and old_bak.is_file():
-                                os.replace(old_bak, live_exe)
-                            raise
                     except OSError:
                         # Stage next to temp for deferred swap on restart if OS locked rename
                         deferred = temp_root / "VoiceExtractor.pending.exe"
+                        backup(deferred)
                         os.replace(staged_exe, deferred)
                         pending_exe_rel = "resource/temp/VoiceExtractor.pending.exe"
+                    else:
+                        replaced_records.append((live_exe, old_bak))
+                        os.replace(staged_exe, live_exe)
+                        exe_swapped = True
                 else:
                     os.replace(staged_exe, live_exe)
                     replaced_records.append((live_exe, None))
                     exe_swapped = True
 
-        except BaseException:
+            _commit_update_metadata(root, plan, exe_swapped, pending_exe_rel, backup)
+        except BaseException as error:
             # Rollback any partial file mutations
+            failures = []
             for dst, bak in reversed(replaced_records):
                 try:
                     if bak is not None and bak.is_file():
@@ -952,84 +953,25 @@ def _apply_code_update(root: Path, plan: UpdatePlan, report: Callable[[float, st
                         os.replace(bak, dst)
                     elif bak is None and dst.is_file():
                         dst.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    # A locked destination may have rejected both the original swap
+                    # and the restore while retaining its original contents.
+                    if bak is not None and dst.is_file() and bak.is_file():
+                        try:
+                            if sha256_file(dst) == sha256_file(bak):
+                                continue
+                        except OSError as check_error:
+                            exc = check_error
+                    failures.append(f"{dst} ({exc})")
+            if failures:
+                recovery = temp_root / f"recovery_{time.time_ns()}"
+                backup_root.rename(recovery)
+                raise RuntimeError(f"热更新失败，回滚受阻，原文件备份保留在 {recovery}：" + "、".join(failures)) from error
             raise
 
-        # 5. Update local update_state.json and program_manifest.json
-        stat_cache: dict[str, list] = {}
-        launcher_hashes: dict[str, str] = {}
-        tracked_list = sorted(plan.manifest["files"].keys())
-        for rel in tracked_list:
-            f_path = resource / rel
-            if f_path.is_file():
-                expected_h = str(plan.manifest["files"][rel]["sha256"]).lower()
-                st = f_path.stat()
-                stat_cache[_stat_cache_key(f_path, root)] = [st.st_size, st.st_mtime_ns, expected_h]
-                if rel.startswith("launcher/") and rel.endswith(".py"):
-                    launcher_hashes[rel] = expected_h
-
-        live_exe_file = root / "VoiceExtractor.exe"
-        if live_exe_file.is_file() and plan.exe_update is not None and exe_swapped:
-            st_exe = live_exe_file.stat()
-            stat_cache[_stat_cache_key(live_exe_file, root)] = [
-                st_exe.st_size,
-                st_exe.st_mtime_ns,
-                plan.exe_update.sha256,
-            ]
-
-        res_arch = plan.manifest.get("resource_archive")
-        res_arch_meta = (
-            {
-                "resource_archive_sha256": str(res_arch["sha256"]).lower(),
-                **(
-                    {"resource_archive_url": str(res_arch["url"])}
-                    if res_arch.get("url")
-                    else {}
-                ),
-            }
-            if isinstance(res_arch, dict) and res_arch.get("sha256")
-            else {}
-        )
-
-        runtime_profile = load_update_state(root).get("runtime_profile")
-        new_state = {
-            "schema": 1,
-            "version": plan.remote_version,
-            "build": plan.remote_build,
-            "commit": plan.commit,
-            "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "last_checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "launcher_hashes": launcher_hashes,
-            "tracked_files": tracked_list,
-            "stat_cache": stat_cache,
-            **({"runtime_profile": runtime_profile} if runtime_profile else {}),
-            **res_arch_meta,
-            **(
-                {"pending_exe": pending_exe_rel, "pending_exe_sha256": plan.exe_update.sha256}
-                if pending_exe_rel is not None and plan.exe_update is not None
-                else {}
-            ),
-        }
-        save_update_state(root, new_state)
-
-        # Keep program_manifest.json synchronized if resource_archive sha256 is provided
-        if isinstance(res_arch, dict) and res_arch.get("sha256"):
-            pm_path = resource / "program_manifest.json"
-            existing_files: list[str] = []
-            if pm_path.is_file():
-                try:
-                    existing_files = list(json.loads(pm_path.read_text(encoding="utf-8")).get("files") or ())
-                except (OSError, ValueError):
-                    existing_files = []
-            merged_files = sorted((set(existing_files) | set(tracked_list)) - set(plan.removed_files))
-            existing_present = [f for f in merged_files if (resource / f).is_file()]
-            pm_tmp = pm_path.with_suffix(".tmp")
-            pm_tmp.write_text(
-                json.dumps({"sha256": str(res_arch["sha256"]), "files": existing_present}, ensure_ascii=False),
-                encoding="utf-8",
-            )
-            pm_tmp.replace(pm_path)
+        for sub in ("extractor", "launcher"):
+            for pyc in (resource / sub).rglob("__pycache__"):
+                shutil.rmtree(pyc, ignore_errors=True)
 
     report(1.0, f"已成功增量更新至 v{plan.remote_version}！")
     return {
@@ -1039,6 +981,83 @@ def _apply_code_update(root: Path, plan: UpdatePlan, report: Callable[[float, st
         "removed_files": len(plan.removed_files),
         "exe_updated": bool(plan.exe_update is not None),
     }
+
+
+def _commit_update_metadata(root: Path, plan: UpdatePlan, exe_swapped: bool, pending_exe_rel: str | None, backup):
+    from launcher.release_manifest import RESOURCE_SHA256
+
+    resource = root / "resource"
+    stat_cache: dict[str, list] = {}
+    launcher_hashes: dict[str, str] = {}
+    tracked_list = sorted(plan.manifest["files"].keys())
+    for rel in tracked_list:
+        f_path = resource / rel
+        if f_path.is_file():
+            expected_h = str(plan.manifest["files"][rel]["sha256"]).lower()
+            st = f_path.stat()
+            stat_cache[_stat_cache_key(f_path, root)] = [st.st_size, st.st_mtime_ns, expected_h]
+            if rel.startswith("launcher/") and rel.endswith(".py"):
+                launcher_hashes[rel] = expected_h
+
+    live_exe_file = root / "VoiceExtractor.exe"
+    if live_exe_file.is_file() and plan.exe_update is not None and exe_swapped:
+        st_exe = live_exe_file.stat()
+        stat_cache[_stat_cache_key(live_exe_file, root)] = [
+            st_exe.st_size,
+            st_exe.st_mtime_ns,
+            plan.exe_update.sha256,
+        ]
+
+    res_arch = plan.manifest.get("resource_archive")
+    res_arch_meta = (
+        {
+            "resource_archive_sha256": str(res_arch["sha256"]).lower(),
+            **(
+                {"resource_archive_url": str(res_arch["url"])}
+                if res_arch.get("url")
+                else {}
+            ),
+        }
+        if isinstance(res_arch, dict) and res_arch.get("sha256")
+        else {}
+    )
+
+    previous_state = load_update_state(root)
+    runtime_profile = previous_state.get("runtime_profile")
+    if not res_arch_meta:
+        res_arch_meta = {key: previous_state[key] for key in ("resource_archive_sha256", "resource_archive_url")
+                         if previous_state.get(key)}
+    new_state = {
+        "schema": 1,
+        "version": plan.remote_version,
+        "build": plan.remote_build,
+        "commit": plan.commit,
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "last_checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "launcher_hashes": launcher_hashes,
+        "tracked_files": tracked_list,
+        "stat_cache": stat_cache,
+        **({"runtime_profile": runtime_profile} if runtime_profile else {}),
+        **res_arch_meta,
+        **(
+            {"pending_exe": pending_exe_rel, "pending_exe_sha256": plan.exe_update.sha256}
+            if pending_exe_rel is not None and plan.exe_update is not None
+            else {}
+        ),
+    }
+    pm_path = resource / "program_manifest.json"
+    previous = _read_json_dict(pm_path)
+    archive_sha = res_arch_meta.get("resource_archive_sha256") or previous.get("sha256") or RESOURCE_SHA256
+    if archive_sha:
+        removed = {_resource_key(rel) for rel in plan.removed_files}
+        files = {_resource_key(rel): rel for rel in previous.get("files", ())
+                 if isinstance(rel, str) and _is_safe_rel_path(rel) and _resource_key(rel) not in removed}
+        files.update((_resource_key(rel), rel) for rel in tracked_list)
+        present = sorted(rel for rel in files.values() if (resource / rel).is_file())
+        backup(pm_path)
+        _save_json(pm_path, {"sha256": archive_sha, "files": present})
+    backup(update_state_path(root))
+    save_update_state(root, new_state)
 
 
 def _resolve_pending_exe(root: Path, state: dict) -> Path | None:

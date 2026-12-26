@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gc
+import heapq
 import math
 import os
 import re
@@ -19,6 +20,32 @@ from .types import CandidateSentence, TimeSpan
 
 STRONG_END_RE = re.compile(r"[。！？!?]+[\"'”’）】》]*$")
 FRAGMENT_RE = re.compile(r".*?[。！？!?]+|.+$", re.S)
+
+
+def transcribe_wave_batch(engine, transcribe, waves, language, progress, raise_api_errors):
+    """Keep completed requests, but never return a failed batch as empty speech."""
+    from .asr_backend import LOGGER, _ASRApiError
+
+    results, languages, timestamps = {}, {}, {}
+    for number, (index, samples) in enumerate(waves.items(), 1):
+        try:
+            results[index], languages[index], timestamps[index] = transcribe(samples, language)
+        except _ASRApiError as exc:
+            engine.last_batch_errors += 1
+            LOGGER.warning("ASR 第 %d 句转写失败（累计 %d/%d）：%s",
+                           index + 1, engine.last_batch_errors, len(waves), exc)
+            if raise_api_errors or exc.fatal:
+                raise
+            if not results and (engine.last_batch_errors >= 3 or number == len(waves)):
+                raise _ASRApiError(f"ASR 连续 {number} 次请求全部失败，已停止本批转写：{exc}") from exc
+        if progress:
+            progress(number / len(waves), f"{engine.engine} 转写 {number}/{len(waves)}")
+    if engine.last_batch_errors:
+        warning = f"ASR 部分失败，已保留 {len(results)} 次成功请求，失败 {engine.last_batch_errors} 次"
+        LOGGER.warning(warning)
+        if progress:
+            progress(1.0, warning)
+    return results, languages, timestamps
 
 
 class _TimedPart(tuple):
@@ -61,39 +88,32 @@ def _split_timed_chunk(text: str, start: float, end: float) -> list[tuple[str, f
     return output
 
 
-def _deduplicate_timed_parts(
-    parts: list[tuple[str, float, float]],
-    tolerance: float = 0.35,
-) -> list[tuple[str, float, float]]:
-    """Sort global Whisper timestamps and remove overlap duplicates."""
-    ordered = sorted(parts, key=lambda item: (item[1], item[2]))
-    unique: list[tuple[str, float, float]] = []
-    for text, start, end in ordered:
-        cleaned = _clean_text(text)
-        start = float(start)
-        end = float(end)
-        if not cleaned or end <= start:
-            continue
-        duplicate = False
-        for index in range(len(unique) - 1, -1, -1):
-            previous_text, previous_start, previous_end = unique[index]
-            if start - previous_start > max(1.0, tolerance * 2.0):
-                break
-            if cleaned != _clean_text(previous_text):
+def _deduplicate_timed_parts(windows, tolerance: float = 0.35):
+    """Match each retained word at most once, only at a shared window seam."""
+    retained = []
+    previous_end = -math.inf
+    for (_, left, right), parts in sorted(windows.items()):
+        tail = [p for p in retained[-1] if p[2] > left] if left < previous_end else []
+        current = []
+        for part in parts:
+            text, start, end, language = part
+            if start < previous_end:
+                for i, (old_text, a, b, old_language) in enumerate(tail):
+                    if language != old_language or _clean_text(text) != _clean_text(old_text):
+                        continue
+                    overlap = min(end, b) > max(start, a)
+                    close = abs(start - a) <= tolerance and abs(end - b) <= max(tolerance * 2, 0.75)
+                    if overlap or close:
+                        tail.pop(i)
+                        break
+                else:
+                    current.append(part)
                 continue
-            overlap = min(end, previous_end) - max(start, previous_start)
-            same_boundary = (
-                abs(start - previous_start) <= tolerance
-                and abs(end - previous_end) <= max(tolerance * 2.0, 0.75)
-            )
-            if overlap > 0.0 or same_boundary:
-                duplicate = True
-                if end - start > previous_end - previous_start:
-                    unique[index] = (text, start, end)
-                break
-        if not duplicate:
-            unique.append((text, start, end))
-    return unique
+            current.append(part)
+        retained.append(current)
+        previous_end = right
+    # Merge timelines without reordering words within any one model response.
+    return list(heapq.merge(*retained, key=lambda p: p[1]))
 
 
 class WhisperSegmenter:
@@ -190,6 +210,22 @@ class WhisperSegmenter:
         chunks = result.get("chunks") or []
         timed: list[tuple[str, float, float, str]] = []
         untimed: list[str] = []
+
+        def flush_untimed(following=None):
+            if not untimed:
+                return
+            left = timed[-1][2] if timed else max(span.start, window_start)
+            right = following[1] if following else min(span.end, window_end)
+            if right <= left:
+                # Adjacent real words may leave no gap. Share a neighbour's
+                # interval and retain token order without shifting its timestamps.
+                left, right = (timed[-1] if timed else following)[1:3]
+            step = (right - left) / len(untimed)
+            for i, word in enumerate(untimed):
+                timed.append(_TimedPart(word, left + i * step, left + (i + 1) * step,
+                                        language, timing_estimated=True))
+            untimed.clear()
+
         for chunk in chunks:
             if not isinstance(chunk, dict):
                 continue
@@ -228,8 +264,9 @@ class WhisperSegmenter:
                 timing_estimated = True
                 end = min(span.end, start + max(0.05, min(0.5, window_end - window_start)))
             if end > start:
-                timed.append(_TimedPart(text, start, end, language,
-                                        timing_estimated=timing_estimated))
+                part = _TimedPart(text, start, end, language, timing_estimated=timing_estimated)
+                flush_untimed(part)
+                timed.append(part)
 
         # Some pipeline versions return only ``text`` (or return a mixture of
         # timed and untimed chunks).  Never lose non-empty text just because a
@@ -244,17 +281,8 @@ class WhisperSegmenter:
                     fallback_text, span.start if window_start <= span.start else window_start,
                     span.end if window_end >= span.end else window_end, language,
                     timing_estimated=True))
-        elif untimed:
-            # Preserve untimed words which were not represented by a timed
-            # chunk, appending them to the current window rather than dropping
-            # speech at a model boundary.
-            fallback_text = "".join(untimed).strip()
-            if fallback_text:
-                fallback_start = max(span.start, window_start)
-                fallback_end = min(span.end, window_end)
-                if fallback_end > fallback_start:
-                    timed.append(_TimedPart(fallback_text, fallback_start, fallback_end,
-                                            language, timing_estimated=True))
+        else:
+            flush_untimed()
         return timed
 
     @staticmethod
@@ -268,21 +296,7 @@ class WhisperSegmenter:
         """Assemble one span only; never carry a buffer into another span."""
         if not parts:
             return []
-        # Deduplicate only within this span.  Window overlap from one span is
-        # safe to collapse, while identical text in a neighbouring span is a
-        # legitimate separate turn and must remain separate.
-        merged: list[tuple[str, float, float, str]] = []
-        estimated_parts = {tuple(item) for item in parts
-                           if getattr(item, "timing_estimated", False)}
-        for language in sorted({item[3] for item in parts}):
-            deduped = _deduplicate_timed_parts(
-                [(text, start, end) for text, start, end, item_language in parts if item_language == language],
-                tolerance=0.35,
-            )
-            merged.extend(_TimedPart(*item, language,
-                                     timing_estimated=(*item, language) in estimated_parts)
-                          for item in deduped)
-        merged.sort(key=lambda item: (item[1], item[2]))
+        merged = [part if isinstance(part, _TimedPart) else _TimedPart(*part) for part in parts]
         timed_parts: list[tuple[str, float, float, str]] = []
         for part in merged:
             text, start, end, language = part
@@ -531,9 +545,7 @@ class WhisperSegmenter:
         candidates: list[CandidateSentence] = []
         for span_index, span in enumerate(normalised_spans):
             orig_span_index = indexed_spans[span_index][0]
-            timed_parts: list[tuple[str, float, float, str]] = []
-            for window_key in sorted(parts_by_window.get(span_index, {})):
-                timed_parts.extend(parts_by_window[span_index][window_key])
+            timed_parts = _deduplicate_timed_parts(parts_by_window.get(span_index, {}))
             span_candidates = self._candidates_from_span_parts(
                 timed_parts, span, max_gap=max_gap, span_index=orig_span_index, forced_language=forced_language
             )

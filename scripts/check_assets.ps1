@@ -1,15 +1,21 @@
 param(
-    [string]$WorkspaceRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')),
-    [string]$GptRoot = $env:VOICE_EXTRACT_GPT_ROOT,
+    [string]$WorkspaceRoot = $env:VOICE_EXTRACT_INSTALL_ROOT,
     [ValidateSet('whisper_turbo','whisper_large_v3','whisper_small','anime_whisper','kotoba_whisper_v2','sensevoice_small','funasr_paraformer','all','none')]
     [string]$AsrModel = 'whisper_turbo'
 )
 
 $ErrorActionPreference = 'Stop'
-$toolRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-if (-not $GptRoot) { $GptRoot = Join-Path $WorkspaceRoot 'GPT-SoVITS' }
-$modelRoot = Join-Path $toolRoot 'model'
-$python = if ($env:VOICE_EXTRACT_PYTHON) { $env:VOICE_EXTRACT_PYTHON } else { Join-Path $gptRoot 'runtime\python.exe' }
+if (-not $WorkspaceRoot) { $WorkspaceRoot = Split-Path -Parent $PSScriptRoot }
+$assetRoot = if ($env:VOICE_EXTRACT_ASSET_ROOT) { $env:VOICE_EXTRACT_ASSET_ROOT }
+             elseif ((Split-Path -Leaf $WorkspaceRoot) -eq 'resource') { $WorkspaceRoot }
+             else { Join-Path $WorkspaceRoot 'resource' }
+$modelRoot = if ($env:VOICE_EXTRACT_MODEL_ROOT) { $env:VOICE_EXTRACT_MODEL_ROOT } else { Join-Path $assetRoot 'model' }
+$uvrModel = if ($env:VOICE_EXTRACT_UVR_MODEL) { $env:VOICE_EXTRACT_UVR_MODEL } else { Join-Path $assetRoot 'models\uvr5\HP2_all_vocals.pth' }
+$asrRoot = if ($env:VOICE_EXTRACT_ASR_MODELS) { $env:VOICE_EXTRACT_ASR_MODELS } else { Join-Path $modelRoot 'stt' }
+$whisperCache = if ($env:VOICE_EXTRACT_WHISPER_CACHE) { $env:VOICE_EXTRACT_WHISPER_CACHE } else { Join-Path $modelRoot 'stt\whisper\hf_cache' }
+$python = if ($env:VOICE_EXTRACT_PYTHON) { $env:VOICE_EXTRACT_PYTHON } else { Join-Path $assetRoot 'python\python.exe' }
+$ffmpeg = if ($env:VOICE_EXTRACT_FFMPEG) { $env:VOICE_EXTRACT_FFMPEG } else { Join-Path $assetRoot 'tools\ffmpeg.exe' }
+$ffprobe = if ($env:VOICE_EXTRACT_FFPROBE) { $env:VOICE_EXTRACT_FFPROBE } else { Join-Path $assetRoot 'tools\ffprobe.exe' }
 
 function Test-Asset {
     param([hashtable]$Asset)
@@ -23,16 +29,16 @@ function Test-Asset {
 
 $checks = @(
     @{ Name='Python runtime'; Path=$python },
-    @{ Name='FFmpeg'; Path=(Join-Path $gptRoot 'runtime\ffmpeg.exe') },
-    @{ Name='FFprobe'; Path=(Join-Path $gptRoot 'runtime\ffprobe.exe') },
-    @{ Name='UVR5 vocals'; Path=(Join-Path $gptRoot 'tools\uvr5\uvr5_weights\HP2_all_vocals.pth') },
+    @{ Name='FFmpeg'; Path=$ffmpeg },
+    @{ Name='FFprobe'; Path=$ffprobe },
+    @{ Name='UVR5 vocals'; Path=$uvrModel },
     @{ Name='ERes2NetV2'; Path=(Join-Path $modelRoot 'speaker\eres2net\pretrained_eres2netv2w24s4ep4.ckpt') },
-    @{ Name='FSMN-VAD'; Path=(Join-Path $modelRoot 'stt\speech_fsmn_vad_zh-cn-16k-common-pytorch\model.pt') },
+    @{ Name='FSMN-VAD'; Path=(Join-Path $asrRoot 'speech_fsmn_vad_zh-cn-16k-common-pytorch\model.pt') },
     @{ Name='CAM++'; Path=(Join-Path $modelRoot 'speaker\campplus_voxceleb\campplus_voxceleb.bin'); Hash='5b1a88b6f8d85826fabef804779c3372b42f3af21457fa48bd5c097c0686b2de' },
     @{ Name='WavLM SV'; Path=(Join-Path $modelRoot 'speaker\wavlm-base-plus-sv\pytorch_model.bin'); Hash='e906bce2fa42fb497a1d1a9ecf81548adb7e03b12a5644e32d2f42f0d6500fad' },
-    @{ Name='Identity classifier'; Path=(Join-Path $toolRoot 'models\anime_t3\classifier_v2.pt'); Hash='a43ed3b3d0285d61b72d52b102ab5b0aae388e5e3e2dc88a26c0f56a108747a4' },
-    @{ Name='Anime character ONNX'; Path=(Join-Path $toolRoot 'models\anime-speaker-char\anime_speaker_char_ecapa.onnx') },
-    @{ Name='Anime voice actor ONNX'; Path=(Join-Path $toolRoot 'models\anime-speaker-va\anime_speaker_va_ecapa.onnx') },
+    @{ Name='Identity classifier'; Path=(Join-Path $assetRoot 'models\anime_t3\classifier_v2.pt'); Hash='a43ed3b3d0285d61b72d52b102ab5b0aae388e5e3e2dc88a26c0f56a108747a4' },
+    @{ Name='Anime character ONNX'; Path=(Join-Path $assetRoot 'models\anime-speaker-char\anime_speaker_char_ecapa.onnx') },
+    @{ Name='Anime voice actor ONNX'; Path=(Join-Path $assetRoot 'models\anime-speaker-va\anime_speaker_va_ecapa.onnx') },
     @{ Name='WavLM config'; Path=(Join-Path $modelRoot 'speaker\wavlm-base-plus-sv\config.json') },
     @{ Name='WavLM preprocessor'; Path=(Join-Path $modelRoot 'speaker\wavlm-base-plus-sv\preprocessor_config.json') },
     @{
@@ -40,9 +46,9 @@ $checks = @(
         Path=(Join-Path $modelRoot 'speaker\wespeaker-resnet34-lm\onnx\model.onnx')
         Hash='3955447B0499DC9E0A4541A895DF08B03C69098EBA4E56C02B5603E9F7F4FCBB'
     },
-    @{ Name='Overlap ONNX'; Path=(Join-Path $toolRoot 'models\overlap\model.onnx') },
-    @{ Name='CED-Mini'; Path=(Join-Path $toolRoot 'models\panns\ced_mini.safetensors') },
-    @{ Name='AudioSet labels'; Path=(Join-Path $toolRoot 'models\panns\class_labels_indices.csv') }
+    @{ Name='Overlap ONNX'; Path=(Join-Path $assetRoot 'models\overlap\model.onnx') },
+    @{ Name='CED-Mini'; Path=(Join-Path $assetRoot 'models\panns\ced_mini.safetensors') },
+    @{ Name='AudioSet labels'; Path=(Join-Path $assetRoot 'models\panns\class_labels_indices.csv') }
 )
 if ($AsrModel -in 'sensevoice_small','all') {
     foreach ($name in 'model.int8.onnx','tokens.txt') {
@@ -51,8 +57,8 @@ if ($AsrModel -in 'sensevoice_small','all') {
 }
 if ($AsrModel -in 'funasr_paraformer','all') {
     $checks += @(
-        @{ Name='Paraformer'; Path=(Join-Path $modelRoot 'stt\speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-pytorch\model.pt') },
-        @{ Name='CT-Punc'; Path=(Join-Path $modelRoot 'stt\punc_ct-transformer_zh-cn-common-vocab272727-pytorch\model.pt') }
+        @{ Name='Paraformer'; Path=(Join-Path $asrRoot 'speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-pytorch\model.pt') },
+        @{ Name='CT-Punc'; Path=(Join-Path $asrRoot 'punc_ct-transformer_zh-cn-common-vocab272727-pytorch\model.pt') }
     )
 }
 $missing = @($checks | Where-Object { -not (Test-Asset $_) })
@@ -62,7 +68,6 @@ foreach ($item in $checks) {
 }
 if ($missing.Count -gt 0) { Write-Error ('Missing {0} asset(s). Run download_assets.ps1 or follow README.' -f $missing.Count) }
 
-$whisperCache = Join-Path $modelRoot 'stt\whisper\hf_cache'
 $whisperVersions = @()
 if ($AsrModel -in 'whisper_turbo','all') { $whisperVersions += 'openai/whisper-large-v3-turbo' }
 if ($AsrModel -in 'whisper_large_v3','all') { $whisperVersions += 'openai/whisper-large-v3' }

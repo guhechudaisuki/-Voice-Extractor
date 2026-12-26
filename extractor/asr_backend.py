@@ -187,7 +187,9 @@ def validate_asr_api_config(settings):
 
 
 class _ASRApiError(RuntimeError):
-    pass
+    def __init__(self, message, *, fatal=False):
+        super().__init__(message)
+        self.fatal = fatal
 
 
 def _parse_api_response(result: dict) -> tuple[str, str, list[dict]]:
@@ -217,7 +219,15 @@ class _ASRApi:
                 raw = response.read(4 * 1024 * 1024).decode("utf-8-sig")
             result = json.loads(raw)
             if self.key in raw or json.dumps(self.key, ensure_ascii=False)[1:-1] in json.dumps(result, ensure_ascii=False):
-                raise _ASRApiError("ASR 响应包含敏感信息，已拒收")
+                raise _ASRApiError("ASR 响应包含敏感信息，已拒收", fatal=True)
+            api_error = result.get("error") if isinstance(result, dict) else None
+            if isinstance(api_error, dict) and any(
+                str(api_error.get(key)).casefold() in {
+                    "401", "403", "404", "invalid_api_key", "authentication_error", "permission_denied",
+                    "model_not_found", "invalid_model", "invalid_endpoint",
+                } for key in ("code", "type", "status")
+            ):
+                raise _ASRApiError("ASR 鉴权失败或模型、端点无效，请检查接口配置", fatal=True)
             if not isinstance(result, dict):
                 raise _ASRApiError("ASR 响应格式无效")
             return result
@@ -227,7 +237,8 @@ class _ASRApi:
                 self.format = "json"
                 return self.send(audio, language)
             reason = {401: "鉴权失败", 403: "无访问权限", 404: "地址或模型不存在", 429: "请求限流"}
-            raise _ASRApiError(f"ASR HTTP {exc.code}：{reason.get(exc.code, '请求失败')}") from None
+            raise _ASRApiError(f"ASR HTTP {exc.code}：{reason.get(exc.code, '请求失败')}",
+                               fatal=exc.code in (401, 403, 404, 405, 410)) from None
         except (TimeoutError, socket.timeout, error.URLError, OSError, http.client.HTTPException) as exc:
             if isinstance(getattr(exc, "reason", exc), (TimeoutError, socket.timeout)):
                 raise _ASRApiError("ASR 请求超时") from None
@@ -300,6 +311,7 @@ class ASRTranscriber:
     def __init__(self, *, device=None, asr_engine="auto", asr_model="whisper_turbo", asr_model_path="",
                  asr_api_config: dict | None = None):
         self.engine, source = resolve_asr_model(asr_engine, asr_model, asr_model_path)
+        self.last_batch_errors = 0
         device = device or "cuda"
         if self.engine == "whisper":
             from .transcription import WhisperSegmenter
@@ -331,8 +343,9 @@ class ASRTranscriber:
                          raise_api_errors=False, **kwargs):
         from .audio import load_mono
         from .stages.s06_transcription import S06TranscriptionMethods
-        from .transcription import WhisperSegmenter
+        from .transcription import WhisperSegmenter, transcribe_wave_batch
 
+        self.last_batch_errors = 0
         language = normalize_stt_language(language)
         if self.engine == "sensevoice_onnx" and language not in ("zh", "yue", "ja", "en", "ko"):
             language = "auto"
@@ -349,21 +362,15 @@ class ASRTranscriber:
                 waves[index] = clip.numpy()
         if not waves:
             return []
-        results, languages, timestamps = {}, {}, {}
         if self.engine == "funasr":
             results = self.backend.transcribe_waveforms(waves, progress=progress)
+            languages = {}
             timestamps = self.backend.word_timestamps
         else:
             transcribe = self.backend.transcribe_pcm if self.engine == "whisper_vulkan" else self.backend.transcribe
-            for number, (index, samples) in enumerate(waves.items(), 1):
-                try:
-                    results[index], languages[index], timestamps[index] = transcribe(samples, language)
-                except _ASRApiError as exc:
-                    if raise_api_errors:
-                        raise
-                    LOGGER.warning("ASR 第 %d 句转写失败：%s", index + 1, exc)
-                if progress:
-                    progress(number / len(waves), f"{self.engine} 转写 {number}/{len(waves)}")
+            results, languages, timestamps = transcribe_wave_batch(
+                self, transcribe, waves, language, progress, raise_api_errors,
+            )
         candidates = []
         for index, span in indexed:
             text = results.get(index, "").strip()
@@ -381,6 +388,8 @@ class ASRTranscriber:
             estimated = not words or any(word.get("timing_estimated") for word in words)
             candidate.diagnostics.update(transcription_span_index=index, timing_estimated=estimated,
                                          word_timestamps=words, transcription_fragments=words)
+            if self.last_batch_errors:
+                candidate.diagnostics["asr_batch_errors"] = self.last_batch_errors
             candidates.append(candidate)
         return candidates
 

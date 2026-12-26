@@ -127,7 +127,7 @@ def _timed_words(items):
         except (KeyError, TypeError, ValueError, OverflowError):
             continue
         if math.isfinite(start) and math.isfinite(end) and end > max(start, 0):
-            words.append(dict(text=text, start=max(start, 0.0), end=end))
+            words.append(dict(text=text, start=max(start, 0.0), end=end, timing_estimated=False))
     return words
 
 

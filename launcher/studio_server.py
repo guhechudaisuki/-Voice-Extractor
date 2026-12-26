@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from launcher.studio_backend import (
     AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, MEDIA_EXTENSIONS, SUBTITLE_SUFFIXES, BusyError, StudioBackend,
-    _relative, media_path, pick_files, pick_folder, pick_save_file,
+    ResourceNotFoundError, _relative, media_path, pick_files, pick_folder, pick_save_file,
 )
 
 _TYPES = {
@@ -188,7 +188,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
     def _file(self, path, media=False, cache_control=None):
         if not path.is_file():
-            raise FileNotFoundError(path.name)
+            raise _RequestError(404, f"文件不存在：{path.name}")
         with path.open("rb") as stream:
             size = os.fstat(stream.fileno()).st_size
             mime = _TYPES.get(path.suffix.lower()) or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
@@ -420,12 +420,16 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             return
         except _RequestError as exc:
             status, message = exc.status, str(exc)
-        except FileNotFoundError as exc:
+        except ResourceNotFoundError as exc:
             status, message = 404, str(exc)
+        except FileNotFoundError as exc:
+            status, message = 500, f"缺少运行所需的文件或程序，请检查安装环境：{exc}"
         except PermissionError as exc:
             status, message = 403, str(exc)
         except BusyError as exc:
             status, message = 409, str(exc)
+        except RuntimeError as exc:
+            status, message = 503, str(exc)
         except (ValueError, TypeError, KeyError, NotADirectoryError) as exc:
             status, message = 400, str(exc)
         except Exception as exc:

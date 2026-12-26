@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from array import array
+import hashlib
 import json
+import logging
 import math
 import os
 import tempfile
@@ -12,7 +14,16 @@ import subprocess
 import sys
 import wave
 
+from extractor.recall import MIN_TARGET_SECONDS
 from launcher.media_probe import win_cli_path
+
+
+def validate_export_destination(destination: Path, batches) -> None:
+    target = Path(destination).resolve()
+    for batch in batches:
+        source = Path(batch).resolve()
+        if target.is_relative_to(source) or source.is_relative_to(target):
+            raise ValueError(f"导出目录不能与输入批次「{source.name}」相同或互相包含，请另选输出路径")
 
 
 def _fast_pcm_write_sequence(source: Path, destination: Path, intervals: list) -> float | None:
@@ -161,6 +172,82 @@ def boundary_offsets(adjustment):
         return 0.0 if abs(rounded) <= 1e-4 else rounded
 
     return delta("left_delta"), delta("right_delta")
+
+
+def _partial_keeps_orig(orig_lo: float, orig_hi: float,
+                        raw_bad: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Subtract sorted, merged exclusions on the original sentence timeline, including extensions."""
+    cursor = orig_lo
+    keeps = []
+    for start, end in raw_bad:
+        if start >= orig_hi:
+            break
+        if start - cursor >= MIN_TARGET_SECONDS - 1e-9:
+            keeps.append((cursor, start))
+        cursor = max(cursor, end)
+    if orig_hi - cursor >= MIN_TARGET_SECONDS - 1e-9:
+        keeps.append((cursor, orig_hi))
+    return keeps
+
+
+def _audio_identity(path: Path, fallback_duration: float) -> tuple[str, float]:
+    """Hash PCM frames, ignoring WAV tags and filenames; stream to bound memory."""
+    checksum = hashlib.sha256()
+    try:
+        with wave.open(str(path), 'rb') as audio:
+            checksum.update(str((audio.getnchannels(), audio.getsampwidth(), audio.getframerate())).encode())
+            duration = audio.getnframes() / audio.getframerate()
+            while block := audio.readframes(65536):
+                checksum.update(block)
+    except (wave.Error, EOFError):
+        # Fall back to a file digest for audio without readable PCM frames.
+        checksum = hashlib.sha256()
+        with path.open('rb') as audio:
+            for block in iter(lambda: audio.read(1024 * 1024), b''):
+                checksum.update(block)
+        duration = fallback_duration
+    return checksum.hexdigest(), duration
+
+
+def _effective_audio_source(batch: Path, row: dict, review: dict, orig_audio: Path,
+                            adjusted: Path, *, sample_rate: int | None = None,
+                            fast_clip: bool = False) -> tuple[Path, float, float, float]:
+    """Return the WAV, its duration and the applied deltas for both export and STT."""
+    from launcher.training_material import _resolve_stem_for_row
+
+    duration = max(0.0, float(row.get('end') or 0) - float(row.get('start') or 0))
+    original = (orig_audio, duration, 0.0, 0.0)
+    left, right = boundary_offsets(review.get('boundary_adjust'))
+    if not (left or right):
+        return original
+
+    stem = _resolve_stem_for_row(batch, row, orig_audio)
+    diag = row.get('diagnostics') or {}
+    span = diag.get('source_span') if isinstance(diag, dict) else None
+    base_a, base_b = map(float, span or (row.get('start') or 0, row.get('end') or 0))
+    if stem is not None and base_b > base_a:
+        source, start, end = stem, max(0.0, base_a + left), base_b + right
+        applied_left = start - base_a
+    else:
+        clamped_left = max(0.0, left)
+        clamped_end = min(duration, duration + right)
+        if ((clamped_left > 1e-4 or duration - clamped_end > 1e-4)
+                and clamped_end - clamped_left >= MIN_TARGET_SECONDS):
+            source, start, end = orig_audio, clamped_left, clamped_end
+            applied_left = clamped_left
+        else:
+            return original
+
+    clip_fn = native_clip if fast_clip else write_clip
+    try:
+        clip_fn(source, adjusted, start, end, normalize_level=True, sample_rate=sample_rate)
+        # The requested right edge may extend beyond the end of the stem.
+        _, actual_duration = _audio_identity(adjusted, end - start)
+    except (OSError, ValueError, RuntimeError) as exc:
+        logging.getLogger(__name__).warning("边界裁切失败，使用原片段 %s：%s", orig_audio, exc)
+        return original
+    applied_right = (applied_left + actual_duration) - duration
+    return adjusted, actual_duration, applied_left, applied_right
 
 
 def native_clip(source, destination, start, end, **options):

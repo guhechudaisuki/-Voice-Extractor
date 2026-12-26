@@ -46,15 +46,15 @@ def _report_runtime() -> None:
         print(f'反馈运行环境采集失败：{type(exc).__name__}', file=sys.stderr, flush=True)
 
 
-def _completion_rows(batch, targets):
+def _completion_rows(batch, targets, manifest=None):
     """Use the final snapshot, including resumed episodes and regrouped speakers."""
     multi = getattr(batch, "mode", "single") != "single"
-    manifest = {}
-    if multi and batch.manifest_path.is_file():
+    if manifest is None and multi and batch.manifest_path.is_file():
         try:
             manifest = json.loads(batch.manifest_path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             logging.warning("读取批次清单失败，改用已恢复的分集结果：%s", exc)
+    manifest = manifest or {}
 
     def accepted_records():
         if isinstance(manifest.get("sentences"), list):
@@ -94,6 +94,24 @@ def _completion_rows(batch, targets):
     return rows, int(manifest.get("rejected_count", len(rejected))), int(remaining_count)
 
 
+def _emit_complete(batch, targets, manifest=None):
+    rows, rejected_count, remaining_count = _completion_rows(batch, targets, manifest)
+    emit(
+        "complete",
+        batch_id=batch.batch_id,
+        mode=getattr(batch, "mode", "single"),
+        speakers=list(getattr(batch, "speakers", ()) or ()),
+        output_dir=str(batch.output_dir),
+        archive_path=str(batch.archive_path),
+        manifest_path=str(batch.manifest_path),
+        transcript_path=str(batch.transcript_path),
+        accepted_count=len(rows),
+        rejected_count=rejected_count,
+        remaining_count=remaining_count,
+        rows=rows,
+    )
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         emit("error", message="缺少桌面任务配置文件")
@@ -109,6 +127,24 @@ def main() -> int:
         output_root = Path(request["output_root"]).expanduser().resolve()
         output_root.mkdir(parents=True, exist_ok=True)
         os.environ["VOICE_EXTRACT_OUTPUT_ROOT"] = str(output_root)
+
+        resume_mode = None
+        if request.get("resume_batch_dir"):
+            from extractor.stages.s07_export import archive_ready, load_batch_checkpoint, resume_archive
+
+            directory = Path(request["resume_batch_dir"]).resolve()
+            state, manifest = load_batch_checkpoint(directory)
+            resume_mode = state.get("mode") or "single"
+            if archive_ready(state):
+                for key in ("targets", "references", "target_roles", "negative_groups", "audio_tracks",
+                            "subtitles", "subtitle_tracks", "disabled_subtitles", "export_all_speakers"):
+                    if key in state and key in request and request[key] != state[key]:
+                        raise ValueError(f"断点批次输入与当前请求不一致：{key}")
+                emit("progress", value=0.99, message="已恢复全部分集，仅补写批次 ZIP")
+                batch = resume_archive(directory, output_root, state, manifest)
+                _emit_complete(batch, [Path(p) for p in state["targets"]], manifest)
+                return 0
+            del state, manifest
 
         _log_runtime_environment()
         if report_runtime:
@@ -198,7 +234,8 @@ def main() -> int:
         asr_api_config = dict(request.get("asr_api_config") or {})
         asr_api_config["api_key"] = asr_api_key
         pipeline = ExtractionPipeline(options=options, llm_config=llm_config, asr_api_config=asr_api_config)
-        if options.use_diarization and len(active_roles) == 1 and not export_all_speakers:
+        if (options.use_diarization and len(active_roles) == 1 and not export_all_speakers
+                and resume_mode in (None, "single")):
             batch = pipeline.run_many(
                 active_roles[0]["references"],
                 targets,
@@ -227,24 +264,9 @@ def main() -> int:
                 audio_tracks=request.get("audio_tracks"),
                 on_episode_complete=on_episode_complete,
             )
-        rows, rejected_count, remaining_count = _completion_rows(batch, targets)
-
         if report_runtime:
             _report_runtime()
-        emit(
-            "complete",
-            batch_id=batch.batch_id,
-            mode=getattr(batch, "mode", "single"),
-            speakers=list(getattr(batch, "speakers", ()) or ()),
-            output_dir=str(batch.output_dir),
-            archive_path=str(batch.archive_path),
-            manifest_path=str(batch.manifest_path),
-            transcript_path=str(batch.transcript_path),
-            accepted_count=len(rows),
-            rejected_count=rejected_count,
-            remaining_count=remaining_count,
-            rows=rows,
-        )
+        _emit_complete(batch, targets)
         return 0
     except Exception as exc:
         if report_runtime and 'torch' in sys.modules:

@@ -177,11 +177,11 @@ def discover_subtitles_for_target(target: Path) -> list[Path]:
     parent = target.parent
     if not parent.is_dir():
         return []
-    stem = target.stem
+    stem = target.stem.casefold()
     candidates = [
         p for p in parent.iterdir()
         if p.is_file() and p.suffix.lower() in SUBTITLE_SUFFIXES
-        and (p.stem == stem or p.stem.startswith(stem + "."))
+        and (p.stem.casefold() == stem or p.stem.casefold().startswith(stem + "."))
     ]
     candidates.sort(key=lambda p: (
         0 if p.suffix.lower() in {".ass", ".ssa"} else 1,

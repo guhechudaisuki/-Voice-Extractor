@@ -1731,13 +1731,19 @@ export function calcGroupsDownloadStats(boot, selectedKeys, options = {}) {
 export function openInstallModal(installSpec = null, { onInstalled, _restoreSelection = null } = {}) {
   const isDemandMode = Boolean(installSpec && installSpec.needs_install);
   let unsub = null;
+  let unsubReconcile = null;
   let closed = false;
   let installing = false;
+  let taskStarted = false;
 
   const cleanupSub = () => {
     if (unsub) {
       unsub();
       unsub = null;
+    }
+    if (unsubReconcile) {
+      unsubReconcile();
+      unsubReconcile = null;
     }
   };
 
@@ -1809,14 +1815,14 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
 
             const restore = () => {
               installing = false;
+              taskStarted = false;
               setLocked(false);
               button.disabled = false;
               if (cancelBtn) cancelBtn.disabled = false;
             };
 
-            cleanupSub();
-            unsub = bus.on("bootstrap_progress", async (ev) => {
-              if (closed) return;
+            const handleBootstrapProgress = async (ev, { skipRefresh = false } = {}) => {
+              if (closed || !installing) return;
               const pct = Math.max(0, Math.min(100, Math.round((Number(ev.progress) || 0) * 100)));
               if (msgEl && ev.message) msgEl.textContent = ev.message;
               if (pctEl) pctEl.textContent = `${pct}%`;
@@ -1824,12 +1830,15 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
 
               if (ev.status === "complete") {
                 installing = false;
+                taskStarted = false;
                 setLocked(false);
                 cleanupSub();
-                try {
-                  await refreshBootstrap();
-                } catch {
-                  // ignore refresh error before continuing
+                if (!skipRefresh) {
+                  try {
+                    await refreshBootstrap();
+                  } catch {
+                    // ignore refresh error before continuing
+                  }
                 }
                 if (closed) return;
                 close({ force: true });
@@ -1844,6 +1853,24 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
                 if (msgEl) msgEl.textContent = `安装失败：${errMsg}`;
                 toast.error(`组件安装失败：${errMsg}`, 6500);
               }
+            };
+
+            cleanupSub();
+            taskStarted = false;
+            unsub = bus.on("bootstrap_progress", (ev) => {
+              handleBootstrapProgress(ev);
+            });
+            unsubReconcile = bus.on("bootstrap:reconcile", (data) => {
+              if (closed || !installing || !taskStarted) return;
+              const task = data?.tasks?.bootstrap_progress;
+              if (!task || task.status === "idle") {
+                cleanupSub();
+                restore();
+                if (msgEl) msgEl.textContent = "连接已恢复，服务端安装任务已结束";
+                toast.info("连接已恢复，组件安装任务已结束并已刷新状态", 4500);
+                return;
+              }
+              handleBootstrapProgress(task, { skipRefresh: true });
             });
 
             try {
@@ -1864,6 +1891,7 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
                 installPayload.selected_groups = installSpec.missing_groups;
               }
               await api.post("/api/bootstrap/install", installPayload);
+              taskStarted = true;
             } catch (err) {
               if (closed) return;
               cleanupSub();
@@ -2212,6 +2240,7 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
 
         const restore = () => {
           installing = false;
+          taskStarted = false;
           setLocked(false);
           if (cancelBtn) cancelBtn.disabled = false;
           if (clearAllBtn) clearAllBtn.disabled = false;
@@ -2229,9 +2258,8 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
           syncManualSummary();
         };
 
-        cleanupSub();
-        unsub = bus.on("bootstrap_progress", async (ev) => {
-          if (closed) return;
+        const handleBootstrapProgress = async (ev, { skipRefresh = false } = {}) => {
+          if (closed || !installing) return;
           const pct = Math.max(0, Math.min(100, Math.round((Number(ev.progress) || 0) * 100)));
           if (msgEl && ev.message) msgEl.textContent = ev.message;
           if (pctEl) pctEl.textContent = `${pct}%`;
@@ -2239,12 +2267,15 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
 
           if (ev.status === "complete") {
             installing = false;
+            taskStarted = false;
             setLocked(false);
             cleanupSub();
-            try {
-              await refreshBootstrap();
-            } catch {
-              // ignore
+            if (!skipRefresh) {
+              try {
+                await refreshBootstrap();
+              } catch {
+                // ignore
+              }
             }
             if (closed) return;
             close({ force: true });
@@ -2259,6 +2290,24 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
             if (msgEl) msgEl.textContent = `安装失败：${errMsg}`;
             toast.error(`组件安装失败：${errMsg}`, 6500);
           }
+        };
+
+        cleanupSub();
+        taskStarted = false;
+        unsub = bus.on("bootstrap_progress", (ev) => {
+          handleBootstrapProgress(ev);
+        });
+        unsubReconcile = bus.on("bootstrap:reconcile", (data) => {
+          if (closed || !installing || !taskStarted) return;
+          const task = data?.tasks?.bootstrap_progress;
+          if (!task || task.status === "idle") {
+            cleanupSub();
+            restore();
+            if (msgEl) msgEl.textContent = "连接已恢复，服务端安装任务已结束";
+            toast.info("连接已恢复，模型安装任务已结束并已刷新状态", 4500);
+            return;
+          }
+          handleBootstrapProgress(task, { skipRefresh: true });
         });
 
         try {
@@ -2272,6 +2321,7 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
             installPayload.component_keys = stats.missingCompKeys;
           }
           await api.post("/api/bootstrap/install", installPayload);
+          taskStarted = true;
         } catch (err) {
           if (closed) return;
           cleanupSub();
@@ -2511,10 +2561,36 @@ export async function refreshBootstrap(opts = {}) {
 
   bus.emit("bootstrap:updated", data);
 
+  const prevView = store.activeView;
   if (data.status !== "ready") {
     const setupPane = document.getElementById("view-setup");
+    const bootTask = data.tasks?.bootstrap_progress;
+    if (opts?.fromReconnect && prevView === "setup" && bootTask?.status === "running") {
+      const pct = Math.max(0, Math.min(100, Math.round((Number(bootTask.progress) || 0) * 100)));
+      const msgEl = setupPane?.querySelector("#setup-prog-msg");
+      const pctEl = setupPane?.querySelector("#setup-prog-pct");
+      const fillEl = setupPane?.querySelector("#setup-prog-fill");
+      if (msgEl && bootTask.message) msgEl.textContent = bootTask.message;
+      if (pctEl) pctEl.textContent = `${pct}%`;
+      if (fillEl) fillEl.style.width = `${pct}%`;
+      return data;
+    }
     renderSetupGate(setupPane, _ctx);
     switchView("setup");
+    if (opts?.fromReconnect && prevView === "setup") {
+      if (bootTask?.status === "error") {
+        const errMsg = bootTask.error || bootTask.message || "未知错误";
+        const box = setupPane?.querySelector("#setup-progress-box");
+        const msgEl = setupPane?.querySelector("#setup-prog-msg");
+        const logEl = setupPane?.querySelector("#setup-prog-log");
+        box?.classList.remove("is-hidden");
+        if (msgEl) msgEl.textContent = `初始化失败：${errMsg}`;
+        if (logEl) logEl.textContent = `初始化失败：${errMsg}\n`;
+        toast.error(`连接已恢复，环境初始化失败：${errMsg}`, 7000);
+      } else if (bootTask?.status === "complete") {
+        toast.success("连接已恢复，环境扫描已完成");
+      }
+    }
     return data;
   }
 
@@ -2531,8 +2607,14 @@ export async function refreshBootstrap(opts = {}) {
     store.controllers.review = initReviewView(document.getElementById("view-review"), _ctx);
     store.controllers.settings = initSettingsView(document.getElementById("view-settings"), _ctx);
     switchView(initialView);
+    if (opts?.fromReconnect && prevView === "setup") {
+      toast.success("连接已恢复，运行环境已就绪，正在进入工作台…");
+    }
   } else if (store.activeView === "setup" || opts?.fromSetup) {
     switchView(initialView);
+    if (opts?.fromReconnect && prevView === "setup") {
+      toast.success("连接已恢复，运行环境已就绪，正在进入工作台…");
+    }
   }
   return data;
 }
@@ -2894,10 +2976,28 @@ function _wireNativeFileDrop() {
   });
 }
 
+let _bootstrapReconciling = false;
+
+function _wireBootstrapReconnect() {
+  bus.on("sse:open", async (ev) => {
+    if (ev?.reconnect !== true || _bootstrapReconciling) return;
+    _bootstrapReconciling = true;
+    try {
+      const data = await refreshBootstrap({ fromReconnect: true });
+      bus.emit("bootstrap:reconcile", data);
+    } catch {
+      // Ignore transient reconnect errors
+    } finally {
+      _bootstrapReconciling = false;
+    }
+  });
+}
+
 async function boot() {
   applyAppearance(store.settings);
   _wireHeader();
   _wireNativeFileDrop();
+  _wireBootstrapReconnect();
   bus.connect();
   _startHeartbeat();
 

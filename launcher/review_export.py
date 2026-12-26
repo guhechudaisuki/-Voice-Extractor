@@ -2,19 +2,17 @@
 from __future__ import annotations
 
 from pathlib import Path
-import hashlib
 import json
-import logging
 import math
+import re
 import tempfile
 import unicodedata
-import wave
 import zipfile
 
-from launcher.training_material import (export_package, partial_intervals, partial_keep_segments,
+from launcher.audio_export import _audio_identity, _effective_audio_source, _partial_keeps_orig, validate_export_destination
+from launcher.training_material import (aligned_words, export_package, partial_intervals, partial_keep_segments,
                                         reviewable, validated_rows, training_text,
-                                        prepare_training_audio, write_training_manifests, export_language,
-                                        _resolve_stem_for_row)
+                                        prepare_training_audio, write_training_manifests, export_language)
 from extractor.recall import MIN_TARGET_SECONDS
 
 _QUALITY_RANK = {'Review': 0, 'Silver': 1, 'Gold': 2}
@@ -89,11 +87,16 @@ def _episode_scope(source_relative: str, batch_name: str = "") -> str | None:
     return suffix or None
 
 
+def _kaldi_speaker(speaker: str) -> str:
+    return re.sub(r"\s+", "_", speaker.strip()) or "target"
+
+
 def _write_framework_manifests(sink, records: list[dict], speaker: str, export_format: str) -> None:
     """Write extra framework-specific index files when opted into a non-standard format."""
     if export_format in {"standard", "gpt_sovits"}:
         return
     if export_format == "cosyvoice2":
+        speaker = _kaldi_speaker(speaker)
         wav_lines, text_lines, utt2spk_lines, meta_lines = [], [], [], []
         utt_ids = []
         for idx, rec in enumerate(records, start=1):
@@ -138,42 +141,43 @@ def _write_framework_manifests(sink, records: list[dict], speaker: str, export_f
     elif export_format == "cleaned_srt":
         srt_blocks = []
         last_end = 0.0
-        episode_offset = 0.0
-        prev_scope = None
-        for idx, rec in enumerate(records, start=1):
-            scope = rec.get("confidence_scope")
-            if not scope:
-                scope = _episode_scope(rec.get("source_audio") or rec.get("path") or "")
-            dur = max(0.1, float(rec.get("duration_seconds") or 0.0))
-            if scope:
-                if prev_scope is not None and scope != prev_scope:
-                    episode_offset = last_end + 0.2
-                prev_scope = scope
-
-            if rec.get("source_start") is not None:
-                raw_st = float(rec["source_start"])
-                raw_en = float(rec["source_end"]) if rec.get("source_end") is not None else raw_st + dur
-                st = episode_offset + raw_st
-                en = episode_offset + raw_en
-                if st < last_end:
-                    st = last_end + (0.2 if last_end > 0 else 0.0)
-                    en = st + max(0.1, raw_en - raw_st if raw_en > raw_st else dur)
-            else:
-                st = last_end + (0.2 if last_end > 0 else 0.0)
-                en = st + dur
-            if en <= st:
-                en = st + dur
-            last_end = max(last_end, en)
-            txt = rec.get("text") or ""
-            srt_blocks.append(f"{idx}\n{_srt_timestamp(st)} --> {_srt_timestamp(en)}\n{txt}\n")
+        episodes = {}
+        for rec in records:
+            episode = rec.get("episode")
+            if episode is None:
+                scope = rec.get("confidence_scope") or _episode_scope(rec.get("source_audio") or rec.get("path"))
+                episode = Path(scope or "").name
+            episodes.setdefault((rec.get("batch_id"), episode), []).append(rec)
+        for group in episodes.values():
+            episode_offset = last_end + 0.2 if srt_blocks else 0.0
+            group.sort(key=lambda r: r["source_start"] if r.get("source_start") is not None else math.inf)
+            for rec in group:
+                dur = max(0.1, float(rec.get("duration_seconds") or 0.0))
+                if rec.get("source_start") is None:
+                    st = last_end + (0.2 if srt_blocks else 0.0)
+                else:
+                    start = float(rec["source_start"])
+                    st = max(last_end, episode_offset + start)
+                    if rec.get("source_end") is not None and float(rec["source_end"]) > start:
+                        dur = float(rec["source_end"]) - start
+                last_end = st + dur
+                txt = rec.get("text") or ""
+                srt_blocks.append(f"{len(srt_blocks)+1}\n{_srt_timestamp(st)} --> {_srt_timestamp(last_end)}\n{txt}\n")
         sink.writestr("cleaned_verified.srt", "\n".join(srt_blocks))
 
 
+def _has_valid_text(text: str) -> bool:
+    return any(unicodedata.category(char)[0] in 'LN' for char in text)
+
+
 def _split_long_audio_valleys(audio: Path, text: str, scratch: Path, prefix: str,
-                              min_dur: float, max_dur: float) -> list[tuple[Path, str, float]]:
+                              min_dur: float, max_dur: float, *, words=()) -> list[tuple[Path, str, float]]:
     import numpy as np
     import soundfile as sf
+    from extractor.timed_text import slice_timed_text
 
+    if text and not words:
+        return [(audio, text, 0.0)]
     samples, rate = sf.read(str(audio), dtype="float32", always_2d=True)
     dur = len(samples) / rate
     if dur <= max_dur:
@@ -204,44 +208,41 @@ def _split_long_audio_valleys(audio: Path, text: str, scratch: Path, prefix: str
             idx = end_idx
         else:
             idx += 1
+    # Only the gaps between two verified words are legal cuts for labelled audio.
+    gaps = [(a["end"], b["start"]) for a, b in zip(words, words[1:])]
     cuts = [0.0]
     cur = 0.0
     while dur - cur > max_dur:
-        win = [t for t in valleys if cur + min_dur <= t <= cur + max_dur]
+        limit = min(cur + max_dur, dur - 0.5)
+        win = [t for t in valleys if cur + min_dur <= t <= limit
+               and (not words or any(cur < a <= t <= b for a, b in gaps))]
         if win:
             nxt = win[-1]
-        else:
-            later = [t for t in valleys if cur + 1.2 <= t < dur - 1.0]
-            nxt = min(later, key=lambda t: abs(t - (cur + max_dur * 0.75))) if later else min(dur - min_dur, cur + max_dur * 0.85)
-            if nxt - cur < 1.2:
+        elif words:
+            candidates = [min(limit, (a + b) / 2) for a, b in gaps
+                          if cur < a <= limit and (a + b) / 2 >= cur + 0.5]
+            if not candidates:
                 break
+            nxt = candidates[-1]
+        else:
+            nxt = min(limit, max(cur + min_dur, min(dur - min_dur, cur + max_dur * 0.85)))
+        if nxt - cur < 0.5:
+            break
         cuts.append(nxt)
         cur = nxt
     cuts.append(dur)
     if len(cuts) <= 2:
         return [(audio, text, 0.0)]
-    # Only distribute text if multiple sub-parts can align cleanly by punctuation clauses; else leave empty for safe re-ASR
-    import re
-    clauses = [c.strip() for c in re.split(r"(?<=[。！？!?.,，、])", text) if c.strip()] if text else []
-    use_clauses = len(clauses) >= len(cuts) - 1
+    spans = list(zip(cuts, cuts[1:]))
+    texts = [slice_timed_text(text, words, span) for span in spans] if words else [""] * len(spans)
+    if words and not all(_has_valid_text(part) for part in texts):
+        return [(audio, text, 0.0)]
     out: list[tuple[Path, str, float]] = []
-    clause_pos = 0
-    for seg_i, (a, b) in enumerate(zip(cuts, cuts[1:])):
+    for seg_i, (a, b) in enumerate(spans):
         s0, s1 = max(0, round(a * rate)), min(len(samples), round(b * rate))
-        if s1 - s0 < round(0.5 * rate):
-            continue
         seg_path = scratch / f"{prefix}_split_{seg_i:02d}.wav"
         sf.write(str(seg_path), samples[s0:s1], rate, subtype="PCM_16")
-        if not text:
-            seg_txt = ""
-        elif use_clauses:
-            remaining_segs = (len(cuts) - 1) - seg_i
-            take = max(1, (len(clauses) - clause_pos) // max(1, remaining_segs)) if remaining_segs > 1 else len(clauses) - clause_pos
-            seg_txt = "".join(clauses[clause_pos : clause_pos + take]).strip()
-            clause_pos += take
-        else:
-            seg_txt = ""
-        out.append((seg_path, seg_txt, s0 / rate))
+        out.append((seg_path, texts[seg_i], s0 / rate))
     return out or [(audio, text, 0.0)]
 
 
@@ -262,11 +263,25 @@ def _condition_duration_items(items: list[dict], scratch: Path, min_dur: float, 
     import soundfile as sf
 
     expanded: list[dict] = []
-    split_count = 0
+    split_count = unsplit_no_word_timing = 0
+    if not (math.isfinite(max_dur) and 0 < min_dur <= max_dur):
+        raise ValueError("规整时长范围无效")
     for idx, item in enumerate(items):
         dur = float(item["duration"])
         if dur > max_dur:
-            parts = _split_long_audio_valleys(item["audio"], item["text"], scratch, f"cond_{idx:05d}", min_dur, max_dur)
+            text = item["text"]
+            words = []
+            if text:
+                row = item["row"]
+                offset = float(row.get("start") or 0) + (item.get("keep") or (0,))[0]
+                words = aligned_words(row, text, offset, offset + dur)
+                if not words:
+                    unsplit_no_word_timing += 1
+                    expanded.append(item)
+                    continue
+                words = [dict(w, start=w["start"]-offset, end=w["end"]-offset) for w in words]
+            parts = _split_long_audio_valleys(item["audio"], text, scratch, f"cond_{idx:05d}",
+                                              min_dur, max_dur, words=words)
             if len(parts) > 1:
                 split_count += 1
                 for p_idx, (p_wav, p_txt, offset) in enumerate(parts):
@@ -319,7 +334,7 @@ def _condition_duration_items(items: list[dict], scratch: Path, min_dur: float, 
     buf_dur = 0.0
     for item in expanded:
         dur = float(item["duration"])
-        if dur >= min_dur:
+        if dur >= min_dur or not _has_valid_text(item["text"]):
             _flush_buf()
             merged.append(item)
             buf_dur = 0.0
@@ -334,28 +349,13 @@ def _condition_duration_items(items: list[dict], scratch: Path, min_dur: float, 
             buf_dur = 0.0
     _flush_buf()
     return merged, {"enabled": True, "min_seconds": min_dur, "max_seconds": max_dur,
-                    "split_count": split_count, "concat_count": concat_count}
+                    "split_count": split_count, "concat_count": concat_count,
+                    "unsplit_no_word_timing": unsplit_no_word_timing}
 
 
 def _list_text(text: str) -> str:
     # GPT-SoVITS 训练清单按行解析，文本中的竖线与换行会破坏格式。
     return ' '.join(text.replace('|', '／').splitlines()).strip()
-
-
-def _partial_keeps_orig(orig_lo: float, orig_hi: float,
-                        raw_bad: list[tuple[float, float]]) -> list[tuple[float, float]]:
-    """Subtract sorted, merged exclusions on the original sentence timeline, including extensions."""
-    cursor = orig_lo
-    keeps = []
-    for start, end in raw_bad:
-        if start >= orig_hi:
-            break
-        if start - cursor >= MIN_TARGET_SECONDS - 1e-9:
-            keeps.append((cursor, start))
-        cursor = max(cursor, end)
-    if orig_hi - cursor >= MIN_TARGET_SECONDS - 1e-9:
-        keeps.append((cursor, orig_hi))
-    return keeps
 
 
 def _partial_clip_text(row: dict, review: dict, keep: tuple[float, float],
@@ -413,66 +413,6 @@ def _partial_clip_text(row: dict, review: dict, keep: tuple[float, float],
 
 def _finite(value):
     return float(value) if isinstance(value, (int, float)) and math.isfinite(value) else None
-
-
-def _audio_identity(path: Path, fallback_duration: float) -> tuple[str, float]:
-    """Hash PCM frames, ignoring WAV tags and filenames; stream to bound memory."""
-    checksum = hashlib.sha256()
-    try:
-        with wave.open(str(path), 'rb') as audio:
-            checksum.update(str((audio.getnchannels(), audio.getsampwidth(), audio.getframerate())).encode())
-            duration = audio.getnframes() / audio.getframerate()
-            while block := audio.readframes(65536):
-                checksum.update(block)
-    except (wave.Error, EOFError):
-        # Fall back to a file digest for audio without readable PCM frames.
-        checksum = hashlib.sha256()
-        with path.open('rb') as audio:
-            for block in iter(lambda: audio.read(1024 * 1024), b''):
-                checksum.update(block)
-        duration = fallback_duration
-    return checksum.hexdigest(), duration
-
-
-def _effective_audio_source(batch: Path, row: dict, review: dict, orig_audio: Path,
-                            adjusted: Path, *, sample_rate: int | None = None,
-                            fast_clip: bool = False) -> tuple[Path, float, float, float]:
-    """Return the WAV, its duration and the applied deltas for both export and STT."""
-    from launcher.audio_export import boundary_offsets, native_clip, write_clip
-
-    duration = max(0.0, float(row.get('end') or 0) - float(row.get('start') or 0))
-    original = (orig_audio, duration, 0.0, 0.0)
-    left, right = boundary_offsets(review.get('boundary_adjust'))
-    if not (left or right):
-        return original
-
-    stem = _resolve_stem_for_row(batch, row, orig_audio)
-    diag = row.get('diagnostics') or {}
-    span = diag.get('source_span') if isinstance(diag, dict) else None
-    base_a, base_b = map(float, span or (row.get('start') or 0, row.get('end') or 0))
-    if stem is not None and base_b > base_a:
-        source, start, end = stem, max(0.0, base_a + left), base_b + right
-        applied_left = start - base_a
-    else:
-        clamped_left = max(0.0, left)
-        clamped_end = min(duration, duration + right)
-        if ((clamped_left > 1e-4 or duration - clamped_end > 1e-4)
-                and clamped_end - clamped_left >= MIN_TARGET_SECONDS):
-            source, start, end = orig_audio, clamped_left, clamped_end
-            applied_left = clamped_left
-        else:
-            return original
-
-    clip_fn = native_clip if fast_clip else write_clip
-    try:
-        clip_fn(source, adjusted, start, end, normalize_level=True, sample_rate=sample_rate)
-        # The requested right edge may extend beyond the end of the stem.
-        _, actual_duration = _audio_identity(adjusted, end - start)
-    except (OSError, ValueError, RuntimeError) as exc:
-        logging.getLogger(__name__).warning("边界裁切失败，使用原片段 %s：%s", orig_audio, exc)
-        return original
-    applied_right = (applied_left + actual_duration) - duration
-    return adjusted, actual_duration, applied_left, applied_right
 
 
 def _quality(row: dict, audio: Path, *, cropped=False, recompute=False) -> dict:
@@ -652,8 +592,12 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
         raise ValueError(f"不支持的导出格式：{export_format}")
     if output_mode not in {"zip", "folder"}:
         raise ValueError("output_mode 必须为 zip 或 folder")
+    if output_mode == "folder":
+        validate_export_destination(destination, (batch,))
     if export_format == "gpt_sovits":
         gpt_sovits_list = True
+    elif export_format == "cosyvoice2":
+        speaker = _kaldi_speaker(speaker)
     if min_quality_grade is not None and min_quality_grade not in _QUALITY_RANK:
         raise ValueError('min_quality_grade 必须为 Gold、Silver、Review 或 None')
     if not str(speaker).strip() or any(char in str(speaker) + str(language) for char in '|\r\n'):
@@ -777,6 +721,9 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                             qualified.append(item)
                     cand_items = qualified
 
+            if not cand_items:
+                raise ValueError("筛选后没有可导出的音频片段，请检查质量门槛和部分混入区间")
+
             def _emit_to_sink(sink) -> dict:
                 nonlocal exported_video_count
                 unavailable = None
@@ -792,11 +739,9 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                 used_stems: set[str] = set()
                 for item in cand_items:
                     prepared = temporary / f"prepared_{item['ordinal']:06d}_{item['piece_index']:02d}_{len(records)}.wav"
-                    hf_audit = ({'applied': False, 'reason': 'stem_only_policy'}
-                                if restore_high_frequencies else None)
                     duration = prepare_training_audio(item['audio'], prepared, fade_ms=fade_ms, pad_ms=pad_ms)
                     text = item['text']
-                    valid_text = any(unicodedata.category(char)[0] in 'LN' for char in text)
+                    valid_text = _has_valid_text(text)
                     if not valid_text and export_format != 'rvc':
                         skipped['skipped_empty_text'].append(item['ordinal'])
                     language_code = item['language']
@@ -823,9 +768,19 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                         'duration_seconds': duration, 'text': text, 'valid_text': valid_text,
                         'language': language_code, 'quality_grade': item['grade'],
                         'word_boundary_refinement': item['word_audit'] if item['cropped'] else None,
-                        'high_frequency_restoration': hf_audit,
                         'acoustic_qc': {key: _finite(qc.get(key)) for key in ('snr_db', 'clipping_ratio', 'effective_speech_seconds')},
                     }
+                    if export_format == 'cleaned_srt':
+                        episode = row.get('target_index')
+                        if episode is None:
+                            episode = row.get('target') or row.get('episode') or row.get('source_media')
+                            if episode:
+                                episode = Path(str(episode).replace('\\', '/')).name
+                            else:
+                                parent = Path(_episode_scope(source_relative) or "")
+                                label = row.get("speaker_label") or (row.get("diagnostics") or {}).get("speaker_label")
+                                episode = parent.parent.name if parent.name == label else parent.name
+                        rec['episode'] = episode
                     if export_format == 'cleaned_srt' and item.get('keep') is not None:
                         origin = float(row.get('start') or 0.0)
                         rec['source_start'] = max(0.0, origin + item['keep'][0])
@@ -860,6 +815,8 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
         if include_material or output_mode == "zip":
             save_file(archive_path, destination)
         if stats is not None:
+            if conditioning_report is not None:
+                stats['unsplit_no_word_timing'] = conditioning_report['unsplit_no_word_timing']
             if export_video_clips:
                 stats['exported_video_count'] = exported_video_count
             stats.update({key: export_stats[key] for key in

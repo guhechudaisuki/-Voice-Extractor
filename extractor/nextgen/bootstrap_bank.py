@@ -4,8 +4,11 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 import hashlib
 import json
+import logging
 import os
 import tempfile
+import zipfile
+import zlib
 from pathlib import Path
 from typing import Iterable
 
@@ -109,9 +112,18 @@ def save(path: Path, vectors: Iterable[BootstrapVector], *, source_ids: Iterable
 
 
 def load(path: Path) -> tuple[dict, list[BootstrapVector]]:
+    try:
+        return _load_validated(path)
+    except (OSError, ValueError, EOFError, zipfile.BadZipFile, zlib.error,
+            KeyError, TypeError, AttributeError, IndexError, OverflowError) as exc:
+        logging.getLogger(__name__).warning("声纹库无法读取或校验失败，已回退为空库：%s：%s", path, exc)
+        return {}, []
+
+
+def _load_validated(path: Path) -> tuple[dict, list[BootstrapVector]]:
     with np.load(path, allow_pickle=False) as payload:
         meta = json.loads(str(payload["meta"]))
-        if type(meta.get("count")) is not int or meta["count"] <= 0:
+        if not isinstance(meta, dict) or type(meta.get("count")) is not int or meta["count"] <= 0:
             raise ValueError("bootstrap bank must have a positive vector count")
         names = ("source_sha256", "start", "end", "duration", "primary", "secondary", "confidence")
         if any(len(payload[name]) != meta.get("count") for name in names):

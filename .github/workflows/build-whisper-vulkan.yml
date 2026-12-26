@@ -17,6 +17,8 @@ permissions:
 
 env:
   VULKAN_VERSION: 1.4.357.0
+  WHISPER_TAG: ${{ inputs.whisper_tag }}
+  RELEASE_TAG: ${{ inputs.release_tag }}
 
 jobs:
   build-windows-vulkan:
@@ -25,7 +27,7 @@ jobs:
       - name: Clone whisper.cpp
         shell: pwsh
         run: |
-          $tag = "${{ inputs.whisper_tag }}"
+          $tag = $env:WHISPER_TAG
           if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw "Invalid whisper_tag: $tag" }
           git clone --depth 1 --branch $tag https://github.com/ggml-org/whisper.cpp.git whisper.cpp
 
@@ -96,20 +98,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          $relTag = "${{ inputs.release_tag }}"
+          $relTag = $env:RELEASE_TAG
           if ($relTag -notmatch '^[a-zA-Z0-9._-]+$') { throw "Invalid release_tag: $relTag" }
-          $exists = $true
-          gh release view $relTag --repo ${{ github.repository }} *> $null
-          if ($LASTEXITCODE -ne 0) { $exists = $false }
-          if (-not $exists) {
+          $assets = gh release view $relTag --repo $env:GITHUB_REPOSITORY --json assets --jq '.assets[].name'
+          if ($LASTEXITCODE -ne 0) {
             gh release create $relTag `
               --repo ${{ github.repository }} `
-              --title "Whisper Vulkan Windows Runtime (${{ inputs.whisper_tag }})" `
-              --notes "Automated Windows x64 Vulkan + dynamic CPU fallback build of upstream ggml-org/whisper.cpp (${{ inputs.whisper_tag }}) for AMD/Intel/NVIDIA GPUs without CUDA/PyTorch." `
+              --title "Whisper Vulkan Windows Runtime ($env:WHISPER_TAG)" `
+              --notes "Automated Windows x64 Vulkan + dynamic CPU fallback build of upstream ggml-org/whisper.cpp ($env:WHISPER_TAG) for AMD/Intel/NVIDIA GPUs without CUDA/PyTorch." `
               --latest=false `
               whisper-vulkan-win-x64.zip whisper-vulkan-win-x64.zip.sha256
           } else {
+            if ($assets -contains 'whisper-vulkan-win-x64.zip' -or $assets -contains 'whisper-vulkan-win-x64.zip.sha256') {
+              throw "Runtime already published for $relTag. Use a new release tag to preserve client checksums."
+            }
             gh release upload $relTag whisper-vulkan-win-x64.zip whisper-vulkan-win-x64.zip.sha256 `
-              --repo ${{ github.repository }} --clobber
+              --repo $env:GITHUB_REPOSITORY
           }
           if ($LASTEXITCODE -ne 0) { throw "Failed publishing runtime asset" }

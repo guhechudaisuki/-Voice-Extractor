@@ -27,7 +27,7 @@ from launcher.portable_resources import (configure_embedded_paths, copy_if_missi
     runtime_search_path)
 from launcher.runtime_profile import (PROFILE_CU118, PROFILE_CU128, PROFILES, PYPI_INDEX_URLS, RuntimeProfileSpec,
     detect_installed_profile_fast, detect_nvidia_gpus, get_profile_spec, inspect_installed_runtime,
-    recommend_runtime_profile, resolve_runtime_profile, write_runtime_profile_marker)
+    recommend_runtime_profile, resolve_runtime_profile, runtime_driver_warning, write_runtime_profile_marker)
 
 
 APP_NAME = "Voice Extractor"
@@ -1430,10 +1430,20 @@ def _verify_python_installer_signature(installer: Path) -> None:
         raise RuntimeError("Python 安装包数字签名无效，已停止安装")
 
 
+def _checked_install_profile(requested: str | None, nvidia: dict | None = None) -> str:
+    if nvidia is None and requested != PROFILE_CU118:
+        nvidia = detect_nvidia_gpus()
+    resolved = resolve_runtime_profile(requested, nvidia)
+    warning = runtime_driver_warning(resolved, nvidia or {})
+    if warning:
+        raise RuntimeError(warning)
+    return resolved
+
+
 def _select_install_profile(layout: InstallLayout, requested: str | None, python: Path | None,
                             state: dict | None = None) -> tuple[str, bool]:
     if python is None and not layout.python.is_file():
-        return resolve_runtime_profile(requested), False
+        return _checked_install_profile(requested), False
     compat = inspect_installed_runtime(layout.root, python, probe_result=state)
     current = compat["installed_profile"]
     override = os.environ.get("VOICE_EXTRACT_RUNTIME_PROFILE", "").strip().lower()
@@ -1445,8 +1455,8 @@ def _select_install_profile(layout: InstallLayout, requested: str | None, python
         switch = compat["mismatch"]
         if not switch and current in PROFILES:
             resolved = current
-    if switch and resolved == PROFILE_CU128 and compat["driver_warning"]:
-        raise RuntimeError(compat["driver_warning"])
+    if switch:
+        _checked_install_profile(resolved, compat["nvidia"])
     return resolved, switch
 
 
@@ -1648,7 +1658,7 @@ def stage_and_switch_runtime(
 ) -> dict:
     if target_profile is None:
         raise ValueError("请选择 auto、cu118 或 cu128")
-    resolved = resolve_runtime_profile(target_profile)
+    resolved = _checked_install_profile(target_profile)
     spec = get_profile_spec(resolved)
     layout = InstallLayout(install_root.expanduser().resolve())
     resource = layout.resource

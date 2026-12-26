@@ -12,6 +12,7 @@ from typing import Iterable, Sequence
 import numpy as np
 
 from .. import pipeline_common as common
+from ..audio import is_silent_waveform
 from ..filters import protect_pre_uvr_dialogue
 from ..media_cache import media_cache_dependencies
 from . import discovery_clustering as discovery
@@ -19,7 +20,9 @@ from .discovery_clustering import _DiscoveryGroup
 from .dual_track import _trim_cue_dead_silence_edges
 from .identity_support import CrossEpisodeBank, guard_merged_selection
 from .runner import remaining_sentences
-from .s07_export import write_batch_archive
+from .s07_export import (
+    BatchCheckpoint, _atomic_write_text, _check_directory, episode_directory, write_batch_archive,
+)
 
 
 def _strict_zip(*sequences):
@@ -27,12 +30,6 @@ def _strict_zip(*sequences):
     if len({len(seq) for seq in sequences}) > 1:
         raise ValueError("zip() argument lengths do not match")
     return zip(*sequences)
-
-
-def _atomic_write_text(dest: Path, text: str, encoding: str = "utf-8") -> None:
-    tmp = dest.with_name(dest.name + ".tmp")
-    tmp.write_text(text, encoding=encoding)
-    os.replace(tmp, dest)
 
 
 def _energy_spans(waveform, pause):
@@ -90,6 +87,10 @@ def _unique_role_specs(
         if not refs:
             continue
         base = common._safe_name(raw_name.strip(), f"role_{idx}")
+        device = raw_name.strip().split(".", 1)[0].rstrip()
+        if any(common.re.fullmatch(r"con|prn|aux|nul|(?:com|lpt)[1-9]", name, common.re.I)
+               for name in (device, base)):
+            base = f"role_{base}"[:80]
         candidate = base
         suffix = 2
         while candidate.casefold() in used_names:
@@ -561,15 +562,7 @@ def _restore_episode_results(batch_dir, targets, other_prefix, records):
             continue
         key = (episode, kind, label)
         if key not in bundles:
-            ep_name = f"{episode:03d}_{common._safe_name(targets[episode - 1].stem, 'target')}"
-            if kind == "target":
-                relative = Path(label) / ep_name
-            elif kind in ("discovered", "minor"):
-                relative = other_prefix / label / ep_name
-            elif kind == "preprocess" and len(targets) == 1:
-                relative = Path(".")
-            else:
-                relative = Path(ep_name)
+            relative = episode_directory(episode, targets, other_prefix, kind, label)
             dest = (batch_dir / relative).resolve()
             dest.relative_to(batch_dir.resolve())
             job_id = f"{batch_dir.name}_{episode:03d}"
@@ -1315,55 +1308,23 @@ class MultiSpeakerMethods:
         if missing:
             raise FileNotFoundError("待提取音频不存在：" + "，".join(missing))
 
-        subtitle_paths = common.validate_subtitle_bindings(target_paths, subtitles)
-        subtitle_track_map: dict[Path, int] = {
-            Path(path).resolve(): int(index) for path, index in (subtitle_tracks or {}).items()
-        }
-        disabled_subtitle_set: set[Path] = {Path(path).resolve() for path in (disabled_subtitles or ())}
-        audio_track_map: dict[Path, int] = {
-            Path(k).resolve(): int(v)
-            for k, v in (audio_tracks or {}).items()
-            if k is not None and v is not None
-        }
-
-        resuming = False
-        saved_tracks = {}
-        completed_indexes: list[int] = []
-        if resume_batch_dir is not None:
-            batch_dir = Path(resume_batch_dir).resolve()
-            batch_id = batch_dir.name
-            batch_dir.mkdir(parents=True, exist_ok=True)
-            _resume_reorganization(batch_dir)
-            state_path = batch_dir / "batch_state.json"
-            if state_path.is_file():
-                try:
-                    saved = json.loads(state_path.read_text(encoding="utf-8"))
-                    completed_indexes = sorted({int(i) for i in (saved.get("completed_indexes") or ())})
-                    resuming = bool(completed_indexes)
-                    if resuming:
-                        saved_tracks = {Path(path).resolve(): int(index)
-                                        for path, index in (saved.get("audio_tracks") or {}).items()}
-                        for path, index in saved_tracks.items():
-                            audio_track_map.setdefault(path, index)
-                except (OSError, TypeError, ValueError, AttributeError) as exc:
-                    raise ValueError(f"无法恢复批次进度，已保留现有输出：{state_path}") from exc
-                if resuming and (
-                    not all(1 <= i <= len(target_paths) for i in completed_indexes)
-                    or (saved.get("targets") and [Path(p).resolve() for p in saved["targets"]]
-                        != [p.resolve() for p in target_paths])
-                    or (saved.get("mode") and saved["mode"] != mode)
-                ):
-                    raise ValueError("断点批次与当前目标顺序或提取模式不一致，已保留现有输出")
-        else:
-            from ..types import new_batch_id
-            batch_id = new_batch_id(reserved_batch_id)
-            batch_dir = common.OUTPUT_ROOT / batch_id
-            batch_dir.mkdir(parents=True, exist_ok=False)
+        checkpoint = BatchCheckpoint(
+            mode, target_paths, role_specs[0].references if role_specs else (), negative_groups,
+            self.options, progress, resume_batch_dir=resume_batch_dir, reserved_batch_id=reserved_batch_id,
+            subtitles=subtitles, audio_tracks=audio_tracks, subtitle_tracks=subtitle_tracks,
+            disabled_subtitles=disabled_subtitles, roles=role_specs, export_all=effective_export_all,
+        )
+        batch_dir = checkpoint.directory
+        batch_id = batch_dir.name
+        completed_indexes = checkpoint.completed.copy()
+        audio_track_map = checkpoint.audio_tracks
+        subtitle_paths = checkpoint.subtitles
+        subtitle_track_map = checkpoint.subtitle_tracks
+        disabled_subtitle_set = checkpoint.disabled
 
         manifest_path = batch_dir / "batch_manifest.json"
         csv_path = batch_dir / "batch_manifest.csv"
         transcript_path = batch_dir / "batch_transcript.srt"
-        state_path = batch_dir / "batch_state.json"
         gallery_npz = batch_dir / "_discovered_gallery.npz"
         gallery_json = batch_dir / "_discovered_gallery.json"
         shared_refs_root = common.WORK_ROOT / f"{batch_id}_shared_refs"
@@ -1371,20 +1332,6 @@ class MultiSpeakerMethods:
         discovery_root = batch_dir / "_discovery_state"
         other_prefix = Path("其他人物") if role_specs else Path(".")
         target_count = len(target_paths)
-        for target in target_paths:
-            key = target.resolve()
-            if key in audio_track_map or target.suffix.lower() not in {
-                ".mkv", ".mp4", ".m4v", ".mov", ".webm", ".avi", ".ts", ".m2ts",
-            }:
-                continue
-            streams = common.probe_media_streams(target).get("audio") or []
-            if len(streams) > 1:
-                chosen = common.select_default_audio_stream(streams)
-                if chosen is not None:
-                    audio_track_map[key] = int(chosen["stream_index"])
-                    progress(0.0, f"[{target.name}] 多音轨媒体：自动选择音轨 #{audio_track_map[key]}")
-        if resuming and any(audio_track_map.get(p) != index for p, index in saved_tracks.items()):
-            raise ValueError("断点批次音轨与当前选择不一致，已保留现有输出")
 
         cross_banks: dict[str, CrossEpisodeBank] = {}
 
@@ -1396,11 +1343,9 @@ class MultiSpeakerMethods:
         source_media_map = {target.name: str(target.resolve()) for target in target_paths}
         all_target_summaries: list[dict] = []
         speaker_stats: dict[tuple[str, str], dict] = {}
-        if resuming:
+        if completed_indexes:
             try:
-                old_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                if not isinstance(old_manifest.get("sentences"), list):
-                    raise ValueError("缺少批次句子清单")
+                old_manifest = checkpoint.manifest
                 completed = set(completed_indexes)
                 for row in old_manifest.get("sentences") or ():
                     episode = int(row["target_index"])
@@ -1426,6 +1371,8 @@ class MultiSpeakerMethods:
                     # A crash between manifest and state publication can leave an
                     # uncommitted episode in speaker totals as well as in the rows.
                     committed_files = {r.get("audio_file") for r in all_manifest_records if r.get("accepted")}
+                    committed_roles = {(r.get("speaker_kind"), r.get("speaker_label")) for r in all_manifest_records}
+                    speaker_stats = {k: s for k, s in speaker_stats.items() if k in committed_roles}
                     for stat in speaker_stats.values():
                         stat.update(accepted_count=0, total_duration=0.0,
                                     top_seeds=[s for s in stat.get("top_seeds", ())
@@ -1438,7 +1385,10 @@ class MultiSpeakerMethods:
             except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError) as exc:
                 raise ValueError(f"无法恢复已完成集的清单，已保留现有输出：{manifest_path}") from exc
 
-        def _write_snapshot(status: str, done_idxs: list[int], *, destination: Path = batch_dir) -> None:
+        if resume_batch_dir is not None:
+            checkpoint.clean_pending()
+
+        def _write_snapshot(status: str, done_idxs: list[int], *, destination: Path = batch_dir, ready=False) -> None:
             accepted_recs = [r for r in all_manifest_records if r.get("accepted")]
             srt_parts = [
                 f"{idx}\n{common._srt_time(float(r.get('start', 0.0)))} --> {common._srt_time(float(r.get('end', 0.0)))}\n"
@@ -1479,30 +1429,7 @@ class MultiSpeakerMethods:
             )
             _write_manifest_csv(destination / csv_path.name, all_manifest_records, batch=True)
             _atomic_write_text(destination / transcript_path.name, "\n".join(srt_parts))
-            _atomic_write_text(
-                destination / state_path.name,
-                json.dumps(
-                    {
-                        "batch_id": batch_id,
-                        "mode": mode,
-                        "status": status,
-                        "target_count": len(target_paths),
-                        "completed_indexes": done_idxs,
-                        "target_roles": [{"name": r.name, "references": [str(p) for p in r.references]} for r in role_specs],
-                        "references": [str(p) for p in (role_specs[0].references if role_specs else ())],
-                        "targets": [str(p) for p in target_paths],
-                        "subtitles": {str(k): str(v) for k, v in subtitle_paths.items()},
-                        "subtitle_tracks": {str(path): index for path, index in subtitle_track_map.items()},
-                        "disabled_subtitles": sorted(str(path) for path in disabled_subtitle_set),
-                        "negative_groups": [[str(p) for p in grp] for grp in negative_groups],
-                        "audio_tracks": {str(k): v for k, v in audio_track_map.items()},
-                        "export_all_speakers": effective_export_all,
-                        "options": common.asdict(self.options),
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-            )
+            checkpoint.save(status, done_idxs, destination=destination, ready=ready)
 
         def _complete_episode(index, target, accepted, rejected, rows, *, remaining_count=0):
             all_target_summaries.append({
@@ -1528,6 +1455,12 @@ class MultiSpeakerMethods:
                     "rejected_count": rejected, "remaining_count": remaining_count, "rows": rows,
                 })
 
+        def _complete_empty(index, target, reason):
+            common.LOGGER.warning("%s：%s，跳过本集语音导出", target.name, reason)
+            if effective_export_all:
+                _save_discovery_state(discovery_root, index, [])
+            _complete_episode(index, target, 0, 0, [])
+
         vad_tools = common.FunASRTools(self.device)
         try:
             role_clips, neg_clips, raw_neg_clips = {}, [], []
@@ -1543,7 +1476,7 @@ class MultiSpeakerMethods:
                             [*other_refs, *negative_groups], role_name=role.name,
                         )
             for target_index, target in enumerate(target_paths, start=1):
-                if target_index in completed_indexes and resuming:
+                if target_index in completed_indexes:
                     progress(target_index / target_count, f"断点恢复：跳过第 {target_index} 集 [{target.name}]")
                     continue
 
@@ -1661,12 +1594,15 @@ class MultiSpeakerMethods:
                             except ValueError as exc:
                                 if "有效信号" not in str(exc):
                                     raise
-                                # A fully masked episode must never fall back to the unmasked mix.
-                                stem = common.trim_audio_in_place(target_for_separator, target_duration)
+                                _complete_empty(target_index, target, f"UVR5 分离无有效信号：{exc}")
+                                continue
 
+                    target_waveform = common.load_mono(stem, 16000)
+                    if (use_uvr or target_duration <= 30) and is_silent_waveform(target_waveform):
+                        _complete_empty(target_index, target, "UVR5 干声全静音" if use_uvr else "短音频全静音")
+                        continue
                     vad_inputs = [] if cache_data or not use_vad else list(dict.fromkeys((stem, raw_original)))
                     vad_map = vad_tools.vad_many(vad_inputs, progress=lambda v, m: report_ep(0.36 + 0.06 * v, m)) if vad_inputs else {}
-                    target_waveform = common.load_mono(stem, 16000)
                     if not use_vad:
                         report_ep(0.36, "未安装 VAD，按静音间隔切分转写音频")
                         vad_map[stem] = _energy_spans(target_waveform, self.options.silence_split_seconds)
@@ -1688,9 +1624,7 @@ class MultiSpeakerMethods:
                         vad_spans = [common.TimeSpan(0.0, target_duration)]
                     subtitle_track_enabled = bool(guide_for_tracks is not None and guide_for_tracks.aligned)
                     if not vad_spans and not subtitle_track_enabled:
-                        if effective_export_all:
-                            _save_discovery_state(discovery_root, target_index, [])
-                        _complete_episode(target_index, target, 0, 0, [])
+                        _complete_empty(target_index, target, "未检测到语音片段")
                         continue
 
                     detector_spans = [[s.start, s.end] for s in vad_spans]
@@ -1928,7 +1862,7 @@ class MultiSpeakerMethods:
                                     IdentityInput(
                                         self, target_waveform, list(single_speaker_parts), vad_spans, verifier,
                                         r_profile, r_exclusions, role_rejected, stem, r_clips,
-                                        mutual_neg_clips, target, source_sha, f"{ep_job_id}_{role.name}", report_ep,
+                                        mutual_neg_clips, raw_original, source_sha, f"{ep_job_id}_{role.name}", report_ep,
                                     ),
                                     guide_for_tracks,
                                     pre_singing_spans,
@@ -2035,7 +1969,7 @@ class MultiSpeakerMethods:
                         if guide_for_tracks is not None:
                             if guide_for_tracks.aligned:
                                 excluded.extend(guide_for_tracks.lyrics_spans())
-                            else:
+                            elif self.options.use_singing_detector:
                                 speech = [common.TimeSpan(c.start, c.end) for c in guide_for_tracks.cues if c.kind == "speech"]
                                 lyrics = [common.TimeSpan(c.start, c.end) for c in guide_for_tracks.cues if c.kind == "lyrics"]
                                 pure, _ = common.carve_tainted_spans(lyrics, speech, minimum_seconds=0.001, padding=0.0)
@@ -2142,6 +2076,7 @@ class MultiSpeakerMethods:
                     ep_master_dir = shared_masters_root / ep_dir_name
                     if not diarize:
                         ep_master_dir = batch_dir / ep_dir_name if target_count > 1 else batch_dir
+                    _check_directory(batch_dir.resolve(), ep_master_dir.absolute())
                     shared_master_paths = prepare_masters(
                         stem,
                         target,
@@ -2168,12 +2103,15 @@ class MultiSpeakerMethods:
                         spk_label = bundle["speaker_label"]
                         spk_kind = bundle["kind"]
                         dest_rel = Path(bundle["root_rel"])
-                        dest_dir = (batch_dir / dest_rel).resolve()
-                        dest_dir.mkdir(parents=True, exist_ok=True)
                         acc = bundle["accepted"]
                         rej = bundle["rejected"]
                         if not acc and not rej:
                             continue
+                        dest_dir = batch_dir.resolve() / dest_rel
+                        _check_directory(batch_dir.resolve(), dest_dir)
+                        # Pending output was cleared before any masters were generated.
+                        # Never erase a role that happens to share a review directory's name.
+                        dest_dir.mkdir(parents=True, exist_ok=spk_kind == "preprocess")
                         if spk_kind == "target" and bundle["role_refs"]:
                             r_clips, _ = role_clips[spk_label]
                             save_training_context(dest_dir, target, r_clips, identity_references=bundle["role_refs"])
@@ -2192,7 +2130,10 @@ class MultiSpeakerMethods:
                             shared_master_paths=shared_master_paths,
                             cluster_report=bundle["cluster_report"],
                             stage_audit=bundle["stage_audit"],
-                            export_video_override=(spk_kind in {"target", "preprocess"} and self.options.export_video_clips),
+                            export_video_override=self.options.export_video_clips and (
+                                spk_kind in {"target", "preprocess"}
+                                or (mode == "zero_ref" and spk_kind in {"discovered", "minor"})
+                            ),
                         )
                         stat = speaker_stats.setdefault(
                             (spk_kind, spk_label),
@@ -2296,7 +2237,7 @@ class MultiSpeakerMethods:
                     if self.options.cleanup_work:
                         common.shutil.rmtree(paths["root"], ignore_errors=True)
 
-            reorganize = effective_export_all and target_count >= 2 and set(completed_indexes) == set(range(1, target_count + 1))
+            reorganize = not checkpoint.ready and effective_export_all and target_count >= 2
             if reorganize:
                 progress(0.99, "全集归并人物并回捞零散句子")
                 try:
@@ -2330,10 +2271,10 @@ class MultiSpeakerMethods:
                     all_episode_results, target_paths,
                 )
                 _save_gallery(snapshot / gallery_npz.name, snapshot / gallery_json.name, gallery, next_spk_id)
-                _write_snapshot("completed", completed_indexes, destination=snapshot)
+                _write_snapshot("finalizing", completed_indexes, destination=snapshot, ready=True)
                 _publish_reorganization(batch_dir, other_prefix, old_labels, new_labels)
-            else:
-                _write_snapshot("completed", completed_indexes)
+            elif not checkpoint.ready:
+                checkpoint.save("finalizing", completed_indexes, ready=True)
             archive_path = common.OUTPUT_ROOT / f"{batch_id}.zip"
             write_batch_archive(batch_dir, archive_path)
             speakers_sorted = tuple(
