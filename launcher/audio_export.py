@@ -151,6 +151,23 @@ def _native_clip(source, destination, start, end, options):
     return Path(destination)
 
 
+def boundary_offsets(adjustment):
+    """Use the same per-edge precision and dead zone for cuts and STT signatures."""
+    if not isinstance(adjustment, dict):
+        return 0.0, 0.0
+
+    def delta(key):
+        rounded = round(float(adjustment.get(key) or 0), 4)
+        return 0.0 if abs(rounded) <= 1e-4 else rounded
+
+    return delta("left_delta"), delta("right_delta")
+
+
+def native_clip(source, destination, start, end, **options):
+    """Clip with wave or FFmpeg without starting a Python worker."""
+    return _native_clip(source, destination, start, end, options)
+
+
 def write_sequence(source, destination, intervals):
     """Audition all clean pieces, slicing PCM WAVs in-process and falling back only for non-PCM."""
     intervals = list(intervals)
@@ -314,4 +331,3 @@ def prepare_playback_wav(
         dst.setframerate(scaled_rate)
         dst.writeframesraw(raw)
     return ((f1 - f0) / max(1, rate)) / spd
-    return Path(destination)

@@ -17,6 +17,8 @@ from launcher.training_material import (export_package, partial_intervals, parti
                                         _resolve_stem_for_row)
 from extractor.recall import MIN_TARGET_SECONDS
 
+_QUALITY_RANK = {'Review': 0, 'Silver': 1, 'Gold': 2}
+
 VALID_EXPORT_FORMATS = (
     "standard",
     "gpt_sovits",
@@ -74,6 +76,19 @@ def _srt_timestamp(seconds: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
+def _episode_scope(source_relative: str, batch_name: str = "") -> str | None:
+    rel = str(source_relative or "").replace("\\", "/").strip()
+    if not rel:
+        return batch_name or None
+    parent = Path(rel).parent
+    if parent.name in {"audio", "remaining_audio", "rejected_audio"}:
+        parent = parent.parent
+    suffix = parent.as_posix() if parent.parts else ""
+    if batch_name:
+        return f"{batch_name}/{suffix}" if suffix else batch_name
+    return suffix or None
+
+
 def _write_framework_manifests(sink, records: list[dict], speaker: str, export_format: str) -> None:
     """Write extra framework-specific index files when opted into a non-standard format."""
     if export_format in {"standard", "gpt_sovits"}:
@@ -122,16 +137,35 @@ def _write_framework_manifests(sink, records: list[dict], speaker: str, export_f
         sink.writestr("rvc_filelist.txt", "\n".join(lines) + ("\n" if lines else ""))
     elif export_format == "cleaned_srt":
         srt_blocks = []
-        cursor = 0.0
+        last_end = 0.0
+        episode_offset = 0.0
+        prev_scope = None
         for idx, rec in enumerate(records, start=1):
-            dur = float(rec.get("duration_seconds") or 0.0)
-            st = float(rec.get("source_start")) if rec.get("source_start") is not None else cursor
-            en = float(rec.get("source_end")) if rec.get("source_end") is not None else (st + dur)
+            scope = rec.get("confidence_scope")
+            if not scope:
+                scope = _episode_scope(rec.get("source_audio") or rec.get("path") or "")
+            dur = max(0.1, float(rec.get("duration_seconds") or 0.0))
+            if scope:
+                if prev_scope is not None and scope != prev_scope:
+                    episode_offset = last_end + 0.2
+                prev_scope = scope
+
+            if rec.get("source_start") is not None:
+                raw_st = float(rec["source_start"])
+                raw_en = float(rec["source_end"]) if rec.get("source_end") is not None else raw_st + dur
+                st = episode_offset + raw_st
+                en = episode_offset + raw_en
+                if st < last_end:
+                    st = last_end + (0.2 if last_end > 0 else 0.0)
+                    en = st + max(0.1, raw_en - raw_st if raw_en > raw_st else dur)
+            else:
+                st = last_end + (0.2 if last_end > 0 else 0.0)
+                en = st + dur
             if en <= st:
-                en = st + max(0.1, dur)
+                en = st + dur
+            last_end = max(last_end, en)
             txt = rec.get("text") or ""
             srt_blocks.append(f"{idx}\n{_srt_timestamp(st)} --> {_srt_timestamp(en)}\n{txt}\n")
-            cursor = max(cursor, en + 0.2)
         sink.writestr("cleaned_verified.srt", "\n".join(srt_blocks))
 
 
@@ -211,6 +245,17 @@ def _split_long_audio_valleys(audio: Path, text: str, scratch: Path, prefix: str
     return out or [(audio, text, 0.0)]
 
 
+def _conditioned_item(item, audio, duration, text, relative, *, keep=None):
+    """Measure the new waveform and retain timing only for a single source interval."""
+    qc = _quality(item["row"], audio, cropped=True, recompute=True)
+    return {
+        **item, "audio": audio, "duration": duration, "text": text, "relative": relative,
+        "qc": qc, "grade": _quality_grade(qc), "cropped": True, "whole_clip": False,
+        "keep": keep, "video_window": keep if item.get("video_window") is not None else None,
+        "word_audit": item.get("word_audit") if keep is not None else None,
+    }
+
+
 def _condition_duration_items(items: list[dict], scratch: Path, min_dur: float, max_dur: float) -> tuple[list[dict], dict]:
     """Split overlong monologues at quiet valleys and concatenate short (<min_dur) turns cleanly."""
     import numpy as np
@@ -227,19 +272,12 @@ def _condition_duration_items(items: list[dict], scratch: Path, min_dur: float, 
                 for p_idx, (p_wav, p_txt, offset) in enumerate(parts):
                     info = sf.info(str(p_wav))
                     duration = info.frames / max(1, info.samplerate)
-                    start = item["keep"][0] + offset
-                    keep_orig = (start, start + duration)
-                    expanded.append({
-                        **item,
-                        "audio": p_wav,
-                        "duration": duration,
-                        "keep": keep_orig,
-                        "video_window": keep_orig if item.get("video_window") is not None else None,
-                        "cropped": True,
-                        "whole_clip": False,
-                        "text": p_txt,
-                        "relative": f"conditioned/{item['ordinal']:06d}_s{p_idx:02d}.wav",
-                    })
+                    keep_orig = None
+                    if item.get("keep") is not None:
+                        start = item["keep"][0] + offset
+                        keep_orig = (start, start + duration)
+                    relative = f"conditioned/{item['ordinal']:06d}_p{item.get('piece_index', 1):02d}_s{p_idx:02d}.wav"
+                    expanded.append(_conditioned_item(item, p_wav, duration, p_txt, relative, keep=keep_orig))
                 continue
         expanded.append(item)
 
@@ -274,14 +312,8 @@ def _condition_duration_items(items: list[dict], scratch: Path, min_dur: float, 
         sf.write(str(out_path), joined, target_sr, subtype="PCM_16")
         combined_text = " ".join(e["text"] for e in buf if e["text"]).strip()
         first = buf[0]
-        merged.append({
-            **first,
-            "audio": out_path,
-            "video_window": None,  # Joined clips and inserted silence have no single source interval.
-            "duration": len(joined) / target_sr,
-            "text": combined_text,
-            "relative": f"conditioned/{first['ordinal']:06d}_c{len(buf):02d}.wav",
-        })
+        relative = f"conditioned/{first['ordinal']:06d}_c{concat_count:04d}_{len(buf):02d}.wav"
+        merged.append(_conditioned_item(first, out_path, len(joined) / target_sr, combined_text, relative))
         buf.clear()
 
     buf_dur = 0.0
@@ -403,16 +435,15 @@ def _audio_identity(path: Path, fallback_duration: float) -> tuple[str, float]:
 
 
 def _effective_audio_source(batch: Path, row: dict, review: dict, orig_audio: Path,
-                            adjusted: Path, *, sample_rate: int | None = None) -> tuple[Path, float, float, float]:
+                            adjusted: Path, *, sample_rate: int | None = None,
+                            fast_clip: bool = False) -> tuple[Path, float, float, float]:
     """Return the WAV, its duration and the applied deltas for both export and STT."""
+    from launcher.audio_export import boundary_offsets, native_clip, write_clip
+
     duration = max(0.0, float(row.get('end') or 0) - float(row.get('start') or 0))
     original = (orig_audio, duration, 0.0, 0.0)
-    adjustment = review.get('boundary_adjust')
-    if not isinstance(adjustment, dict):
-        return original
-    left = float(adjustment.get('left_delta') or 0)
-    right = float(adjustment.get('right_delta') or 0)
-    if abs(left) <= 1e-4 and abs(right) <= 1e-4:
+    left, right = boundary_offsets(review.get('boundary_adjust'))
+    if not (left or right):
         return original
 
     stem = _resolve_stem_for_row(batch, row, orig_audio)
@@ -422,28 +453,33 @@ def _effective_audio_source(batch: Path, row: dict, review: dict, orig_audio: Pa
     if stem is not None and base_b > base_a:
         source, start, end = stem, max(0.0, base_a + left), base_b + right
         applied_left = start - base_a
-    elif left >= 0.0 and right <= 0.0 and duration + right - left >= MIN_TARGET_SECONDS:
-        source, start, end = orig_audio, left, duration + right
-        applied_left = left
     else:
-        return original
+        clamped_left = max(0.0, left)
+        clamped_end = min(duration, duration + right)
+        if ((clamped_left > 1e-4 or duration - clamped_end > 1e-4)
+                and clamped_end - clamped_left >= MIN_TARGET_SECONDS):
+            source, start, end = orig_audio, clamped_left, clamped_end
+            applied_left = clamped_left
+        else:
+            return original
 
-    from launcher.audio_export import write_clip
+    clip_fn = native_clip if fast_clip else write_clip
     try:
-        write_clip(source, adjusted, start, end, normalize_level=True, sample_rate=sample_rate)
+        clip_fn(source, adjusted, start, end, normalize_level=True, sample_rate=sample_rate)
         # The requested right edge may extend beyond the end of the stem.
         _, actual_duration = _audio_identity(adjusted, end - start)
     except (OSError, ValueError, RuntimeError) as exc:
         logging.getLogger(__name__).warning("边界裁切失败，使用原片段 %s：%s", orig_audio, exc)
         return original
-    return adjusted, actual_duration, applied_left, right
+    applied_right = (applied_left + actual_duration) - duration
+    return adjusted, actual_duration, applied_left, applied_right
 
 
 def _quality(row: dict, audio: Path, *, cropped=False, recompute=False) -> dict:
     diagnostics = row.get('diagnostics') or {}
     diagnostics = diagnostics if isinstance(diagnostics, dict) else {}
     qc = diagnostics.get('acoustic_qc') or {}
-    if not (cropped or recompute) and isinstance(qc, dict) and qc.get('quality_grade') in {'Gold', 'Silver', 'Review'}:
+    if not (cropped or recompute) and isinstance(qc, dict) and qc.get('quality_grade') in _QUALITY_RANK:
         return qc
     try:
         import soundfile as sf
@@ -468,6 +504,11 @@ def _quality(row: dict, audio: Path, *, cropped=False, recompute=False) -> dict:
     except (ImportError, OSError, ValueError, RuntimeError):
         pass
     return {'quality_grade': 'Unknown'}
+
+
+def _quality_grade(qc: dict) -> str:
+    grade = qc.get('quality_grade')
+    return grade if grade in _QUALITY_RANK else 'Unknown'
 
 
 def _language(row: dict, fallback: str) -> str:
@@ -613,8 +654,7 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
         raise ValueError("output_mode 必须为 zip 或 folder")
     if export_format == "gpt_sovits":
         gpt_sovits_list = True
-    grades = {'Review': 0, 'Silver': 1, 'Gold': 2}
-    if min_quality_grade is not None and min_quality_grade not in grades:
+    if min_quality_grade is not None and min_quality_grade not in _QUALITY_RANK:
         raise ValueError('min_quality_grade 必须为 Gold、Silver、Review 或 None')
     if not str(speaker).strip() or any(char in str(speaker) + str(language) for char in '|\r\n'):
         raise ValueError('说话人不可为空，说话人和语言不可包含索引分隔符')
@@ -652,7 +692,7 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
         else:
             from launcher.audio_export import write_clip
             cand_items: list[dict] = []
-            identities, written = set(), set()
+            identities = set()
             for ordinal, row, orig_audio, source_relative, *_ in selected:
                 review = reviews.get(str(ordinal), {})
                 label = review['label']
@@ -702,17 +742,15 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                         text = _partial_clip_text(row, review, keep_orig, raw_keep=raw_keep_orig,
                                                   keeps_orig=keeps_orig)
                     qc = _quality(row, audio, cropped=cropped)
-                    grade = qc.get('quality_grade')
-                    grade = grade if grade in grades else 'Unknown'
-                    if min_quality_grade is not None and grades.get(grade, -1) < grades[min_quality_grade]:
+                    grade = _quality_grade(qc)
+                    if min_quality_grade is not None and _QUALITY_RANK.get(grade, -1) < _QUALITY_RANK[min_quality_grade]:
                         skipped['skipped_quality'].append(ordinal)
                         continue
                     identity, duration = _audio_identity(audio, keep_orig[1] - keep_orig[0])
-                    if identity in identities or relative in written:
+                    if identity in identities:
                         skipped['duplicate_ordinals'].append(ordinal)
                         continue
                     identities.add(identity)
-                    written.add(relative)
                     language_code = _language(row, language)
                     cand_items.append({
                         'ordinal': ordinal, 'piece_index': piece_index, 'row': row,
@@ -730,6 +768,14 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                 cand_items, conditioning_report = _condition_duration_items(
                     cand_items, temporary, float(min_duration), float(max_duration)
                 )
+                if min_quality_grade is not None:
+                    qualified = []
+                    for item in cand_items:
+                        if _QUALITY_RANK.get(item['grade'], -1) < _QUALITY_RANK[min_quality_grade]:
+                            skipped['skipped_quality'].append(item['ordinal'])
+                        else:
+                            qualified.append(item)
+                    cand_items = qualified
 
             def _emit_to_sink(sink) -> dict:
                 nonlocal exported_video_count
@@ -742,7 +788,8 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                     dependency = (getattr(exc, 'name', None) or 'acoustic_backend').split('.')[0]
                     unavailable = {'available': False, 'reason': f'{dependency}_unavailable'}
                     acoustic_dimensions = provenance = None
-                used_stems = set()
+                used_relatives: set[str] = set()
+                used_stems: set[str] = set()
                 for item in cand_items:
                     prepared = temporary / f"prepared_{item['ordinal']:06d}_{item['piece_index']:02d}_{len(records)}.wav"
                     hf_audit = ({'applied': False, 'reason': 'stem_only_policy'}
@@ -757,16 +804,16 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                     qc = item['qc']
                     source_relative = item['source_relative']
                     relative = item['relative']
+                    audio_path = Path(relative)
+                    stem = audio_path.stem
+                    suffix = 1
+                    while relative.casefold() in used_relatives or (export_video_clips and stem.casefold() in used_stems):
+                        suffix += 1
+                        stem = f"{audio_path.stem}_{suffix}"
+                        relative = audio_path.with_name(stem + audio_path.suffix).as_posix()
+                    used_relatives.add(relative.casefold())
                     if export_video_clips:
-                        audio_path = Path(relative)
-                        stem = audio_path.stem
-                        suffix = 1
-                        while stem.casefold() in used_stems:
-                            suffix += 1
-                            stem = f"{audio_path.stem}_{suffix}"
                         used_stems.add(stem.casefold())
-                        if stem != audio_path.stem:
-                            relative = audio_path.with_name(stem + audio_path.suffix).as_posix()
                         if item['video_window'] is not None:
                             exported_video_count += _write_review_video(
                                 sink, batch, manifest, row, relative, item['video_window'], item['whole_clip'], temporary)
@@ -779,13 +826,14 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                         'high_frequency_restoration': hf_audit,
                         'acoustic_qc': {key: _finite(qc.get(key)) for key in ('snr_db', 'clipping_ratio', 'effective_speech_seconds')},
                     }
-                    if export_format == 'cleaned_srt':
+                    if export_format == 'cleaned_srt' and item.get('keep') is not None:
                         origin = float(row.get('start') or 0.0)
                         rec['source_start'] = max(0.0, origin + item['keep'][0])
                         rec['source_end'] = max(0.0, origin + item['keep'][1])
                     rec['curation_features'] = acoustic_dimensions(prepared, text, language_code) if acoustic_dimensions else None
-                    scope = f"{batch.name}/{source_relative.split('/')[0]}"
-                    rec.update(provenance(row, item['keep'], scope, source_relative) if provenance else {})
+                    scope = _episode_scope(source_relative, batch.name)
+                    rec.update(provenance(row, item['keep'], scope, source_relative) if provenance else
+                               {'source_audio': source_relative, 'confidence_scope': scope})
                     records.append(rec)
                     sink.write(prepared, relative)
                     text_entry = str(Path(relative).with_suffix('.txt')).replace('\\', '/')

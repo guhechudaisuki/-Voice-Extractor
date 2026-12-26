@@ -38,22 +38,29 @@ export function mergeIntervals(intervals, duration = Infinity) {
   return merged;
 }
 
-export function computeKeepSegments(duration, intervals) {
+export function computeKeepSegments(duration, intervals, effStart = 0, effEnd = duration) {
   const dur = Math.max(0, Number(duration) || 0);
   if (dur <= 0) return [];
+  const lo = effStart !== null && effStart !== undefined && Number.isFinite(Number(effStart)) ? Number(effStart) : 0;
+  const hi = effEnd !== null && effEnd !== undefined && Number.isFinite(Number(effEnd)) ? Number(effEnd) : dur;
+  if (hi <= lo) return [];
   const merged = mergeIntervals(intervals, dur);
-  let cursor = 0;
+  let cursor = lo;
   const keeps = [];
   for (const [a, b] of merged) {
+    if (a >= hi) break;
+    if (b <= cursor) continue;
     if (a > cursor) keeps.push([cursor, a]);
     cursor = Math.max(cursor, b);
   }
-  if (cursor < dur) keeps.push([cursor, dur]);
+  if (cursor < hi) keeps.push([cursor, hi]);
   return keeps;
 }
 
-export function hasValidKeepSegment(duration, intervals) {
-  return computeKeepSegments(duration, intervals).some(([a, b]) => b - a >= _MIN_KEEP_SEC - 1e-6);
+export function hasValidKeepSegment(duration, intervals, effStart = 0, effEnd = duration) {
+  return computeKeepSegments(duration, intervals, effStart, effEnd).some(
+    ([a, b]) => b - a >= _MIN_KEEP_SEC - 1e-6
+  );
 }
 
 function _cacheSet(key, value) {
@@ -713,10 +720,23 @@ export class WaveformDeck {
       }
 
       if (kind === "left" || kind === "right") {
-        this.render();
         const changed =
           Math.abs(this.leftDelta - (this._dragOrigLeft ?? this.leftDelta)) > 1e-4 ||
           Math.abs(this.rightDelta - (this._dragOrigRight ?? this.rightDelta)) > 1e-4;
+        if (
+          changed &&
+          this.intervals.length > 0 &&
+          !hasValidKeepSegment(this.duration, this.intervals, this.effectiveStart(), this.effectiveEnd())
+        ) {
+          this.leftDelta = this._dragOrigLeft ?? this.leftDelta;
+          this.rightDelta = this._dragOrigRight ?? this.rightDelta;
+          this.callbacks.onBoundaryPreview?.(this.leftDelta, this.rightDelta);
+          this._emitTimeUpdate();
+          this.render();
+          this.callbacks.onError?.("边界调整后与混入区间重叠，剩余有效保留段不足 0.35 秒");
+          return;
+        }
+        this.render();
         if (changed) {
           this.callbacks.onBoundaryChange?.(this.leftDelta, this.rightDelta);
           this.play(this.effectiveStart(), false, { previewToEdge: false });
@@ -756,7 +776,7 @@ export class WaveformDeck {
         const b = Math.max(0, Math.min(this.duration, rawB));
         if (b - a >= 0.05) {
           const next = mergeIntervals([...this.intervals, [a, b]], this.duration);
-          if (!hasValidKeepSegment(this.duration, next)) {
+          if (!hasValidKeepSegment(this.duration, next, this.effectiveStart(), this.effectiveEnd())) {
             this.callbacks.onError?.("保留段不足 0.35 秒或污染区间覆盖了整句，请改选 [2] 整句非目标");
           } else {
             this.intervals = next;

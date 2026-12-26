@@ -164,12 +164,13 @@ export function initReviewView(container, ctx) {
     detailReqSeq: 0,
     reviewSaveSeq: 0,
     recentSavedTranscripts: new Map(),
+    pendingManualTextOrds: new Set(),
     recentSttByFile: new Map(),
     mediaVersions: new Map(),
     autoSttTimers: new Map(),
     autoSttRequestDraftSeq: new Map(),
     autoSttPending: new Map(),
-    manualEditSeqByOrd: new Map(),
+    manualEditSeqBySeg: new Map(),
   };
 
   // ============================================================================
@@ -1312,16 +1313,29 @@ export function initReviewView(container, ctx) {
     }
     state.transcriptDirtyOrd = null;
     state.transcriptDraftOrd = null;
+    state.transcriptDraftSeq += 1;
     state.transcriptSavedSeq = state.transcriptDraftSeq;
     for (const [k, prev] of Object.entries(item.snapshot || {})) {
       const ordNum = Number(k);
-      _cancelAutoEditStt(ordNum);
-      if (state.autoSttPending.has(ordNum)) {
-        state.autoSttPending.delete(ordNum);
-        const restoredSeg = (state.detail?.segments || []).find((s) => Number(s.ordinal) === ordNum);
-        if (restoredSeg) restoredSeg.stt_pending = false;
+      if (Number.isFinite(ordNum)) {
+        state.pendingManualTextOrds.add(ordNum);
       }
-      state.autoSttRequestDraftSeq.delete(ordNum);
+      const restoredSeg = (state.detail?.segments || []).find((s) => Number(s.ordinal) === ordNum);
+      const segKey = restoredSeg ? _segSttKey(restoredSeg) : _resolveSegSttKey(ordNum);
+      _cancelAutoEditStt(segKey);
+      if (restoredSeg) {
+        _clearPendingEditSttState(restoredSeg);
+      } else if (segKey) {
+        state.autoSttPending.delete(segKey);
+        state.autoSttRequestDraftSeq.delete(segKey);
+      }
+      if (segKey) {
+        state.recentSttByFile.delete(segKey);
+        state.manualEditSeqBySeg.set(segKey, state.transcriptDraftSeq);
+      }
+      if (Number.isFinite(ordNum)) {
+        state.recentSttByFile.delete(`ord:${ordNum}`);
+      }
       for (const [recentKey, recentEntry] of [...state.recentSavedTranscripts.entries()]) {
         if (recentEntry && Number(recentEntry.ordinal) === ordNum) {
           state.recentSavedTranscripts.delete(recentKey);
@@ -1371,6 +1385,8 @@ export function initReviewView(container, ctx) {
     const batchName = state.currentBatch;
     if (!batchName) return false;
     const payloadReviews = JSON.parse(JSON.stringify(state.reviews || {}));
+    const manualTextOrdinals = [...state.pendingManualTextOrds];
+    state.pendingManualTextOrds.clear();
     const draftSeq = state.transcriptDraftSeq;
     const savedOrdRaw = state.transcriptDraftOrd ?? state.transcriptDirtyOrd;
     let savedTranscriptSnapshot = null;
@@ -1403,6 +1419,7 @@ export function initReviewView(container, ctx) {
       try {
         await api.post(`/api/batches/${encodeURIComponent(batchName)}/review`, {
           reviews: payloadReviews,
+          manual_text_ordinals: manualTextOrdinals,
         });
         state.transcriptSavedSeq = Math.max(state.transcriptSavedSeq, draftSeq);
         if (state.transcriptDraftSeq === state.transcriptSavedSeq) {
@@ -1436,6 +1453,11 @@ export function initReviewView(container, ctx) {
         if (!silent) toast.success("标注已保存");
         return true;
       } catch (err) {
+        if (state.currentBatch === batchName) {
+          for (const ord of manualTextOrdinals) {
+            state.pendingManualTextOrds.add(ord);
+          }
+        }
         _setSaveIndicator("", "保存失败");
         toast.error(`保存标注失败：${err.message}`);
         return false;
@@ -1523,6 +1545,7 @@ export function initReviewView(container, ctx) {
       state.transcriptSavedSeq = state.transcriptDraftSeq;
       state.detailReqSeq += 1;
       state.recentSavedTranscripts.clear();
+      state.pendingManualTextOrds.clear();
       _clearAllAutoEditSttTimers({ clearTracking: true });
       _syncVideoSource(null);
       deck.setNeighbors([]);
@@ -1715,25 +1738,81 @@ export function initReviewView(container, ctx) {
     return Boolean(normLocal && normEvent && normLocal === normEvent);
   }
 
-  function _cancelAutoEditStt(ordinal) {
-    const ord = Number(ordinal);
-    if (!Number.isFinite(ord)) return;
-    const timer = state.autoSttTimers.get(ord);
+  function _segSttKey(seg) {
+    if (!seg || typeof seg !== "object") return "";
+    const p = String(seg.relative || seg.audio_file || seg.path || seg.file || "").replace(/\\/g, "/");
+    if (p) return p;
+    if (seg.filename) return `file:${seg.filename}`;
+    return seg.ordinal != null ? `ord:${seg.ordinal}` : "";
+  }
+
+  function _eventSttKey(ev) {
+    if (!ev || typeof ev !== "object") return "";
+    const p = String(ev.audio_file || "").replace(/\\/g, "/");
+    if (p) return p;
+    return ev.ordinal != null ? `ord:${ev.ordinal}` : "";
+  }
+
+  function _resolveSegSttKey(segOrKey) {
+    if (!segOrKey) return "";
+    if (typeof segOrKey === "string") return segOrKey;
+    if (typeof segOrKey === "object") return _segSttKey(segOrKey);
+    const ord = Number(segOrKey);
+    if (!Number.isFinite(ord)) return "";
+    const live = (state.detail?.segments || []).find((s) => Number(s.ordinal) === ord);
+    return live ? _segSttKey(live) : `ord:${ord}`;
+  }
+
+  function _locateLiveSegByKey(segKey, fallbackOrd = null, fallbackFilename = "") {
+    const segs = state.detail?.segments;
+    if (!Array.isArray(segs)) return null;
+    if (segKey) {
+      const byKey = segs.find((s) => _segSttKey(s) === segKey);
+      if (byKey) return byKey;
+    }
+    if (fallbackOrd != null && Number.isFinite(Number(fallbackOrd)) && fallbackFilename) {
+      const ordNum = Number(fallbackOrd);
+      return segs.find((s) => Number(s.ordinal) === ordNum && s.filename === fallbackFilename) || null;
+    }
+    return null;
+  }
+
+  function _cacheRecentSttEvent(ev, { blockedManual = false } = {}) {
+    const cacheKey = _eventSttKey(ev);
+    if (!cacheKey) return;
+    const now = Date.now();
+    for (const [k, rec] of state.recentSttByFile.entries()) {
+      if (now - rec.ts > 15000 || rec.ev?.batch !== state.currentBatch) {
+        state.recentSttByFile.delete(k);
+      }
+    }
+    state.recentSttByFile.set(cacheKey, {
+      ev,
+      ts: now,
+      draftSeq: state.transcriptDraftSeq,
+      blockedManual: Boolean(blockedManual),
+    });
+  }
+
+  function _cancelAutoEditStt(segOrKey) {
+    const key = _resolveSegSttKey(segOrKey);
+    if (!key) return;
+    const timer = state.autoSttTimers.get(key);
     if (timer != null) {
       window.clearTimeout(timer);
-      state.autoSttTimers.delete(ord);
+      state.autoSttTimers.delete(key);
     }
   }
 
   function _clearPendingEditSttState(seg) {
     if (!seg) return;
-    const ord = Number(seg.ordinal);
-    if (!Number.isFinite(ord)) return;
-    if (state.autoSttPending.has(ord)) {
-      state.autoSttPending.delete(ord);
+    const key = _segSttKey(seg);
+    if (!key) return;
+    if (state.autoSttPending.has(key)) {
+      state.autoSttPending.delete(key);
       seg.stt_pending = false;
     }
-    state.autoSttRequestDraftSeq.delete(ord);
+    state.autoSttRequestDraftSeq.delete(key);
   }
 
   function _clearAllAutoEditSttTimers({ clearTracking = false } = {}) {
@@ -1744,54 +1823,55 @@ export function initReviewView(container, ctx) {
     if (clearTracking) {
       state.autoSttRequestDraftSeq.clear();
       state.autoSttPending.clear();
-      state.manualEditSeqByOrd.clear();
+      state.manualEditSeqBySeg.clear();
     }
   }
 
   function _scheduleAutoEditStt(seg, { delayMs = 450 } = {}) {
     if (!seg || !state.currentBatch) return;
     const batchName = state.currentBatch;
-    const ordinal = Number(seg.ordinal);
-    if (!Number.isFinite(ordinal)) return;
+    const segKey = _segSttKey(seg);
+    if (!segKey) return;
+    const fallbackOrd = Number(seg.ordinal);
     const expectedFilename = seg.filename || "";
-    _cancelAutoEditStt(ordinal);
+    _cancelAutoEditStt(segKey);
 
     const timerId = window.setTimeout(async () => {
-      if (state.autoSttTimers.get(ordinal) === timerId) {
-        state.autoSttTimers.delete(ordinal);
+      if (state.autoSttTimers.get(segKey) === timerId) {
+        state.autoSttTimers.delete(segKey);
       }
       if (state.currentBatch !== batchName || !state.detail) return;
-      const segsBefore = state.detail.segments || [];
-      const liveBefore = segsBefore.find((s) => Number(s.ordinal) === ordinal);
+      const liveBefore = _locateLiveSegByKey(segKey, fallbackOrd, expectedFilename);
       if (!liveBefore) return;
-      if (expectedFilename && liveBefore.filename && liveBefore.filename !== expectedFilename) return;
       if (!_sttEditSignature(_rev(liveBefore))) return;
 
       const saved = await flushPendingSave();
       if (!saved) return;
       if (state.currentBatch !== batchName || !state.detail) return;
-      if (state.autoSttTimers.has(ordinal)) return;
+      if (state.autoSttTimers.has(segKey)) return;
 
-      const liveSeg = (state.detail.segments || []).find((s) => Number(s.ordinal) === ordinal);
+      const liveSeg = _locateLiveSegByKey(segKey, fallbackOrd, expectedFilename);
       if (!liveSeg) return;
-      if (expectedFilename && liveSeg.filename && liveSeg.filename !== expectedFilename) return;
+      const liveOrd = Number(liveSeg.ordinal);
+      if (!Number.isFinite(liveOrd)) return;
+      const activeKey = _segSttKey(liveSeg) || segKey;
       const sig = _sttEditSignature(_rev(liveSeg));
       if (!sig) return;
 
       const reqToken = ++autoSttSeq;
-      state.autoSttRequestDraftSeq.set(ordinal, state.transcriptDraftSeq);
-      state.autoSttPending.set(ordinal, { sig, token: reqToken });
+      state.autoSttRequestDraftSeq.set(activeKey, state.transcriptDraftSeq);
+      state.autoSttPending.set(activeKey, { sig, token: reqToken });
 
       try {
         const res = await api.post(`/api/batches/${encodeURIComponent(batchName)}/stt`, {
           scope: "current",
-          ordinal,
+          ordinal: liveOrd,
           auto: true,
         });
-        const pending = state.autoSttPending.get(ordinal);
+        const pending = state.autoSttPending.get(activeKey);
         if (Number(res?.queued || 0) > 0) {
           if (state.currentBatch !== batchName || !state.detail) return;
-          const postSeg = (state.detail.segments || []).find((s) => Number(s.ordinal) === ordinal);
+          const postSeg = _locateLiveSegByKey(activeKey, liveOrd, liveSeg.filename || expectedFilename);
           if (!postSeg) return;
           if (
             pending &&
@@ -1800,31 +1880,37 @@ export function initReviewView(container, ctx) {
           ) {
             postSeg.stt_pending = true;
             _renderVirtualRows();
-            if (Number(_seg()?.ordinal) === ordinal) {
+            if (_segSttKey(_seg()) === activeKey) {
               _setSaveIndicator("stt", "STT 识别中…");
             }
             _syncSttButton();
           }
         } else if (pending && pending.token === reqToken) {
-          state.autoSttPending.delete(ordinal);
-          state.autoSttRequestDraftSeq.delete(ordinal);
+          state.autoSttPending.delete(activeKey);
+          state.autoSttRequestDraftSeq.delete(activeKey);
         }
       } catch (err) {
-        const pending = state.autoSttPending.get(ordinal);
+        const pending = state.autoSttPending.get(activeKey);
         if (pending && pending.token === reqToken) {
-          state.autoSttPending.delete(ordinal);
-          state.autoSttRequestDraftSeq.delete(ordinal);
+          state.autoSttPending.delete(activeKey);
+          state.autoSttRequestDraftSeq.delete(activeKey);
         }
         console.debug("[review] auto edit STT skipped:", err);
       }
     }, Math.max(0, Number(delayMs) || 0));
 
-    state.autoSttTimers.set(ordinal, timerId);
+    state.autoSttTimers.set(segKey, timerId);
   }
 
   function _isSegTranscriptEmpty(seg) {
     if (!seg) return false;
     const rev = _rev(seg);
+    if (rev?.label === "partial") {
+      return !String(rev.partial_text ?? "").trim();
+    }
+    if (_sttEditSignature(rev)) {
+      return !String(rev?.revised_text ?? "").trim();
+    }
     const revised = rev && rev.revised_text != null ? String(rev.revised_text).trim() : "";
     const text = seg.text != null ? String(seg.text).trim() : "";
     const whisperVal = seg.whisper_text ?? seg.row?.whisper_text;
@@ -1833,14 +1919,7 @@ export function initReviewView(container, ctx) {
   }
 
   function _isSegCurrentSttEligible(seg) {
-    if (!seg || seg.stt_pending) return false;
-    if (_isSegTranscriptEmpty(seg)) return true;
-    const rev = _rev(seg);
-    if (!_sttEditSignature(rev)) return false;
-    if (rev?.label === "partial") {
-      return !String(rev.partial_text ?? "").trim();
-    }
-    return !String(rev?.revised_text ?? "").trim();
+    return Boolean(seg && !seg.stt_pending && _isSegTranscriptEmpty(seg));
   }
 
   function _computeSttNeed() {
@@ -1892,33 +1971,49 @@ export function initReviewView(container, ctx) {
     const batchName = state.currentBatch;
     const targetOrd = scope === "current" && ordinal != null ? Number(ordinal) : null;
     const body = { scope };
+    const initialTargetSeg =
+      targetOrd != null ? (state.detail?.segments || []).find((s) => Number(s.ordinal) === targetOrd) : null;
+    let targetKey = initialTargetSeg ? _segSttKey(initialTargetSeg) : "";
+    const targetFilename = initialTargetSeg?.filename || "";
     if (targetOrd != null) {
       body.ordinal = targetOrd;
-      _cancelAutoEditStt(targetOrd);
+      _cancelAutoEditStt(targetKey || targetOrd);
     }
     sttTriggerBusy = true;
     const btn = container.querySelector("#rev-run-stt-btn");
     if (btn) btn.disabled = true;
     let manualEditToken = 0;
     let manualEditSig = "";
+    const clearManualPending = () => {
+      if (targetKey && manualEditToken && state.autoSttPending.get(targetKey)?.token === manualEditToken) {
+        state.autoSttPending.delete(targetKey);
+        state.autoSttRequestDraftSeq.delete(targetKey);
+      }
+    };
     try {
       await flushPendingSave();
+      const requestDraftSeq = state.transcriptDraftSeq;
       if (targetOrd != null && state.currentBatch === batchName && state.detail) {
-        const targetSeg = (state.detail.segments || []).find((s) => Number(s.ordinal) === targetOrd);
-        const editSig = targetSeg ? _sttEditSignature(_rev(targetSeg)) : "";
-        state.autoSttRequestDraftSeq.set(targetOrd, state.transcriptDraftSeq);
-        if (editSig) {
-          manualEditToken = ++autoSttSeq;
-          manualEditSig = editSig;
-          state.autoSttPending.set(targetOrd, { sig: editSig, token: manualEditToken });
+        const targetSeg =
+          _locateLiveSegByKey(targetKey, targetOrd, targetFilename) ||
+          (state.detail.segments || []).find((s) => Number(s.ordinal) === targetOrd);
+        if (targetSeg) {
+          targetKey = _segSttKey(targetSeg);
+          body.ordinal = Number(targetSeg.ordinal);
+          const editSig = _sttEditSignature(_rev(targetSeg));
+          if (targetKey) {
+            state.autoSttRequestDraftSeq.set(targetKey, requestDraftSeq);
+            if (editSig) {
+              manualEditToken = ++autoSttSeq;
+              manualEditSig = editSig;
+              state.autoSttPending.set(targetKey, { sig: editSig, token: manualEditToken });
+            }
+          }
         }
       }
       const res = await api.post(`/api/batches/${encodeURIComponent(batchName)}/stt`, body);
       if (res && res.needs_install) {
-        if (targetOrd != null && manualEditToken && state.autoSttPending.get(targetOrd)?.token === manualEditToken) {
-          state.autoSttPending.delete(targetOrd);
-          state.autoSttRequestDraftSeq.delete(targetOrd);
-        }
+        clearManualPending();
         openInstallModal?.(res, {
           onInstalled: () => triggerBatchStt(scope, ordinal),
         });
@@ -1927,17 +2022,19 @@ export function initReviewView(container, ctx) {
       if (res && res.started) {
         const ordSet = new Set(Array.isArray(res.ordinals) ? res.ordinals.map(Number) : []);
         const queued = Number(res.queued ?? ordSet.size);
-        if (targetOrd != null && queued > 0 && ordSet.size === 0) {
-          ordSet.add(targetOrd);
+        if (body.ordinal != null && queued > 0 && ordSet.size === 0) {
+          ordSet.add(Number(body.ordinal));
         }
         if (state.currentBatch === batchName && Array.isArray(state.detail?.segments)) {
           for (const s of state.detail.segments) {
             const sOrd = Number(s.ordinal);
             if (!ordSet.has(sOrd)) continue;
+            const sKey = _segSttKey(s);
             if (scope === "current") {
               if (manualEditToken) {
-                const pending = state.autoSttPending.get(sOrd);
+                const pending = sKey ? state.autoSttPending.get(sKey) : null;
                 if (
+                  sKey === targetKey &&
                   pending &&
                   pending.token === manualEditToken &&
                   _sttEditSigMatches(_sttEditSignature(_rev(s)), manualEditSig)
@@ -1948,7 +2045,20 @@ export function initReviewView(container, ctx) {
                 s.stt_pending = true;
               }
             } else if (_isSegTranscriptEmpty(s)) {
-              s.stt_pending = true;
+              const editSig = _sttEditSignature(_rev(s));
+              if (editSig && sKey) {
+                const existingPending = state.autoSttPending.get(sKey);
+                if (
+                  !state.autoSttTimers.has(sKey) &&
+                  (!existingPending || _sttEditSigMatches(existingPending.sig, editSig))
+                ) {
+                  state.autoSttRequestDraftSeq.set(sKey, requestDraftSeq);
+                  state.autoSttPending.set(sKey, { sig: editSig, token: existingPending?.token || ++autoSttSeq });
+                  s.stt_pending = true;
+                }
+              } else {
+                s.stt_pending = true;
+              }
             }
           }
           _renderVirtualRows();
@@ -1960,21 +2070,14 @@ export function initReviewView(container, ctx) {
         if (queued > 0) {
           toast.info(`已提交 ${queued} 句后台台词识别`, 2400);
         } else {
-          if (targetOrd != null && manualEditToken && state.autoSttPending.get(targetOrd)?.token === manualEditToken) {
-            state.autoSttPending.delete(targetOrd);
-            state.autoSttRequestDraftSeq.delete(targetOrd);
-          }
+          clearManualPending();
           toast.info("没有需要补跑识别的片段", 2200);
         }
-      } else if (targetOrd != null && manualEditToken && state.autoSttPending.get(targetOrd)?.token === manualEditToken) {
-        state.autoSttPending.delete(targetOrd);
-        state.autoSttRequestDraftSeq.delete(targetOrd);
+      } else {
+        clearManualPending();
       }
     } catch (err) {
-      if (targetOrd != null && manualEditToken && state.autoSttPending.get(targetOrd)?.token === manualEditToken) {
-        state.autoSttPending.delete(targetOrd);
-        state.autoSttRequestDraftSeq.delete(targetOrd);
-      }
+      clearManualPending();
       toast.error(`启动台词识别失败：${err.message}`);
     } finally {
       sttTriggerBusy = false;
@@ -2142,7 +2245,19 @@ export function initReviewView(container, ctx) {
       state.transcriptDraftOrd = null;
       state.transcriptSavedSeq = state.transcriptDraftSeq;
       state.recentSavedTranscripts.clear();
+      state.pendingManualTextOrds.clear();
     }
+    if (!batchChanged && (state.autoSttPending.size > 0 || state.autoSttRequestDraftSeq.size > 0)) {
+      const liveKeys = new Set((detail.segments || []).map(_segSttKey).filter(Boolean));
+      for (const key of [...state.autoSttPending.keys()]) {
+        if (!liveKeys.has(key)) state.autoSttPending.delete(key);
+      }
+      for (const key of [...state.autoSttRequestDraftSeq.keys()]) {
+        if (!liveKeys.has(key)) state.autoSttRequestDraftSeq.delete(key);
+      }
+    }
+    const recentSavedAppliedKeys = new Set();
+    let mergedPendingDraftKey = "";
     if (
       !batchChanged &&
       !discardLocalDraft &&
@@ -2162,6 +2277,8 @@ export function initReviewView(container, ctx) {
         const matchKey = `${Number(entry.ordinal)}\0${String(entry.filename || "")}`;
         const targetSeg = segByKey.get(matchKey);
         if (!targetSeg) continue;
+        const sKey = _segSttKey(targetSeg);
+        if (sKey) recentSavedAppliedKeys.add(sKey);
         const key = String(targetSeg.ordinal);
         const srvRev =
           state.reviews[key] && typeof state.reviews[key] === "object"
@@ -2197,6 +2314,9 @@ export function initReviewView(container, ctx) {
         const field = isPartial ? "partial_text" : "revised_text";
         const localVal = pendingDraft.entry[field];
         const srvVal = srvRev[field];
+        if (localVal !== undefined) {
+          mergedPendingDraftKey = _segSttKey(targetSeg);
+        }
         if (localVal !== undefined && localVal !== srvVal) {
           const mergedRev = { ...srvRev, [field]: localVal };
           if (isPartial) {
@@ -2208,6 +2328,9 @@ export function initReviewView(container, ctx) {
           state.reviews[pendingDraft.key] = mergedRev;
           state.transcriptDirtyOrd = pendingDraft.ordinal;
           state.transcriptDraftOrd = pendingDraft.ordinal;
+          if (Number.isFinite(pendingDraft.ordinal)) {
+            state.pendingManualTextOrds.add(pendingDraft.ordinal);
+          }
           scheduleSaveReviews(350);
         } else if (pendingDraft.hasUnsavedTranscript) {
           state.transcriptSavedSeq = Math.max(state.transcriptSavedSeq, pendingDraft.draftSeq);
@@ -2248,25 +2371,104 @@ export function initReviewView(container, ctx) {
         const matchedIdx = _findSegmentIndexForSttEvent(rec.ev);
         if (matchedIdx >= 0) {
           const s = detail.segments[matchedIdx];
+          const sKey = _segSttKey(s);
           const recTarget = rec.ev.target_field || "text";
+          const manualSeq = (sKey && state.manualEditSeqBySeg.get(sKey)) || 0;
+          const editedAfterEvent = rec.draftSeq != null && manualSeq > rec.draftSeq;
+          const blockedByLocalManual =
+            Boolean(rec.blockedManual) ||
+            (mergedPendingDraftKey && sKey === mergedPendingDraftKey) ||
+            (sKey && recentSavedAppliedKeys.has(sKey)) ||
+            editedAfterEvent;
           if (recTarget === "revised_text" || recTarget === "partial_text") {
+            const ordStr = String(s.ordinal);
             const localSig = _sttEditSignature(_rev(s));
-            if (rec.ev.status === "running" && _sttEditSigMatches(localSig, rec.ev.edit_sig)) {
+            const sigMatches = _sttEditSigMatches(localSig, rec.ev.edit_sig);
+            const pendingInfo = sKey ? state.autoSttPending.get(sKey) : undefined;
+            const hasNewerPending = Boolean(
+              pendingInfo &&
+                pendingInfo.sig &&
+                rec.ev.edit_sig != null &&
+                rec.ev.edit_sig !== "" &&
+                !_sttEditSigMatches(pendingInfo.sig, rec.ev.edit_sig)
+            );
+            if (rec.ev.status === "running" && sigMatches) {
               s.stt_pending = true;
-            } else if (rec.ev.status === "cancelled" || rec.ev.status === "error") {
+            } else if (rec.ev.status === "done" && !hasNewerPending) {
+              if (sKey && pendingInfo && (!rec.ev.edit_sig || _sttEditSigMatches(pendingInfo.sig, rec.ev.edit_sig))) {
+                state.autoSttPending.delete(sKey);
+                state.autoSttRequestDraftSeq.delete(sKey);
+              }
+              if (sigMatches) {
+                if (!blockedByLocalManual) {
+                  const nextText = String(rec.ev.text || "");
+                  const srvRev = state.reviews[ordStr];
+                  const samePartialTexts =
+                    recTarget !== "partial_text" ||
+                    (!Array.isArray(rec.ev.partial_texts)
+                      ? !Array.isArray(srvRev?.partial_texts)
+                      : JSON.stringify(srvRev?.partial_texts || null) === JSON.stringify(rec.ev.partial_texts));
+                  const alreadyApplied = Boolean(
+                    srvRev &&
+                      (recTarget === "revised_text"
+                        ? srvRev.revised_text === nextText && Boolean(srvRev.boundary_stt_auto)
+                        : srvRev.partial_text === nextText && Boolean(srvRev.partial_stt_auto) && samePartialTexts)
+                  );
+                  if (!alreadyApplied) {
+                    const rev =
+                      srvRev && typeof srvRev === "object"
+                        ? srvRev
+                        : { ordinal: s.ordinal, filename: s.filename };
+                    if (!rev.filename && s.filename) rev.filename = s.filename;
+                    if (recTarget === "revised_text") {
+                      rev.revised_text = nextText;
+                      rev.boundary_stt_auto = true;
+                    } else {
+                      rev.partial_text = nextText;
+                      rev.partial_stt_auto = true;
+                      if (Array.isArray(rec.ev.partial_texts)) {
+                        rev.partial_texts = rec.ev.partial_texts;
+                      } else {
+                        delete rev.partial_texts;
+                      }
+                    }
+                    state.reviews[ordStr] = rev;
+                  }
+                }
+                s.stt_pending = false;
+              } else if (!localSig) {
+                s.stt_pending = false;
+              }
+            } else if ((rec.ev.status === "cancelled" || rec.ev.status === "error") && !hasNewerPending) {
+              if (sKey && pendingInfo && (!rec.ev.edit_sig || _sttEditSigMatches(pendingInfo.sig, rec.ev.edit_sig))) {
+                state.autoSttPending.delete(sKey);
+                state.autoSttRequestDraftSeq.delete(sKey);
+              }
               s.stt_pending = false;
             }
           } else if (rec.ev.status === "running" && !s.text) {
             s.stt_pending = true;
           } else if (rec.ev.status === "done") {
             s.stt_pending = false;
-            const nextText = String(rec.ev.text || "");
-            s.text = nextText;
-            s.raw_text = nextText;
-            if (s.row && typeof s.row === "object") s.row.text = nextText;
-            if (rec.ev.language) {
-              s.language = rec.ev.language;
-              if (s.row && typeof s.row === "object") s.row.language = rec.ev.language;
+            if (!blockedByLocalManual) {
+              const nextText = String(rec.ev.text || "");
+              s.text = nextText;
+              s.raw_text = nextText;
+              if (s.row && typeof s.row === "object") s.row.text = nextText;
+              if (rec.ev.language) {
+                s.language = rec.ev.language;
+                if (s.row && typeof s.row === "object") s.row.language = rec.ev.language;
+              }
+              const rev = _rev(s);
+              if (
+                nextText &&
+                rev &&
+                rev.revised_text !== undefined &&
+                rev.revised_text !== null &&
+                String(rev.revised_text).trim() === ""
+              ) {
+                delete rev.revised_text;
+              }
             }
           } else if (rec.ev.status === "error" || rec.ev.status === "cancelled") {
             s.stt_pending = false;
@@ -3218,14 +3420,12 @@ export function initReviewView(container, ctx) {
     }
 
     const targetPad = Number(Math.max(0, Math.min(maxPad, parsed)).toFixed(2));
-    if (inputEl) inputEl.value = _formatPadValue(targetPad);
     const unchanged = !forceReload && Math.abs(targetPad - state.activeContextPad) < 1e-4;
-
-    state.contextPad = targetPad;
-    state.contextPadCustomized = true;
-    state.activeContextPad = targetPad;
-
     if (unchanged) {
+      if (inputEl) inputEl.value = _formatPadValue(targetPad);
+      state.contextPad = targetPad;
+      state.contextPadCustomized = true;
+      state.activeContextPad = targetPad;
       _renderContextControls(seg);
       return;
     }
@@ -3245,13 +3445,31 @@ export function initReviewView(container, ctx) {
     const clampedL = lDel < -newEffPadLeft - 1e-4 ? -newEffPadLeft : lDel;
     const clampedR = rDel > newEffPadRight + 1e-4 ? newEffPadRight : rDel;
     const wasClamped = Math.abs(clampedL - lDel) > 1e-4 || Math.abs(clampedR - rDel) > 1e-4;
+    const nextL = Math.abs(clampedL) <= 1e-4 ? 0 : Number(clampedL.toFixed(4));
+    const nextR = Math.abs(clampedR) <= 1e-4 ? 0 : Number(clampedR.toFixed(4));
+
+    if (wasClamped && rev && rev.label === "partial") {
+      const baseDur =
+        coreEnd > coreStart ? coreEnd - coreStart : Number(deck.duration) || Number(seg.duration) || 0;
+      if (!hasValidKeepSegment(baseDur, _getIntervals(rev), nextL, baseDur + nextR)) {
+        if (inputEl) inputEl.value = _formatPadValue(state.activeContextPad);
+        _renderContextControls(seg);
+        toast.warn("缩小窗口后边界收敛将使部分混入有效保留段不足 0.35 秒，请先清除混入或放宽窗口");
+        return;
+      }
+    }
+
+    if (inputEl) inputEl.value = _formatPadValue(targetPad);
+    state.contextPad = targetPad;
+    state.contextPadCustomized = true;
+    state.activeContextPad = targetPad;
 
     if (wasClamped && rev) {
       _pushUndo([ordStr]);
-      lDel = Math.abs(clampedL) <= 1e-4 ? 0 : Number(clampedL.toFixed(4));
-      rDel = Math.abs(clampedR) <= 1e-4 ? 0 : Number(clampedR.toFixed(4));
+      lDel = nextL;
+      rDel = nextR;
       if (lDel === 0 && rDel === 0) {
-        _cancelAutoEditStt(seg.ordinal);
+        _cancelAutoEditStt(seg);
         delete rev.boundary_adjust;
         if (rev.boundary_stt_auto) {
           delete rev.revised_text;
@@ -3512,6 +3730,26 @@ export function initReviewView(container, ctx) {
   // Review Mutations (Decisions, Boundaries, Partial Intervals, Transcript)
   // ============================================================================
 
+  function _segEffectiveBounds(seg, rev) {
+    const segPath = seg ? seg.path || seg.file || seg.audio_file || "" : "";
+    if (segPath && deck.path === segPath && deck.duration > 0) {
+      return { dur: deck.duration, effStart: deck.effectiveStart(), effEnd: deck.effectiveEnd() };
+    }
+    const dur = Math.max(0, Number(seg?.duration || 0));
+    const adj = rev?.boundary_adjust && typeof rev.boundary_adjust === "object" ? rev.boundary_adjust : null;
+    const ctx = seg?.context && seg.context.available && seg.context.stem_path ? seg.context : null;
+    const lRaw = Number(adj?.left_delta || 0);
+    const rRaw = Number(adj?.right_delta || 0);
+    const minLeft = ctx ? -Math.max(0, Number(ctx.core_start) || 0) : 0;
+    const maxRight = ctx ? Math.max(0, (Number(ctx.stem_duration) || 0) - (Number(ctx.core_end) || 0)) : 0;
+    const effStart = Math.max(minLeft, Math.min(dur + maxRight - 0.05, ctx ? lRaw : Math.max(0, lRaw)));
+    const effEnd = Math.max(
+      effStart + 0.05,
+      Math.min(dur + maxRight, dur + (ctx ? rRaw : Math.min(0, rRaw)))
+    );
+    return { dur, effStart, effEnd };
+  }
+
   function _handleBoundaryChange(leftDelta, rightDelta) {
     const seg = _seg();
     if (!seg) return;
@@ -3528,7 +3766,7 @@ export function initReviewView(container, ctx) {
     const cleanR = Math.abs(Number(rightDelta) || 0) <= 1e-4 ? 0 : Number(Number(rightDelta).toFixed(4));
     const isZero = cleanL === 0 && cleanR === 0;
     if (isZero) {
-      _cancelAutoEditStt(seg.ordinal);
+      _cancelAutoEditStt(seg);
       delete entry.boundary_adjust;
       if (entry.boundary_stt_auto) {
         delete entry.revised_text;
@@ -3577,8 +3815,13 @@ export function initReviewView(container, ctx) {
       toast.info("当前已是原始边界", 1500);
       return;
     }
+    const dur = deck.duration || seg.duration || 0;
+    if (prev?.label === "partial" && !hasValidKeepSegment(dur, _getIntervals(prev), 0, dur)) {
+      toast.warn("重置回原始边界后与混入区间重叠，剩余有效保留段不足 0.35 秒");
+      return;
+    }
 
-    _cancelAutoEditStt(seg.ordinal);
+    _cancelAutoEditStt(seg);
     _pushUndo([ordStr]);
     if (prev) {
       if (prev.boundary_adjust) {
@@ -3626,9 +3869,10 @@ export function initReviewView(container, ctx) {
       toast.warn("请先选择归属人物，再标记部分混入");
       return;
     }
-    const dur = deck.duration || seg.duration || 0;
+    const prev = state.reviews[ordStr] || {};
+    const { dur, effStart, effEnd } = _segEffectiveBounds(seg, prev);
     const merged = mergeIntervals(intervals, dur);
-    if (!merged.length || !hasValidKeepSegment(dur, merged)) {
+    if (!merged.length || !hasValidKeepSegment(dur, merged, effStart, effEnd)) {
       toast.warn(
         _isSpeakerAttributionView()
           ? "保留段不足 0.35 秒或污染区间覆盖了整句，请改标重叠或跳过"
@@ -3638,7 +3882,6 @@ export function initReviewView(container, ctx) {
       return;
     }
     _pushUndo([ordStr]);
-    const prev = state.reviews[ordStr] || {};
     const nextPartialText = prev.partial_stt_auto ? "" : prev.partial_text || "";
     state.reviews[ordStr] = {
       ...(prev.revised_text !== undefined ? { revised_text: prev.revised_text } : {}),
@@ -3666,7 +3909,7 @@ export function initReviewView(container, ctx) {
     if (!seg) return;
     const ordStr = String(seg.ordinal);
     const prev = state.reviews[ordStr];
-    _cancelAutoEditStt(seg.ordinal);
+    _cancelAutoEditStt(seg);
     let hasNonZeroBoundary = false;
     if (prev && prev.label === "partial") {
       _pushUndo([ordStr]);
@@ -3684,9 +3927,7 @@ export function initReviewView(container, ctx) {
       } else {
         state.reviews[ordStr] = next;
       }
-      if (!hasNonZeroBoundary) {
-        _clearPendingEditSttState(seg);
-      }
+      _clearPendingEditSttState(seg);
       scheduleSaveReviews(150);
     } else if (!_sttEditSignature(prev)) {
       _clearPendingEditSttState(seg);
@@ -3734,9 +3975,12 @@ export function initReviewView(container, ctx) {
     if (prev.boundary_adjust) entry.boundary_adjust = prev.boundary_adjust;
     if (prev.notes !== undefined && prev.notes !== null) entry.notes = prev.notes;
     state.reviews[ordStr] = entry;
+    const shouldRetranscribeBoundary = Boolean(
+      prev.label === "partial" && !REJECT_LABELS.has(label) && _sttEditSignature(entry)
+    );
     if (prev.label === "partial" || REJECT_LABELS.has(label)) {
-      _cancelAutoEditStt(seg.ordinal);
-      if (REJECT_LABELS.has(label) || !_sttEditSignature(entry)) {
+      _cancelAutoEditStt(seg);
+      if (REJECT_LABELS.has(label) || !_sttEditSignature(entry) || shouldRetranscribeBoundary) {
         _clearPendingEditSttState(seg);
       }
     }
@@ -3745,6 +3989,9 @@ export function initReviewView(container, ctx) {
     _rebuildFiltered(true);
     _renderDeck();
     scheduleSaveReviews(200);
+    if (shouldRetranscribeBoundary) {
+      _scheduleAutoEditStt(seg);
+    }
 
     if (store.settings.auto_next_on_rate) {
       if (state.filteredIndices.includes(state.currentSegIndex)) {
@@ -3769,7 +4016,7 @@ export function initReviewView(container, ctx) {
     if (!prev?.label) return;
 
     const wasPartial = prev.label === "partial";
-    _cancelAutoEditStt(seg.ordinal);
+    _cancelAutoEditStt(seg);
     _pushUndo([ordStr]);
     const next = { ...prev };
     delete next.label;
@@ -3785,7 +4032,7 @@ export function initReviewView(container, ctx) {
     } else {
       state.reviews[ordStr] = next;
     }
-    if (!hasNonZeroBoundary) {
+    if (wasPartial || !hasNonZeroBoundary) {
       _clearPendingEditSttState(seg);
     }
 
@@ -3897,7 +4144,7 @@ export function initReviewView(container, ctx) {
   async function _openPartialModal(seg, prev) {
     const existing = _getIntervals(prev);
     const defaultVal = existing.map(([a, b]) => `${Number(a).toFixed(2)}-${Number(b).toFixed(2)}`).join("; ");
-    const dur = deck.duration || seg.duration || 0;
+    const { dur } = _segEffectiveBounds(seg, prev);
 
     modal.open({
       title: `标记部分混入 #${String(seg.ordinal).padStart(3, "0")}`,
@@ -3928,6 +4175,10 @@ export function initReviewView(container, ctx) {
               toast.warn("请输入至少一个污染区间，或改用波形拖拽标记");
               return;
             }
+            const ordStr = String(seg.ordinal);
+            const prevLive = state.reviews[ordStr] || prev || {};
+            const { dur: liveDur, effStart, effEnd } = _segEffectiveBounds(seg, prevLive);
+            const checkDur = liveDur || dur;
             const parsed = [];
             for (const part of raw.split(/[;；]/)) {
               const m = part.trim().match(/^(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)$/);
@@ -3937,14 +4188,14 @@ export function initReviewView(container, ctx) {
               }
               const a = Number(m[1]);
               const b = Number(m[2]);
-              if (!(0 <= a && a < b && b <= dur + 0.02)) {
-                toast.error(`区间 ${a}-${b} 超出片段范围 (0–${dur.toFixed(2)}s)`);
+              if (!(0 <= a && a < b && b <= checkDur + 0.02)) {
+                toast.error(`区间 ${a}-${b} 超出片段范围 (0–${checkDur.toFixed(2)}s)`);
                 return;
               }
-              parsed.push([a, Math.min(b, dur)]);
+              parsed.push([a, Math.min(b, checkDur)]);
             }
-            const merged = mergeIntervals(parsed, dur);
-            if (!hasValidKeepSegment(dur, merged)) {
+            const merged = mergeIntervals(parsed, checkDur);
+            if (!hasValidKeepSegment(checkDur, merged, effStart, effEnd)) {
               toast.error(
                 _isSpeakerAttributionView()
                   ? "保留段不足 0.35 秒或覆盖了整句，请改标重叠或跳过"
@@ -3952,8 +4203,6 @@ export function initReviewView(container, ctx) {
               );
               return;
             }
-            const ordStr = String(seg.ordinal);
-            const prevLive = state.reviews[ordStr] || prev || {};
             const prevIntervalsNorm =
               prevLive.label === "partial"
                 ? _getIntervals(prevLive)
@@ -3997,18 +4246,26 @@ export function initReviewView(container, ctx) {
             }
             state.reviews[ordStr] = nextReview;
 
+            const ordNum = Number(seg.ordinal);
+            const segKey = _segSttKey(seg);
             if (intervalsChanged && trimmedPText === "") {
               _scheduleAutoEditStt(seg);
             } else if (trimmedPText !== "" && !unchangedAutoPartial) {
-              const ordNum = Number(seg.ordinal);
-              _cancelAutoEditStt(ordNum);
+              _cancelAutoEditStt(segKey || seg);
               _clearPendingEditSttState(seg);
               state.transcriptDraftSeq += 1;
               state.transcriptDraftOrd = seg.ordinal;
-              state.manualEditSeqByOrd.set(ordNum, state.transcriptDraftSeq);
+              if (segKey) state.manualEditSeqBySeg.set(segKey, state.transcriptDraftSeq);
+              if (Number.isFinite(ordNum)) state.pendingManualTextOrds.add(ordNum);
             } else if (!intervalsChanged && trimmedPText === "") {
-              _cancelAutoEditStt(seg.ordinal);
+              _cancelAutoEditStt(segKey || seg);
               _clearPendingEditSttState(seg);
+              if (String(prevLive.partial_text ?? "").trim() !== "") {
+                state.transcriptDraftSeq += 1;
+                state.transcriptDraftOrd = seg.ordinal;
+                if (segKey) state.manualEditSeqBySeg.set(segKey, state.transcriptDraftSeq);
+                if (Number.isFinite(ordNum)) state.pendingManualTextOrds.add(ordNum);
+              }
             }
 
             deck.setIntervals(merged);
@@ -4115,6 +4372,8 @@ export function initReviewView(container, ctx) {
         state.transcriptSavedSeq = state.transcriptDraftSeq;
         state.detailReqSeq += 1;
         state.recentSavedTranscripts.clear();
+        state.pendingManualTextOrds.clear();
+        state.recentSttByFile.clear();
         _rebuildFiltered(true);
         _renderDeck();
       }
@@ -6437,7 +6696,7 @@ export function initReviewView(container, ctx) {
     state.segmentOpBusy = true;
     _syncSegmentOpButtons();
     try {
-      _cancelAutoEditStt(prevOrd);
+      _cancelAutoEditStt(seg);
       _clearPendingEditSttState(seg);
       const saved = await flushPendingSave();
       if (!saved) return;
@@ -6492,32 +6751,54 @@ export function initReviewView(container, ctx) {
   function _findSegmentIndexForSttEvent(ev) {
     const segs = state.detail?.segments;
     if (!Array.isArray(segs) || !ev) return -1;
-    const evFile = String(ev.audio_file || "").replace(/\\/g, "/");
-    const evBase = evFile ? basename(evFile) : "";
-    if (evFile) {
-      const byRel = segs.findIndex((s) => String(s.relative || "").replace(/\\/g, "/") === evFile);
-      if (byRel >= 0) return byRel;
-      if (evBase) {
-        const byBase = segs.findIndex((s) => (s.filename || basename(s.path || s.audio_file || "")) === evBase);
-        if (byBase >= 0) return byBase;
+    const norm = (v) => String(v || "").replace(/\\/g, "/");
+    const evFile = norm(ev.audio_file);
+    const evOrd = ev.ordinal != null && String(ev.ordinal).trim() !== "" ? Number(ev.ordinal) : NaN;
+    const matchOrd = (s) => s?.ordinal != null && String(s.ordinal).trim() !== "" && Number(s.ordinal) === evOrd;
+    const pick = (indices) => {
+      if (indices.length === 1) return indices[0];
+      if (indices.length > 1 && Number.isFinite(evOrd)) {
+        const hit = indices.find((i) => matchOrd(segs[i]));
+        if (hit !== undefined) return hit;
       }
+      return -1;
+    };
+    if (evFile) {
+      const matchAll = (pred) => {
+        const indices = [];
+        for (let i = 0; i < segs.length; i += 1) {
+          if (segs[i] && pred(segs[i])) indices.push(i);
+        }
+        return indices;
+      };
+      const byExact = matchAll(
+        (s) => norm(s.relative) === evFile || norm(s.audio_file) === evFile || norm(s.file) === evFile || norm(s.path) === evFile
+      );
+      if (byExact.length) return pick(byExact);
+
+      const suffix = evFile.startsWith("/") ? evFile : `/${evFile}`;
+      const bySuffix = matchAll((s) => norm(s.path).endsWith(suffix));
+      if (bySuffix.length) return pick(bySuffix);
+
+      const evBase = basename(evFile);
+      return evBase
+        ? pick(matchAll((s) => (s.filename || basename(s.relative || s.path || s.audio_file || "")) === evBase))
+        : -1;
     }
-    if (ev.ordinal != null) {
-      return segs.findIndex((s) => s.ordinal === Number(ev.ordinal));
-    }
-    return -1;
+    return Number.isFinite(evOrd) ? segs.findIndex(matchOrd) : -1;
   }
 
   function _handleSegmentSttEvent(ev) {
     if (!ev || ev.batch !== state.currentBatch || !state.detail) return;
+    const eventKey = _eventSttKey(ev);
     const segIdx = _findSegmentIndexForSttEvent(ev);
     if (segIdx < 0) {
-      const cacheKey = String(ev.audio_file || "").replace(/\\/g, "/") || `ord:${ev.ordinal}`;
-      state.recentSttByFile.set(cacheKey, { ev, ts: Date.now() });
+      _cacheRecentSttEvent(ev);
       return;
     }
 
     const seg = state.detail.segments[segIdx];
+    const segKey = _segSttKey(seg);
     const isCurrent = segIdx === state.currentSegIndex;
     const targetField = ev.target_field || "text";
     const isEditField = targetField === "revised_text" || targetField === "partial_text";
@@ -6528,7 +6809,7 @@ export function initReviewView(container, ctx) {
       const curRev = state.reviews[ordStr];
       const localSig = _sttEditSignature(curRev);
       const sigMatches = _sttEditSigMatches(localSig, ev.edit_sig);
-      const pendingInfo = state.autoSttPending.get(segOrd);
+      const pendingInfo = segKey ? state.autoSttPending.get(segKey) : undefined;
       const hasNewerPending = Boolean(
         pendingInfo &&
           pendingInfo.sig &&
@@ -6539,9 +6820,10 @@ export function initReviewView(container, ctx) {
 
       if (ev.status === "running") {
         if (!sigMatches) return;
+        if (eventKey) state.recentSttByFile.delete(eventKey);
         seg.stt_pending = true;
-        if (!pendingInfo || !_sttEditSigMatches(pendingInfo.sig, ev.edit_sig)) {
-          state.autoSttPending.set(segOrd, { sig: localSig, token: pendingInfo?.token ?? 0 });
+        if (segKey && (!pendingInfo || !_sttEditSigMatches(pendingInfo.sig, ev.edit_sig))) {
+          state.autoSttPending.set(segKey, { sig: localSig, token: pendingInfo?.token ?? 0 });
         }
         _renderVirtualRows();
         if (isCurrent) {
@@ -6553,12 +6835,13 @@ export function initReviewView(container, ctx) {
 
       if (ev.status === "cancelled") {
         if (hasNewerPending) return;
+        if (eventKey) state.recentSttByFile.delete(eventKey);
         seg.stt_pending = false;
-        if (pendingInfo && (!ev.edit_sig || _sttEditSigMatches(pendingInfo.sig, ev.edit_sig))) {
-          state.autoSttPending.delete(segOrd);
+        if (segKey && pendingInfo && (!ev.edit_sig || _sttEditSigMatches(pendingInfo.sig, ev.edit_sig))) {
+          state.autoSttPending.delete(segKey);
         }
-        if (sigMatches || !localSig) {
-          state.autoSttRequestDraftSeq.delete(segOrd);
+        if (segKey && (sigMatches || !localSig)) {
+          state.autoSttRequestDraftSeq.delete(segKey);
         }
         _renderVirtualRows();
         if (isCurrent && !state.saveTimer) {
@@ -6571,8 +6854,8 @@ export function initReviewView(container, ctx) {
       if (ev.status === "done") {
         if (hasNewerPending) return;
         seg.stt_pending = false;
-        if (pendingInfo && (!ev.edit_sig || _sttEditSigMatches(pendingInfo.sig, ev.edit_sig))) {
-          state.autoSttPending.delete(segOrd);
+        if (segKey && pendingInfo && (!ev.edit_sig || _sttEditSigMatches(pendingInfo.sig, ev.edit_sig))) {
+          state.autoSttPending.delete(segKey);
         }
         if (!sigMatches) {
           _renderVirtualRows();
@@ -6583,9 +6866,9 @@ export function initReviewView(container, ctx) {
           return;
         }
 
-        const reqDraftSeq = state.autoSttRequestDraftSeq.get(segOrd);
-        state.autoSttRequestDraftSeq.delete(segOrd);
-        const ordManualSeq = state.manualEditSeqByOrd.get(segOrd) || 0;
+        const reqDraftSeq = segKey ? state.autoSttRequestDraftSeq.get(segKey) : undefined;
+        if (segKey) state.autoSttRequestDraftSeq.delete(segKey);
+        const segManualSeq = (segKey && state.manualEditSeqBySeg.get(segKey)) || 0;
         const hasUnsavedDraftOnSeg =
           (state.transcriptDirtyOrd != null && Number(state.transcriptDirtyOrd) === segOrd) ||
           (state.transcriptDraftSeq > state.transcriptSavedSeq &&
@@ -6596,10 +6879,11 @@ export function initReviewView(container, ctx) {
           ((state.transcriptDraftSeq !== reqDraftSeq &&
             state.transcriptDraftOrd != null &&
             Number(state.transcriptDraftOrd) === segOrd) ||
-            ordManualSeq > reqDraftSeq);
+            segManualSeq > reqDraftSeq);
         const userEditedSinceRequest = hasUnsavedDraftOnSeg || editedByDraftSeq;
 
         if (userEditedSinceRequest) {
+          _cacheRecentSttEvent(ev, { blockedManual: true });
           _renderVirtualRows();
           if (!state.saveTimer) {
             scheduleSaveReviews(150);
@@ -6608,6 +6892,7 @@ export function initReviewView(container, ctx) {
           return;
         }
 
+        _cacheRecentSttEvent(ev);
         const nextText = String(ev.text || "");
         let rev = state.reviews[ordStr];
         if (!rev || typeof rev !== "object") {
@@ -6658,20 +6943,21 @@ export function initReviewView(container, ctx) {
 
       if (ev.status === "error") {
         if (hasNewerPending) return;
+        if (eventKey) state.recentSttByFile.delete(eventKey);
         if (sigMatches) {
           seg.stt_pending = false;
-          if (pendingInfo && (!ev.edit_sig || _sttEditSigMatches(pendingInfo.sig, ev.edit_sig))) {
-            state.autoSttPending.delete(segOrd);
+          if (segKey && pendingInfo && (!ev.edit_sig || _sttEditSigMatches(pendingInfo.sig, ev.edit_sig))) {
+            state.autoSttPending.delete(segKey);
           }
-          state.autoSttRequestDraftSeq.delete(segOrd);
+          if (segKey) state.autoSttRequestDraftSeq.delete(segKey);
           _renderVirtualRows();
           if (isCurrent) {
             _setSaveIndicator("error", "STT 失败");
           }
           _syncSttButton();
-        } else if (pendingInfo && (!ev.edit_sig || _sttEditSigMatches(pendingInfo.sig, ev.edit_sig))) {
+        } else if (segKey && pendingInfo && (!ev.edit_sig || _sttEditSigMatches(pendingInfo.sig, ev.edit_sig))) {
           seg.stt_pending = false;
-          state.autoSttPending.delete(segOrd);
+          state.autoSttPending.delete(segKey);
           _renderVirtualRows();
           _syncSttButton();
         }
@@ -6681,6 +6967,7 @@ export function initReviewView(container, ctx) {
     }
 
     if (ev.status === "running") {
+      if (eventKey) state.recentSttByFile.delete(eventKey);
       seg.stt_pending = true;
       _renderVirtualRows();
       if (isCurrent) {
@@ -6691,6 +6978,7 @@ export function initReviewView(container, ctx) {
     }
 
     if (ev.status === "cancelled") {
+      if (eventKey) state.recentSttByFile.delete(eventKey);
       seg.stt_pending = false;
       _renderVirtualRows();
       if (isCurrent && !state.saveTimer) {
@@ -6701,6 +6989,7 @@ export function initReviewView(container, ctx) {
     }
 
     if (ev.status === "done") {
+      _cacheRecentSttEvent(ev);
       seg.stt_pending = false;
       const nextText = String(ev.text || "");
       seg.text = nextText;
@@ -6762,6 +7051,7 @@ export function initReviewView(container, ctx) {
     }
 
     if (ev.status === "error") {
+      if (eventKey) state.recentSttByFile.delete(eventKey);
       seg.stt_pending = false;
       _renderVirtualRows();
       if (isCurrent) {
@@ -7122,10 +7412,12 @@ export function initReviewView(container, ctx) {
       state.transcriptDirtyOrd = seg.ordinal;
     }
     const ordNum = Number(seg.ordinal);
-    _cancelAutoEditStt(ordNum);
+    const segKey = _segSttKey(seg);
+    _cancelAutoEditStt(segKey || seg);
     state.transcriptDraftSeq += 1;
     state.transcriptDraftOrd = seg.ordinal;
-    state.manualEditSeqByOrd.set(ordNum, state.transcriptDraftSeq);
+    if (segKey) state.manualEditSeqBySeg.set(segKey, state.transcriptDraftSeq);
+    if (Number.isFinite(ordNum)) state.pendingManualTextOrds.add(ordNum);
     let rev = state.reviews[ordStr];
     if (!rev) {
       rev = { ordinal: seg.ordinal, filename: seg.filename };
@@ -7410,39 +7702,79 @@ export function initReviewView(container, ctx) {
 
   bus.on("sse:open", async (ev) => {
     if (ev?.reconnect !== true) return;
-    if (!state.exportBusy && !llmCorrectBusy) return;
-    try {
-      const data = await api.get("/api/jobs/state");
-      const activity = data?.activity ?? null;
+    const hasPendingStt =
+      state.autoSttPending.size > 0 || (state.detail?.segments || []).some((s) => s.stt_pending);
+    if (!state.exportBusy && !llmCorrectBusy && !hasPendingStt) return;
+    const batchAtReconnect = state.currentBatch;
+    const prevDetail = state.detail;
+    const pendingTokensBefore = new Map(
+      [...state.autoSttPending.entries()].map(([k, v]) => [k, v?.token])
+    );
+    let reloadedDetail = false;
+    if (state.exportBusy || llmCorrectBusy) {
+      try {
+        const data = await api.get("/api/jobs/state");
+        const activity = data?.activity ?? null;
 
-      if (state.exportBusy && activity !== "export" && activity !== "merge") {
-        state.exportBusy = false;
-        _setExportProgress(false, 0, "");
-        toast.info("连接已恢复，导出/合并任务已结束，请检查导出结果", 5200);
-      }
-
-      if (llmCorrectBusy && activity !== "llm_correction") {
-        const job = activeLlmCorrectJob;
-        const refs = job?.modalRefs && !job.modalRefs.closed ? job.modalRefs : null;
-        activeLlmCorrectJob = null;
-        llmCorrectBusy = false;
-        _syncLlmCorrectButton();
-        if (refs) {
-          refs.closeModal();
+        if (state.exportBusy && activity !== "export" && activity !== "merge") {
+          state.exportBusy = false;
+          _setExportProgress(false, 0, "");
+          toast.info("连接已恢复，导出/合并任务已结束，请检查导出结果", 5200);
         }
-        if (state.currentBatch) {
-          await loadBatchDetail(state.currentBatch, {
+
+        if (llmCorrectBusy && activity !== "llm_correction") {
+          const job = activeLlmCorrectJob;
+          const refs = job?.modalRefs && !job.modalRefs.closed ? job.modalRefs : null;
+          activeLlmCorrectJob = null;
+          llmCorrectBusy = false;
+          _syncLlmCorrectButton();
+          if (refs) {
+            refs.closeModal();
+          }
+          if (state.currentBatch) {
+            await loadBatchDetail(state.currentBatch, {
+              keepSpeaker: true,
+              keepOrdinal: _seg()?.ordinal ?? null,
+              preserveContextPad: state.activeContextPad,
+              preserveUndo: true,
+              preserveSelection: true,
+            });
+            reloadedDetail = true;
+          }
+          toast.info("连接已恢复，LLM 字幕纠偏已结束并已刷新当前批次", 4800);
+        }
+      } catch {
+        // ignore transient reconnect probe error
+      }
+    }
+
+    if (hasPendingStt && state.currentBatch) {
+      const targetBatch = state.currentBatch;
+      if (!reloadedDetail) {
+        try {
+          await loadBatchDetail(targetBatch, {
             keepSpeaker: true,
             keepOrdinal: _seg()?.ordinal ?? null,
             preserveContextPad: state.activeContextPad,
             preserveUndo: true,
             preserveSelection: true,
           });
+        } catch {
+          // ignore transient reconnect refresh error
         }
-        toast.info("连接已恢复，LLM 字幕纠偏已结束并已刷新当前批次", 4800);
       }
-    } catch {
-      // ignore transient reconnect probe error
+      if (state.currentBatch === batchAtReconnect && state.detail && state.detail !== prevDetail) {
+        const serverPendingKeys = new Set(
+          (state.detail.segments || []).filter((s) => s.stt_pending).map((s) => _segSttKey(s))
+        );
+        for (const [key, prevToken] of pendingTokensBefore.entries()) {
+          if (!serverPendingKeys.has(key) && state.autoSttPending.get(key)?.token === prevToken) {
+            state.autoSttPending.delete(key);
+            state.autoSttRequestDraftSeq.delete(key);
+          }
+        }
+        _syncSttButton();
+      }
     }
   });
 

@@ -490,6 +490,13 @@ def _is_remaining_sentence(row):
     return row.get("speaker_kind") == "remaining" or bool((row.get("diagnostics") or {}).get("remaining_sentence_export"))
 
 
+def _edit_intervals(review):
+    intervals = review.get("partial_intervals")
+    if not intervals and review.get("partial_end") is not None:
+        intervals = [(review.get("partial_start") or 0.0, review["partial_end"])]
+    return intervals
+
+
 def _desktop_annotation(annotation: dict) -> dict:
     # Keep the shared validation/normalization, extending its whitelist only for
     # the two markers needed to restore the original transcript after a reset.
@@ -499,6 +506,8 @@ def _desktop_annotation(annotation: dict) -> dict:
         orig = raw.get(key)
         if not isinstance(orig, dict):
             continue
+        if item.get("label") == "partial" and item.get("partial_end") is not None:
+            item["partial_intervals"] = _edit_intervals(item)
         for field in ("partial_stt_auto", "boundary_stt_auto"):
             if field in orig:
                 item[field] = orig[field]
@@ -516,20 +525,17 @@ def write_review(batch, annotation, *, preserve_fields=False):
 
 
 def _stt_edit_signature(review: dict) -> str:
-    def seconds(value):
-        rounded = round(float(value), 4)
+    from launcher.audio_export import boundary_offsets
+
+    def json_seconds(rounded):
         # Match JSON.stringify for whole seconds, including negative zero.
         return int(rounded) if rounded.is_integer() else rounded
 
     partial = review.get("label") == "partial"
-    adjustment = review.get("boundary_adjust") or {}
-    left = seconds(adjustment.get("left_delta") or 0)
-    right = seconds(adjustment.get("right_delta") or 0)
+    left, right = map(json_seconds, boundary_offsets(review.get("boundary_adjust")))
     if not (partial or left or right):
         return ""
-    intervals = review.get("partial_intervals") if partial else ()
-    if intervals is None and "partial_start" in review and "partial_end" in review:
-        intervals = [(review["partial_start"], review["partial_end"])]
+    intervals = _edit_intervals(review) if partial else ()
     if not isinstance(intervals, (list, tuple)):
         intervals = ()
     pairs = []
@@ -539,11 +545,36 @@ def _stt_edit_signature(review: dict) -> str:
         a, b = map(_finite_number, interval)
         if a is None or b is None:
             continue
-        a, b = seconds(a), seconds(b)
+        a, b = json_seconds(round(a, 4)), json_seconds(round(b, 4))
         if b > a:
             pairs.append([a, b])
     pairs.sort()
     return json.dumps((partial, left, right, pairs), separators=(",", ":"))
+
+
+def _preserve_auto_stt(reviews, existing_reviews, manual_raw):
+    """Merge completed STT only for unchanged audio and text the user did not edit."""
+    has_manual_hint = isinstance(manual_raw, (list, set))
+    manual_keys = {str(x) for x in manual_raw} if has_manual_hint else set()
+    for key, incoming in reviews.items():
+        if key in manual_keys or not isinstance(incoming, dict):
+            continue
+        existing = existing_reviews.get(key)
+        if not isinstance(existing, dict):
+            continue
+        signature = _stt_edit_signature(incoming)
+        if not signature or signature != _stt_edit_signature(existing):
+            continue
+        for field, marker in (("revised_text", "boundary_stt_auto"), ("partial_text", "partial_stt_auto")):
+            if not existing.get(marker) or existing.get(field) is None:
+                continue
+            # Older clients have no manual edit list. Preserve their unmarked text.
+            if not has_manual_hint and incoming.get(field) and not incoming.get(marker):
+                continue
+            incoming[field] = existing[field]
+            incoming[marker] = True
+            if field == "partial_text" and "partial_texts" in existing:
+                incoming["partial_texts"] = existing["partial_texts"]
 
 
 def _segment_stt_language(row, settings):
@@ -1068,11 +1099,17 @@ def _edited_row(source, relative, start, end, *, concat=False):
                duration=round(end - start, 6), text="", whisper_text="", stt_pending=True)
     if not isinstance(row.get("diagnostics"), dict):
         row["diagnostics"] = {}
-    row["diagnostics"]["source_span"] = [start, end]
-    row["diagnostics"].pop("subtitle_context", None)
-    row["diagnostics"].pop("llm_correction", None)
+    diag = row["diagnostics"]
+    for key in ("acoustic_qc", "quality_grade", "snr_db", "word_timestamps", "stt_fragments",
+                "transcription_fragments", "acoustic_identity_audit", "local_identity_audit",
+                "review_navigation", "clean_core_certificate"):
+        row.pop(key, None)
+        diag.pop(key, None)
+    diag["source_span"] = [start, end]
+    diag.pop("subtitle_context", None)
+    diag.pop("llm_correction", None)
     if concat:
-        row["diagnostics"]["is_merged_clip"] = True
+        diag["is_merged_clip"] = True
     return row
 
 
@@ -3024,7 +3061,7 @@ class StudioBackend:
                                                 "status": "error" if "error" in result else "done"})
 
     def _transcribe_effective_audio(self, batch, relative, row, review, expected_sig):
-        from launcher.audio_export import write_clip
+        from launcher.audio_export import native_clip
         from launcher.review_export import _effective_audio_source, _partial_keeps_orig
 
         partial = review.get("label") == "partial"
@@ -3034,7 +3071,8 @@ class StudioBackend:
             # Boundary-only recognition can render directly to its final 16 kHz WAV.
             # For partials keep the original rate until all retained spans are known.
             source, duration, applied_left, _ = _effective_audio_source(
-                batch, row, review, _relative(batch, relative), adjusted, sample_rate=None if partial else 16000)
+                batch, row, review, _relative(batch, relative), adjusted,
+                sample_rate=None if partial else 16000, fast_clip=True)
             orig_lo, orig_hi = applied_left, applied_left + duration
             if partial:
                 keeps_orig = _partial_keeps_orig(orig_lo, orig_hi, partial_intervals(row, review))
@@ -3056,7 +3094,7 @@ class StudioBackend:
                 if partial or source != adjusted:
                     keep_src = (max(0.0, a - applied_left), min(duration, b - applied_left))
                     piece = scratch / f"piece_{index}.wav"
-                    write_clip(source, piece, *keep_src, sample_rate=16000, normalize_level=True)
+                    native_clip(source, piece, *keep_src, sample_rate=16000, normalize_level=True)
                     with self.batch_lock:
                         if self._effective_stt_pending.get((batch.name, relative)) != expected_sig:
                             return None
@@ -3188,6 +3226,22 @@ class StudioBackend:
         for row in rows:
             self._stt_queue.put((batch, row["audio_file"]))
 
+    def _enqueue_effective_stt(self, batch, relative, ordinal, edit_sig) -> bool:
+        key = (batch.name, relative)
+        if self._effective_stt_pending.get(key) == edit_sig:
+            return False
+        self._ensure_stt_consumer()
+        self._effective_stt_pending[key] = edit_sig
+        self._stt_queue.put((batch, relative, {"ordinal": ordinal, "expected_sig": edit_sig}))
+        return True
+
+    def _move_effective_stt(self, batch, old_rel, new_rel, ordinal):
+        if not old_rel or not new_rel or old_rel == new_rel:
+            return
+        sig = self._effective_stt_pending.pop((batch.name, old_rel), None)
+        if sig is not None:
+            self._enqueue_effective_stt(batch, new_rel, ordinal, sig)
+
     def transcribe_batch_segments(self, identifier, data):
         auto = bool(data.get("auto", False))
         if auto:
@@ -3227,35 +3281,40 @@ class StudioBackend:
                     continue
                 review = reviews.get(str(ordinal), {})
                 relative = str(row["audio_file"]).replace("\\", "/")
-                key = (batch.name, relative)
+                edit_sig = _stt_edit_signature(review)
                 if current is None:
                     if scope == "missing_target" and review.get("label") in {"wrong", "singing", "overlap", "skip"}:
                         continue
-                    if row.get("stt_pending") or key in self._effective_stt_pending:
-                        continue
-                    if any(str(text or "").strip() for text in (
-                            review.get("revised_text"), row.get("text"), row.get("whisper_text"))):
+                    if review.get("label") == "partial":
+                        texts = (review.get("partial_text"),)
+                    elif edit_sig:
+                        texts = (review.get("revised_text"),)
+                    else:
+                        if row.get("stt_pending") or (batch.name, relative) in self._effective_stt_pending:
+                            continue
+                        texts = (review.get("revised_text"), row.get("text"), row.get("whisper_text"))
+                    if any(str(text or "").strip() for text in texts):
                         continue
                 if not _relative(batch, relative).is_file():
                     continue
-                edit_sig = _stt_edit_signature(review) if current is not None else ""
-                if current is not None and auto and not edit_sig:
-                    return {"started": False, "queued": 0, "ordinals": [], "reason": "no_edit"}
                 if edit_sig:
-                    if self._effective_stt_pending.get(key) != edit_sig:
-                        self._ensure_stt_consumer()
-                        self._effective_stt_pending[key] = edit_sig
-                        self._stt_queue.put((batch, relative, {"ordinal": ordinal, "expected_sig": edit_sig}))
-                    return {"started": True, "queued": 1, "ordinals": [ordinal]}
-                row["stt_pending"] = True
-                queued.append(row)
+                    enqueued = self._enqueue_effective_stt(batch, relative, ordinal, edit_sig)
+                    if current is None and not enqueued:
+                        continue
+                elif current is not None and auto:
+                    return {"started": False, "queued": 0, "ordinals": [], "reason": "no_edit"}
+                else:
+                    row["stt_pending"] = True
+                    queued.append(row)
                 ordinals.append(ordinal)
-            if current is not None and not queued:
+                if current is not None:
+                    break
+            if current is not None and not ordinals:
                 raise ValueError("当前句不存在或缺少音频")
             if queued:
                 _atomic_json(_manifest_output_path(batch), manifest)
                 self._enqueue_stt(batch, queued)
-            return {"started": True, "queued": len(queued), "ordinals": ordinals}
+            return {"started": True, "queued": len(ordinals), "ordinals": ordinals}
 
     def _resolve_segment_context(self, batch: Path, row: dict, audio_path: Path) -> dict:
         diag = row.get("diagnostics") or {}
@@ -3480,18 +3539,23 @@ class StudioBackend:
     def save_review(self, identifier, data):
         with self.batch_lock:
             batch = self._batch_dir(identifier)
-            reviews = _object(data.get("reviews"), "reviews")
+            raw = _object(data.get("reviews"), "reviews")
+            reviews = _desktop_annotation({"reviews": raw})["reviews"]
             manifest = None
-            if reviews:
+            if raw:
                 manifest = self._manifest(batch)
                 rows = {str(i): (i, row, clip) for i, row, clip, _ in _reviewable_segments(batch, manifest)}
-                for key, item in reviews.items():
+                for key, item in raw.items():
                     if key not in rows:
                         raise ValueError("标注中含有无法对应到片段的序号")
-                    validate_review_item(*rows[key], item)
-            payload = {**read_review(batch), "version": "2.0", "batch_id": batch.name, "reviewer": "desktop_user",
+                    # Keep invalid entries visible to validation even if cleaning omitted them.
+                    validate_review_item(*rows[key], reviews.get(key, item))
+            existing_annotation = read_review(batch)
+            existing_reviews = existing_annotation.get("reviews") or {}
+            _preserve_auto_stt(reviews, existing_reviews, data.get("manual_text_ordinals"))
+            payload = {**existing_annotation, "version": "2.0", "batch_id": batch.name, "reviewer": "desktop_user",
                        "updated_at": time.time(), "reviews": reviews}
-            saved = write_review(batch, payload)
+            saved = write_review(batch, payload, preserve_fields=True)
             sync_reviews(self.install_root / 'logs', batch, manifest, reviews)
             return {"path": str(saved), "count": len(reviews)}
 
@@ -3564,7 +3628,7 @@ class StudioBackend:
                 raise ValueError(f"标注中含有无法对应到片段的序号：{key}")
             current = mapping[ordinal]
             remapped[str(current)] = {**item, "ordinal": current}
-        if edited_review is not None:
+        if edited_review:
             remapped[str(first)] = {**edited_review, "ordinal": first, "filename": Path(new_rows[0]["audio_file"]).name}
         elif len(sources) > 1:
             source_reviews = [reviews.get(str(src.ordinal), {}) for src in sources]
@@ -3842,6 +3906,9 @@ class StudioBackend:
             empty_dirs = []
             transfer_dirs = set()
             meta_snap = _snapshot_batch_metadata(batch)
+            old_audio_by_ord = {
+                i: str(sentences[i - 1].get("audio_file") or "").replace("\\", "/") for i in ordinals
+            }
             try:
                 for old, (candidate, fields) in transfers.items():
                     new = _relative(batch, candidate.relative_to(batch))
@@ -3931,6 +3998,9 @@ class StudioBackend:
                     pass
             self._record_batch_edit(batch, _BatchUndoEntry("reassign", meta_snap, copied, [*moved, *trashed_meta],
                                                            transfer_dirs))
+            for i in ordinals:
+                new_rel = str(sentences[i - 1].get("audio_file") or "").replace("\\", "/")
+                self._move_effective_stt(batch, old_audio_by_ord[i], new_rel, i)
             if pending:
                 self._enqueue_stt(batch, pending)
             return {"detail": self.batch_detail(identifier), "moved_ordinals": ordinals, "target_speaker": label}
@@ -4010,6 +4080,8 @@ class StudioBackend:
                         directory = target_dir / anchor.clip.parent.relative_to(source_dir)
                     else:
                         directory = target_dir / "audio"
+            if directory.name == "remaining_audio":
+                directory = directory.parent / "audio"
             while True:
                 filename = f"manual_{int(round(start * 100)):06d}_{uuid.uuid4().hex[:6]}.wav"
                 dest = _relative(batch, (directory / filename).relative_to(batch))
@@ -4029,18 +4101,15 @@ class StudioBackend:
                     new_row = _edited_row(anchor.row, relative, 0.0, round(duration, 4), concat=True)
                     new_row["diagnostics"].pop("aligned_vocal_audio", None)
                 new_row["accepted"] = True
+                new_row.pop("speaker_kind", None)
+                new_row.pop("reject_reason", None)
                 diag = new_row["diagnostics"]
-                diag.pop("speaker_kind", None)
+                for key in ("speaker_kind", "remaining_sentence_export", "review_only", "reject_reason"):
+                    diag.pop(key, None)
                 diag["manual_context_extract"] = True
                 _keep_edit_source_info(new_row, manifest)
                 if label:
                     _set_speaker(new_row, label)
-                    new_row.pop("speaker_kind", None)
-
-                # The anchor's measurements describe different audio.
-                for metadata in (new_row, diag):
-                    for key in ("acoustic_qc", "quality_grade", "snr_db"):
-                        metadata.pop(key, None)
                 self._commit_edit(batch, manifest, annotation, [], [new_row], insert_ordinal=created_ordinal,
                                   edited_review={"label": "correct"})
             except Exception:
@@ -4114,8 +4183,11 @@ class StudioBackend:
                     new_row.pop("stt_pending", None)
                     if "revised_text" in review:
                         next_review["revised_text"] = review["revised_text"]
-                next_review["label"] = review.get("label") or "correct"
-                if next_review["label"] == "partial":
+                label = review.get("label")
+                if label:
+                    next_review["label"] = "correct" if label == "partial" else label
+                elif (not _is_remaining_sentence(src.row) and src.row.get("accepted", True)
+                      and (not manifest.get("speakers") or _speaker(src.row) not in {"", "_minor_speakers"})):
                     next_review["label"] = "correct"
                 sentences = self._commit_edit(batch, manifest, annotation, sources, [new_row], edited_review=next_review)
             except Exception:
@@ -4134,6 +4206,7 @@ class StudioBackend:
             manifest = self._manifest(batch)
             meta_snap = _snapshot_batch_metadata(batch)
             out_moves = []
+            annotation = {}
             if action == "rename":
                 updated = apply_speaker_rename_manifest(batch, manifest, data.get("old_label"), data.get("new_label"),
                                                         out_moves=out_moves)
@@ -4141,19 +4214,33 @@ class StudioBackend:
                 annotation = read_review(batch)
                 updated = apply_speaker_merge_manifest(batch, manifest, data.get("source_label"), data.get("target_label"),
                                                        out_moves=out_moves)
+            if updated is not manifest:
+                reviews = annotation.get("reviews") or {}
+                moved_pending = []
+                moved_effective = []
                 changed = False
                 for index, (old, new) in enumerate(zip(manifest["sentences"], updated["sentences"]), 1):
-                    review = annotation.get("reviews", {}).get(str(index))
-                    if review and old.get("audio_file") != new.get("audio_file"):
-                        name = Path(new["audio_file"]).name
-                        if review.get("filename") == Path(old["audio_file"]).name and review["filename"] != name:
-                            review["filename"] = name
-                            changed = True
+                    if not isinstance(old, dict) or old.get("audio_file") == new.get("audio_file"):
+                        continue
+                    old_rel = str(old["audio_file"]).replace("\\", "/")
+                    new_rel = str(new["audio_file"]).replace("\\", "/")
+                    review = reviews.get(str(index))
+                    name = Path(new_rel).name
+                    if review and review.get("filename") == Path(old_rel).name and review["filename"] != name:
+                        review["filename"] = name
+                        changed = True
+                    if new.get("stt_pending"):
+                        moved_pending.append(new)
+                    if (batch.name, old_rel) in self._effective_stt_pending:
+                        moved_effective.append((old_rel, new_rel, index))
                 if changed:
                     write_review(batch, annotation)
-            if updated is not manifest:
                 self._record_batch_edit(batch, _BatchUndoEntry(f"speaker_{action}", meta_snap, [], out_moves))
                 self._invalidate_batch_cache(batch)
+                for old_rel, new_rel, index in moved_effective:
+                    self._move_effective_stt(batch, old_rel, new_rel, index)
+                if moved_pending:
+                    self._enqueue_stt(batch, moved_pending)
             detail = self.batch_detail(identifier)
             if action == "rename":
                 detail["renamed_to"] = _clean_speaker_label(data.get("new_label"))

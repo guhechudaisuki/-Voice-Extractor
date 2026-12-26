@@ -26,7 +26,7 @@ import zipfile
 from launcher.release_manifest import REQUIRED_MODEL_FILES
 
 APP_VERSION = "1.3.10-bugfixed-2"
-APP_BUILD = 2026122602
+APP_BUILD = 2026122603
 GITHUB_REPO = "guhechudaisuki/-Voice-Extractor"
 DEFAULT_MANIFEST_URLS: tuple[str, ...] = (
     f"https://github.com/{GITHUB_REPO}/releases/latest/download/update_manifest.json",
