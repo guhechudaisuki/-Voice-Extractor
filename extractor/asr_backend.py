@@ -190,6 +190,13 @@ class _ASRApiError(RuntimeError):
     pass
 
 
+def _parse_api_response(result: dict) -> tuple[str, str, list[dict]]:
+    try:
+        return parse_verbose_json(result)
+    except (ValueError, TypeError):
+        raise _ASRApiError("ASR 响应缺少文本或结构无效") from None
+
+
 class _ASRApi:
     def __init__(self, settings, timeout=50.0):
         config = validate_asr_api_config(settings)
@@ -211,8 +218,8 @@ class _ASRApi:
             result = json.loads(raw)
             if self.key in raw or json.dumps(self.key, ensure_ascii=False)[1:-1] in json.dumps(result, ensure_ascii=False):
                 raise _ASRApiError("ASR 响应包含敏感信息，已拒收")
-            if not isinstance(result, dict) or not isinstance(result.get("text"), str):
-                raise _ASRApiError("ASR 响应缺少文本字段")
+            if not isinstance(result, dict):
+                raise _ASRApiError("ASR 响应格式无效")
             return result
         except error.HTTPError as exc:
             exc.close()
@@ -229,13 +236,13 @@ class _ASRApi:
             raise _ASRApiError("ASR 请求参数或响应格式不正确") from None
 
     def transcribe(self, samples, language):
-        return parse_verbose_json(self.send(samples_to_wav16k_bytes(samples), language))
+        return _parse_api_response(self.send(samples_to_wav16k_bytes(samples), language))
 
 
 def test_asr_api_connection(base_url, api_key, model, *, timeout=20.0) -> dict:
     backend = _ASRApi(dict(base_url=base_url, api_key=api_key, model=model), timeout=timeout)
     started = time.monotonic()
-    backend.send(_wav(bytes(8000 * 2)), "auto")
+    _parse_api_response(backend.send(_wav(bytes(8000 * 2)), "auto"))
     return {"ok": True, "model": backend.model, "latency_ms": round((time.monotonic() - started) * 1000)}
 
 

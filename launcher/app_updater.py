@@ -23,8 +23,10 @@ from urllib.parse import urlsplit
 import urllib.request
 import zipfile
 
+from launcher.release_manifest import REQUIRED_MODEL_FILES
+
 APP_VERSION = "1.3.10-bugfixed-2"
-APP_BUILD = 2026122601
+APP_BUILD = 2026122602
 GITHUB_REPO = "guhechudaisuki/-Voice-Extractor"
 DEFAULT_MANIFEST_URLS: tuple[str, ...] = (
     f"https://github.com/{GITHUB_REPO}/releases/latest/download/update_manifest.json",
@@ -287,8 +289,7 @@ def update_state_path(install_root: Path) -> Path:
     return install_root / "resource" / "update_state.json"
 
 
-def load_update_state(install_root: Path) -> dict:
-    path = update_state_path(install_root)
+def _read_json_dict(path: Path) -> dict:
     if not path.is_file():
         return {}
     try:
@@ -296,6 +297,10 @@ def load_update_state(install_root: Path) -> dict:
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def load_update_state(install_root: Path) -> dict:
+    return _read_json_dict(update_state_path(install_root))
 
 
 def save_update_state(install_root: Path, state: dict) -> Path:
@@ -532,6 +537,8 @@ def compute_update_plan(
         return plan
 
     update_resources = plan.is_newer_version or allow_repair
+    partial_install = (update_resources and not allow_repair and
+                       _read_json_dict(resource / "voice_extractor_installation.json").get("partial_install") is True)
     active_stat_cache: dict[str, list] = {}
     raw_base = str(manifest.get("raw_base_url") or "").rstrip("/")
     remote_files: dict[str, dict] = manifest["files"]
@@ -549,6 +556,8 @@ def compute_update_plan(
         in_patch = bool(meta.get("in_patch", False))
         local_file = resource / rel
         local_sha, rel_key = _cached_local_sha256(local_file, root, old_stat_cache)
+        if partial_install and local_sha is None and rel in REQUIRED_MODEL_FILES:
+            continue
         if local_sha is not None and rel_key in old_stat_cache:
             active_stat_cache[rel_key] = old_stat_cache[rel_key]
         if update_resources and local_sha != expected_sha:

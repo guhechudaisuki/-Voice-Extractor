@@ -18,7 +18,7 @@ def finite(value):
 def provenance(row, keep, scope, source_audio):
     """A cropped clip cannot inherit its parent's confidence for recommendations."""
     origin = float(row.get('start') or 0.)
-    span = [origin + keep[0], origin + keep[1]]
+    span = [max(0.0, origin + keep[0]), max(0.0, origin + keep[1])]
     diagnostics = row.get('diagnostics') or {}
     navigation = diagnostics.get('review_navigation') or {}
     audit = diagnostics.get('acoustic_identity_audit') or {}

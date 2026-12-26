@@ -1279,6 +1279,7 @@ class MultiSpeakerMethods:
         import gc
         from contextlib import ExitStack
         from ..acoustic_qc import apply_safe_export_padding
+        from ..config import PANNS_LABELS
         from ..nextgen.embedding_cache import file_digest
         from ..stages.export_timeline import attach_transcripts
         from ..stages.s04_features import FrameFeatureStage
@@ -1292,7 +1293,9 @@ class MultiSpeakerMethods:
         effective_export_all = diarize and bool(export_all_speakers or not role_specs)
         use_vad = diarize or not self.options.use_stt or (common.VAD_MODEL / "model.pt").is_file()
         use_uvr = diarize or not self.options.use_stt or (use_vad and common.UVR_MODEL.is_file())
-        use_singing = use_uvr and self.options.use_singing_detector and (diarize or common.PANNS_MODEL.is_file())
+        use_singing = use_uvr and self.options.use_singing_detector and (
+            diarize or (common.PANNS_MODEL.is_file() and PANNS_LABELS.is_file())
+        )
         use_overlap = use_uvr and self.options.use_overlap_detector and (diarize or common.OVERLAP_MODEL.is_file())
         mode = (
             "zero_ref" if len(role_specs) == 0

@@ -60,23 +60,28 @@ def _subtitle_guard_digest(guide) -> str:
     return hashlib.sha256(json.dumps(guards, separators=(",", ":")).encode()).hexdigest()
 
 
-def media_cache_dependencies(guide, *, use_singing: bool, use_overlap: bool,
-                             use_vad: bool = True) -> dict[str, str]:
-    from .config import OVERLAP_MODEL, PANNS_LABELS, PANNS_MODEL, UVR_MODEL, VAD_MODEL
+def _safe_digest(path: Path, missing_tag: str) -> str:
     from .nextgen.embedding_cache import file_digest
 
     try:
-        uvr_digest = file_digest(UVR_MODEL)
-    except FileNotFoundError:
-        uvr_digest = "missing_uvr_model"
+        return file_digest(path)
+    except OSError:
+        return missing_tag
+
+
+def media_cache_dependencies(guide, *, use_singing: bool, use_overlap: bool,
+                             use_vad: bool = True) -> dict[str, str]:
+    from .config import OVERLAP_MODEL, PANNS_LABELS, PANNS_MODEL, UVR_MODEL, VAD_MODEL
+
     return {
-        "uvr_model_sha256": uvr_digest,
+        "uvr_model_sha256": _safe_digest(UVR_MODEL, "missing_uvr_model"),
         "subtitle_guard_sha256": _subtitle_guard_digest(guide) if use_singing else "",
-        "vad_model_sha256": file_digest(VAD_MODEL / "model.pt") if use_vad else "",
+        "vad_model_sha256": _safe_digest(VAD_MODEL / "model.pt", "missing_vad_model") if use_vad else "",
         "singing_model_sha256": hashlib.sha256(
-            (file_digest(PANNS_MODEL) + file_digest(PANNS_LABELS)).encode()
+            (_safe_digest(PANNS_MODEL, "missing_singing_model")
+             + _safe_digest(PANNS_LABELS, "missing_singing_labels")).encode()
         ).hexdigest() if use_singing else "",
-        "overlap_model_sha256": file_digest(OVERLAP_MODEL) if use_overlap else "",
+        "overlap_model_sha256": _safe_digest(OVERLAP_MODEL, "missing_overlap_model") if use_overlap else "",
     }
 
 

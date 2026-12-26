@@ -4,13 +4,14 @@ from __future__ import annotations
 from pathlib import Path
 import hashlib
 import json
+import logging
 import math
 import tempfile
 import unicodedata
 import wave
 import zipfile
 
-from launcher.training_material import (export_package, partial_keep_segments,
+from launcher.training_material import (export_package, partial_intervals, partial_keep_segments,
                                         reviewable, validated_rows, training_text,
                                         prepare_training_audio, write_training_manifests, export_language,
                                         _resolve_stem_for_row)
@@ -226,15 +227,14 @@ def _condition_duration_items(items: list[dict], scratch: Path, min_dur: float, 
                 for p_idx, (p_wav, p_txt, offset) in enumerate(parts):
                     info = sf.info(str(p_wav))
                     duration = info.frames / max(1, info.samplerate)
-                    video_window = item.get("video_window")
-                    if video_window is not None:
-                        start = video_window[0] + offset
-                        video_window = (start, start + duration)
+                    start = item["keep"][0] + offset
+                    keep_orig = (start, start + duration)
                     expanded.append({
                         **item,
                         "audio": p_wav,
                         "duration": duration,
-                        "video_window": video_window,
+                        "keep": keep_orig,
+                        "video_window": keep_orig if item.get("video_window") is not None else None,
                         "cropped": True,
                         "whole_clip": False,
                         "text": p_txt,
@@ -310,16 +310,53 @@ def _list_text(text: str) -> str:
     return ' '.join(text.replace('|', '／').splitlines()).strip()
 
 
+def _partial_keeps_orig(orig_lo: float, orig_hi: float,
+                        raw_bad: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Subtract sorted, merged exclusions on the original sentence timeline, including extensions."""
+    cursor = orig_lo
+    keeps = []
+    for start, end in raw_bad:
+        if start >= orig_hi:
+            break
+        if start - cursor >= MIN_TARGET_SECONDS - 1e-9:
+            keeps.append((cursor, start))
+        cursor = max(cursor, end)
+    if orig_hi - cursor >= MIN_TARGET_SECONDS - 1e-9:
+        keeps.append((cursor, orig_hi))
+    return keeps
+
+
 def _partial_clip_text(row: dict, review: dict, keep: tuple[float, float],
-                       raw_keep: tuple[float, float] | None = None) -> str:
+                       raw_keep: tuple[float, float] | None = None,
+                       keeps_orig: list[tuple[float, float]] | None = None) -> str:
     """Use explicit crop text or complete, genuinely timed ASR units only.
 
     Missing text keeps the WAV available for transcription; it must never
     invent a training label from duration ratios or translated subtitles.
     """
     candidates = (keep, raw_keep) if raw_keep is not None else (keep,)
+    if raw_keep is not None:
+        # Text entered before expanding a boundary is keyed by the original clean interval.
+        duration = float(row.get('end') or 0) - float(row.get('start') or 0)
+        original = (max(0.0, raw_keep[0]), min(duration, raw_keep[1]))
+        if original != raw_keep and original[0] < original[1]:
+            candidates += (original,)
+    explicit = str(review.get("partial_text") or "").strip()
+    if explicit:
+        # A manual edit can supersede the individual STT results. Match it to
+        # the retained intervals before word-boundary refinement.
+        keeps = keeps_orig if keeps_orig is not None else partial_keep_segments(row, review)
+        parts = explicit.replace('；；', ';;').split(';;')
+        if len(parts) == 1:
+            if len(keeps) == 1 and max(keep[0], keeps[0][0]) < min(keep[1], keeps[0][1]):
+                return _list_text(explicit)
+            parts = explicit.splitlines()
+        if len(parts) == len(keeps):
+            for cand in candidates:
+                if cand in keeps:
+                    return _list_text(parts[keeps.index(cand)])
     for item in review.get('partial_texts') or ():
-        if not isinstance(item, dict) or not item.get('text'):
+        if not isinstance(item, dict) or item.get('text') is None:
             continue
         item_start, item_end = item.get('start'), item.get('end')
         for cand in candidates:
@@ -328,16 +365,6 @@ def _partial_clip_text(row: dict, review: dict, keep: tuple[float, float],
                 and abs(float(item_start) - cand[0]) <= 0.05 and abs(float(item_end) - cand[1]) <= 0.05
             ):
                 return _list_text(str(item['text']))
-    explicit = str(review.get("partial_text") or "").strip()
-    if explicit:
-        keeps = partial_keep_segments(row,review)
-        if len(keeps)==1:
-            return _list_text(explicit)
-        parts = explicit.replace('；；','\n').replace(';;','\n').splitlines()
-        if len(parts)==len(keeps):
-            for cand in candidates:
-                if cand in keeps:
-                    return _list_text(parts[keeps.index(cand)])
     abs_start = float(row.get("start") or 0) + float(keep[0])
     abs_end = float(row.get("start") or 0) + float(keep[1])
     full = (_list_text(str(review['revised_text'])) if review.get('revised_text') is not None
@@ -373,6 +400,43 @@ def _audio_identity(path: Path, fallback_duration: float) -> tuple[str, float]:
                 checksum.update(block)
         duration = fallback_duration
     return checksum.hexdigest(), duration
+
+
+def _effective_audio_source(batch: Path, row: dict, review: dict, orig_audio: Path,
+                            adjusted: Path, *, sample_rate: int | None = None) -> tuple[Path, float, float, float]:
+    """Return the WAV, its duration and the applied deltas for both export and STT."""
+    duration = max(0.0, float(row.get('end') or 0) - float(row.get('start') or 0))
+    original = (orig_audio, duration, 0.0, 0.0)
+    adjustment = review.get('boundary_adjust')
+    if not isinstance(adjustment, dict):
+        return original
+    left = float(adjustment.get('left_delta') or 0)
+    right = float(adjustment.get('right_delta') or 0)
+    if abs(left) <= 1e-4 and abs(right) <= 1e-4:
+        return original
+
+    stem = _resolve_stem_for_row(batch, row, orig_audio)
+    diag = row.get('diagnostics') or {}
+    span = diag.get('source_span') if isinstance(diag, dict) else None
+    base_a, base_b = map(float, span or (row.get('start') or 0, row.get('end') or 0))
+    if stem is not None and base_b > base_a:
+        source, start, end = stem, max(0.0, base_a + left), base_b + right
+        applied_left = start - base_a
+    elif left >= 0.0 and right <= 0.0 and duration + right - left >= MIN_TARGET_SECONDS:
+        source, start, end = orig_audio, left, duration + right
+        applied_left = left
+    else:
+        return original
+
+    from launcher.audio_export import write_clip
+    try:
+        write_clip(source, adjusted, start, end, normalize_level=True, sample_rate=sample_rate)
+        # The requested right edge may extend beyond the end of the stem.
+        _, actual_duration = _audio_identity(adjusted, end - start)
+    except (OSError, ValueError, RuntimeError) as exc:
+        logging.getLogger(__name__).warning("边界裁切失败，使用原片段 %s：%s", orig_audio, exc)
+        return original
+    return adjusted, actual_duration, applied_left, right
 
 
 def _quality(row: dict, audio: Path, *, cropped=False, recompute=False) -> dict:
@@ -593,74 +657,57 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                 review = reviews.get(str(ordinal), {})
                 label = review['label']
                 partial = label == 'partial'
-                source_audio = orig_audio
-                source_duration = max(0.0, float(row.get('end') or 0) - float(row.get('start') or 0))
-                applied_left = applied_right = 0.0
-                adj = review.get('boundary_adjust')
-                if isinstance(adj, dict):
-                    l_del = float(adj.get('left_delta', 0.0) or 0.0)
-                    r_del = float(adj.get('right_delta', 0.0) or 0.0)
-                    if abs(l_del) > 1e-4 or abs(r_del) > 1e-4:
-                        stem = _resolve_stem_for_row(batch, row, orig_audio)
-                        diag = row.get('diagnostics') or {}
-                        src_span = diag.get('source_span') or [row.get('start', 0.0), row.get('end', 0.0)]
-                        base_a, base_b = float(src_span[0]), float(src_span[1])
-                        if stem is not None and base_b > base_a:
-                            adj_path = temporary / f'adjusted_{ordinal:06d}.wav'
-                            try:
-                                write_clip(stem, adj_path, max(0.0, base_a + l_del), base_b + r_del, normalize_level=True)
-                                _, new_dur = _audio_identity(adj_path, source_duration)
-                                source_audio = adj_path
-                                source_duration = new_dur
-                                applied_left = max(0.0, base_a + l_del) - base_a
-                                applied_right = r_del
-                            except (OSError, ValueError, RuntimeError):
-                                pass
-                        elif l_del >= 0.0 and r_del <= 0.0 and (source_duration + r_del - l_del) >= MIN_TARGET_SECONDS:
-                            adj_path = temporary / f'adjusted_{ordinal:06d}.wav'
-                            try:
-                                write_clip(orig_audio, adj_path, l_del, source_duration + r_del, normalize_level=True)
-                                source_audio = adj_path
-                                source_duration = source_duration + r_del - l_del
-                                applied_left, applied_right = l_del, r_del
-                            except (OSError, ValueError, RuntimeError):
-                                pass
+                source_audio, source_duration, applied_left, applied_right = _effective_audio_source(
+                    batch, row, review, orig_audio, temporary / f'adjusted_{ordinal:06d}.wav')
 
                 # Count only applied changes, including a left edge clamped at time zero.
                 cropped = partial or abs(applied_left) > 1e-4 or abs(applied_right) > 1e-4
-                try:
-                    keeps = ([span for span in partial_keep_segments(row, review)
-                              if span[1] - span[0] >= MIN_TARGET_SECONDS - 1e-9]
-                             if partial else [(0., source_duration)])
-                except (TypeError, ValueError):
-                    keeps = []
-                if not keeps:
-                    skipped['skipped_partial'].append(ordinal)
-                for piece_index, keep in enumerate(keeps, 1):
+                # All annotations and source metadata use the original sentence origin.
+                # Only the audio cut below needs offsets relative to the adjusted file.
+                orig_lo, orig_hi = applied_left, applied_left + source_duration
+                if partial:
+                    from extractor.word_boundaries import partial_word_bounds
+                    try:
+                        raw_bad = partial_intervals(row, review)
+                    except (TypeError, ValueError):
+                        skipped['skipped_partial'].append(ordinal)
+                        continue
+                    keeps_orig = _partial_keeps_orig(orig_lo, orig_hi, raw_bad)
+                else:
+                    keeps_orig = [(orig_lo, orig_hi)]
+                wrote_piece = False
+                write_failed = False
+                for piece_index, raw_keep_orig in enumerate(keeps_orig, 1):
                     audio, relative, text = source_audio, source_relative, training_text(row, review)
-                    duration = keep[1] - keep[0]
+                    keep_orig = raw_keep_orig
                     word_audit = None
                     if partial:
-                        from extractor.word_boundaries import partial_word_bounds
-                        from launcher.training_material import partial_intervals
-                        raw_keep = keep
-                        keep, word_audit = partial_word_bounds(row, keep, partial_intervals(row, review))
+                        refined, word_audit = partial_word_bounds(row, raw_keep_orig, raw_bad)
+                        keep_orig = (max(orig_lo, refined[0]), min(orig_hi, refined[1]))
+                        if word_audit and keep_orig != refined:
+                            word_audit.update(refined_span=list(keep_orig), changed=keep_orig != raw_keep_orig)
+                        keep_src = (max(0.0, keep_orig[0] - applied_left),
+                                    min(source_duration, keep_orig[1] - applied_left))
+                        if keep_src[1] - keep_src[0] < MIN_TARGET_SECONDS - 1e-9:
+                            continue
                         suffix = '' if piece_index == 1 else f'_{piece_index:02d}'
                         piece = temporary / f'partial_{ordinal:06d}{suffix}.wav'
                         try:
-                            write_clip(source_audio, piece, *keep, normalize_level=True)
+                            write_clip(source_audio, piece, *keep_src, normalize_level=True)
                         except (TypeError, ValueError, OSError, RuntimeError):
-                            skipped['skipped_partial'].append(ordinal)
+                            write_failed = True
                             continue
+                        wrote_piece = True
                         audio, relative = piece, f'partial/{piece.name}'
-                        text = _partial_clip_text(row, review, keep, raw_keep=raw_keep)
+                        text = _partial_clip_text(row, review, keep_orig, raw_keep=raw_keep_orig,
+                                                  keeps_orig=keeps_orig)
                     qc = _quality(row, audio, cropped=cropped)
                     grade = qc.get('quality_grade')
                     grade = grade if grade in grades else 'Unknown'
                     if min_quality_grade is not None and grades.get(grade, -1) < grades[min_quality_grade]:
                         skipped['skipped_quality'].append(ordinal)
                         continue
-                    identity, duration = _audio_identity(audio, duration)
+                    identity, duration = _audio_identity(audio, keep_orig[1] - keep_orig[0])
                     if identity in identities or relative in written:
                         skipped['duplicate_ordinals'].append(ordinal)
                         continue
@@ -670,13 +717,14 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                     cand_items.append({
                         'ordinal': ordinal, 'piece_index': piece_index, 'row': row,
                         'audio': audio, 'relative': relative, 'source_relative': source_relative,
-                        'label': label, 'cropped': cropped, 'keep': keep,
+                        'label': label, 'cropped': cropped, 'keep': keep_orig,
                         'word_audit': word_audit, 'text': text, 'language': language_code,
                         'duration': duration, 'qc': qc, 'grade': grade,
-                        'video_window': (applied_left + keep[0], applied_left + min(keep[1], source_duration))
-                                        if export_video_clips else None,
+                        'video_window': keep_orig if export_video_clips else None,
                         'whole_clip': not cropped,
                     })
+                if partial and (not wrote_piece or write_failed):
+                    skipped['skipped_partial'].append(ordinal)
 
             if condition_duration and cand_items:
                 cand_items, conditioning_report = _condition_duration_items(
@@ -732,8 +780,9 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                         'acoustic_qc': {key: _finite(qc.get(key)) for key in ('snr_db', 'clipping_ratio', 'effective_speech_seconds')},
                     }
                     if export_format == 'cleaned_srt':
-                        rec['source_start'] = _finite(row.get('start'))
-                        rec['source_end'] = _finite(row.get('end'))
+                        origin = float(row.get('start') or 0.0)
+                        rec['source_start'] = max(0.0, origin + item['keep'][0])
+                        rec['source_end'] = max(0.0, origin + item['keep'][1])
                     rec['curation_features'] = acoustic_dimensions(prepared, text, language_code) if acoustic_dimensions else None
                     scope = f"{batch.name}/{source_relative.split('/')[0]}"
                     rec.update(provenance(row, item['keep'], scope, source_relative) if provenance else {})
