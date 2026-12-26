@@ -3,7 +3,6 @@ from functools import lru_cache
 from copy import copy
 import json
 import re
-import numpy as np
 
 
 @lru_cache(maxsize=4096)
@@ -43,12 +42,20 @@ def _english_dictionary():
     return cmudict.dict()
 
 
-def acoustic_dimensions(audio, text, language):
+@lru_cache(maxsize=1)
+def load_acoustic_tools():
+    """Load optional native libraries separately from reading and analyzing clips."""
+    import numpy as np
     import soundfile as sf
     from scipy.signal import resample_poly
-    from math import gcd
     from extractor.acoustic_qc import estimate_voiced_f0_stats
     from launcher.golden_prompts import longest_internal_pause
+    return np, sf, resample_poly, estimate_voiced_f0_stats, longest_internal_pause
+
+
+def acoustic_dimensions(audio, text, language):
+    from math import gcd
+    np, sf, resample_poly, estimate_voiced_f0_stats, longest_internal_pause = load_acoustic_tools()
     samples,rate = sf.read(str(audio),dtype='float32',always_2d=True)
     wave = samples.mean(axis=1)
     if rate != 16000:
@@ -76,6 +83,7 @@ def acoustic_dimensions(audio, text, language):
 
 
 def select_subsets(records, core_size=300, extended_size=1000):
+    import numpy as np
     n = len(records)
     from launcher.golden_prompts import select_golden
     if not n:

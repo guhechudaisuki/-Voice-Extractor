@@ -2545,6 +2545,7 @@ export function openRuntimeSwitchModal(ctx) {
   const handle = modal.open({
     title: "切换 AI 运行库",
     size: "md",
+    busyGuard: () => (switching ? "运行库正在切换中，请等待完成" : false),
     bodyHtml: `
       <div class="runtime-switch-summary">
         <div class="runtime-switch-summary-row">
@@ -2606,7 +2607,7 @@ export function openRuntimeSwitchModal(ctx) {
         },
       },
     ],
-    onMount: ({ body, footer }) => {
+    onMount: ({ body, footer, setLocked }) => {
       const listEl = body.querySelector("#rt-profile-list");
       const noteEl = body.querySelector("#rt-switch-note");
       const relaunchChk = body.querySelector("#rt-switch-relaunch");
@@ -2671,6 +2672,7 @@ export function openRuntimeSwitchModal(ctx) {
 
           if (ev.status === "complete") {
             switching = false;
+            setLocked(false);
             cleanupSub();
             progWrap?.classList.add("is-complete");
             if (pctEl) pctEl.textContent = "100%";
@@ -2693,6 +2695,7 @@ export function openRuntimeSwitchModal(ctx) {
             }
           } else if (ev.status === "error") {
             switching = false;
+            setLocked(false);
             cleanupSub();
             setControlsDisabled(false);
             syncOptionUI();
@@ -2715,6 +2718,7 @@ export function openRuntimeSwitchModal(ctx) {
         if (switching) return;
         const relaunch = Boolean(relaunchChk?.checked);
         switching = true;
+        setLocked(true, "运行库正在切换中，请等待完成");
         setControlsDisabled(true);
         progWrap?.classList.remove("is-hidden", "is-error", "is-complete");
         if (msgEl) msgEl.textContent = "正在启动运行库切换…";
@@ -2731,6 +2735,7 @@ export function openRuntimeSwitchModal(ctx) {
         } catch (err) {
           if (closed) return;
           switching = false;
+          setLocked(false);
           cleanupSub();
           setControlsDisabled(false);
           syncOptionUI();
@@ -2746,6 +2751,7 @@ export function openRuntimeSwitchModal(ctx) {
       const activeTask = store.bootstrap?.tasks?.runtime_progress;
       if (activeTask && activeTask.status === "running") {
         switching = true;
+        setLocked(true, "运行库正在切换中，请等待完成");
         setControlsDisabled(true);
         progWrap?.classList.remove("is-hidden", "is-error", "is-complete");
         const pct = Math.max(0, Math.min(100, Math.round((Number(activeTask.progress) || 0) * 100)));
@@ -2773,6 +2779,7 @@ export async function openUpdaterModal(ctx) {
 
   let unsub = null;
   let closed = false;
+  let applying = false;
   let checkSeq = 0;
 
   const cleanupSub = () => {
@@ -2785,6 +2792,7 @@ export async function openUpdaterModal(ctx) {
   const handle = modal.open({
     title: "软件在线更新",
     size: "lg",
+    busyGuard: () => (applying ? "软件更新正在进行中，请等待完成" : false),
     bodyHtml: `
       <div class="updater-loading">
         <span class="studio-spinner" aria-hidden="true"></span>
@@ -3060,11 +3068,17 @@ export async function openUpdaterModal(ctx) {
       applyRestart.textContent = isRuntimeOnly ? "升级运行库并重启" : "下载更新并重启";
 
       const triggerApply = async (relaunch) => {
+        if (applying) return;
         const rtChk = handle.body.querySelector("#upd-apply-runtime-chk");
         const applyRuntimeMigration = isRuntimeOnly
           ? true
           : Boolean(rtChk && rtChk.checked && !rtChk.disabled);
 
+        applying = true;
+        handle.setLocked(
+          true,
+          isRuntimeOnly ? "运行库升级正在进行中，请等待完成" : "软件更新正在下载应用中，请等待完成"
+        );
         applyRestart.disabled = true;
         applyNoRestart.disabled = true;
         closeBtn.disabled = true;
@@ -3080,6 +3094,8 @@ export async function openUpdaterModal(ctx) {
         if (fillEl) fillEl.style.width = "0%";
 
         const restoreOnError = () => {
+          applying = false;
+          handle.setLocked(false);
           applyRestart.disabled = false;
           applyNoRestart.disabled = false;
           closeBtn.disabled = false;
@@ -3095,6 +3111,8 @@ export async function openUpdaterModal(ctx) {
           if (fillEl) fillEl.style.width = `${pct}%`;
 
           if (ev.status === "complete") {
+            applying = false;
+            handle.setLocked(false);
             cleanupSub();
             wrap?.classList.add("is-complete");
             if (pctEl) pctEl.textContent = "100%";

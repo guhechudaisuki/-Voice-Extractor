@@ -53,13 +53,20 @@ def validate_model(path: Path) -> None:
         return
     if path.name == 'classifier_v2.pt':
         manifest = ast.parse((ROOT / 'launcher/desktop_bootstrap.py').read_text(encoding='utf-8'))
-        asset = next(node for node in ast.walk(manifest)
-                     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                     and node.func.id == 'DirectFile' and node.args
-                     and isinstance(node.args[0], ast.Constant) and node.args[0].value == path.name)
-        if sha256(path) != ast.literal_eval(asset.args[2]):
-            raise ValueError('The trained classifier does not match the desktop manifest')
-        return
+        for node in ast.walk(manifest):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'DirectFile'):
+                continue
+            keywords = {kw.arg: kw.value for kw in node.keywords}
+            filename = node.args[0] if node.args else keywords.get('filename')
+            if not isinstance(filename, ast.Constant) or filename.value != path.name:
+                continue
+            expected = node.args[2] if len(node.args) > 2 else keywords.get('expected_hash')
+            if expected is None:
+                raise ValueError(f'Missing expected_hash for {path.name} in the desktop manifest')
+            if sha256(path) != ast.literal_eval(expected):
+                raise ValueError('The trained classifier does not match the desktop manifest')
+            return
+        raise ValueError(f'Missing DirectFile for {path.name} in the desktop manifest')
     raise ValueError(f'Unsupported runtime model: {path.name}')
 
 

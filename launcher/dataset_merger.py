@@ -127,7 +127,7 @@ def merge_datasets(batches, destination, *, speaker='target', language='JA', tar
                 try:
                     export_review_zip(batch, manifest, reviews, reviewed, speaker=speaker, language=language,
                         min_quality_grade=min_quality_grade, restore_high_frequencies=restore_high_frequencies,
-                        export_format=export_format, fade_ms=fade_ms, pad_ms=0.0)
+                        export_format=export_format, fade_ms=0.0, pad_ms=0.0)
                 except ValueError as exc:
                     labels = '、'.join(selection.get('selected_speakers', ()))
                     scope = f'（说话人：{labels}）' if labels else ''
@@ -151,7 +151,8 @@ def merge_datasets(batches, destination, *, speaker='target', language='JA', tar
                         audit = master_loudness(source, mastered, target_lufs=target_lufs, true_peak=true_peak)
                         if fade_ms > 0 or pad_ms > 0:
                             samples, rate = sf.read(mastered, dtype='float64', always_2d=True)
-                            _fade_edges(samples, rate, fade_ms)
+                            if fade_ms > 0:
+                                _fade_edges(samples, rate, fade_ms)
                             ceiling = np.floor((10 ** (true_peak / 20) - 4 / 32768) * 32768) / 32768
                             np.clip(samples, -ceiling, ceiling, out=samples)
                             sf.write(mastered, _pad_silence(samples, rate, pad_ms), rate, subtype='PCM_16')
@@ -159,7 +160,9 @@ def merge_datasets(batches, destination, *, speaker='target', language='JA', tar
                         ordinal = clip['ordinal']
                         row = (sentences[ordinal-1] if isinstance(sentences, list) and isinstance(ordinal, int)
                                and 0 < ordinal <= len(sentences) else {})
-                        qc = _quality(row if isinstance(row, dict) else {}, mastered, cropped=True)
+                        # Mastering invalidates cached acoustics, not the original speaker scores.
+                        qc = _quality(row if isinstance(row, dict) else {}, mastered,
+                                      cropped=clip['cropped'], recompute=True)
                         ranks = {'Review': 0, 'Silver': 1, 'Gold': 2}
                         if min_quality_grade and ranks.get(qc.get('quality_grade'), -1) < ranks[min_quality_grade]:
                             skipped_quality.append({'batch_id': batch.name, 'ordinal': ordinal,
@@ -181,16 +184,15 @@ def merge_datasets(batches, destination, *, speaker='target', language='JA', tar
                         archive.writestr(str(Path(name).with_suffix('.txt')).replace('\\', '/'), clip['text'])
             if not records:
                 raise ValueError('没有可导出的音频片段')
-            stats = write_training_manifests(archive, records, speaker)
-            archive.writestr('train.list', ''.join(
-                f"{r['path']}|{speaker}|{r['language']}|{r['text']}\n"
-                for r in records if r['valid_text']))
+            stats = write_training_manifests(archive, records, speaker, gpt_sovits_list=True)
             _write_framework_manifests(archive, records, speaker, export_format)
             skipped_empty_text = [{'batch_id': r['batch_id'], 'ordinal': r['ordinal']}
                                   for r in records if not r['valid_text']]
+            skipped_partial = [{'batch_id': source['batch_id'], 'ordinal': ordinal}
+                               for source in sources for ordinal in source['skipped_partial']]
             report = _dataset_report(records, {'duplicate_clips': duplicates, 'duplicate_ordinals': duplicates,
                 'skipped_empty_text': skipped_empty_text, 'skipped_quality': skipped_quality,
-                'skipped_partial': []}, True, min_quality_grade)
+                'skipped_partial': skipped_partial}, True, min_quality_grade)
             report.update(batches=sources, target_lufs=target_lufs, true_peak_dbtp=true_peak,
                           export_format=export_format, fade_ms=float(fade_ms), pad_ms=float(pad_ms),
                           lufs_min=min(r['loudness']['output_lufs'] for r in records),
@@ -213,4 +215,5 @@ def merge_datasets(batches, destination, *, speaker='target', language='JA', tar
     return {**stats, 'batch_count': len(batches), 'duplicate_count': len(duplicates),
             'audio_count': len(records), 'total_audio_duration_seconds': report['total_duration_seconds'],
             'skipped_empty_text': skipped_empty_text, 'skipped_quality': skipped_quality,
+            'skipped_partial': report['skipped_partial'],
             'loudness_target_misses': report['loudness_target_misses']}

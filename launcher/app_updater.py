@@ -596,16 +596,16 @@ def compute_update_plan(
     if check_exe and isinstance(exe_meta, dict) and exe_meta.get("url") and exe_meta.get("sha256"):
         expected_exe_sha = str(exe_meta["sha256"]).lower()
         exe_build = _safe_int(exe_meta.get("build"), rem_build)
-        local_exe_sha: str | None = None
+        # A deferred swap can leave the old shell at the target build. Don't reuse its cached hash.
+        local_exe_sha = None
         if exe_path.is_file():
-            local_exe_sha, exe_key = _cached_local_sha256(exe_path, root, old_stat_cache)
-            if local_exe_sha is not None and exe_key in old_stat_cache:
-                active_stat_cache[exe_key] = old_stat_cache[exe_key]
-        has_pending_exe = bool(state.get("pending_exe"))
+            st_exe = exe_path.stat()
+            local_exe_sha = sha256_file(exe_path)
+            active_stat_cache[_stat_cache_key(exe_path, root)] = [st_exe.st_size, st_exe.st_mtime_ns, local_exe_sha]
         if local_exe_sha != expected_exe_sha and (
             exe_build > cur_build
-            or (has_pending_exe and exe_build >= cur_build)
-            or (allow_repair and exe_build == cur_build)
+            or (rem_build == cur_build and local_exe_sha is not None)
+            or (exe_build == cur_build and (state.get("pending_exe") or allow_repair))
         ):
             plan.exe_update = ExeDelta(
                 version=str(exe_meta.get("version") or rem_ver),
@@ -1040,50 +1040,69 @@ def _resolve_pending_exe(root: Path, state: dict) -> Path | None:
     resolved = cand if cand.is_absolute() else (root / cand)
     if not _is_within_root(resolved, root) or not resolved.is_file():
         return None
+    if resolved.is_symlink() or resolved.resolve() == (root / "VoiceExtractor.exe").resolve():
+        return None
     expected_sha = str(state.get("pending_exe_sha256") or "").strip().lower()
-    if expected_sha and sha256_file(resolved).lower() != expected_sha:
+    if not expected_sha or sha256_file(resolved) != expected_sha:
         return None
     return resolved
 
 
+def _swap_pending_exe(pending_exe: Path, live_exe: Path) -> None:
+    try:
+        os.replace(pending_exe, live_exe)
+        return
+    except PermissionError:
+        if not live_exe.is_file():
+            raise
+    # Windows may allow renaming a running executable but deny replacing it in place.
+    temp_root = live_exe.parent / "resource" / "temp"
+    temp_root.mkdir(parents=True, exist_ok=True)
+    old_bak = temp_root / f"prev_VoiceExtractor_{time.time_ns()}.bak"
+    os.replace(live_exe, old_bak)
+    try:
+        os.replace(pending_exe, live_exe)
+    except OSError:
+        if not live_exe.exists():
+            os.replace(old_bak, live_exe)
+        raise
+
+
 def apply_pending_exe_if_ready(install_root: Path) -> bool:
-    """Attempt deferred EXE swap on normal startup if user previously chose '稍后重启'."""
+    """Confirm a completed relaunch swap or retry a deferred EXE replacement on startup."""
     root = install_root.resolve()
     state = load_update_state(root)
-    pending_exe = _resolve_pending_exe(root, state)
-    if pending_exe is None:
+    expected_sha = str(state.get("pending_exe_sha256") or "").strip().lower()
+    if not expected_sha:
         return False
     live_exe = root / "VoiceExtractor.exe"
-    temp_root = root / "resource" / "temp"
-    temp_root.mkdir(parents=True, exist_ok=True)
-    old_bak = temp_root / f"prev_VoiceExtractor_{int(time.time())}.bak"
-    swapped = False
     try:
-        if live_exe.exists():
-            os.replace(live_exe, old_bak)
-            try:
-                os.replace(pending_exe, live_exe)
-                swapped = True
-            except OSError:
-                if not live_exe.exists() and old_bak.is_file():
-                    os.replace(old_bak, live_exe)
-                swapped = False
+        # A successful PowerShell Move-Item has already consumed the staged file.
+        if live_exe.is_file() and sha256_file(live_exe) == expected_sha:
+            leftover = _resolve_pending_exe(root, state)
+            if leftover is not None:
+                leftover.unlink(missing_ok=True)
         else:
-            os.replace(pending_exe, live_exe)
-            swapped = True
-    except OSError:
-        return False
-    if swapped:
-        cleaned = {k: v for k, v in state.items() if k not in {"pending_exe", "pending_exe_sha256"}}
-        sc = dict(cleaned.get("stat_cache") or {}) if isinstance(cleaned.get("stat_cache"), dict) else {}
+            pending_exe = _resolve_pending_exe(root, state)
+            if pending_exe is None:
+                return False
+            _swap_pending_exe(pending_exe, live_exe)
+            if sha256_file(live_exe) != expected_sha:
+                logging.getLogger(__name__).warning("替换后的 VoiceExtractor.exe 校验失败，保留待更新状态")
+                return False
         st_exe = live_exe.stat()
-        sc[_stat_cache_key(live_exe, root)] = [st_exe.st_size, st_exe.st_mtime_ns, sha256_file(live_exe)]
-        cleaned["stat_cache"] = sc
-        try:
-            save_update_state(root, cleaned)
-        except OSError:
-            pass
-    return swapped
+    except OSError:
+        logging.getLogger(__name__).warning("无法完成 EXE 替换或校验，保留待更新状态", exc_info=True)
+        return False
+    cleaned = {k: v for k, v in state.items() if k not in {"pending_exe", "pending_exe_sha256"}}
+    sc = dict(cleaned["stat_cache"]) if isinstance(cleaned.get("stat_cache"), dict) else {}
+    sc[_stat_cache_key(live_exe, root)] = [st_exe.st_size, st_exe.st_mtime_ns, expected_sha]
+    cleaned["stat_cache"] = sc
+    try:
+        save_update_state(root, cleaned)
+    except OSError:
+        logging.getLogger(__name__).warning("EXE 已更新，下次启动将重试清理待更新状态", exc_info=True)
+    return True
 
 
 def relaunch_application(install_root: Path) -> None:
@@ -1108,11 +1127,7 @@ def relaunch_application(install_root: Path) -> None:
                 "Move-Item -LiteralPath $env:VE_PENDING -Destination $env:VE_LIVE -Force; "
                 "Start-Process -FilePath $env:VE_LIVE -WorkingDirectory $env:VE_ROOT"
             )
-            try:
-                cleaned = {k: v for k, v in state.items() if k not in {"pending_exe", "pending_exe_sha256"}}
-                save_update_state(root, cleaned)
-            except OSError:
-                pass
+            # Keep the pending state until the next launch verifies the live EXE.
             subprocess.Popen(
                 ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd],
                 cwd=root,

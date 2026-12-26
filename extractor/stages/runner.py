@@ -5,6 +5,42 @@ import gc
 
 from .. import pipeline_common as common
 from ..filters import protect_pre_uvr_dialogue
+from ..media_cache import media_cache_dependencies
+from .identity_support import CrossEpisodeBank, guard_merged_selection
+
+
+def remaining_sentences(pipeline, speech, selected, blocked, stem, waveform, guide, progress):
+    """Partition once on the dry master's sample grid, independently of role scores."""
+    import soundfile as sf
+    from .remainder_export import remaining_spans
+    from .export_timeline import attach_transcripts
+
+    options = pipeline.options
+    extra_spans = remaining_spans(
+        speech, selected, blocked=blocked, sample_rate=sf.info(str(stem)).samplerate,
+        minimum_seconds=max(float(options.min_sentence_seconds), float(options.min_output_seconds)),
+    )
+    remaining = [common.CandidateSentence(
+        s.start, s.end, "", accepted=False, reject_reason="剩余单句（待人工复核）",
+        diagnostics={"all_sentence_export": True, "remaining_sentence_export": True,
+                     "review_only": True, "export_group": "remaining", "speaker_gate_bypassed": True,
+                     "branch_validation": options.branch_validation},
+    ) for s in extra_spans]
+    if remaining and options.use_stt:
+        progress(0.0, f"导出全部：转写目标结果之外的 {len(remaining)} 个单句")
+        fragments = pipeline._transcribe_spans(stem, extra_spans, progress=progress, waveform=waveform)
+        attach_transcripts(remaining, fragments, forced_language=options.stt_language)
+        by_span = {i: [] for i in range(len(remaining))}
+        for fragment in fragments:
+            index = int(fragment.diagnostics.get("transcription_span_index", -1))
+            if index in by_span:
+                by_span[index].append(fragment)
+        remaining = common.split_overlong_sentences(
+            remaining, waveform.cpu().numpy(), {(c.start, c.end): by_span[i] for i, c in enumerate(remaining)})
+    if remaining and guide is not None:
+        from ..llm_correction import attach_subtitle_context
+        attach_subtitle_context(remaining, guide)
+    return remaining
 
 
 class RunnerMethods:
@@ -17,15 +53,17 @@ class RunnerMethods:
         job_id: str | None = None,
         create_archive: bool = True,
         subtitle: str | common.Path | None = None,
-        cross_bank: tuple = (),
+        cross_bank: tuple | CrossEpisodeBank = (),
         audio_stream_index: int | None = None,
         *,
         subtitle_stream_index: int | None = None,
         disable_subtitle: bool = False,
     ) -> common.PipelineResult:
         progress = progress or common._noop_progress
-        self._active_cross_bank = tuple(cross_bank or ())
+        self._active_cross_bank = cross_bank if isinstance(cross_bank, CrossEpisodeBank) else tuple(cross_bank or ())
         self._last_episode_cross_vectors = ()
+        self._last_episode_cross_context = None
+        self._direct_identity_blocks = set()
         references = [common.Path(path) for path in references if path]
         negative_reference_groups = [
             [common.Path(path) for path in group if path]
@@ -39,7 +77,7 @@ class RunnerMethods:
             raise ValueError("请至少提供一段参考音频")
         if not target.exists():
             raise FileNotFoundError(target)
-        from ..nextgen.features import file_digest
+        from ..nextgen.embedding_cache import file_digest
 
         self._reference_audio_paths = list(references)
         self._local_score_cache = None
@@ -103,16 +141,20 @@ class RunnerMethods:
                     progress,
                 )
             )
+            from ..audio import is_effectively_silent
+            for orig, normalized in zip(references, normalized_refs):
+                if is_effectively_silent(normalized):
+                    raise ValueError(f"参考音频没有可分析的有效信号：{orig.name}")
+            for originals, normalized_group in zip(negative_reference_groups, normalized_negative_groups):
+                for orig, normalized in zip(originals, normalized_group):
+                    if is_effectively_silent(normalized):
+                        raise ValueError(f"排除参考音频没有可分析的有效信号：{orig.name}")
+
             # Address the original media before any decode, masking or model work.
-            from ..nextgen.embedding_cache import file_digest
-            from ..config import UVR_MODEL
             source_sha = file_digest(target)
-            try:
-                uvr_model_sha256 = file_digest(UVR_MODEL)
-            except OSError:
-                uvr_model_sha256 = "missing_uvr_model"
             cache_settings = {
-                "uvr_model_sha256": uvr_model_sha256,
+                **media_cache_dependencies(guide_for_tracks, use_singing=self.options.use_singing_detector,
+                                           use_overlap=self.options.use_overlap_detector),
                 "overlap_threshold": self.options.overlap_threshold,
                 "audio_stream_index": audio_stream_index,
             }
@@ -206,7 +248,8 @@ class RunnerMethods:
                         separation_items, self.device,
                         lambda value, message: progress(0.16 + 0.24 * value, message)))
             except ValueError as exc:
-                if "有效信号" not in str(exc):
+                if (target_for_separator is None or "有效信号" not in str(exc)
+                        or not is_effectively_silent(target_for_separator)):
                     raise
                 # A fully silent target has no sentence by definition. Return
                 # the same empty artifact shape as a music-only target.
@@ -658,7 +701,7 @@ class RunnerMethods:
                     track2_extra_singing=track2_extra_singing,
                     track2_extra_overlap=track2_extra_overlap)
                 self._subtitle_guide = guide_for_tracks
-                accepted_turns = identity_result.accepted
+                accepted_turns = guard_merged_selection(self, identity_result.accepted, rejected)
                 review_pool.extend(identity_result.review_spans)
                 self._stage_audit['shared_features'] = [
                     {'computed_frames': bus.computed_frames, 'requested_frames': bus.reused_frames}
@@ -745,42 +788,16 @@ class RunnerMethods:
                              *(common.TimeSpan(*s) for s in self.options.user_excluded_spans)]
             apply_safe_export_padding(
                 accepted, target_waveform, pad_seconds=float(self.options.pad_seconds),
-                blocked_spans=export_blocks, other_speech_spans=review_pool,
+                blocked_spans=[*export_blocks, *self._direct_identity_blocks], other_speech_spans=review_pool,
             )
 
             if self.options.export_all_sentences:
-                from .remainder_export import remaining_spans
-                from .export_timeline import attach_transcripts
                 from ..review_navigation import annotate_navigation
-                import soundfile as sf
-                # Partition on the same sample grid used by the WAV writer.
-                # The dry master can have a higher rate than analysis audio.
-                extra_spans = remaining_spans(
-                    review_pool, accepted, blocked=export_blocks, sample_rate=sf.info(str(stem)).samplerate,
-                    minimum_seconds=max(float(self.options.min_sentence_seconds), float(self.options.min_output_seconds)),
+                remaining = remaining_sentences(
+                    self, review_pool, accepted, export_blocks, stem, target_waveform, guide_for_tracks,
+                    lambda value, message: progress(.94 + .01 * value, message),
                 )
-                remaining = [common.CandidateSentence(s.start,s.end,'',accepted=False,
-                    reject_reason='剩余单句（待人工复核）',diagnostics={
-                        'all_sentence_export':True, 'remaining_sentence_export':True,
-                        'review_only':True, 'export_group':'remaining',
-                        'speaker_gate_bypassed':True,
-                        'branch_validation':self.options.branch_validation}) for s in extra_spans]
-                if remaining and self.options.use_stt:
-                    progress(.94, f'导出全部：转写目标结果之外的 {len(remaining)} 个单句')
-                    fragments = self._transcribe_spans(
-                        stem, extra_spans, progress=lambda value,message: progress(.94+.01*value,message),
-                        waveform=target_waveform)
-                    attach_transcripts(remaining, fragments, forced_language=self.options.stt_language)
-                    from ..acoustic_qc import split_overlong_sentences
-                    by_span = {i:[] for i in range(len(remaining))}
-                    for fragment in fragments:
-                        by_span.setdefault(fragment.diagnostics.get('transcription_span_index',-1),[]).append(fragment)
-                    remaining = split_overlong_sentences(remaining,target_waveform.cpu().numpy(),
-                        {(c.start,c.end):by_span[i] for i,c in enumerate(remaining)})
                 if remaining:
-                    if guide_for_tracks is not None:
-                        from ..llm_correction import attach_subtitle_context
-                        attach_subtitle_context(remaining, guide_for_tracks)
                     annotate_navigation(remaining,target_waveform,verifier,profile)
                 rejected.extend(remaining)
                 self._trace_spans('remaining_single_speech',remaining)

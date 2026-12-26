@@ -31,22 +31,38 @@ class _FolderSink:
     """Drop-in ZipFile-compatible writer targeting a plain directory."""
 
     def __init__(self, root: Path):
-        self.root = Path(root)
+        self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
+
+    def _member_path(self, name: str, *, existing: bool = False) -> Path:
+        relative = Path(name.replace("\\", "/"))
+        if relative.anchor or ".." in relative.parts or ":" in name or "\0" in name:
+            raise ValueError(f"导出路径无效：{name!r}")
+        path = (self.root / relative).resolve()
+        if self.root not in path.parents:
+            raise ValueError(f"导出路径越界：{name!r}")
+        if existing and not path.is_file():
+            raise KeyError(name)
+        return path
+
+    def getinfo(self, name: str) -> zipfile.ZipInfo:
+        self._member_path(name, existing=True)
+        return zipfile.ZipInfo(name.replace("\\", "/"))
+
+    def read(self, name) -> bytes:
+        filename = name if isinstance(name, str) else name.filename
+        return self._member_path(filename, existing=True).read_bytes()
 
     def write(self, filename: Path | str, arcname: str) -> None:
         import shutil
-        dest = self.root / arcname.lstrip("/\\")
+        dest = self._member_path(arcname)
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(str(filename), str(dest))
 
     def writestr(self, arcname: str, data: str | bytes) -> None:
-        dest = self.root / arcname.lstrip("/\\")
+        dest = self._member_path(arcname)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        if isinstance(data, bytes):
-            dest.write_bytes(data)
-        else:
-            dest.write_text(str(data), encoding="utf-8")
+        dest.write_bytes(data.encode("utf-8") if isinstance(data, str) else data)
 
 
 def _srt_timestamp(seconds: float) -> str:
@@ -219,6 +235,7 @@ def _condition_duration_items(items: list[dict], scratch: Path, min_dur: float, 
                         "audio": p_wav,
                         "duration": duration,
                         "video_window": video_window,
+                        "cropped": True,
                         "whole_clip": False,
                         "text": p_txt,
                         "relative": f"conditioned/{item['ordinal']:06d}_s{p_idx:02d}.wav",
@@ -358,11 +375,11 @@ def _audio_identity(path: Path, fallback_duration: float) -> tuple[str, float]:
     return checksum.hexdigest(), duration
 
 
-def _quality(row: dict, audio: Path, *, cropped=False) -> dict:
+def _quality(row: dict, audio: Path, *, cropped=False, recompute=False) -> dict:
     diagnostics = row.get('diagnostics') or {}
     diagnostics = diagnostics if isinstance(diagnostics, dict) else {}
     qc = diagnostics.get('acoustic_qc') or {}
-    if not cropped and isinstance(qc, dict) and qc.get('quality_grade') in {'Gold', 'Silver', 'Review'}:
+    if not (cropped or recompute) and isinstance(qc, dict) and qc.get('quality_grade') in {'Gold', 'Silver', 'Review'}:
         return qc
     try:
         import soundfile as sf
@@ -370,11 +387,11 @@ def _quality(row: dict, audio: Path, *, cropped=False) -> dict:
         samples, rate = sf.read(str(audio), dtype='float32', always_2d=True)
         raw_score = _finite(row.get('speaker_score'))
         raw_win = _finite(row.get('window_min_score'))
-        if cropped or raw_score is None:
+        if cropped:
             spk_sc = max(raw_score or 0.0, 0.75)
             win_sc = max(raw_win or 0.0, 0.65)
         else:
-            spk_sc = raw_score
+            spk_sc = raw_score or 0.0
             win_sc = raw_win or 0.0
         measured = evaluate_clip_acoustics(
             samples.mean(axis=1),
@@ -460,6 +477,9 @@ def _report_markdown(report: dict) -> str:
         lines.append(f"| {bucket} | {item['count']} | {item['ratio']:.1%} |")
     lines += ['', '分桶边界：1.2 ≤ t < 3，3 ≤ t < 6，6 ≤ t ≤ 10；未知质量不计为通过。',
         f"质量过滤：{len(report['skipped_quality'])} 句；同内容去重：{len(report['duplicate_ordinals'])} 句；裁切失败或不足 {MIN_TARGET_SECONDS:g} 秒：{len(report['skipped_partial'])} 句。", '']
+    curation = report.get('curation') or {}
+    if curation.get('available') is False:
+        lines += [f"已跳过语料策展和黄金参考句，所需组件不可用（{curation['reason']}）。", '']
     return '\n'.join(lines)
 
 
@@ -532,8 +552,8 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
     grades = {'Review': 0, 'Silver': 1, 'Gold': 2}
     if min_quality_grade is not None and min_quality_grade not in grades:
         raise ValueError('min_quality_grade 必须为 Gold、Silver、Review 或 None')
-    if not str(speaker).strip() or not str(language).strip() or any(char in str(speaker) + str(language) for char in '|\r\n'):
-        raise ValueError('说话人和语言不可为空或包含索引分隔符')
+    if not str(speaker).strip() or any(char in str(speaker) + str(language) for char in '|\r\n'):
+        raise ValueError('说话人不可为空，说话人和语言不可包含索引分隔符')
     rows = validated_rows(batch, manifest, reviews) if include_material else reviewable(batch, manifest)
     selected = [row for row in rows if reviews.get(str(row[0]), {}).get('label') in {'correct', 'partial'}]
     if not selected and not include_material:
@@ -572,17 +592,15 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
             for ordinal, row, orig_audio, source_relative, *_ in selected:
                 review = reviews.get(str(ordinal), {})
                 label = review['label']
-                cropped = label == 'partial'
+                partial = label == 'partial'
                 source_audio = orig_audio
                 source_duration = max(0.0, float(row.get('end') or 0) - float(row.get('start') or 0))
-                applied_left = 0.0
-                whole_clip = not cropped
+                applied_left = applied_right = 0.0
                 adj = review.get('boundary_adjust')
                 if isinstance(adj, dict):
                     l_del = float(adj.get('left_delta', 0.0) or 0.0)
                     r_del = float(adj.get('right_delta', 0.0) or 0.0)
                     if abs(l_del) > 1e-4 or abs(r_del) > 1e-4:
-                        whole_clip = False
                         stem = _resolve_stem_for_row(batch, row, orig_audio)
                         diag = row.get('diagnostics') or {}
                         src_span = diag.get('source_span') or [row.get('start', 0.0), row.get('end', 0.0)]
@@ -595,6 +613,7 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                                 source_audio = adj_path
                                 source_duration = new_dur
                                 applied_left = max(0.0, base_a + l_del) - base_a
+                                applied_right = r_del
                             except (OSError, ValueError, RuntimeError):
                                 pass
                         elif l_del >= 0.0 and r_del <= 0.0 and (source_duration + r_del - l_del) >= MIN_TARGET_SECONDS:
@@ -603,14 +622,16 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                                 write_clip(orig_audio, adj_path, l_del, source_duration + r_del, normalize_level=True)
                                 source_audio = adj_path
                                 source_duration = source_duration + r_del - l_del
-                                applied_left = l_del
+                                applied_left, applied_right = l_del, r_del
                             except (OSError, ValueError, RuntimeError):
                                 pass
 
+                # Count only applied changes, including a left edge clamped at time zero.
+                cropped = partial or abs(applied_left) > 1e-4 or abs(applied_right) > 1e-4
                 try:
                     keeps = ([span for span in partial_keep_segments(row, review)
                               if span[1] - span[0] >= MIN_TARGET_SECONDS - 1e-9]
-                             if cropped else [(0., source_duration)])
+                             if partial else [(0., source_duration)])
                 except (TypeError, ValueError):
                     keeps = []
                 if not keeps:
@@ -619,7 +640,7 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                     audio, relative, text = source_audio, source_relative, training_text(row, review)
                     duration = keep[1] - keep[0]
                     word_audit = None
-                    if cropped:
+                    if partial:
                         from extractor.word_boundaries import partial_word_bounds
                         from launcher.training_material import partial_intervals
                         raw_keep = keep
@@ -646,8 +667,6 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                     identities.add(identity)
                     written.add(relative)
                     language_code = _language(row, language)
-                    if not language_code or any(char in language_code for char in '|\r\n'):
-                        language_code = language
                     cand_items.append({
                         'ordinal': ordinal, 'piece_index': piece_index, 'row': row,
                         'audio': audio, 'relative': relative, 'source_relative': source_relative,
@@ -656,7 +675,7 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                         'duration': duration, 'qc': qc, 'grade': grade,
                         'video_window': (applied_left + keep[0], applied_left + min(keep[1], source_duration))
                                         if export_video_clips else None,
-                        'whole_clip': whole_clip,
+                        'whole_clip': not cropped,
                     })
 
             if condition_duration and cand_items:
@@ -666,11 +685,15 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
 
             def _emit_to_sink(sink) -> dict:
                 nonlocal exported_video_count
+                unavailable = None
                 try:
-                    from launcher.corpus_curation import acoustic_dimensions, write_curation
+                    from launcher.corpus_curation import acoustic_dimensions, load_acoustic_tools, write_curation
+                    load_acoustic_tools()
                     from launcher.golden_prompts import provenance
-                except ImportError:
-                    acoustic_dimensions = write_curation = provenance = None
+                except (ImportError, OSError) as exc:
+                    dependency = (getattr(exc, 'name', None) or 'acoustic_backend').split('.')[0]
+                    unavailable = {'available': False, 'reason': f'{dependency}_unavailable'}
+                    acoustic_dimensions = provenance = None
                 used_stems = set()
                 for item in cand_items:
                     prepared = temporary / f"prepared_{item['ordinal']:06d}_{item['piece_index']:02d}_{len(records)}.wav"
@@ -701,6 +724,7 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                                 sink, batch, manifest, row, relative, item['video_window'], item['whole_clip'], temporary)
                     rec = {
                         'ordinal': item['ordinal'], 'path': relative, 'label': item['label'],
+                        'cropped': item['cropped'],
                         'duration_seconds': duration, 'text': text, 'valid_text': valid_text,
                         'language': language_code, 'quality_grade': item['grade'],
                         'word_boundary_refinement': item['word_audit'] if item['cropped'] else None,
@@ -717,17 +741,13 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                     sink.write(prepared, relative)
                     text_entry = str(Path(relative).with_suffix('.txt')).replace('\\', '/')
                     sink.writestr(text_entry, text)
-                ex_stats = write_training_manifests(sink, records, speaker)
-                if gpt_sovits_list:
-                    lines = [f"{record['path']}|{speaker}|{record['language']}|{record['text']}" for record in records if record['valid_text']]
-                    sink.writestr('train.list', '\n'.join(lines) + ('\n' if lines else ''))
+                ex_stats = write_training_manifests(sink, records, speaker, gpt_sovits_list=gpt_sovits_list)
                 _write_framework_manifests(sink, records, speaker, export_format)
                 report = _dataset_report(records, skipped, gpt_sovits_list, min_quality_grade)
                 if conditioning_report is not None:
                     report['conditioning'] = conditioning_report
                 report.update(export_format=export_format, fade_ms=float(fade_ms), pad_ms=float(pad_ms))
-                report['curation'] = (write_curation(sink, records, speaker) if write_curation else
-                                      {'available': False, 'reason': 'numpy_unavailable'})
+                report['curation'] = unavailable or write_curation(sink, records, speaker)
                 sink.writestr('dataset_report.json', json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
                 sink.writestr('dataset_report.md', _report_markdown(report))
                 return ex_stats

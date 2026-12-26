@@ -1,7 +1,120 @@
 """identity support responsibilities; composed by ExtractionPipeline."""
 from __future__ import annotations
 
+from dataclasses import replace
+
 from .. import pipeline_common as common
+from ..recall import subtract_intervals
+
+
+class CrossEpisodeBank:
+    """Keep a batch's prototypes bound to one role and its actual encoder inputs."""
+
+    def __init__(self, path, references, negative_groups, *, role_name=""):
+        from ..nextgen.embedding_cache import file_digest
+
+        self.path = path
+        self.inputs = {
+            "role_name": role_name,
+            "source_references": sorted(file_digest(p) for p in references),
+            "source_negative_groups": sorted(sorted(file_digest(p) for p in group)
+                                             for group in negative_groups if group),
+        }
+        self.context = None
+        self.vectors = ()
+
+    def vectors_for(self, context):
+        # The normalized clips and active models are known only once the
+        # analyzer exists. Never hand unvalidated disk vectors to a miner.
+        from ..nextgen import bootstrap_bank
+
+        if not context or not context.get("references"):
+            common.LOGGER.warning("缺少参考上下文，忽略跨集声纹库 %s", self.path)
+            return ()
+        current = {**context, **self.inputs}
+        if self.context is None and self.path.is_file():
+            try:
+                meta, vectors = bootstrap_bank.load(self.path)
+                if meta.get("schema") != 2 or meta.get("context") != current:
+                    raise ValueError("角色、参考音频或模型上下文缺失或不匹配")
+                self.vectors = tuple(vectors)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, EOFError,
+                    IndexError, OverflowError, common.zipfile.BadZipFile) as exc:
+                common.LOGGER.warning("忽略无效跨集声纹库 %s：%s", self.path, exc)
+        elif self.context is not None and self.context != current:
+            common.LOGGER.warning("参考或模型上下文已变更，清空跨集声纹库 %s", self.path)
+            self.vectors = ()
+        self.context = current
+        return self.vectors
+
+    def update(self, vectors, *, context):
+        if not vectors:
+            return
+        from ..nextgen import bootstrap_bank
+
+        if not context or not context.get("references"):
+            common.LOGGER.warning("缺少参考上下文，跳过保存跨集声纹库 %s", self.path)
+            return
+        previous = self.vectors_for(context)
+        try:
+            self.vectors = tuple(bootstrap_bank.deduplicate([*previous, *vectors], max_items=128))
+            bootstrap_bank.save(self.path, self.vectors, source_ids=[v.source_sha256 for v in self.vectors],
+                                context=self.context)
+        except (OSError, ValueError, TypeError, OverflowError, RuntimeError,
+                common.zipfile.BadZipFile, common.zipfile.LargeZipFile) as exc:
+            common.LOGGER.warning("保存跨集声纹库失败 %s：%s", self.path, exc)
+
+
+def _direct_parts(spans, blocked, hard, minimum, rejected):
+    """Carve exact half-open intervals, retaining the source of each surviving piece."""
+    masks = sorted({(a, b) for a, b in blocked if b > a} | hard)
+    rejected_spans = {(c.start, c.end) for c in rejected}
+    first = 0
+    for start, end in sorted(spans):
+        while first < len(masks) and masks[first][1] <= start:
+            first += 1
+        cuts = []
+        for index in range(first, len(masks)):
+            a, b = masks[index]
+            if a >= end:
+                break
+            overlap = min(b, end) - max(a, start)
+            # Never allow even a short pitch or identity veto to be reintroduced.
+            if overlap > .02 + 1e-9 or (overlap > 0 and (a, b) in hard):
+                cuts.append((a, b))
+        original = (start, end)
+        if not cuts:
+            yield original, original
+            continue
+        parts = subtract_intervals([original], cuts)
+        for a, b in parts or [original]:
+            if parts and b - a >= minimum - 1e-9:
+                yield original, (a, b)
+            elif (a, b) not in rejected_spans:
+                rejected.append(common.CandidateSentence(
+                    a, b, "", reject_reason="封锁后剩余片段过短" if parts else "命中时序封锁区间",
+                    diagnostics={"temporal_blocked": True, "source_span_before_block": list(original),
+                                 "blocked_spans": [list(cut) for cut in cuts]},
+                ))
+                rejected_spans.add((a, b))
+
+
+def guard_merged_selection(pipeline, accepted, rejected):
+    """Reapply role vetoes after dual-track union and acoustic gap healing, before STT."""
+    if pipeline.options.branch_validation or pipeline.options.cluster_identity_mode != "enforce":
+        return accepted
+    by_span = {(c.start, c.end): c for c in accepted}
+    blocked = [(s.start, s.end) for s in pipeline._raw_blocked_spans]
+    hard = pipeline._direct_identity_blocks | set(pipeline.options.user_excluded_spans)
+    guarded = []
+    for original, part in _direct_parts(by_span, blocked, hard, pipeline.options.min_output_seconds, rejected):
+        candidate = by_span[original]
+        if part != original:
+            candidate = replace(candidate, start=part[0], end=part[1],
+                                diagnostics={**candidate.diagnostics, "source_span_before_block": list(original)})
+        guarded.append(candidate)
+    pipeline._cluster_accepted_spans = [(c.start, c.end) for c in guarded]
+    return guarded
 
 
 class IdentitySupportMethods:
@@ -145,10 +258,11 @@ class IdentitySupportMethods:
         """Refresh between extraction jobs; one job keeps one set of weights."""
         classifier_path = self._global_classifier_path()
         stat = classifier_path.stat() if classifier_path.is_file() else None
-        speaker_path = common.WAVLM_SV_MODEL / 'pytorch_model.bin'
+        from ..model_store import active_speaker_path
+        speaker_path = active_speaker_path(common.WAVLM_SV_MODEL)
         speaker_stat = speaker_path.stat() if speaker_path.is_file() else None
         stamp = ((str(classifier_path), stat.st_mtime_ns, stat.st_size) if stat else None,
-                 (speaker_stat.st_mtime_ns, speaker_stat.st_size) if speaker_stat else None)
+                 (str(speaker_path), speaker_stat.st_mtime_ns, speaker_stat.st_size) if speaker_stat else None)
         if getattr(self, '_tail_scorer_stamp', None) != stamp:
             self._tail_scorer_cache = None
             self._local_identity_reject_threshold = None
@@ -296,6 +410,7 @@ class IdentitySupportMethods:
                     require_dominant=self.options.cluster_require_dominant)
                 blocked = (*self.options.user_excluded_spans,
                            *((s.start, s.end) for s in self._raw_blocked_spans))
+                pitch_blocks = []
                 if self._pitch_guard is not None:
                     pitch_waveform = (
                         self._episode_waveform
@@ -325,7 +440,9 @@ class IdentitySupportMethods:
                     and self.options.cluster_identity_mode == 'enforce'
                 )
                 if self.options.cluster_cross_episode_pool:
-                    analyzer.cross_bank = tuple(getattr(self, '_active_cross_bank', ()) or ())
+                    bank = getattr(self, "_active_cross_bank", ())
+                    analyzer.cross_bank = (bank.vectors_for(analyzer.bank_context())
+                                           if isinstance(bank, CrossEpisodeBank) else tuple(bank or ()))
                 if self.options.cluster_bootstrap:
                     from ..nextgen.bootstrap_training import analyze_with_bootstrap
                     # Training is stricter than export: even small detected
@@ -353,6 +470,14 @@ class IdentitySupportMethods:
                     if any(not all(math.isfinite(v) for v in (a,b)) or not 0 <= a < b
                            for a,b in selected):
                         raise ValueError('Continuous decoder returned invalid selected intervals')
+                    # Both tracks can identify a pitch or hard identity conflict.
+                    # Subtitle-only overlap masks remain local to their own track.
+                    self._direct_identity_blocks = getattr(self, "_direct_identity_blocks", set()).union(
+                        pitch_blocks, hard_blocked)
+                    parts = _direct_parts(selected, analyzer.temporal_blocked_spans,
+                                          self._direct_identity_blocks, self.options.min_output_seconds, rejected)
+                    selected = sorted({part for _, part in parts})
+                    cluster_result.diagnostics["accepted_spans"] = [list(span) for span in selected]
                     prior_by_span = {(round(c.start, 4), round(c.end, 4)): c for c in [*accepted_turns, *rejected]}
                     turn_by_span = {(round(t.start, 4), round(t.end, 4)): t for t in cluster_turns}
                     cluster_by_id = {
@@ -521,6 +646,7 @@ class IdentitySupportMethods:
                         ]
                         if protos:
                             from ..nextgen.bootstrap_bank import deduplicate as _dedup_bank
+                            self._last_episode_cross_context = analyzer.bank_context()
                             self._last_episode_cross_vectors = tuple(_dedup_bank(protos, max_items=64))
             finally:
                 analyzer.close()

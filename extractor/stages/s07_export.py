@@ -2,6 +2,36 @@
 from __future__ import annotations
 
 from .. import pipeline_common as common
+from .identity_support import CrossEpisodeBank
+
+_UNSET = object()
+
+
+def write_batch_archive(batch_dir, archive_path):
+    """Publish only a complete, CRC-checked archive without internal batch state."""
+    temporary = archive_path.with_suffix(".zip.tmp")
+    private_dirs = {"_training", "_masters", "_masters_ep", "_discovery_state", "_reorg_staging"}
+    temporary.unlink(missing_ok=True)
+    try:
+        with common.zipfile.ZipFile(temporary, "w", compression=common.zipfile.ZIP_DEFLATED) as archive:
+            for file in batch_dir.rglob("*"):
+                relative = file.relative_to(batch_dir)
+                if (file.is_file() and file.suffix.lower() != ".zip"
+                        and file.name != "batch_state.json"
+                        and not file.name.startswith(("_cross_bank", "_discovered_gallery"))
+                        and private_dirs.isdisjoint(relative.parts)):
+                    archive.write(file, relative)
+        with common.zipfile.ZipFile(temporary, "r") as check:
+            bad_entry = check.testzip()
+            if bad_entry is not None:
+                raise RuntimeError(f"批次压缩包校验失败：{bad_entry}")
+        temporary.replace(archive_path)
+    except BaseException:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError as exc:
+            common.LOGGER.warning("无法清理临时压缩包 %s：%s", temporary, exc)
+        raise
 
 
 class S07ExportMethods:
@@ -20,6 +50,8 @@ class S07ExportMethods:
         preloaded_stem: tuple | None = None,
         shared_master_paths: tuple | None = None,
         export_video_override: bool | None = None,
+        cluster_report=_UNSET,
+        stage_audit=_UNSET,
     ) -> tuple[common.Path, common.Path, common.Path]:
         # Recovery can move the same object through several pools. Normalize
         # that state before any audio is written, so a stale accepted flag in
@@ -55,7 +87,8 @@ class S07ExportMethods:
             candidate.diagnostics['export_sample_rate'] = export_rate
             candidate.diagnostics['source_span'] = [round(candidate.start, 4), round(candidate.end, 4)]
             candidate.diagnostics['context_pad_max_seconds'] = 0.8
-        cluster_report = getattr(self, "_cluster_report", None)
+        if cluster_report is _UNSET:
+            cluster_report = getattr(self, "_cluster_report", None)
         if cluster_report is not None:
             cluster_report["final_output_count"] = len(accepted)
             if common.os.environ.get("VOICE_EXTRACT_DEBUG_CLUSTER_REPORT") == "1":
@@ -249,7 +282,8 @@ class S07ExportMethods:
         if subtitle_guide is not None:
             for candidate in [*accepted, *rejected]:
                 subtitle_guide.annotate(candidate)
-        stage_audit = self._stage_audit
+        if stage_audit is _UNSET:
+            stage_audit = getattr(self, "_stage_audit", None)
         if stage_audit is not None:
             (output_dir / "stage_audit.json").write_text(
                 common.json.dumps(stage_audit, ensure_ascii=False, indent=2),
@@ -350,7 +384,6 @@ class S07ExportMethods:
     ) -> common.BatchPipelineResult:
         """Process target files sequentially with cross-episode memory and incremental checkpoints."""
         import os
-        from ..nextgen import bootstrap_bank
 
         progress = progress or common._noop_progress
         reference_paths = [common.Path(path) for path in references if path]
@@ -381,7 +414,6 @@ class S07ExportMethods:
 
         resuming = False
         completed_state: dict[int, dict] = {}
-        accumulated_cross: list[bootstrap_bank.BootstrapVector] = []
         if resume_batch_dir is not None:
             batch_dir = common.Path(resume_batch_dir).resolve()
             batch_id = batch_dir.name
@@ -395,12 +427,6 @@ class S07ExportMethods:
                         completed_state[int(idx_val)] = {}
                 except (OSError, ValueError):
                     completed_state = {}
-            cross_path = batch_dir / "_cross_bank.npz"
-            if self.options.cluster_cross_episode_pool and cross_path.is_file():
-                try:
-                    _, accumulated_cross = bootstrap_bank.load(cross_path)
-                except (OSError, ValueError):
-                    accumulated_cross = []
         else:
             from ..types import new_batch_id
             batch_id = new_batch_id(reserved_batch_id)
@@ -414,7 +440,7 @@ class S07ExportMethods:
         csv_path = batch_dir / "batch_manifest.csv"
         transcript_path = batch_dir / "batch_transcript.srt"
         state_path = batch_dir / "batch_state.json"
-        cross_path = batch_dir / "_cross_bank.npz"
+        cross_bank = None
 
         def _atomic_write_text(dest: common.Path, text: str, encoding: str = "utf-8") -> None:
             tmp = dest.with_name(dest.name + ".tmp")
@@ -602,6 +628,9 @@ class S07ExportMethods:
                 report_target(0.0, "准备处理")
                 child_job_id = f"{batch_id}_{target_index:03d}"
                 target_key = target.resolve()
+                if self.options.cluster_cross_episode_pool and cross_bank is None:
+                    cross_bank = CrossEpisodeBank(batch_dir / "_cross_bank.npz",
+                                                  reference_paths, negative_reference_groups)
                 result = self.run(
                     reference_paths,
                     target,
@@ -612,7 +641,7 @@ class S07ExportMethods:
                     subtitle=subtitle_paths.get(target_key),
                     subtitle_stream_index=subtitle_track_map.get(target_key),
                     disable_subtitle=(target_key in disabled_subtitle_set),
-                    cross_bank=tuple(accumulated_cross) if self.options.cluster_cross_episode_pool else (),
+                    cross_bank=cross_bank or (),
                     audio_stream_index=audio_track_map.get(target_key),
                 )
                 if destination.exists():
@@ -664,20 +693,10 @@ class S07ExportMethods:
                 results.append(result)
                 completed_indexes.append(target_index)
 
-                if self.options.cluster_cross_episode_pool:
-                    new_cross = getattr(self, "_last_episode_cross_vectors", ()) or ()
-                    if new_cross:
-                        accumulated_cross = bootstrap_bank.deduplicate(
-                            [*accumulated_cross, *new_cross], max_items=128
-                        )
-                        try:
-                            bootstrap_bank.save(
-                                cross_path,
-                                accumulated_cross,
-                                source_ids=[v.source_sha256 for v in accumulated_cross],
-                            )
-                        except (OSError, ValueError):
-                            pass
+                if cross_bank is not None:
+                    current_cross_context = getattr(self, "_last_episode_cross_context", None)
+                    cross_bank.update(getattr(self, "_last_episode_cross_vectors", ()),
+                                      context=current_cross_context)
 
                 _write_batch_snapshot("running" if target_index < target_count else "finalizing", completed_indexes)
                 if on_episode_complete is not None:
@@ -710,22 +729,7 @@ class S07ExportMethods:
 
             _write_batch_snapshot("completed", completed_indexes)
             archive_path = common.OUTPUT_ROOT / f"{batch_id}.zip"
-            temporary_archive = archive_path.with_suffix(".zip.tmp")
-            temporary_archive.unlink(missing_ok=True)
-            with common.zipfile.ZipFile(temporary_archive, "w", compression=common.zipfile.ZIP_DEFLATED) as archive:
-                for file in batch_dir.rglob("*"):
-                    # A batch download is the single archive for all targets;
-                    # never nest a child archive or full-episode _masters WAV inside it.
-                    rel_parts = file.relative_to(batch_dir).parts
-                    if (file.is_file() and file.suffix.lower() != ".zip"
-                            and file.name not in {"batch_state.json", "_cross_bank.npz"}
-                            and '_training' not in rel_parts and '_masters' not in rel_parts):
-                        archive.write(file, file.relative_to(batch_dir))
-            with common.zipfile.ZipFile(temporary_archive, "r") as check:
-                bad_entry = check.testzip()
-                if bad_entry is not None:
-                    raise RuntimeError(f"批次压缩包校验失败：{bad_entry}")
-            temporary_archive.replace(archive_path)
+            write_batch_archive(batch_dir, archive_path)
             progress(1.0, f"批次完成：{target_count} 个目标文件")
             return common.BatchPipelineResult(
                 batch_id=batch_id,

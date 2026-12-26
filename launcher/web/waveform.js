@@ -700,8 +700,10 @@ export class WaveformDeck {
           Math.abs(this.rightDelta - (this._dragOrigRight ?? this.rightDelta)) > 1e-4;
         if (changed) {
           this.callbacks.onBoundaryChange?.(this.leftDelta, this.rightDelta);
+          if (ev.type !== "pointercancel") {
+            this.play(this.effectiveStart(), false, { previewToEdge: false });
+          }
         }
-        this.play(this.effectiveStart(), false, { previewToEdge: false });
         return;
       }
 

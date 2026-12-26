@@ -231,12 +231,12 @@ def execute(operation: str, payload: dict) -> dict:
 
     if operation == "export_review":
         from launcher.review_export import export_review_zip
-        from launcher.review_store import read_review
 
         batch = Path(payload["batch"])
         manifest = load_batch_manifest(batch, payload.get("manifest"))
         reviews = payload.get("reviews")
         if not isinstance(reviews, dict):
+            from launcher.review_store import read_review
             reviews = read_review(batch).get("reviews", {})
         destination = Path(payload["destination"])
         options = payload.get("options") or {}
@@ -250,7 +250,7 @@ def execute(operation: str, payload: dict) -> dict:
             gpt_sovits_list=bool(options.get("gpt_sovits_list", True)),
             min_quality_grade=options.get("min_quality_grade"),
             speaker=str(options.get("speaker", "target")),
-            language=str(options.get("language", "JA")),
+            language=str(options.get("language") or "JA"),
             stats=stats,
             export_format=str(options.get("export_format", "standard")),
             output_mode=str(options.get("output_mode", "zip")),

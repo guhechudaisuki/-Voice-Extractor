@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 import traceback
@@ -43,6 +44,54 @@ def _report_runtime() -> None:
         emit('feedback_runtime', **runtime_info())
     except Exception as exc:
         print(f'反馈运行环境采集失败：{type(exc).__name__}', file=sys.stderr, flush=True)
+
+
+def _completion_rows(batch, targets):
+    """Use the final snapshot, including resumed episodes and regrouped speakers."""
+    multi = getattr(batch, "mode", "single") != "single"
+    manifest = {}
+    if multi and batch.manifest_path.is_file():
+        try:
+            manifest = json.loads(batch.manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            logging.warning("读取批次清单失败，改用已恢复的分集结果：%s", exc)
+
+    def accepted_records():
+        if isinstance(manifest.get("sentences"), list):
+            for row in manifest["sentences"]:
+                if row.get("accepted"):
+                    yield row
+            return
+        for index, result in enumerate(batch.results):
+            for sentence in result.accepted:
+                diag = sentence.diagnostics or {}
+                yield dict(vars(sentence), target=diag.get("target_name") if multi else targets[index].name,
+                           speaker_label=diag.get("speaker_label"), speaker_kind=diag.get("speaker_kind"))
+
+    rows = []
+    for record in accepted_records():
+        start, end = float(record["start"]), float(record["end"])
+        row = {
+            "target": str(record.get("target") or ""),
+            "text": str(record.get("text") or record.get("whisper_text") or ""),
+            "language": str(record.get("language") or "auto"),
+            "start": round(start, 3),
+            "end": round(end, 3),
+            "duration": round(max(0.0, end - start), 3),
+            "speaker_score": round(float(record.get("speaker_score") or 0.0), 4),
+        }
+        for key in ("audio_file", "video_file"):
+            row[key] = str(batch.output_dir / record[key]) if record.get(key) else ""
+        if multi:
+            row.update(speaker_label=str(record.get("speaker_label") or ""),
+                       speaker_kind=str(record.get("speaker_kind") or ""))
+        rows.append(row)
+    rejected = batch.rejected
+    remaining_count = manifest.get("remaining_count")
+    if remaining_count is None:
+        remaining_count = sum(bool(c.diagnostics.get("remaining_sentence_export") and c.audio_file)
+                              for c in rejected)
+    return rows, int(manifest.get("rejected_count", len(rejected))), int(remaining_count)
 
 
 def main() -> int:
@@ -89,6 +138,12 @@ def main() -> int:
             active_roles = []
         export_all_speakers = bool(request.get("export_all_speakers", False))
         options_data = request.get("options", {})
+        split_seconds = options_data.get("silence_split_seconds")
+        max_seconds = options_data.get("silence_max_seconds")
+        if split_seconds is None:
+            split_seconds = max_seconds if max_seconds is not None else 0.85
+        if max_seconds is None:
+            max_seconds = split_seconds
         options = PipelineOptions(
             stt_language=options_data.get("stt_language", "auto"),
             asr_engine=options_data.get("asr_engine", "whisper"),
@@ -112,8 +167,8 @@ def main() -> int:
             cluster_cross_episode_pool=bool(options_data.get("cluster_cross_episode_pool", True)),
             speaker_threshold=float(options_data.get("speaker_threshold", 0.68)),
             silence_min_seconds=float(options_data.get("silence_min_seconds", 0.20)),
-            silence_split_seconds=float(options_data.get("silence_max_seconds", 0.85)),
-            silence_max_seconds=float(options_data.get("silence_max_seconds", 0.85)),
+            silence_split_seconds=float(split_seconds),
+            silence_max_seconds=float(max_seconds),
             use_overlap_detector=bool(options_data.get("use_overlap_detector", True)),
             use_singing_detector=bool(options_data.get("use_singing_detector", True)),
             branch_validation=bool(options_data.get("branch_validation", False)),
@@ -157,32 +212,6 @@ def main() -> int:
                 audio_tracks=request.get("audio_tracks"),
                 on_episode_complete=on_episode_complete,
             )
-            rows: list[dict[str, object]] = []
-            for target, result in zip(targets, batch.results):
-                for sentence in result.accepted:
-                    audio_path = (
-                        batch.output_dir / sentence.audio_file
-                        if sentence.audio_file
-                        else None
-                    )
-                    video_path = (
-                        batch.output_dir / sentence.video_file
-                        if sentence.video_file
-                        else None
-                    )
-                    rows.append(
-                        {
-                            "target": target.name,
-                            "text": sentence.text or sentence.whisper_text,
-                            "language": sentence.language,
-                            "start": round(sentence.start, 3),
-                            "end": round(sentence.end, 3),
-                            "duration": round(sentence.duration, 3),
-                            "speaker_score": round(sentence.speaker_score, 4),
-                            "audio_file": str(audio_path) if audio_path else "",
-                            "video_file": str(video_path) if video_path else "",
-                        }
-                    )
         else:
             batch = pipeline.run_multi_many(
                 active_roles,
@@ -198,67 +227,7 @@ def main() -> int:
                 audio_tracks=request.get("audio_tracks"),
                 on_episode_complete=on_episode_complete,
             )
-            rows = []
-            for result in batch.results:
-                for sentence in result.accepted:
-                    audio_path = (
-                        batch.output_dir / sentence.audio_file
-                        if sentence.audio_file
-                        else None
-                    )
-                    video_path = (
-                        batch.output_dir / sentence.video_file
-                        if sentence.video_file
-                        else None
-                    )
-                    diag = sentence.diagnostics or {}
-                    rows.append(
-                        {
-                            "speaker_label": str(diag.get("speaker_label") or ""),
-                            "speaker_kind": str(diag.get("speaker_kind") or ""),
-                            "target": str(diag.get("target_name") or ""),
-                            "text": sentence.text or sentence.whisper_text,
-                            "language": sentence.language,
-                            "start": round(sentence.start, 3),
-                            "end": round(sentence.end, 3),
-                            "duration": round(sentence.duration, 3),
-                            "speaker_score": round(sentence.speaker_score, 4),
-                            "audio_file": str(audio_path) if audio_path else "",
-                            "video_file": str(video_path) if video_path else "",
-                        }
-                    )
-            if not rows and batch.manifest_path.is_file():
-                try:
-                    mdata = json.loads(batch.manifest_path.read_text(encoding="utf-8"))
-                    for rec in mdata.get("sentences") or ():
-                        if isinstance(rec, dict) and rec.get("accepted"):
-                            af = str(rec.get("audio_file") or "")
-                            vf = str(rec.get("video_file") or "")
-                            rows.append(
-                                {
-                                    "speaker_label": str(rec.get("speaker_label") or ""),
-                                    "speaker_kind": str(rec.get("speaker_kind") or ""),
-                                    "target": str(rec.get("target") or ""),
-                                    "text": str(rec.get("text") or rec.get("whisper_text") or ""),
-                                    "language": str(rec.get("language") or "auto"),
-                                    "start": round(float(rec.get("start", 0.0)), 3),
-                                    "end": round(float(rec.get("end", 0.0)), 3),
-                                    "duration": round(max(0.0, float(rec.get("end", 0.0)) - float(rec.get("start", 0.0))), 3),
-                                    "speaker_score": round(float(rec.get("speaker_score", 0.0)), 4),
-                                    "audio_file": str(batch.output_dir / af) if af else "",
-                                    "video_file": str(batch.output_dir / vf) if vf else "",
-                                }
-                            )
-                except (OSError, ValueError):
-                    pass
-
-        manifest_rejected_count = 0
-        if getattr(batch, "mode", "single") != "single" and batch.manifest_path.is_file():
-            try:
-                mdata = json.loads(batch.manifest_path.read_text(encoding="utf-8"))
-                manifest_rejected_count = int(mdata.get("rejected_count", 0) or 0)
-            except (OSError, ValueError):
-                manifest_rejected_count = 0
+        rows, rejected_count, remaining_count = _completion_rows(batch, targets)
 
         if report_runtime:
             _report_runtime()
@@ -271,10 +240,9 @@ def main() -> int:
             archive_path=str(batch.archive_path),
             manifest_path=str(batch.manifest_path),
             transcript_path=str(batch.transcript_path),
-            accepted_count=len(rows) if getattr(batch, "mode", "single") != "single" else len(batch.accepted),
-            rejected_count=max(len(batch.rejected), manifest_rejected_count) if getattr(batch, "mode", "single") != "single" else len(batch.rejected),
-            remaining_count=sum(bool(sentence.diagnostics.get("remaining_sentence_export")
-                                     and sentence.audio_file) for sentence in batch.rejected),
+            accepted_count=len(rows),
+            rejected_count=rejected_count,
+            remaining_count=remaining_count,
             rows=rows,
         )
         return 0

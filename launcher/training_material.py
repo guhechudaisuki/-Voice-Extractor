@@ -14,6 +14,7 @@ from extractor.model_store import reference_key
 import subprocess
 import sys
 import unicodedata
+import wave
 import zipfile
 
 LABELS = {"correct", "wrong", "partial", "singing", "overlap", "skip"}
@@ -58,7 +59,6 @@ def _pad_silence(samples, rate, pad_ms):
 def _prepare_pcm_audio(source, destination, fade_ms, pad_ms):
     from array import array
     import tempfile
-    import wave
 
     def read_pcm(path):
         with wave.open(str(path), "rb") as wav:
@@ -112,13 +112,14 @@ def prepare_training_audio(source: Path, destination: Path, *, fade_ms: float = 
     try:
         import numpy as np
         import soundfile as sf
-    except ImportError:
+    except (ImportError, OSError):
         return _prepare_pcm_audio(source, destination, fade_ms, pad_ms)
 
     samples, rate = sf.read(str(source), dtype='float64', always_2d=True)
     if not len(samples) or not np.isfinite(samples).all():
         raise ValueError('训练音频为空或包含非有限采样值')
-    _fade_edges(samples, rate, fade_ms, linear=abs(fade_ms - 20.0) < 1e-6 and pad_ms == 0.0)
+    if fade_ms > 0:
+        _fade_edges(samples, rate, fade_ms, linear=abs(fade_ms - 20.0) < 1e-6 and pad_ms == 0.0)
     ceiling = np.floor(10 ** (-1.0 / 20) * 32768) / 32768
     peak = float(np.max(np.abs(samples)))
     if peak > ceiling:
@@ -128,16 +129,17 @@ def prepare_training_audio(source: Path, destination: Path, *, fade_ms: float = 
     return len(samples) / rate
 
 
-VALID_GPT_SOVITS_LANGUAGES = frozenset({'JA', 'ZH', 'EN', 'KO', 'YUE'})
-
-
 def export_language(row, fallback='JA'):
-    for value in (row.get('language') or row.get('language_code'), fallback):
+    for value in (row.get('language'), row.get('language_code'), fallback):
         if any(char in str(value) for char in '|\r\n'):
             raise ValueError('语言代码无效')
         try:
             code = normalize_stt_language(value)
         except ValueError:
+            # Imported datasets can use ISO codes outside the ASR catalog.
+            code = str(value).strip()
+            if re.fullmatch(r'[A-Za-z]{2,3}', code):
+                return code.upper()
             continue
         if code != 'auto':
             return code.upper()
@@ -145,19 +147,24 @@ def export_language(row, fallback='JA'):
 
 
 def _sovits_language(record):
-    code = export_language(record)
-    return code if code in VALID_GPT_SOVITS_LANGUAGES else 'JA'
+    return export_language(record)
 
 
-def write_training_manifests(archive, records: list[dict], speaker: str) -> dict:
+def write_training_manifests(archive, records: list[dict], speaker: str, *, gpt_sovits_list: bool = False) -> dict:
     if not speaker.strip() or any(char in speaker for char in '|\r\n'):
         raise ValueError('说话人不可为空或包含索引分隔符')
     valid = [record for record in records if record['duration_seconds'] > 0
              and any(unicodedata.category(char)[0] in 'LN' for char in record['text'])]
-    lines = [f"{record['path']}|{speaker}|{_sovits_language(record)}|{record['text']}" for record in valid]
-    archive.writestr('slicer_opt.list', ''.join(line + '\n' for line in lines))
-    metadata = [{'audio_filepath': record['path'], 'text': record['text'],
-                 'duration': record['duration_seconds'], 'speaker': speaker, 'language': export_language(record)} for record in valid]
+    lines, metadata = [], []
+    for record in valid:
+        language = _sovits_language(record)
+        lines.append(f"{record['path']}|{speaker}|{language}|{record['text']}\n")
+        metadata.append({'audio_filepath': record['path'], 'text': record['text'],
+                         'duration': record['duration_seconds'], 'speaker': speaker, 'language': language})
+    index = ''.join(lines)
+    archive.writestr('slicer_opt.list', index)
+    if gpt_sovits_list:
+        archive.writestr('train.list', index)
     archive.writestr('metadata.jsonl', ''.join(json.dumps(item, ensure_ascii=False,
                      allow_nan=False) + '\n' for item in metadata))
     return {'valid_count': len(valid),
@@ -1071,14 +1078,14 @@ def write_material(archive: zipfile.ZipFile, batch_dir: Path, manifest: dict, re
                             pieces.append((name, piece, label, start, end, word_audit))
                 for entry_name, piece_path, label, seg_start, seg_end, word_audit in pieces:
                     from launcher.review_export import _partial_clip_text
-                    import soundfile as sf
                     piece_text = _partial_clip_text(row, review if label == 'correct' else {},
                                                     (seg_start, seg_end))
                     archive.writestr(str(Path(entry_name).with_suffix('.txt')).replace('\\', '/'), piece_text)
                     if label == 'correct':
-                        info = sf.info(str(piece_path))
+                        with wave.open(str(piece_path), 'rb') as wav:
+                            duration = wav.getnframes() / wav.getframerate()
                         records.append({'path': entry_name, 'text': piece_text,
-                                        'duration_seconds': info.frames / info.samplerate, 'language': export_language(row, language)})
+                                        'duration_seconds': duration, 'language': export_language(row, language)})
                     items.append({'ordinal': ordinal, 'filename': piece_path.name,
                                   'audio': entry_name, 'sha256': digest(piece_path),
                                   'bytes': piece_path.stat().st_size,

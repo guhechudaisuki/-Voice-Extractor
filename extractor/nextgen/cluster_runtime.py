@@ -115,7 +115,7 @@ class ClusterAnalyzer:
         from ..speaker import SpeakerVerifier, CAMPlusVerifier
         self.stem = Path(stem)
         self.references = sorted(map(Path, references))
-        from ..model_store import reference_key
+        from ..model_store import active_speaker_path, reference_key
         self.role_key = role_key or reference_key(file_digest(p) for p in self.references)
         self._shared_caches = shared_caches
         self._shared_caches_borrowed = shared_caches is not None
@@ -169,7 +169,7 @@ class ClusterAnalyzer:
         self.tertiary_negatives = []
         if self.tertiary is not None:
             from ..config import WAVLM_SV_MODEL
-            weight = WAVLM_SV_MODEL / "pytorch_model.bin"
+            weight = active_speaker_path(WAVLM_SV_MODEL)
             digest = file_digest(weight) if weight.exists() else "external"
             self.tertiary_hash = hashlib.sha256((digest + getattr(self.tertiary, "feature_version", "")).encode()).hexdigest()
             self.tertiary_cache = EmbeddingCache(CACHE_ROOT / "wavlm_embeddings",
@@ -208,6 +208,7 @@ class ClusterAnalyzer:
         return {"encoding_version": self.encoding_version,
                 "models": [item["sha256"] for item in self.inputs[1:3]],
                 "anime_model_hash": self.anime_hash,
+                "tertiary_model_hash": self.tertiary_hash,
                 "references": sorted(file_digest(p) for p in self.references),
                 "negative_groups": sorted(sorted(file_digest(p) for p in group)
                                           for group in self.negative_groups)}

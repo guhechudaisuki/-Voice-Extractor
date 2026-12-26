@@ -297,6 +297,13 @@ def detect_installed_profile_fast(
     }
 
 
+def runtime_driver_warning(profile: str, nvidia: dict) -> str:
+    if profile != PROFILE_CU128 or nvidia.get("driver_supports_cu128") is not False:
+        return ""
+    major, minor = MIN_CU128_DRIVER_VERSION
+    return f"请先安装或更新 NVIDIA 驱动至 {major}.{minor:02d} 及以上，再安装 CUDA 12.8 运行环境。"
+
+
 def inspect_installed_runtime(
     install_root: Path, python_exe: Path | None = None, *, probe_result: dict | None = None,
     nvidia_info: dict | None = None,
@@ -310,9 +317,7 @@ def inspect_installed_runtime(
         mismatch = True
         recommended = PROFILE_CU118
         reason = "检测到计算能力低于 7.0 的显卡，当前 CUDA 12.8 运行库不支持该架构，请切换至标准版 CUDA 11.8"
-    warning = ""
-    if recommended == PROFILE_CU128 and nvidia.get("driver_available") and not nvidia.get("driver_supports_cu128"):
-        warning = "请先将 NVIDIA 驱动更新至 570.00 及以上，再安装 CUDA 12.8 运行环境。"
+    warning = runtime_driver_warning(recommended, nvidia)
     spec = get_profile_spec(recommended)
     return {
         **installed, "recommended_profile": recommended, "recommended_label": spec.label,

@@ -29,7 +29,8 @@ class SeparationStage(Stage[SeparationInput, list[Path]]):
         from ..media_cache import CACHE_ROOT
         cache = ArtifactCache(CACHE_ROOT / 'stages' / self.name)
         files = [Path(__file__), Path(__file__).parents[1] / 'uvr_memory.py',
-                 Path(__file__).parents[1] / 'audio.py', UVR_MODEL]
+                 Path(__file__).parents[1] / 'audio.py',
+                 Path(__file__).parents[1] / 'stem_stitching.py', UVR_MODEL]
         version = hashlib.sha256(''.join(file_sha256(p) for p in files).encode()).hexdigest()
         keys, missing = {}, []
         for source,destination in value.items:

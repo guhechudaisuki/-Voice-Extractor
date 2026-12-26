@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import json
 import os
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Iterable, Sequence
 
@@ -12,9 +13,13 @@ import numpy as np
 
 from .. import pipeline_common as common
 from ..filters import protect_pre_uvr_dialogue
+from ..media_cache import media_cache_dependencies
 from . import discovery_clustering as discovery
 from .discovery_clustering import _DiscoveryGroup
 from .dual_track import _trim_cue_dead_silence_edges
+from .identity_support import CrossEpisodeBank, guard_merged_selection
+from .runner import remaining_sentences
+from .s07_export import write_batch_archive
 
 
 def _strict_zip(*sequences):
@@ -87,12 +92,85 @@ def _unique_role_specs(
         base = common._safe_name(raw_name.strip(), f"role_{idx}")
         candidate = base
         suffix = 2
-        while candidate in used_names:
+        while candidate.casefold() in used_names:
             candidate = f"{base}_{suffix}"
             suffix += 1
-        used_names.add(candidate)
+        used_names.add(candidate.casefold())
         specs.append(common.TargetRoleSpec(name=candidate, references=refs))
     return specs
+
+
+def _resolve_named_overlaps(named_outputs, minimum):
+    """Only surviving higher-scored roles may claim samples from a lower-scored one."""
+    ranked = sorted(
+        ((name, c) for name, (accepted, *_) in named_outputs.items() for c in accepted),
+        key=lambda item: (-float(item[1].speaker_score), item[0].casefold(), item[1].start, item[1].end),
+    )
+    # Index only intersecting intervals. Subsequent cuts can shrink this set, never grow it.
+    conflicts = defaultdict(list)
+    active = []
+    for i in sorted(range(len(ranked)), key=lambda index: ranked[index][1].start):
+        name, candidate = ranked[i]
+        active = [j for j in active if ranked[j][1].end > candidate.start]
+        for j in active:
+            if ranked[j][0] != name:
+                conflicts[max(i, j)].append(min(i, j))
+        active.append(i)
+
+    dropped = set()
+    for i, (name, candidate) in enumerate(ranked):
+        start, end = candidate.start, candidate.end
+        trims = []
+        reason = ""
+        for j in sorted(conflicts.get(i, ())):
+            if j in dropped:
+                continue
+            other_name, winner = ranked[j]
+            overlap = min(candidate.end, winner.end) - max(candidate.start, winner.start)
+            if overlap <= 0:
+                continue
+            if overlap >= 0.5 * min(candidate.duration, winner.duration) - 1e-9:
+                reason = f"归属更高分目标角色（{other_name}）"
+                break
+            # Partial overlaps can only touch one edge. Share the exact cut
+            # timestamp even for sub-50 ms jitter so the WAV slices are disjoint.
+            if winner.start <= candidate.start:
+                start = max(start, winner.end)
+            else:
+                end = min(end, winner.start)
+            trims.append({"speaker_label": other_name, "overlap_seconds": round(overlap, 6),
+                          "boundary_jitter": overlap < 0.05 - 1e-9})
+        if trims and not reason:
+            candidate.diagnostics["cross_role_overlap_trimmed"] = {
+                "from": [candidate.start, candidate.end], "to": [start, end], "conflicts": trims,
+            }
+            if end - start < minimum - 1e-9:
+                reason = "跨角色交叠裁剪后不足最短输出时长"
+            else:
+                candidate.start, candidate.end = start, end
+        if reason:
+            dropped.add(i)
+            candidate.accepted = False
+            candidate.reject_reason = reason
+            named_outputs[name][1].append(candidate)
+    for accepted, *_ in named_outputs.values():
+        accepted[:] = [c for c in accepted if c.accepted]
+
+
+def _role_padding_limits(named_outputs, role_vetoes):
+    """Keep role-specific pitch barriers out of other speakers' padding and review audio."""
+    limits = []
+    for name, intervals in role_vetoes.items():
+        if not intervals:
+            continue
+        starts = sorted(a for a, _ in intervals)
+        ends = sorted(b for _, b in intervals)
+        for c in named_outputs[name][0]:
+            left = bisect_right(ends, c.start)
+            right = bisect_left(starts, c.end)
+            limits.append((c, ends[left - 1] if left else 0.,
+                           starts[right] if right < len(starts) else float("inf")))
+    return limits
 
 
 @dataclass
@@ -471,16 +549,55 @@ def _publish_reorganization(batch_dir, prefix, old_labels, new_labels):
     _resume_reorganization(batch_dir)
 
 
+def _restore_episode_results(batch_dir, targets, other_prefix, records):
+    """Restore the same per-role bundles as Pass 4, with batch-relative media paths."""
+    candidate_fields = [f.name for f in fields(common.CandidateSentence)]
+    bundles = {}
+    for row in records:
+        episode, label = row["target_index"], row.get("speaker_label", "")
+        kind = row.get("speaker_kind") or ("target" if label else "preprocess")
+        if kind == "excluded":
+            # Global discovery exclusions have a batch record only, no episode directory.
+            continue
+        key = (episode, kind, label)
+        if key not in bundles:
+            ep_name = f"{episode:03d}_{common._safe_name(targets[episode - 1].stem, 'target')}"
+            if kind == "target":
+                relative = Path(label) / ep_name
+            elif kind in ("discovered", "minor"):
+                relative = other_prefix / label / ep_name
+            elif kind == "preprocess" and len(targets) == 1:
+                relative = Path(".")
+            else:
+                relative = Path(ep_name)
+            dest = (batch_dir / relative).resolve()
+            dest.relative_to(batch_dir.resolve())
+            job_id = f"{batch_dir.name}_{episode:03d}"
+            bundles[key] = common.PipelineResult(
+                job_id, dest, batch_dir / f"{job_id}.zip", [], [],
+                dest / "manifest.json", dest / "transcript.srt",
+            )
+        result = bundles[key]
+        values = {name: row[name] for name in candidate_fields if name in row}
+        values.setdefault("whisper_text", "")
+        candidate = common.CandidateSentence(**values)
+        candidate.diagnostics = dict(candidate.diagnostics or {})
+        candidate.diagnostics.update(speaker_label=label, speaker_kind=kind,
+                                     target_name=targets[episode - 1].name)
+        for name in ("source_media", "audio_stream_index"):
+            if row.get(name) is not None:
+                candidate.diagnostics[name] = row[name]
+        (result.accepted if candidate.accepted else result.rejected).append(candidate)
+    return list(bundles.values())
+
+
 def _stage_discovery_exports(batch_dir, prefix, records, assignments, speaker_stats, results, targets):
     """Regroup existing media bytes and regenerate episode-relative manifests and batch paths."""
     staging = batch_dir / "_reorg_staging"
     root = batch_dir / prefix
-    groups, named = defaultdict(list), defaultdict(list)
+    groups = defaultdict(list)
     old_labels, new_labels = set(), set()
     for row in records:
-        if row.get("speaker_kind") == "target":
-            named[row["target_index"], row["speaker_label"]].append(row)
-            continue
         if row.get("speaker_kind") not in ("discovered", "minor") or not row.get("accepted"):
             continue
         assignment = assignments[row["diagnostics"]["discovery_turn_key"]]
@@ -496,20 +613,6 @@ def _stage_discovery_exports(batch_dir, prefix, records, assignments, speaker_st
             raise ValueError(f"发现人物目录与目标角色冲突：{directory}")
     candidate_fields = [f.name for f in fields(common.CandidateSentence)]
     pending_results = [r for r in results if r.output_dir.parent in protected]
-    existing = {r.output_dir for r in pending_results}
-    for (episode, label), rows in named.items():
-        ep_name = f"{episode:03d}_{common._safe_name(targets[episode - 1].stem, 'target')}"
-        dest = (batch_dir / label / ep_name).resolve()
-        if dest in existing:
-            continue
-        # Resumed episodes have no in-memory result. Restore their named bundles
-        # directly from the snapshot without rewriting target directories.
-        job_id = f"{batch_dir.name}_{episode:03d}"
-        sentences = [common.CandidateSentence(**{k: r[k] for k in candidate_fields if k in r}) for r in rows]
-        pending_results.append(common.PipelineResult(
-            job_id, dest, batch_dir / f"{job_id}.zip", [c for c in sentences if c.accepted],
-            [c for c in sentences if not c.accepted], dest / "manifest.json", dest / "transcript.srt",
-        ))
     for (episode, label), items in sorted(groups.items()):
         items.sort(key=lambda item: (item[0]["start"], item[0]["end"]))
         kind = items[0][1].kind
@@ -690,40 +793,9 @@ class MultiSpeakerMethods:
         claimed_spans: Sequence[common.TimeSpan],
         min_seconds: float,
     ) -> list[common.TimeSpan]:
-        if not claimed_spans:
-            return [s for s in clean_spans if s.duration >= min_seconds]
-        sorted_claimed = sorted(claimed_spans, key=lambda s: (s.start, s.end))
-        merged_claimed: list[common.TimeSpan] = []
-        for c in sorted_claimed:
-            if merged_claimed and c.start <= merged_claimed[-1].end + 0.02:
-                merged_claimed[-1] = common.TimeSpan(merged_claimed[-1].start, max(merged_claimed[-1].end, c.end))
-            else:
-                merged_claimed.append(c)
-
-        remaining: list[common.TimeSpan] = []
-        for span in clean_spans:
-            if span.duration < min_seconds:
-                continue
-            overlap_total = sum(
-                max(0.0, min(span.end, cl.end) - max(span.start, cl.start))
-                for cl in merged_claimed
-            )
-            if overlap_total >= 0.25 or (overlap_total / max(1e-6, span.duration)) >= 0.35:
-                # Carve uncovered sub-intervals that are still long enough.
-                cursor = span.start
-                for cl in merged_claimed:
-                    if cl.end <= cursor:
-                        continue
-                    if cl.start >= span.end:
-                        break
-                    if cl.start - cursor >= min_seconds:
-                        remaining.append(common.TimeSpan(cursor, cl.start))
-                    cursor = max(cursor, cl.end)
-                if span.end - cursor >= min_seconds:
-                    remaining.append(common.TimeSpan(cursor, span.end))
-                continue
-            remaining.append(span)
-        return remaining
+        clean, _ = common.carve_tainted_spans(
+            clean_spans, claimed_spans, minimum_seconds=min_seconds, padding=0.0)
+        return [s for s in clean if s.duration >= min_seconds - 1e-9]
 
     def _prepare_discovery_pool_spans(
         self, remaining_pool, target_waveform, verifier, guide, discovery_rejected, *, min_output_seconds,
@@ -1207,7 +1279,6 @@ class MultiSpeakerMethods:
         import gc
         from contextlib import ExitStack
         from ..acoustic_qc import apply_safe_export_padding
-        from ..nextgen import bootstrap_bank
         from ..nextgen.embedding_cache import file_digest
         from ..stages.export_timeline import attach_transcripts
         from ..stages.s04_features import FrameFeatureStage
@@ -1312,17 +1383,7 @@ class MultiSpeakerMethods:
         if resuming and any(audio_track_map.get(p) != index for p, index in saved_tracks.items()):
             raise ValueError("断点批次音轨与当前选择不一致，已保留现有输出")
 
-        cross_banks: dict[str, list[bootstrap_bank.BootstrapVector]] = {}
-        for role in role_specs:
-            cb_path = batch_dir / f"_cross_bank_{role.name}.npz"
-            if self.options.cluster_cross_episode_pool and cb_path.is_file():
-                try:
-                    _, vecs = bootstrap_bank.load(cb_path)
-                    cross_banks[role.name] = list(vecs)
-                except (OSError, ValueError):
-                    cross_banks[role.name] = []
-            else:
-                cross_banks[role.name] = []
+        cross_banks: dict[str, CrossEpisodeBank] = {}
 
         gallery, next_spk_id = _load_gallery(gallery_npz, gallery_json) if diarize else ([], 1)
 
@@ -1337,22 +1398,41 @@ class MultiSpeakerMethods:
                 old_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
                 if not isinstance(old_manifest.get("sentences"), list):
                     raise ValueError("缺少批次句子清单")
+                completed = set(completed_indexes)
                 for row in old_manifest.get("sentences") or ():
-                    if isinstance(row, dict):
-                        source = source_media_map.get(row.get("target"))
-                        if source:
-                            row.setdefault("source_media", source)
-                            track = (row.get("diagnostics") or {}).get("audio_stream_index", audio_track_map.get(Path(source)))
-                            if track is not None:
-                                row.setdefault("audio_stream_index", int(track))
-                        all_manifest_records.append(row)
-                for ts in old_manifest.get("targets") or ():
-                    if isinstance(ts, dict):
+                    episode = int(row["target_index"])
+                    if episode not in completed:
+                        continue
+                    row["target_index"] = episode
+                    source = target_paths[episode - 1].resolve()
+                    row.setdefault("source_media", str(source))
+                    track = (row.get("diagnostics") or {}).get("audio_stream_index", audio_track_map.get(source))
+                    if track is not None:
+                        row.setdefault("audio_stream_index", int(track))
+                    all_manifest_records.append(row)
+                all_episode_results.extend(_restore_episode_results(
+                    batch_dir, target_paths, other_prefix, all_manifest_records,
+                ))
+                for index, ts in enumerate(old_manifest.get("targets") or (), 1):
+                    if isinstance(ts, dict) and int(ts.get("target_index", index)) in completed:
                         all_target_summaries.append(ts)
                 for sp in old_manifest.get("speakers") or ():
                     if isinstance(sp, dict) and sp.get("speaker_label"):
                         speaker_stats[sp.get("kind", ""), sp["speaker_label"]] = sp
-            except (OSError, ValueError, TypeError, AttributeError) as exc:
+                if len(all_manifest_records) != len(old_manifest["sentences"]):
+                    # A crash between manifest and state publication can leave an
+                    # uncommitted episode in speaker totals as well as in the rows.
+                    committed_files = {r.get("audio_file") for r in all_manifest_records if r.get("accepted")}
+                    for stat in speaker_stats.values():
+                        stat.update(accepted_count=0, total_duration=0.0,
+                                    top_seeds=[s for s in stat.get("top_seeds", ())
+                                               if s.get("audio_file") in committed_files])
+                    for row in all_manifest_records:
+                        stat = speaker_stats.get((row.get("speaker_kind"), row.get("speaker_label")))
+                        if stat is not None and row.get("accepted"):
+                            stat["accepted_count"] += 1
+                            stat["total_duration"] = round(stat["total_duration"] + row["end"] - row["start"], 3)
+            except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError) as exc:
                 raise ValueError(f"无法恢复已完成集的清单，已保留现有输出：{manifest_path}") from exc
 
         def _write_snapshot(status: str, done_idxs: list[int], *, destination: Path = batch_dir) -> None:
@@ -1379,7 +1459,10 @@ class MultiSpeakerMethods:
                         "export_all_speakers": effective_export_all,
                         "target_count": len(target_paths),
                         "accepted_count": len(accepted_recs),
-                        "remaining_count": 0,
+                        "remaining_count": sum(
+                            bool((r.get("diagnostics") or {}).get("remaining_sentence_export") and r.get("audio_file"))
+                            for r in all_manifest_records
+                        ),
                         "rejected_count": len(all_manifest_records) - len(accepted_recs),
                         "options": common.asdict(self.options),
                         "speakers": speakers_list,
@@ -1418,9 +1501,10 @@ class MultiSpeakerMethods:
                 ),
             )
 
-        def _complete_episode(index, target, accepted, rejected, rows):
+        def _complete_episode(index, target, accepted, rejected, rows, *, remaining_count=0):
             all_target_summaries.append({
-                "target": target.name, "accepted_count": accepted, "rejected_count": rejected,
+                "target": target.name, "target_index": index, "accepted_count": accepted,
+                "rejected_count": rejected, "remaining_count": remaining_count,
             })
             completed_indexes.append(index)
             status = "running" if index < target_count else "finalizing"
@@ -1438,7 +1522,7 @@ class MultiSpeakerMethods:
                 on_episode_complete({
                     "batch_id": batch_id, "output_dir": str(batch_dir), "episode_index": index,
                     "target_count": target_count, "target": target.name, "accepted_count": accepted,
-                    "rejected_count": rejected, "rows": rows,
+                    "rejected_count": rejected, "remaining_count": remaining_count, "rows": rows,
                 })
 
         vad_tools = common.FunASRTools(self.device)
@@ -1448,6 +1532,13 @@ class MultiSpeakerMethods:
                 role_clips, neg_clips, raw_neg_clips = self._prepare_shared_reference_clips(
                     role_specs, negative_groups, shared_refs_root, vad_tools, progress
                 )
+                if self.options.cluster_cross_episode_pool:
+                    for role in role_specs:
+                        other_refs = [other.references for other in role_specs if other.name != role.name]
+                        cross_banks[role.name] = CrossEpisodeBank(
+                            batch_dir / f"_cross_bank_{role.name}.npz", role.references,
+                            [*other_refs, *negative_groups], role_name=role.name,
+                        )
             for target_index, target in enumerate(target_paths, start=1):
                 if target_index in completed_indexes and resuming:
                     progress(target_index / target_count, f"断点恢复：跳过第 {target_index} 集 [{target.name}]")
@@ -1495,12 +1586,9 @@ class MultiSpeakerMethods:
                 feature_context = ExitStack()
                 try:
                     source_sha = file_digest(target)
-                    try:
-                        uvr_model_sha256 = file_digest(common.UVR_MODEL)
-                    except OSError:
-                        uvr_model_sha256 = "missing_uvr_model"
                     cache_settings = {
-                        "uvr_model_sha256": uvr_model_sha256,
+                        **media_cache_dependencies(guide_for_tracks, use_singing=use_singing,
+                                                   use_overlap=use_overlap, use_vad=use_vad),
                         "overlap_threshold": self.options.overlap_threshold,
                         "audio_stream_index": audio_stream_index,
                     }
@@ -1741,35 +1829,30 @@ class MultiSpeakerMethods:
                             except Exception:
                                 shot_cuts = []
 
-                        # Ensure primary/secondary + build global hard exclusion bank ONCE.
-                        first_clips = role_clips[role_specs[0].name][0] if role_specs else []
-                        first_raw_clips = role_clips[role_specs[0].name][1] if role_specs else []
-                        base_profile = (
-                            verifier.build_channel_profile(first_clips, first_raw_clips, self.options.speaker_threshold)
-                            if role_specs else None
-                        )
+                        # Shared acoustic proposals must not depend on a role or subtitle boundaries.
                         exclusion_bank = self._build_global_exclusion_bank(verifier, neg_clips)
-
-                        if not role_specs and subtitle_track_enabled:
-                            self._subtitle_guide = guide_for_tracks
+                        self._subtitle_guide = None
                         clean_joined = self._merge_short_silence_same_speaker(
-                            clean_atomic_spans, verifier, base_profile, target_waveform,
+                            clean_atomic_spans, verifier, None, target_waveform,
                             progress=lambda v, m: report_ep(0.53 + 0.01 * v, m),
                             maximum_silence_seconds=self.options.silence_split_seconds,
                             forbidden_joins=base_raw_blocked,
                         )
                         self._candidate_cut_anchors = tuple(sorted(shot_cuts))
                         single_speaker_parts = self._split_micro_window_changes(
-                            clean_joined, verifier, base_profile, target_waveform,
+                            clean_joined, verifier, None, target_waveform,
                             progress=lambda v, m: report_ep(0.54 + 0.02 * v, m),
                         )
                         shared_change_points = tuple(self._speaker_change_points)
                         base_cut_anchors = tuple(sorted(set(shot_cuts) | set(shared_change_points)))
+                        self._subtitle_guide = guide_for_tracks
 
                     # Episode-long shared cache dict preserved across all roles + discovery.
                     self._episode_shared_caches = {}
-                    named_outputs: dict[str, tuple[list[common.CandidateSentence], list[common.CandidateSentence]]] = {}
+                    named_outputs: dict[str, tuple[list[common.CandidateSentence], list[common.CandidateSentence],
+                                                   dict | None, dict | None]] = {}
                     named_claimed_spans: list[common.TimeSpan] = []
+                    role_vetoes = {}
                     excluded = [common.TimeSpan(*sp) for sp in self.options.user_excluded_spans]
                     export_blocks = [*base_raw_blocked, *(track2_extra_singing or ()), *(track2_extra_overlap or ())]
                     export_speech = list(clean_atomic_spans)
@@ -1786,12 +1869,9 @@ class MultiSpeakerMethods:
                             for role_idx, role in enumerate(role_specs):
                                 report_ep(0.56 + 0.16 * role_idx / len(role_specs), f"识别角色 [{role.name}]")
                                 r_clips, r_raw_clips = role_clips[role.name]
-                                if role_idx == 0 and base_profile is not None:
-                                    r_profile = base_profile
-                                else:
-                                    r_profile = verifier.build_channel_profile(
-                                        r_clips, r_raw_clips, self.options.speaker_threshold
-                                    )
+                                r_profile = verifier.build_channel_profile(
+                                    r_clips, r_raw_clips, self.options.speaker_threshold
+                                )
                                 # Mutual exclusions: every other named target + all global exclusions.
                                 mutual_neg_clips = [
                                     *(role_clips[other.name][0] for j, other in enumerate(role_specs) if j != role_idx),
@@ -1835,10 +1915,12 @@ class MultiSpeakerMethods:
                                     },
                                 }
                                 self._cluster_report = None
-                                self._active_cross_bank = tuple(cross_banks[role.name]) if self.options.cluster_cross_episode_pool else ()
+                                self._active_cross_bank = cross_banks.get(role.name, ())
                                 self._last_episode_cross_vectors = ()
+                                self._last_episode_cross_context = None
+                                self._direct_identity_blocks = set()
 
-                                role_rejected = list(base_rejected)
+                                role_rejected = [replace(c, diagnostics=dict(c.diagnostics)) for c in base_rejected]
                                 id_res = run_tracks(
                                     IdentityInput(
                                         self, target_waveform, list(single_speaker_parts), vad_spans, verifier,
@@ -1856,7 +1938,8 @@ class MultiSpeakerMethods:
                                     track2_extra_overlap=track2_extra_overlap,
                                     preserve_shared_caches=True,
                                 )
-                                role_accepted = list(id_res.accepted)
+                                role_accepted = guard_merged_selection(self, list(id_res.accepted), role_rejected)
+                                role_vetoes[role.name] = self._direct_identity_blocks
                                 # The next role resets the physical masks to the acoustic track.
                                 export_blocks.extend(self._raw_blocked_spans)
                                 export_speech.extend(id_res.review_spans)
@@ -1870,55 +1953,17 @@ class MultiSpeakerMethods:
                                         else:
                                             kept.append(cand)
                                     role_accepted = kept
-                                named_outputs[role.name] = (role_accepted, role_rejected)
+                                named_outputs[role.name] = (
+                                    role_accepted, role_rejected, self._cluster_report, self._stage_audit,
+                                )
                                 if self.options.cluster_cross_episode_pool:
-                                    new_vec = getattr(self, "_last_episode_cross_vectors", ()) or ()
-                                    if new_vec:
-                                        cross_banks[role.name] = bootstrap_bank.deduplicate(
-                                            [*cross_banks[role.name], *new_vec], max_items=128
-                                        )
-                                        try:
-                                            bootstrap_bank.save(
-                                                batch_dir / f"_cross_bank_{role.name}.npz",
-                                                cross_banks[role.name],
-                                                source_ids=[v.source_sha256 for v in cross_banks[role.name]],
-                                            )
-                                        except (OSError, ValueError):
-                                            pass
+                                    current_cross_context = self._last_episode_cross_context
+                                    cross_banks[role.name].update(self._last_episode_cross_vectors,
+                                                                  context=current_cross_context)
 
                             # Cross-target overlap arbitration (N >= 2): resolve overlaps by higher speaker_score.
                             if len(role_specs) >= 2:
-                                role_names = [r.name for r in role_specs]
-                                for i in range(len(role_names)):
-                                    acc_a, rej_a = named_outputs[role_names[i]]
-                                    for j in range(i + 1, len(role_names)):
-                                        acc_b, rej_b = named_outputs[role_names[j]]
-                                        drop_a: set[int] = set()
-                                        drop_b: set[int] = set()
-                                        for ia, ca in enumerate(acc_a):
-                                            if ia in drop_a:
-                                                continue
-                                            for ib, cb in enumerate(acc_b):
-                                                if ib in drop_b:
-                                                    continue
-                                                ov = min(ca.end, cb.end) - max(ca.start, cb.start)
-                                                min_dur = max(1e-6, min(ca.duration, cb.duration))
-                                                if ov > 0.0 and (ov / min_dur) >= 0.50:
-                                                    if float(ca.speaker_score) >= float(cb.speaker_score):
-                                                        drop_b.add(ib)
-                                                        cb.accepted = False
-                                                        cb.reject_reason = f"归属更高分目标角色（{role_names[i]}）"
-                                                        rej_b.append(cb)
-                                                    else:
-                                                        drop_a.add(ia)
-                                                        ca.accepted = False
-                                                        ca.reject_reason = f"归属更高分目标角色（{role_names[j]}）"
-                                                        rej_a.append(ca)
-                                                        break
-                                        if drop_a:
-                                            acc_a[:] = [c for idx, c in enumerate(acc_a) if idx not in drop_a]
-                                        if drop_b:
-                                            acc_b[:] = [c for idx, c in enumerate(acc_b) if idx not in drop_b]
+                                _resolve_named_overlaps(named_outputs, self.options.min_output_seconds)
 
                             for role in role_specs:
                                 for cand in named_outputs[role.name][0]:
@@ -1998,9 +2043,10 @@ class MultiSpeakerMethods:
                             "root_rel": Path(ep_dir_name) if target_count > 1 else Path("."),
                             "accepted": self._preprocess_sentences(clean, [*base_raw_blocked, *excluded], target_duration),
                             "rejected": base_rejected, "role_refs": (), "seed_affinities": {},
+                            "cluster_report": None, "stage_audit": None,
                         })
                     for role in role_specs:
-                        acc, rej = named_outputs[role.name]
+                        acc, rej, cluster_report, stage_audit = named_outputs[role.name]
                         for c in acc:
                             c.diagnostics["speaker_label"] = role.name
                             c.diagnostics["speaker_kind"] = "target"
@@ -2011,6 +2057,8 @@ class MultiSpeakerMethods:
                                 "root_rel": Path(role.name) / ep_dir_name,
                                 "accepted": acc,
                                 "rejected": rej,
+                                "cluster_report": cluster_report,
+                                "stage_audit": stage_audit,
                                 "role_refs": role.references,
                                 "seed_affinities": {},
                             }
@@ -2029,6 +2077,8 @@ class MultiSpeakerMethods:
                                 "root_rel": (other_prefix / clust.speaker_label / ep_dir_name),
                                 "accepted": c_acc,
                                 "rejected": [],
+                                "cluster_report": None,
+                                "stage_audit": None,
                                 "role_refs": (),
                                 "seed_affinities": {
                                     id(c_acc[i]): discovery.affinity(discovery.similarities(clust.member_vectors[i], clust.centers))
@@ -2055,13 +2105,34 @@ class MultiSpeakerMethods:
 
                     # Pad once across all roles, including minor speakers. Discovery
                     # keys stay tied to the original evidence during resume/regroup.
-                    export_speech.extend(c for bundle in speaker_bundles for c in bundle["rejected"])
-                    export_speech.extend(discovery_rejected)
+                    rejected_speech = [c for bundle in speaker_bundles for c in bundle["rejected"]]
+                    pad_limits = _role_padding_limits(named_outputs, role_vetoes) if self.options.pad_seconds else ()
                     apply_safe_export_padding(
                         all_stt_candidates, target_waveform, pad_seconds=float(self.options.pad_seconds),
                         blocked_spans=[*export_blocks, *excluded, *discovery_rejected],
-                        other_speech_spans=export_speech,
+                        other_speech_spans=[*export_speech, *rejected_speech, *discovery_rejected],
                     )
+                    for candidate, low, high in pad_limits:
+                        if candidate.start < low or candidate.end > high:
+                            candidate.start = max(candidate.start, low)
+                            candidate.end = min(candidate.end, high)
+                            candidate.diagnostics["export_safe_pad"].update(
+                                to=[round(candidate.start, 4), round(candidate.end, 4)], role_veto_clamped=True)
+
+                    remaining = []
+                    if diarize and self.options.export_all_sentences and not effective_export_all:
+                        remaining = remaining_sentences(
+                            self, export_speech, all_stt_candidates, [*export_blocks, *excluded],
+                            stem, target_waveform, guide_for_tracks,
+                            lambda value, message: report_ep(.92 + .02 * value, message),
+                        )
+                        if remaining:
+                            # One review bundle per episode, outside all named training directories.
+                            speaker_bundles.append({
+                                "speaker_label": "", "kind": "remaining", "root_rel": Path(ep_dir_name),
+                                "accepted": [], "rejected": remaining, "role_refs": (), "seed_affinities": {},
+                                "cluster_report": None, "stage_audit": None,
+                            })
 
                     # ── Pass 4: Shared-Master In-Memory Parallel Export ──
                     from ..audio_mastering import prepare_masters
@@ -2110,12 +2181,14 @@ class MultiSpeakerMethods:
                             stem,
                             target.name,
                             {"output": dest_dir},
-                            progress=lambda v, m: report_ep(0.92 + 0.06 * v, f"[{spk_label}] {m}"),
+                            progress=lambda v, m: report_ep(0.94 + 0.05 * v, f"[{spk_label}] {m}"),
                             create_archive=False,
                             source_media=target,
                             audio_stream_index=audio_stream_index,
                             preloaded_stem=preloaded_stem,
                             shared_master_paths=shared_master_paths,
+                            cluster_report=bundle["cluster_report"],
+                            stage_audit=bundle["stage_audit"],
                             export_video_override=(spk_kind in {"target", "preprocess"} and self.options.export_video_clips),
                         )
                         stat = speaker_stats.setdefault(
@@ -2128,13 +2201,14 @@ class MultiSpeakerMethods:
                                 "total_duration": 0.0,
                                 "top_seeds": [],
                             },
-                        ) if diarize else None
-                        for sent in acc:
+                        ) if diarize and spk_kind != "remaining" else None
+                        for sent in [*acc, *rej]:
                             sent.diagnostics["target_name"] = target.name
-                            for field in ("audio_file", "text_file", "video_file"):
-                                relative = getattr(sent, field)
+                            for field_name in ("audio_file", "text_file", "video_file"):
+                                relative = getattr(sent, field_name)
                                 if relative:
-                                    setattr(sent, field, (dest_rel / relative).as_posix())
+                                    setattr(sent, field_name, (dest_rel / relative).as_posix())
+                        for sent in acc:
                             rec = common._manifest_record(sent)
                             rec.update(episode_media)
                             rec["speaker_label"] = spk_label
@@ -2196,7 +2270,8 @@ class MultiSpeakerMethods:
                         all_manifest_records.append(rec)
                         ep_rejected_total += 1
 
-                    _complete_episode(target_index, target, ep_accepted_total, ep_rejected_total, ep_rows_for_ui)
+                    _complete_episode(target_index, target, ep_accepted_total, ep_rejected_total,
+                                      ep_rows_for_ui, remaining_count=len(remaining))
                     report_ep(1.0, f"文件完成，共保留 {ep_accepted_total} 句")
                 finally:
                     if verifier is not None:
@@ -2257,25 +2332,7 @@ class MultiSpeakerMethods:
             else:
                 _write_snapshot("completed", completed_indexes)
             archive_path = common.OUTPUT_ROOT / f"{batch_id}.zip"
-            tmp_zip = archive_path.with_suffix(".zip.tmp")
-            tmp_zip.unlink(missing_ok=True)
-            with common.zipfile.ZipFile(tmp_zip, "w", compression=common.zipfile.ZIP_DEFLATED) as archive:
-                for file in batch_dir.rglob("*"):
-                    rel_parts = file.relative_to(batch_dir).parts
-                    if (
-                        file.is_file()
-                        and file.suffix.lower() != ".zip"
-                        and not file.name.startswith("_cross_bank")
-                        and not file.name.startswith("_discovered_gallery")
-                        and file.name != "batch_state.json"
-                        and "_discovery_state" not in rel_parts
-                        and "_reorg_staging" not in rel_parts
-                        and "_training" not in rel_parts
-                        and "_masters" not in rel_parts
-                        and "_masters_ep" not in rel_parts
-                    ):
-                        archive.write(file, file.relative_to(batch_dir))
-            tmp_zip.replace(archive_path)
+            write_batch_archive(batch_dir, archive_path)
             speakers_sorted = tuple(
                 sorted(
                     speaker_stats.values(),

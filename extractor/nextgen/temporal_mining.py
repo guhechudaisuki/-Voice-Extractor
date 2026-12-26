@@ -554,7 +554,7 @@ class TemporalMiner:
             from .identity_trajectory import IdentityTrajectory
             supported_spans = [*legacy_clean, *(row['span'] for row in rows
                                                 if row.get('micro_state') == 'target')]
-            trajectory = IdentityTrajectory(combined, self.manifold.floors, ())
+            trajectory = IdentityTrajectory(combined, self.manifold.floors, (), blocked_spans=self.blocked)
             clean = [list(span) for span in CandidateLattice(trajectory,supported_spans).decode(MIN_MICRO_SECONDS)]
             micro_core = any(row.get('micro_state') == 'target' and any(
                 a <= row['span'][0]+1e-6 and b >= row['span'][1]-1e-6 for a,b in clean)
@@ -701,7 +701,9 @@ class TemporalMiner:
             rows = self._scan(turn)
             independent = independent_vectors(self.bank, self.analyzer.source_hash, turn.start, turn.end)
             rows = self._expanded_rows(turn, rows, independent, "bootstrap")
-            rows = self._expanded_rows(turn, rows, getattr(self.analyzer, "cross_bank", ()), "cross_episode")
+            cross_bank = independent_vectors(getattr(self.analyzer, "cross_bank", ()),
+                                             self.analyzer.source_hash, turn.start, turn.end)
+            rows = self._expanded_rows(turn, rows, cross_bank, "cross_episode")
             self.clean[key], self.local[key] = self._certify(turn, rows)
             self.membership[turn.index] = bool(self.clean[key])
             if not self.membership[turn.index] and self.candidates.membership[turn.index]:

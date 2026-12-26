@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from launcher.app_updater import APP_VERSION
-from launcher.desktop_bootstrap import COMPONENTS, _component_ready
+from launcher.desktop_bootstrap import COMPONENTS, ComponentSpec, _component_ready
 from launcher.portable_resources import sha256
 from launcher.release_manifest import REQUIRED_MODEL_FILES, RESOURCE_SHA256
 from launcher.runtime_profile import PROFILE_CU118, PROFILE_CU128, inspect_installed_runtime
@@ -94,7 +94,21 @@ def excluded(relative: PurePosixPath) -> bool:
             or "/".join(parts) in TRAINING_WEIGHTS)
 
 
-def validate_inputs(install_root: Path, dist_dir: Path) -> None:
+def _available_components(resource: Path, *, require_all_optional: bool = False) -> tuple[ComponentSpec, ...]:
+    ready = []
+    for spec in COMPONENTS:
+        path = resource / spec.relative_path
+        if _component_ready(spec, path):
+            ready.append(spec)
+        elif spec.optional and not require_all_optional:
+            print(f"跳过未安装或校验未通过的可选组件 {spec.label}（{path}）")
+        else:
+            raise ValueError(f"{spec.label} 缺失或校验失败：{path}")
+    return tuple(ready)
+
+
+def validate_inputs(install_root: Path, dist_dir: Path, *,
+                    require_all_optional: bool = False) -> tuple[ComponentSpec, ...]:
     for path in (dist_dir / "VoiceExtractor.exe", dist_dir / "VoiceExtractor_resources.zip", ROOT / "README.md"):
         if not path.is_file() or not path.stat().st_size:
             raise FileNotFoundError(f"缺少文件或文件为空：{path}")
@@ -102,10 +116,7 @@ def validate_inputs(install_root: Path, dist_dir: Path) -> None:
     actual = sha256(archive)
     if actual != RESOURCE_SHA256:
         raise ValueError(f"{archive} SHA-256 不匹配，清单为 {RESOURCE_SHA256}，实际为 {actual}")
-    for spec in COMPONENTS:
-        path = install_root / "resource" / spec.relative_path
-        if not _component_ready(spec, path):
-            raise ValueError(f"{spec.label} 缺失或校验失败：{path}")
+    return _available_components(install_root / "resource", require_all_optional=require_all_optional)
 
 
 def tree_files(directory: Path, *, modelscope: bool = False):
@@ -124,14 +135,16 @@ def tree_files(directory: Path, *, modelscope: bool = False):
                 yield Path(parent) / name
 
 
-def installed_files(resource: Path):
-    for spec in COMPONENTS:
+def installed_files(resource: Path, components: tuple[ComponentSpec, ...] | None = None):
+    if components is None:
+        components = _available_components(resource)
+    for spec in components:
         directory = resource / spec.relative_path
         if spec.kind == "direct":
             for item in spec.files:
                 yield directory / item.filename
-        elif spec.kind == "modelscope":
-            yield from tree_files(directory, modelscope=True)
+        elif spec.kind in ("modelscope", "zip"):
+            yield from tree_files(directory, modelscope=spec.kind == "modelscope")
         elif spec.kind == "whisper":
             repo = directory / ("models--" + spec.model_id.replace("/", "--"))
             for subdir in ("refs", "snapshots"):
@@ -154,7 +167,7 @@ def runtime_entries(runtime: RuntimeSource):
 
 
 def bundle_entries(program: zipfile.ZipFile, dist_dir: Path, resource: Path, *,
-                   runtime: RuntimeSource, split: bool = False):
+                   runtime: RuntimeSource, split: bool = False, components: tuple[ComponentSpec, ...] | None = None):
     yield "VoiceExtractor.exe", dist_dir / "VoiceExtractor.exe"
     yield "README.md", ROOT / "README.md"
     if split:
@@ -181,7 +194,7 @@ def bundle_entries(program: zipfile.ZipFile, dist_dir: Path, resource: Path, *,
         raise ValueError("基础资源包缺少必需模型：" + "、".join(sorted(missing)))
     manifest = json.dumps({"sha256": RESOURCE_SHA256, "files": files}).encode("utf-8")
     yield "resource/program_manifest.json", manifest
-    for path in installed_files(resource):
+    for path in installed_files(resource, components):
         relative = path.relative_to(resource)
         name = relative.as_posix()
         if excluded(relative) or name.casefold() in seen:
@@ -258,16 +271,19 @@ def write_split_entries(program: zipfile.ZipFile, entries, packages: list[zipfil
 
 
 def build(install_root: Path, dist_dir: Path, output: Path, compress_level: int, dry_run: bool,
-          *, runtime: RuntimeSource | None = None, runtime_only: bool = False) -> None:
+          *, runtime: RuntimeSource | None = None, runtime_only: bool = False,
+          require_all_optional: bool = False) -> None:
     runtime = runtime or resolve_runtime(install_root)
-    if not runtime_only:
-        validate_inputs(install_root, dist_dir)
+    components = () if runtime_only else validate_inputs(
+        install_root, dist_dir, require_all_optional=require_all_optional
+    )
     archive = dist_dir / "VoiceExtractor_resources.zip"
     temporary = None
     try:
         with (nullcontext(None) if runtime_only else zipfile.ZipFile(archive)) as program:
             entries = (runtime_entries(runtime) if runtime_only else
-                       bundle_entries(program, dist_dir, install_root / "resource", runtime=runtime))
+                       bundle_entries(program, dist_dir, install_root / "resource",
+                                      runtime=runtime, components=components))
             target = nullcontext(None)
             if not dry_run:
                 if (output in (archive, dist_dir / "VoiceExtractor.exe") or runtime.contains(output)
@@ -293,11 +309,12 @@ def build(install_root: Path, dist_dir: Path, output: Path, compress_level: int,
 
 
 def build_split(install_root: Path, dist_dir: Path, output_dir: Path, compress_level: int,
-                dry_run: bool, max_part_bytes: int, *, runtime: RuntimeSource | None = None) -> None:
+                dry_run: bool, max_part_bytes: int, *, runtime: RuntimeSource | None = None,
+                require_all_optional: bool = False) -> None:
     if not 0 < max_part_bytes <= 4_000_000_000:
         raise ValueError("--max-part-bytes 必须在 1 至 4,000,000,000 字节之间")
     runtime = runtime or resolve_runtime(install_root)
-    validate_inputs(install_root, dist_dir)
+    components = validate_inputs(install_root, dist_dir, require_all_optional=require_all_optional)
     resource = install_root / "resource"
     outputs = [output_dir / f"{runtime.bundle_name}_离线整合包_{label}.zip"
                for label in ("1_主程序与环境", "2_AI模型包")]
@@ -320,7 +337,7 @@ def build_split(install_root: Path, dist_dir: Path, output_dir: Path, compress_l
                     packages.append(writers.enter_context(zipfile.ZipFile(
                         path, "w", zipfile.ZIP_DEFLATED, compresslevel=compress_level,
                     )))
-            entries = bundle_entries(program, dist_dir, resource, runtime=runtime, split=True)
+            entries = bundle_entries(program, dist_dir, resource, runtime=runtime, split=True, components=components)
             counts, totals = write_split_entries(program, entries, packages, staged, max_part_bytes)
 
         if dry_run:
@@ -360,6 +377,7 @@ if __name__ == "__main__":
     parser.add_argument("--packages-dir", type=Path, help="附加依赖目录；独立 Python 环境默认不混入本机依赖")
     parser.add_argument("--compress-level", type=int, choices=range(10), default=1)
     parser.add_argument("--dry-run", action="store_true", help="校验并列出文件与大小")
+    parser.add_argument("--require-all-optional", action="store_true", help="整包和双包模式下要求所有可选组件均已安装且校验通过")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--split", action="store_true", help="输出两个可解压到同一目录的独立 ZIP")
     mode.add_argument("--runtime-only", action="store_true", help="仅生成运行库升级包，手动安装时解压至 resource 目录")
@@ -372,12 +390,12 @@ if __name__ == "__main__":
         runtime = resolve_runtime(install_root, args.profile, args.python_dir, args.packages_dir)
         if args.split:
             build_split(install_root, args.dist_dir.resolve(), output_dir, args.compress_level,
-                        args.dry_run, args.max_part_bytes, runtime=runtime)
+                        args.dry_run, args.max_part_bytes, runtime=runtime, require_all_optional=args.require_all_optional)
         else:
             filename = (f"VoiceExtractor_runtime_{runtime.profile}.zip" if args.runtime_only
                         else f"{runtime.bundle_name}_全量离线整合包.zip")
             output = (args.output or output_dir / filename).resolve()
             build(install_root, args.dist_dir.resolve(), output, args.compress_level, args.dry_run,
-                  runtime=runtime, runtime_only=args.runtime_only)
+                  runtime=runtime, runtime_only=args.runtime_only, require_all_optional=args.require_all_optional)
     except (OSError, ValueError, zipfile.BadZipFile) as error:
         parser.exit(1, f"打包失败：{error}\n")

@@ -70,6 +70,7 @@ export function initExtractView(container, ctx) {
       cleanup_work: store.settings.cleanup_work ?? false,
     },
     job: {
+      jobId: "",
       running: false,
       progress: 0,
       message: "就绪",
@@ -86,11 +87,48 @@ export function initExtractView(container, ctx) {
     playingPath: "",
   };
 
-  let lastSyncedAsrPrefs = {
-    asr_model: String(store.settings.asr_model ?? "").trim(),
-    asr_engine: String(store.settings.asr_engine || "auto").trim(),
-    asr_model_path: String(store.settings.asr_model_path || ""),
+  const seenEpisodeKeys = new Set();
+
+  const _normBool = (v, fallback) => (v === undefined || v === null ? fallback : Boolean(v));
+  const _normNum = (v, fallback) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : fallback;
   };
+  const _normLang = (v) => String(v || "auto").trim().toLowerCase() || "auto";
+  const _normAsrModel = (v) => String(v ?? "").trim();
+  const _normAsrEngine = (v) => String(v || "auto").trim() || "auto";
+  const _normAsrPath = (v) => String(v || "");
+
+  const lastSyncedPrefs = {
+    use_diarization: _normBool(store.settings.use_diarization, true),
+    use_target_extract: _normBool(store.settings.use_target_extract, true),
+    use_stt: _normBool(store.settings.use_stt, true),
+    stt_language: _normLang(store.settings.stt_language),
+    asr_model: _normAsrModel(store.settings.asr_model),
+    asr_engine: _normAsrEngine(store.settings.asr_engine),
+    asr_model_path: _normAsrPath(store.settings.asr_model_path),
+    use_llm_correction: Boolean(store.settings.use_llm_correction),
+    speaker_threshold: _normNum(store.settings.speaker_threshold, 0.68),
+    export_sample_rate: _normNum(store.settings.export_sample_rate, 16000),
+    use_overlap_detector: _normBool(store.settings.use_overlap_detector, true),
+    use_singing_detector: _normBool(store.settings.use_singing_detector, true),
+    branch_validation: _normBool(store.settings.branch_validation, false),
+    export_all_sentences: _normBool(store.settings.export_all_sentences, false),
+    cleanup_work: _normBool(store.settings.cleanup_work, false),
+  };
+
+  function _syncPrefField(prefs, key, normalize, apply = null) {
+    if (!Object.prototype.hasOwnProperty.call(prefs, key) || prefs[key] === undefined) return false;
+    const nextVal = normalize(prefs[key]);
+    if (nextVal === lastSyncedPrefs[key]) return false;
+    lastSyncedPrefs[key] = nextVal;
+    if (typeof apply === "function") {
+      apply(nextVal);
+    } else {
+      state.options[key] = nextVal;
+    }
+    return true;
+  }
 
   // Inline audio player for reference clips & live extracted rows
   const previewAudio = new Audio();
@@ -1622,6 +1660,8 @@ export function initExtractView(container, ctx) {
         });
         return;
       }
+      seenEpisodeKeys.clear();
+      state.job.jobId = String(res?.id || "");
       state.job.running = true;
       state.job.progress = 0;
       state.job.message = resumeBatchName ? `正在续跑批次 ${resumeBatchName}…` : "提取任务已启动…";
@@ -1681,6 +1721,16 @@ export function initExtractView(container, ctx) {
   async function syncJobState() {
     try {
       const data = await api.get("/api/jobs/state");
+      const nextJobId = String(data.id || "");
+      const jobChanged = Boolean(nextJobId && state.job.jobId && nextJobId !== state.job.jobId);
+      if (jobChanged) {
+        seenEpisodeKeys.clear();
+        state.job.acceptedCount = 0;
+        state.job.rejectedCount = 0;
+      }
+      if (nextJobId) {
+        state.job.jobId = nextJobId;
+      }
       state.job.running = Boolean(data.running);
       state.job.progress = Number(data.progress || 0);
       state.job.message = data.message || (data.running ? "提取运行中…" : "就绪");
@@ -1688,12 +1738,40 @@ export function initExtractView(container, ctx) {
       state.job.logs = Array.isArray(data.logs) ? data.logs : [];
       state.job.startedAt = data.started_at || null;
       state.job.incomplete = Array.isArray(data.incomplete) ? data.incomplete : [];
+      if (Array.isArray(data.completed_episodes)) {
+        for (const epIdx of data.completed_episodes) {
+          if (epIdx !== null && epIdx !== undefined) {
+            seenEpisodeKeys.add(`ep:${epIdx}`);
+          }
+        }
+      }
+      const hasSrvAccepted =
+        typeof data.accepted_count === "number" && Number.isFinite(data.accepted_count);
+      const hasSrvRejected =
+        typeof data.rejected_count === "number" && Number.isFinite(data.rejected_count);
       if (data.result && data.result.type === "complete") {
         state.job.lastBatchId = data.result.batch_id || "";
         state.job.lastOutputDir = data.result.output_dir || "";
         state.job.acceptedCount = data.result.accepted_count ?? state.job.rows.length;
-        state.job.rejectedCount = data.result.rejected_count ?? 0;
+        state.job.rejectedCount =
+          data.result.rejected_count ?? (hasSrvRejected ? data.rejected_count : 0);
+      } else if (state.job.running) {
+        const syncedAccepted = hasSrvAccepted
+          ? Math.max(data.accepted_count, state.job.rows.length)
+          : state.job.rows.length;
+        if (state.job.acceptedCount === 0 || syncedAccepted > state.job.acceptedCount) {
+          state.job.acceptedCount = syncedAccepted;
+        }
+        if (
+          hasSrvRejected &&
+          (state.job.rejectedCount === 0 || data.rejected_count > state.job.rejectedCount)
+        ) {
+          state.job.rejectedCount = data.rejected_count;
+        }
+      } else if (hasSrvRejected) {
+        state.job.rejectedCount = data.rejected_count;
       }
+      document.getElementById("nav-extract-badge")?.classList.toggle("is-hidden", !state.job.running);
       renderJobMonitor();
       renderJobRows();
       renderLogs();
@@ -2226,22 +2304,46 @@ export function initExtractView(container, ctx) {
   });
 
   bus.on("job_episode", (ev) => {
-    if (Array.isArray(ev.rows) && ev.rows.length) {
-      state.job.rows.push(...ev.rows);
+    const epKey = ev && ev.episode_index !== undefined && ev.episode_index !== null ? `ep:${ev.episode_index}` : null;
+    if (epKey && seenEpisodeKeys.has(epKey)) {
+      if (ev.batch_id) state.job.lastBatchId = ev.batch_id;
+      if (ev.output_dir) state.job.lastOutputDir = ev.output_dir;
+      return;
     }
-    if (typeof ev.accepted_count === "number") {
-      state.job.acceptedCount += ev.accepted_count;
+    const incomingRows = Array.isArray(ev?.rows) ? ev.rows : [];
+    const existingFiles = new Set(state.job.rows.map((r) => r?.audio_file).filter(Boolean));
+    const rowsWithFile = incomingRows.filter((r) => r && r.audio_file);
+    const alreadySyncedByRows =
+      rowsWithFile.length > 0 && rowsWithFile.every((r) => existingFiles.has(r.audio_file));
+
+    if (epKey) {
+      seenEpisodeKeys.add(epKey);
     }
-    if (typeof ev.rejected_count === "number") {
-      state.job.rejectedCount += ev.rejected_count;
+    if (ev?.batch_id) state.job.lastBatchId = ev.batch_id;
+    if (ev?.output_dir) state.job.lastOutputDir = ev.output_dir;
+
+    if (!alreadySyncedByRows) {
+      if (incomingRows.length) {
+        const freshRows = incomingRows.filter((r) => !r?.audio_file || !existingFiles.has(r.audio_file));
+        if (freshRows.length) {
+          state.job.rows.push(...freshRows);
+        }
+      }
+      if (typeof ev?.accepted_count === "number" && Number.isFinite(ev.accepted_count)) {
+        state.job.acceptedCount = Math.max(state.job.acceptedCount + ev.accepted_count, state.job.rows.length);
+      } else {
+        state.job.acceptedCount = Math.max(state.job.acceptedCount, state.job.rows.length);
+      }
+      if (typeof ev?.rejected_count === "number" && Number.isFinite(ev.rejected_count)) {
+        state.job.rejectedCount += ev.rejected_count;
+      }
     }
-    if (ev.batch_id) state.job.lastBatchId = ev.batch_id;
-    if (ev.output_dir) state.job.lastOutputDir = ev.output_dir;
     renderJobMonitor();
     renderJobRows();
   });
 
   bus.on("job_complete", (ev) => {
+    seenEpisodeKeys.clear();
     state.job.running = false;
     state.job.progress = 1;
     state.job.message = ev.message || "提取任务已完成";
@@ -2261,6 +2363,7 @@ export function initExtractView(container, ctx) {
   });
 
   bus.on("job_error", (ev) => {
+    seenEpisodeKeys.clear();
     state.job.running = false;
     state.job.message = ev.message || "提取任务异常中断";
     state.job.logs.push(state.job.message);
@@ -2274,59 +2377,38 @@ export function initExtractView(container, ctx) {
     syncJobState();
   });
 
-  bus.on("settings:change", (prefs) => {
-    if (!state.job.running) {
-      if (prefs.use_diarization !== undefined) {
-        state.options.use_diarization = Boolean(prefs.use_diarization);
-      }
-      if (prefs.use_target_extract !== undefined) {
-        state.options.use_target_extract = state.options.use_diarization
-          ? Boolean(prefs.use_target_extract)
-          : false;
-      } else if (!state.options.use_diarization) {
-        state.options.use_target_extract = false;
-      }
-      if (prefs.use_stt !== undefined) {
-        state.options.use_stt = Boolean(prefs.use_stt);
-      }
-      if (prefs.stt_language !== undefined) {
-        state.options.stt_language = String(prefs.stt_language || "auto").trim().toLowerCase() || "auto";
-      }
-      if (prefs.asr_model !== undefined) {
-        const nextPrefModel = String(prefs.asr_model ?? "").trim();
-        if (nextPrefModel !== lastSyncedAsrPrefs.asr_model) {
-          state.options.asr_model = nextPrefModel;
-          lastSyncedAsrPrefs.asr_model = nextPrefModel;
-        }
-      }
-      if (prefs.asr_engine !== undefined) {
-        const nextPrefEngine = String(prefs.asr_engine || "auto").trim() || "auto";
-        if (nextPrefEngine !== lastSyncedAsrPrefs.asr_engine) {
-          state.options.asr_engine = nextPrefEngine;
-          lastSyncedAsrPrefs.asr_engine = nextPrefEngine;
-        }
-      }
-      if (prefs.asr_model_path !== undefined) {
-        const nextPrefPath = String(prefs.asr_model_path || "");
-        if (nextPrefPath !== lastSyncedAsrPrefs.asr_model_path) {
-          state.options.asr_model_path = nextPrefPath;
-          lastSyncedAsrPrefs.asr_model_path = nextPrefPath;
-        }
-      }
-      if (prefs.use_llm_correction !== undefined) {
-        state.options.use_llm_correction = Boolean(prefs.use_llm_correction);
-      }
-      state.options.speaker_threshold = prefs.speaker_threshold ?? state.options.speaker_threshold;
-      state.options.export_sample_rate = prefs.export_sample_rate ?? state.options.export_sample_rate;
-      state.options.use_overlap_detector = prefs.use_overlap_detector ?? state.options.use_overlap_detector;
-      state.options.use_singing_detector = prefs.use_singing_detector ?? state.options.use_singing_detector;
-      state.options.branch_validation = prefs.branch_validation ?? state.options.branch_validation;
-      state.options.export_all_sentences = prefs.export_all_sentences ?? state.options.export_all_sentences;
-      state.options.cleanup_work = prefs.cleanup_work ?? state.options.cleanup_work;
-      renderParams();
-    } else {
-      renderParams();
+  bus.on("sse:open", (ev) => {
+    if (ev?.reconnect === true) {
+      syncJobState();
     }
+  });
+
+  bus.on("settings:change", (prefs) => {
+    if (!state.job.running && prefs && typeof prefs === "object") {
+      _syncPrefField(prefs, "use_diarization", (v) => _normBool(v, true), (nextVal) => {
+        state.options.use_diarization = nextVal;
+        if (!nextVal) {
+          state.options.use_target_extract = false;
+        }
+      });
+      _syncPrefField(prefs, "use_target_extract", (v) => _normBool(v, true), (nextVal) => {
+        state.options.use_target_extract = state.options.use_diarization ? nextVal : false;
+      });
+      _syncPrefField(prefs, "use_stt", (v) => _normBool(v, true));
+      _syncPrefField(prefs, "stt_language", _normLang);
+      _syncPrefField(prefs, "asr_model", _normAsrModel);
+      _syncPrefField(prefs, "asr_engine", _normAsrEngine);
+      _syncPrefField(prefs, "asr_model_path", _normAsrPath);
+      _syncPrefField(prefs, "use_llm_correction", (v) => Boolean(v));
+      _syncPrefField(prefs, "speaker_threshold", (v) => _normNum(v, lastSyncedPrefs.speaker_threshold));
+      _syncPrefField(prefs, "export_sample_rate", (v) => _normNum(v, lastSyncedPrefs.export_sample_rate));
+      _syncPrefField(prefs, "use_overlap_detector", (v) => _normBool(v, true));
+      _syncPrefField(prefs, "use_singing_detector", (v) => _normBool(v, true));
+      _syncPrefField(prefs, "branch_validation", (v) => _normBool(v, false));
+      _syncPrefField(prefs, "export_all_sentences", (v) => _normBool(v, false));
+      _syncPrefField(prefs, "cleanup_work", (v) => _normBool(v, false));
+    }
+    renderParams();
   });
 
   bus.on("bootstrap:updated", () => {

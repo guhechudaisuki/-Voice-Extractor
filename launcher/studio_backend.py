@@ -58,7 +58,8 @@ from launcher.corpus_worker import (
 )
 from launcher.desktop_bootstrap import (
     APP_VERSION, ASR_BY_ID, ASR_MODELS, BootstrapContext, COMPONENTS, FEATURE_GROUPS, InstallLayout, MODULE_PACKAGES,
-    components_ready, remove_asr_model as uninstall_asr_model, remove_model_group as uninstall_model_group,
+    bundle_source_root, components_ready, remove_asr_model as uninstall_asr_model,
+    remove_model_group as uninstall_model_group,
     CUDA_OFFICIAL_URL, PYTORCH_OFFICIAL_URL, PYTHON_DOWNLOAD_MB, PYTHON_PORTABLE_TORCH_MB,
     discover_python, expand_selected_components, probe_modules, python_free_selection, scan_assets,
     finalize_inspected_context, inspect_installation, install_python_runtime,
@@ -70,7 +71,7 @@ from launcher.desktop_settings import (
 from launcher.media_probe import probe_media_streams, resolve_ffprobe, select_best_embedded_subtitle, select_default_audio_stream, win_cli_path
 from launcher.portable_resources import resolve_frozen_python
 from launcher.review_store import existing_review_path, read_review, review_path, write_review
-from launcher.runtime_profile import PROFILE_CU118, PROFILE_CU128, inspect_installed_runtime
+from launcher.runtime_profile import PROFILE_CU118, PROFILE_CU128, inspect_installed_runtime, runtime_driver_warning
 from launcher.training_material import (
     _resolve_stem_for_row, _sanitize_seed_folder_name, discover_batch_speakers, export_batch_seeds,
     high_confidence_borderline, information_rank,
@@ -91,6 +92,7 @@ _APPEARANCE_RANGES = (("panel_opacity", 0.45, 0.96, 0.78), ("bg_blur", 0, 24, 2)
                       ("bg_opacity", 0.05, 1.00, 0.85), ("bg_brightness", 0.20, 1.00, 0.72))
 _FILE_FIELDS = ("audio_file", "text_file", "video_file")
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_STT_LOG_MAX_BYTES = 8 * 1024 * 1024
 _DIRECT_STT_ENGINES = ("whisper_vulkan", "openai_api")
 
 
@@ -483,11 +485,17 @@ def _set_speaker(row, label):
     row["diagnostics"]["speaker_label"] = label
 
 
+def _manifest_output_path(batch: Path) -> Path:
+    # manifest_path also returns the legacy name for a WAV-only batch.
+    current = manifest_path(batch)
+    return _relative(batch, current.name if current.is_file() else "batch_manifest.json")
+
+
 def _manifest_root(batch_dir):
     if _linked(Path(batch_dir)):
         raise ValueError("批次路径包含链接")
     root = Path(batch_dir).resolve(strict=True)
-    return root, _relative(root, manifest_path(root).name)
+    return root, _manifest_output_path(root)
 
 
 def apply_speaker_rename_manifest(batch_dir: Path, manifest: dict, old_label: str, new_label: str,
@@ -894,8 +902,7 @@ def _edit_seconds(value):
 
 
 def _snapshot_batch_metadata(batch: Path) -> list[tuple[Path, bytes | None]]:
-    paths = (_relative(batch, "batch_manifest.json"), _relative(batch, manifest_path(batch).name),
-             _relative(batch, "review_v2.json"), review_path(batch))
+    paths = (_manifest_output_path(batch), _relative(batch, "review_v2.json"), review_path(batch))
     unique = {path.resolve(): path for path in paths}
     return [(path, path.read_bytes() if path.is_file() else None) for path in unique.values()]
 
@@ -1178,6 +1185,7 @@ class StudioBackend:
         self._video_slice_encoder = None
         self._logs = deque(maxlen=1500)
         self._job = {"running": False, "status": "idle", "progress": 0, "message": "", "rows": []}
+        self._job_rejected_count: int = 0
         self._process = self._process_job = self._reader = None
         self._stt_queue = queue.Queue()
         self._stt_ready = threading.Condition(self.lock)
@@ -1479,6 +1487,9 @@ class StudioBackend:
             fd, temp = tempfile.mkstemp(dir=root, suffix=".tmp")
             try:
                 with os.fdopen(fd, "wb") as output, source.open("rb") as stream:
+                    header = stream.read(12)
+                    _check_image_header(ext, header)
+                    output.write(header)
                     while block := stream.read(256 * 1024):
                         if output.tell() + len(block) > _MAX_IMAGE_BYTES:
                             raise ValueError("背景图片不能超过 25 MB")
@@ -1954,7 +1965,8 @@ class StudioBackend:
 
     def jobs_state(self):
         with self.lock:
-            state = {**self._job, "rows": list(self._job["rows"]), "logs": list(self._logs)}
+            state = {**self._job, "rows": list(self._job["rows"]), "logs": list(self._logs),
+                     "activity": self._activity, "rejected_count": self._job_rejected_count}
             root = self.output_root
         incomplete = []
         for path in root.glob("*/batch_state.json"):
@@ -2227,6 +2239,7 @@ class StudioBackend:
                 self._process, self._process_job, self._cancelled = process, job, False
                 self.output_root = output
                 self._logs.clear()
+                self._job_rejected_count = 0
                 self._job = {"running": True, "status": "running", "progress": 0, "message": "提取任务已启动",
                              "rows": [], "id": job_id, "log_path": log.name, "started_at": time.time()}
                 self._reader = threading.Thread(target=self._read_worker, args=(process, job, request_path, log, feedback),
@@ -2281,8 +2294,11 @@ class StudioBackend:
                             self.events.publish("job_progress", event)
                         elif kind == "episode_complete":
                             self._job["rows"].extend(event.get("rows") or [])
+                            self._job_rejected_count += event.get("rejected_count", 0)
                             self.events.publish("job_episode", event)
                         elif kind in ("complete", "error"):
+                            if kind == "complete":
+                                self._job_rejected_count = event.get("rejected_count", self._job_rejected_count)
                             terminal = event
                         else:
                             self._logs.append(line)
@@ -2555,7 +2571,7 @@ class StudioBackend:
                                                       "total_duration": 0.0})
                 speaker["accepted_count"] += 1
                 speaker["total_duration"] += duration
-        manifest = _relative(dest, "batch_manifest.json")
+        manifest = _manifest_output_path(dest)
         _atomic_json(manifest, {"mode": "imported", "accepted_count": len(sentences), "rejected_count": 0,
                                 "speakers": list(speakers.values()), "sentences": sentences})
         added.append(manifest)
@@ -2700,9 +2716,18 @@ class StudioBackend:
         environment.pop("VOICE_EXTRACT_ASR_API_KEY", None)
         environment["PYTHONIOENCODING"] = "utf-8"
         script = preamble + "from launcher.stt_worker import main; main()"
-        proc = subprocess.Popen([str(python), "-B", "-X", "utf8", "-u", "-c", script],
-                                cwd=resource, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, encoding="utf-8", creationflags=_NO_WINDOW)
+        log_path = _plain_path(self.install_root / "logs" / "stt_worker.log")
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        if log_path.is_file() and log_path.stat().st_size >= _STT_LOG_MAX_BYTES:
+            try:
+                log_path.replace(log_path.with_suffix(".log.1"))
+            except OSError:
+                logging.getLogger(__name__).warning("STT 日志轮转失败，将继续追加到原日志", exc_info=True)
+        # Popen duplicates the handle for the child, so the parent can close its copy immediately.
+        with log_path.open("ab") as stderr:
+            proc = subprocess.Popen([str(python), "-B", "-X", "utf8", "-u", "-c", script],
+                                    cwd=resource, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=stderr, encoding="utf-8", creationflags=_NO_WINDOW)
         replies = queue.Queue()
 
         def read_replies():
@@ -2861,7 +2886,7 @@ class StudioBackend:
                 row.update(**result, whisper_text=result["text"])
                 (row.get("diagnostics") or {}).pop("llm_correction", None)
             row.pop("stt_pending", None)
-            _atomic_json(_relative(batch, manifest_path(batch).name), manifest)
+            _atomic_json(_manifest_output_path(batch), manifest)
             self.events.publish("segment_stt", {**event, "ordinal": ordinal, **result,
                                                 "status": "error" if "error" in result else "done"})
 
@@ -2892,7 +2917,7 @@ class StudioBackend:
                         row.pop("stt_pending", None)
                 for row in rows:
                     row.pop("stt_pending", None)
-                _atomic_json(_relative(batch, "batch_manifest.json"), manifest)
+                _atomic_json(_manifest_output_path(batch), manifest)
             return
         if self._stt_thread is None:
             self._stt_thread = threading.Thread(target=self._consume_stt, name="studio-stt", daemon=True)
@@ -2945,7 +2970,7 @@ class StudioBackend:
             if current is not None and not queued:
                 raise ValueError("当前句不存在或缺少音频")
             if queued:
-                _atomic_json(_relative(batch, "batch_manifest.json"), manifest)
+                _atomic_json(_manifest_output_path(batch), manifest)
                 self._enqueue_stt(batch, queued)
             return {"started": True, "queued": len(queued), "ordinals": ordinals}
 
@@ -3283,7 +3308,7 @@ class StudioBackend:
                 _update_speaker_totals(speaker, members)
             updated["speakers"] = speakers
 
-        output = _relative(batch, "batch_manifest.json")
+        output = _manifest_output_path(batch)
         updated_annotation = dict(annotation)
         if "seed_overrides" in annotation:
             overrides = annotation.get("seed_overrides") or {}
@@ -3570,7 +3595,7 @@ class StudioBackend:
                                                 and s.get("audio_file") and Path(s["audio_file"]) in files]
                     kept_speakers.append(speaker)
                 manifest["speakers"] = kept_speakers
-                self._save_segment_edit(batch, _relative(batch, manifest_path(batch).name), manifest,
+                self._save_segment_edit(batch, _manifest_output_path(batch), manifest,
                                         annotation, {**annotation, "reviews": reviews})
             except Exception:
                 for old, new in reversed(moved):
@@ -3858,6 +3883,16 @@ class StudioBackend:
             return invoke if getattr(sys, "frozen", False) else execute
         if needs_python:
             raise ValueError("3-10s 智能切拼与多批次响度母带合并需要先安装 Python 运行环境")
+        source = bundle_source_root()
+        if (source / "launcher").is_dir():
+            if str(source) not in sys.path:
+                sys.path.append(str(source))
+            # Both packages are already loaded from the EXE. Submodules use their __path__.
+            for name in ("launcher", "extractor"):
+                directory = source / name
+                paths = sys.modules[name].__path__
+                if directory.is_dir() and str(directory) not in paths:
+                    paths.append(str(directory))
         tool_vars = ("VOICE_EXTRACT_FFMPEG", "VOICE_EXTRACT_FFPROBE")
         missing = []
         for key, filename in zip(tool_vars, ("ffmpeg.exe", "ffprobe.exe")):
@@ -4149,8 +4184,10 @@ class StudioBackend:
                 plan = self._plans.get(root)
             compat = inspect_installed_runtime(root)
             resolved = compat["recommended_profile"] if target == "auto" else target
-            if resolved == compat["recommended_profile"] and compat.get("driver_warning"):
-                raise RuntimeError(compat["driver_warning"])
+            warning = compat.get("driver_warning") if resolved == compat["recommended_profile"] else ""
+            warning = warning or runtime_driver_warning(resolved, compat.get("nvidia") or {})
+            if warning:
+                raise RuntimeError(warning)
             archive = runtime_archive_for(plan.manifest, resolved) if plan else {}
             archive_meta = archive if archive.get("url") and archive.get("sha256") else None
             self._pause_runtime_worker()

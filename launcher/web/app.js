@@ -200,9 +200,50 @@ export const toast = {
 const _modalRoot = document.getElementById("modal-root");
 let _activeModal = null;
 
-function _closeModal() {
-  if (!_activeModal) return;
+function _resolveModalLockReason(entry) {
+  if (!entry) return "";
+  const defaultMsg = entry.lockMessage || "当前操作正在进行中，请等待完成后再关闭";
+  if (typeof entry.busyGuard === "function") {
+    try {
+      const res = entry.busyGuard();
+      if (typeof res === "string" && res.trim()) return res.trim();
+      if (res) return defaultMsg;
+    } catch {
+      // ignore guard error
+    }
+  } else if (typeof entry.busyGuard === "string" && entry.busyGuard.trim()) {
+    return entry.busyGuard.trim();
+  } else if (entry.busyGuard === true) {
+    return defaultMsg;
+  }
+
+  if (typeof entry.locked === "function") {
+    try {
+      const res = entry.locked();
+      if (typeof res === "string" && res.trim()) return res.trim();
+      if (res) return defaultMsg;
+    } catch {
+      // ignore lock error
+    }
+  } else if (typeof entry.locked === "string" && entry.locked.trim()) {
+    return entry.locked.trim();
+  } else if (entry.locked === true) {
+    return defaultMsg;
+  }
+  return "";
+}
+
+function _closeModal(reason = "programmatic", opts = {}) {
+  if (!_activeModal) return false;
+  const force = opts === true || Boolean(opts && typeof opts === "object" && opts.force === true);
   const current = _activeModal;
+  if (!force) {
+    const lockReason = _resolveModalLockReason(current);
+    if (lockReason) {
+      toast.warn(lockReason, 3200);
+      return false;
+    }
+  }
   _activeModal = null;
   if (_modalRoot) {
     _modalRoot.innerHTML = "";
@@ -211,16 +252,18 @@ function _closeModal() {
   }
   if (typeof current.onClose === "function") {
     try {
-      current.onClose();
+      current.onClose({ reason });
     } catch {
       // ignore cleanup error
     }
   }
+  return true;
 }
 
 export const modal = {
   isOpen: () => Boolean(_activeModal),
-  close: _closeModal,
+  isLocked: () => Boolean(_resolveModalLockReason(_activeModal)),
+  close: (opts = {}) => _closeModal("programmatic", opts),
   open({
     title = "",
     bodyHtml = "",
@@ -228,10 +271,23 @@ export const modal = {
     footerButtons = [],
     size = "md",
     closeOnBackdrop = true,
+    locked = false,
+    busyGuard = false,
+    lockMessage = "",
+    force = false,
     onMount = null,
     onClose = null,
   } = {}) {
-    _closeModal();
+    if (_activeModal) {
+      if (!force) {
+        const lockReason = _resolveModalLockReason(_activeModal);
+        if (lockReason) {
+          toast.warn(lockReason, 3500);
+          return null;
+        }
+      }
+      _closeModal("replaced", { force: true });
+    }
     if (!_modalRoot) return null;
 
     const dialog = document.createElement("div");
@@ -242,7 +298,7 @@ export const modal = {
     const header = document.createElement("div");
     header.className = "modal-header";
     header.innerHTML = `<h2 class="modal-title">${escapeHtml(title)}</h2><button class="modal-close" type="button" aria-label="关闭">×</button>`;
-    header.querySelector(".modal-close").addEventListener("click", _closeModal);
+    const closeBtn = header.querySelector(".modal-close");
 
     const body = document.createElement("div");
     body.className = "modal-body";
@@ -254,6 +310,46 @@ export const modal = {
 
     dialog.appendChild(header);
     dialog.appendChild(body);
+
+    const entry = {
+      dialog,
+      body,
+      footer: null,
+      onClose,
+      locked,
+      busyGuard,
+      lockMessage: String(lockMessage || "").trim(),
+    };
+
+    const syncLockUI = () => {
+      const reason = _resolveModalLockReason(entry);
+      const isLocked = Boolean(reason);
+      if (closeBtn) {
+        closeBtn.disabled = isLocked;
+        closeBtn.setAttribute("aria-disabled", isLocked ? "true" : "false");
+        closeBtn.title = isLocked ? reason : "关闭";
+      }
+      dialog.classList.toggle("is-locked", isLocked);
+    };
+
+    const closeSelf = (opts = {}) => {
+      if (_activeModal !== entry) return false;
+      return _closeModal("programmatic", opts);
+    };
+
+    const setLocked = (nextLocked, nextMessage = "") => {
+      entry.locked = nextLocked;
+      if (nextMessage) {
+        entry.lockMessage = String(nextMessage).trim();
+      } else if (!nextLocked) {
+        entry.lockMessage = "";
+      }
+      syncLockUI();
+    };
+
+    closeBtn.addEventListener("click", () => {
+      if (_activeModal === entry) _closeModal("close-btn");
+    });
 
     let footer = null;
     if (footerButtons.length > 0) {
@@ -268,15 +364,16 @@ export const modal = {
         if (spec.disabled) btn.disabled = true;
         btn.addEventListener("click", () => {
           if (typeof spec.onClick === "function") {
-            spec.onClick({ dialog, body, footer, close: _closeModal, button: btn });
+            spec.onClick({ dialog, body, footer, close: closeSelf, setLocked, button: btn });
           } else {
-            _closeModal();
+            if (_activeModal === entry) _closeModal("close-btn");
           }
         });
         footer.appendChild(btn);
       }
       dialog.appendChild(footer);
     }
+    entry.footer = footer;
 
     _modalRoot.innerHTML = "";
     _modalRoot.appendChild(dialog);
@@ -284,17 +381,27 @@ export const modal = {
     _modalRoot.setAttribute("aria-hidden", "false");
 
     const backdropHandler = (ev) => {
-      if (closeOnBackdrop && ev.target === _modalRoot) {
-        _closeModal();
+      if (closeOnBackdrop && ev.target === _modalRoot && _activeModal === entry) {
+        _closeModal("backdrop");
       }
     };
     _modalRoot.onclick = backdropHandler;
 
-    _activeModal = { dialog, body, footer, onClose };
+    _activeModal = entry;
+    syncLockUI();
+
+    const handle = {
+      dialog,
+      body,
+      footer,
+      close: closeSelf,
+      setLocked,
+      isLocked: () => Boolean(_resolveModalLockReason(entry)),
+    };
     if (typeof onMount === "function") {
-      onMount({ dialog, body, footer, close: _closeModal });
+      onMount(handle);
     }
-    return { dialog, body, footer, close: _closeModal };
+    return handle;
   },
 
   confirm({ title = "确认操作", message = "", confirmText = "继续", cancelText = "取消", danger = false } = {}) {
@@ -303,10 +410,10 @@ export const modal = {
       const finish = (val) => {
         if (settled) return;
         settled = true;
-        _closeModal();
+        _closeModal("programmatic", { force: true });
         resolve(val);
       };
-      modal.open({
+      const handle = modal.open({
         title,
         bodyHtml: `<p style="margin:0;color:var(--text-secondary);white-space:pre-line;">${escapeHtml(message)}</p>`,
         footerButtons: [
@@ -320,6 +427,10 @@ export const modal = {
           }
         },
       });
+      if (!handle && !settled) {
+        settled = true;
+        resolve(false);
+      }
     });
   },
 
@@ -339,10 +450,10 @@ export const modal = {
       const finish = (val) => {
         if (settled) return;
         settled = true;
-        _closeModal();
+        _closeModal("programmatic", { force: true });
         resolve(val);
       };
-      modal.open({
+      const handle = modal.open({
         title,
         bodyHtml: `
           ${label ? `<label style="font-size:12.5px;color:var(--text-primary);font-weight:550;">${escapeHtml(label)}</label>` : ""}
@@ -379,6 +490,10 @@ export const modal = {
           }
         },
       });
+      if (!handle && !settled) {
+        settled = true;
+        resolve(null);
+      }
     });
   },
 };
@@ -408,7 +523,7 @@ window.addEventListener("contextmenu", (ev) => {
 window.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape" && _activeModal) {
     ev.preventDefault();
-    _closeModal();
+    _closeModal("escape");
     return;
   }
 
@@ -459,6 +574,7 @@ class EventBus {
     this._retryDelay = 1000;
     this._retryTimer = null;
     this._closing = false;
+    this._hasConnectedOnce = false;
   }
 
   on(eventName, fn) {
@@ -499,13 +615,17 @@ class EventBus {
     this._es = es;
 
     es.onopen = () => {
+      if (this._es !== es) return;
+      const reconnect = this._hasConnectedOnce;
+      this._hasConnectedOnce = true;
       this._retryDelay = 1000;
       _setConnectionStatus("online", "本地服务就绪");
-      this.emit("sse:open", {});
+      this.emit("sse:open", { reconnect });
     };
 
     for (const evt of SSE_EVENTS) {
       es.addEventListener(evt, (ev) => {
+        if (this._es !== es) return;
         let data = {};
         try {
           data = JSON.parse(ev.data || "{}");
@@ -522,7 +642,7 @@ class EventBus {
     }
 
     es.onerror = () => {
-      if (this._closing) return;
+      if (this._closing || this._es !== es) return;
       _setConnectionStatus("offline", "重连中…");
       try {
         es.close();
@@ -1644,6 +1764,7 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
 
     const handle = modal.open({
       title: "安装所需 AI 组件",
+      busyGuard: () => (installing ? "组件安装正在进行中，请等待安装完成" : false),
       bodyHtml: `
         <p class="install-modal-reason">${escapeHtml(reasonText)}</p>
         ${
@@ -1669,9 +1790,10 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
           id: "im-install-btn",
           label: "立即安装并继续",
           className: "btn-primary",
-          onClick: async ({ body, footer, close, button }) => {
+          onClick: async ({ body, footer, close, setLocked, button }) => {
             if (installing) return;
             installing = true;
+            setLocked(true, "组件安装正在进行中，请等待安装完成");
             const cancelBtn = footer?.querySelector("#im-cancel-btn");
             button.disabled = true;
             if (cancelBtn) cancelBtn.disabled = true;
@@ -1687,6 +1809,7 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
 
             const restore = () => {
               installing = false;
+              setLocked(false);
               button.disabled = false;
               if (cancelBtn) cancelBtn.disabled = false;
             };
@@ -1700,6 +1823,8 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
               if (fillEl) fillEl.style.width = `${pct}%`;
 
               if (ev.status === "complete") {
+                installing = false;
+                setLocked(false);
                 cleanupSub();
                 try {
                   await refreshBootstrap();
@@ -1707,7 +1832,7 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
                   // ignore refresh error before continuing
                 }
                 if (closed) return;
-                close();
+                close({ force: true });
                 toast.success("所需组件已安装就绪，正在继续…");
                 if (typeof onInstalled === "function") {
                   onInstalled(ev.result);
@@ -1793,8 +1918,10 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
     const estMb = Math.round(Number(model.estimate_mb || 0));
     let removing = false;
     let confirmClosed = false;
+    let handledReturn = false;
     modal.open({
       title: "删除已安装的 ASR 模型",
+      busyGuard: () => (removing ? "正在删除本地模型，请等待完成" : false),
       bodyHtml: `
         <p style="margin:0;color:var(--text-secondary);line-height:1.55;">
           确认删除本地模型「<strong style="color:var(--text-primary);">${escapeHtml(model.label)}</strong>」？<br />
@@ -1808,6 +1935,7 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
           className: "btn-ghost",
           onClick: () => {
             if (removing) return;
+            handledReturn = true;
             openInstallModal(null, { onInstalled, _restoreSelection: restoreSnapshot });
           },
         },
@@ -1815,9 +1943,10 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
           id: "im-rm-confirm",
           label: "确认删除",
           className: "btn-danger",
-          onClick: async ({ footer, button }) => {
+          onClick: async ({ footer, setLocked, button }) => {
             if (removing) return;
             removing = true;
+            setLocked(true, "正在删除本地模型，请等待完成");
             const cancelBtn = footer?.querySelector("#im-rm-cancel");
             button.disabled = true;
             if (cancelBtn) cancelBtn.disabled = true;
@@ -1834,11 +1963,15 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
                   ? `已删除「${model.label}」，释放约 ${freed} MB 磁盘空间`
                   : `已删除「${model.label}」`
               );
+              removing = false;
+              setLocked(false);
               if (!confirmClosed) {
+                handledReturn = true;
                 openInstallModal(null, { onInstalled, _restoreSelection: restoreSnapshot });
               }
             } catch (err) {
               removing = false;
+              setLocked(false);
               button.disabled = false;
               if (cancelBtn) cancelBtn.disabled = false;
               button.textContent = "确认删除";
@@ -1847,8 +1980,12 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
           },
         },
       ],
-      onClose: () => {
+      onClose: ({ reason } = {}) => {
         confirmClosed = true;
+        if (!handledReturn && !removing && reason !== "replaced") {
+          handledReturn = true;
+          openInstallModal(null, { onInstalled, _restoreSelection: restoreSnapshot });
+        }
       },
     });
   };
@@ -1870,9 +2007,11 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
         : "";
     let removing = false;
     let confirmClosed = false;
+    let handledReturn = false;
 
     modal.open({
       title: `删除「${group.label}」模型组件`,
+      busyGuard: () => (removing ? "正在删除本地模型，请等待完成" : false),
       bodyHtml: `
         <p style="margin:0;color:var(--text-secondary);line-height:1.6;">
           确认删除核心模型组「<strong style="color:var(--text-primary);">${escapeHtml(group.label)}</strong>」？${cascadeHtml}${spaceHtml}<br />
@@ -1886,6 +2025,7 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
           className: "btn-ghost",
           onClick: () => {
             if (removing) return;
+            handledReturn = true;
             openInstallModal(null, { onInstalled, _restoreSelection: restoreSnapshot });
           },
         },
@@ -1893,9 +2033,10 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
           id: "im-rm-confirm",
           label: "确认删除",
           className: "btn-danger",
-          onClick: async ({ footer, button }) => {
+          onClick: async ({ footer, setLocked, button }) => {
             if (removing) return;
             removing = true;
+            setLocked(true, "正在删除本地模型，请等待完成");
             const cancelBtn = footer?.querySelector("#im-rm-cancel");
             button.disabled = true;
             if (cancelBtn) cancelBtn.disabled = true;
@@ -1912,11 +2053,15 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
                   ? `已删除「${group.label}」，释放约 ${freed} MB 磁盘空间`
                   : `已删除「${group.label}」模型组件`
               );
+              removing = false;
+              setLocked(false);
               if (!confirmClosed) {
+                handledReturn = true;
                 openInstallModal(null, { onInstalled, _restoreSelection: restoreSnapshot });
               }
             } catch (err) {
               removing = false;
+              setLocked(false);
               button.disabled = false;
               if (cancelBtn) cancelBtn.disabled = false;
               button.textContent = "确认删除";
@@ -1925,8 +2070,12 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
           },
         },
       ],
-      onClose: () => {
+      onClose: ({ reason } = {}) => {
         confirmClosed = true;
+        if (!handledReturn && !removing && reason !== "replaced") {
+          handledReturn = true;
+          openInstallModal(null, { onInstalled, _restoreSelection: restoreSnapshot });
+        }
       },
     });
   };
@@ -1935,9 +2084,11 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
     const restoreSnapshot = captureSnapshot();
     let removing = false;
     let confirmClosed = false;
+    let handledReturn = false;
 
     modal.open({
       title: "清空全部 AI 模型",
+      busyGuard: () => (removing ? "正在清空本地模型，请等待完成" : false),
       bodyHtml: `
         <p style="margin:0;color:var(--text-secondary);line-height:1.6;">
           确认清空本地已下载的全部 AI 模型组件（包括核心声纹模型与全部语音识别模型）？<br />
@@ -1951,6 +2102,7 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
           className: "btn-ghost",
           onClick: () => {
             if (removing) return;
+            handledReturn = true;
             openInstallModal(null, { onInstalled, _restoreSelection: restoreSnapshot });
           },
         },
@@ -1958,9 +2110,10 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
           id: "im-rm-confirm",
           label: "确认清空全部模型",
           className: "btn-danger",
-          onClick: async ({ footer, button }) => {
+          onClick: async ({ footer, setLocked, button }) => {
             if (removing) return;
             removing = true;
+            setLocked(true, "正在清空本地模型，请等待完成");
             const cancelBtn = footer?.querySelector("#im-rm-cancel");
             button.disabled = true;
             if (cancelBtn) cancelBtn.disabled = true;
@@ -1977,11 +2130,15 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
                   ? `已清空全部本地 AI 模型，释放约 ${freed} MB 磁盘空间`
                   : "已清空全部本地 AI 模型，当前为零模型纯审听工作台"
               );
+              removing = false;
+              setLocked(false);
               if (!confirmClosed) {
+                handledReturn = true;
                 openInstallModal(null, { onInstalled, _restoreSelection: { groups: [], asr: [] } });
               }
             } catch (err) {
               removing = false;
+              setLocked(false);
               button.disabled = false;
               if (cancelBtn) cancelBtn.disabled = false;
               button.textContent = "确认清空全部模型";
@@ -1990,8 +2147,12 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
           },
         },
       ],
-      onClose: () => {
+      onClose: ({ reason } = {}) => {
         confirmClosed = true;
+        if (!handledReturn && !removing && reason !== "replaced") {
+          handledReturn = true;
+          openInstallModal(null, { onInstalled, _restoreSelection: restoreSnapshot });
+        }
       },
     });
   };
@@ -2021,7 +2182,7 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
       label: "安装所选组件",
       className: "btn-primary",
       disabled: true,
-      onClick: async ({ body, footer, close, button }) => {
+      onClick: async ({ body, footer, close, setLocked, button }) => {
         if (installing || (selectedNewGroups.size === 0 && selectedNewAsr.size === 0)) return;
         const chosenNonStt = nonSttGroups.map((g) => g.key).filter((k) => selectedNewGroups.has(k));
         const chosenAsr = asrModels.map((m) => m.id).filter((id) => selectedNewAsr.has(id));
@@ -2030,6 +2191,7 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
         const stats = calcGroupsDownloadStats(boot, chosenGroups, { asrModels: chosenAsr });
 
         installing = true;
+        setLocked(true, "AI 模型组件正在安装中，请等待完成");
         const cancelBtn = footer?.querySelector("#im-cancel-btn");
         const clearAllBtn = footer?.querySelector("#im-clear-all-btn");
         button.disabled = true;
@@ -2050,6 +2212,7 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
 
         const restore = () => {
           installing = false;
+          setLocked(false);
           if (cancelBtn) cancelBtn.disabled = false;
           if (clearAllBtn) clearAllBtn.disabled = false;
           body.querySelectorAll(".im-group-chk").forEach((el) => {
@@ -2075,6 +2238,8 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
           if (fillEl) fillEl.style.width = `${pct}%`;
 
           if (ev.status === "complete") {
+            installing = false;
+            setLocked(false);
             cleanupSub();
             try {
               await refreshBootstrap();
@@ -2082,7 +2247,7 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
               // ignore
             }
             if (closed) return;
-            close();
+            close({ force: true });
             toast.success("所选 AI 模型组件已安装完成");
             if (typeof onInstalled === "function") {
               onInstalled(ev.result);
@@ -2121,6 +2286,7 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
   const handle = modal.open({
     title: "管理 AI 模型组件",
     size: "lg",
+    busyGuard: () => (installing ? "AI 模型组件正在安装中，请等待完成" : false),
     bodyHtml: `
       <p class="install-modal-reason">${escapeHtml(manualReasonText)}</p>
       <div class="feature-group-list" id="im-group-list">

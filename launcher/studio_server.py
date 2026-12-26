@@ -106,13 +106,16 @@ class StudioServer(ThreadingHTTPServer):
         self._thread.start()
         return self
 
-    def request_shutdown(self):
+    def _signal_shutdown(self):
         self.shutdown_requested.set()
         self.backend.events.publish("heartbeat", {"closing": True})
+
+    def request_shutdown(self):
+        self._signal_shutdown()
         threading.Thread(target=self.shutdown, daemon=True).start()
 
     def close(self):
-        self.shutdown_requested.set()
+        self._signal_shutdown()
         if self._thread and self._thread.is_alive():
             self.shutdown()
             self._thread.join()

@@ -14,7 +14,7 @@ import soundfile as sf
 
 from .config import CACHE_ROOT
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 SPAN_FIELDS = ("pre_singing_spans", "initial_vad", "raw_initial_vad",
                "residual_singing", "singing_blocks", "overlap_evidence", "overlap_blocks")
 
@@ -44,13 +44,52 @@ def _audio_info(path: Path, duration: float, *, raw: bool = False):
     return info
 
 
+def _subtitle_guard_digest(guide) -> str:
+    """Hash only the pre-calibration speech masks used by protect_pre_uvr_dialogue."""
+    if guide is None:
+        return ""
+    lyrics = [cue for cue in guide.cues if cue.kind == "lyrics"]
+    guards = sorted({
+        (round(max(0.0, cue.start - 0.15), 3), round(cue.end + 0.15, 3))
+        for cue in guide.cues
+        if cue.kind == "speech" and not any(
+            cue.start < lyric.end and lyric.start < cue.end for lyric in lyrics)
+    })
+    if not guards:
+        return ""
+    return hashlib.sha256(json.dumps(guards, separators=(",", ":")).encode()).hexdigest()
+
+
+def media_cache_dependencies(guide, *, use_singing: bool, use_overlap: bool,
+                             use_vad: bool = True) -> dict[str, str]:
+    from .config import OVERLAP_MODEL, PANNS_LABELS, PANNS_MODEL, UVR_MODEL, VAD_MODEL
+    from .nextgen.embedding_cache import file_digest
+
+    try:
+        uvr_digest = file_digest(UVR_MODEL)
+    except FileNotFoundError:
+        uvr_digest = "missing_uvr_model"
+    return {
+        "uvr_model_sha256": uvr_digest,
+        "subtitle_guard_sha256": _subtitle_guard_digest(guide) if use_singing else "",
+        "vad_model_sha256": file_digest(VAD_MODEL / "model.pt") if use_vad else "",
+        "singing_model_sha256": hashlib.sha256(
+            (file_digest(PANNS_MODEL) + file_digest(PANNS_LABELS)).encode()
+        ).hexdigest() if use_singing else "",
+        "overlap_model_sha256": file_digest(OVERLAP_MODEL) if use_overlap else "",
+    }
+
+
 def media_cache_key(source_sha256: str, singing_threshold: float,
                     use_singing: bool, use_overlap: bool, *,
                     uvr_model_sha256: str = "", overlap_threshold: float = .35,
-                    audio_stream_index: int | None = None) -> str:
+                    audio_stream_index: int | None = None, subtitle_guard_sha256: str = "",
+                    vad_model_sha256: str = "", singing_model_sha256: str = "",
+                    overlap_model_sha256: str = "") -> str:
     payload = [SCHEMA_VERSION, source_sha256, uvr_model_sha256,
                round(singing_threshold, 4), bool(use_singing),
-               round(overlap_threshold, 4), bool(use_overlap)]
+               round(overlap_threshold, 4), bool(use_overlap),
+               subtitle_guard_sha256, vad_model_sha256, singing_model_sha256, overlap_model_sha256]
     if audio_stream_index is not None:
         payload.append(int(audio_stream_index))
     return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest()
