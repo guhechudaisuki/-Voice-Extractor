@@ -10,6 +10,7 @@ import json
 import logging
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import ssl
 import subprocess
@@ -17,6 +18,7 @@ import sys
 import tempfile
 from threading import Lock
 import time
+from types import CodeType
 from typing import Callable
 import urllib.error
 from urllib.parse import urlsplit
@@ -32,6 +34,7 @@ except ImportError:  # The portable worker may predate the generated release man
 
 APP_VERSION = "1.4.0"
 APP_BUILD = 2026122803
+PACK_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 GITHUB_REPO = "guhechudaisuki/-Voice-Extractor"
 DEFAULT_MANIFEST_URLS: tuple[str, ...] = (
     f"https://github.com/{GITHUB_REPO}/releases/latest/download/update_manifest.json",
@@ -188,6 +191,7 @@ class FileDelta:
     in_patch: bool = False
     action: str = "modify"
     in_full_archive: bool = False
+    pack: str = ""
 
 
 @dataclass(frozen=True)
@@ -235,6 +239,7 @@ class UpdatePlan:
     case_renames: list[tuple[str, str]] = field(default_factory=list)
     full_archive: dict | None = None
     update_resources: bool = False
+    packs: dict[str, dict] = field(default_factory=dict)
 
     @property
     def is_newer_version(self) -> bool:
@@ -257,8 +262,11 @@ class UpdatePlan:
 
     @property
     def download_bytes(self) -> int:
-        direct = [f for f in self.changed_files if not f.in_full_archive]
-        total = int((self.full_archive or {}).get("size") or 0) if len(direct) < len(self.changed_files) else 0
+        pack_ids = {f.pack for f in self.changed_files if f.pack and f.pack in self.packs}
+        total = sum(self.packs[key]["size"] for key in pack_ids)
+        if any(f.in_full_archive and f.pack not in pack_ids for f in self.changed_files):
+            total += int((self.full_archive or {}).get("size") or 0)
+        direct = [f for f in self.changed_files if not f.in_full_archive and f.pack not in pack_ids]
         if self.use_patch_archive and self.patch_archive:
             total += int(self.patch_archive.get("size") or 0)
             total += sum(f.size for f in direct if not f.in_patch)
@@ -288,6 +296,10 @@ def sha256_file(path: Path) -> str:
 
 def _resource_key(rel: str) -> str:
     return rel.replace("\\", "/").casefold()
+
+
+def _is_launcher_module(rel: str) -> bool:
+    return rel == rel.lower() and rel.startswith("launcher/") and rel.endswith(".py")
 
 
 def _syncable_resource(rel: str) -> bool:
@@ -326,13 +338,144 @@ def _read_json_dict(path: Path) -> dict:
         return {}
 
 
+def _frozen_runtime_sources():
+    """Use the same PyInstaller source order for runtime identity and bytecode lookup."""
+    try:
+        archive = getattr(sys.modules.get("pyimod02_importers"), "pyz_archive", None)
+    except (Exception, SystemExit):
+        archive = None
+    if archive is not None:
+        yield archive, "extract"
+
+    # PyInstaller 6 creates a separate finder for each path prefix.
+    for finder in tuple(sys.path_importer_cache.values()):
+        if type(finder).__name__ == "PyiFrozenFinder":
+            yield finder, "find_spec"
+
+    # The release manifest retains its frozen loader when launcher modules reload.
+    try:
+        loader = getattr(sys.modules.get("launcher.release_manifest"), "__loader__", None)
+    except (Exception, SystemExit):
+        loader = None
+    if type(loader).__name__ == "PyiFrozenLoader":
+        yield loader, "_pyz_archive"
+
+    for finder in sys.meta_path:
+        if type(finder).__name__ == "PyiFrozenImporter":
+            yield finder, "get_code"
+    loader = getattr(sys.modules.get(__name__), "__loader__", None)
+    if type(loader).__name__ in ("PyiFrozenLoader", "PyiFrozenImporter"):
+        yield loader, "get_code"
+
+
+def _frozen_runtime_token() -> int | None:
+    for provider, _ in _frozen_runtime_sources():
+        # Keep the object alive alongside its cached id, which Python could otherwise reuse.
+        manifest = sys.modules.get("launcher.release_manifest")
+        if manifest is not None:
+            vars(manifest).setdefault("_FROZEN_SHELL_RUNTIMES", {})[id(provider)] = provider
+        return id(provider)
+    return None
+
+
+def _frozen_app_updater_code() -> CodeType | None:
+    """Read the bundled updater without importing or executing it, even after a hot reload."""
+    name = "launcher.app_updater"
+
+    def read_code(provider, method: str) -> CodeType | None:
+        try:
+            if method == "_pyz_archive":
+                provider = getattr(provider, "_pyz_archive", None)
+                method = "extract"
+            read = getattr(provider, method, None)
+            code = read(name) if callable(read) else None
+            return code if isinstance(code, CodeType) else None
+        except (Exception, SystemExit):
+            # ZlibArchiveReader exits the process when the running EXE disappears.
+            logging.getLogger(__name__).debug("无法从 %s 读取冻结更新模块", type(provider).__name__, exc_info=True)
+            return None
+
+    for provider, method in _frozen_runtime_sources():
+        if method == "find_spec":
+            try:
+                loader = getattr(provider.find_spec(name), "loader", None)
+            except (Exception, SystemExit):
+                loader = None
+            if type(loader).__name__ == "PyiFrozenLoader":
+                code = read_code(loader, "get_code")
+                if code is not None:
+                    return code
+            method = "_pyz_archive"
+        code = read_code(provider, method)
+        if code is not None:
+            return code
+    return None
+
+
+def _extract_frozen_app_build() -> int | None:
+    """Read the literal APP_BUILD assignment in a legacy EXE without executing its module."""
+    try:
+        code = _frozen_app_updater_code()
+        if code is None:
+            return None
+        import dis
+
+        constant = None
+        for instruction in dis.get_instructions(code):
+            if (instruction.opname == "STORE_NAME" and instruction.argval == "APP_BUILD"
+                    and type(constant) is int and constant > 0):
+                return constant
+            constant = instruction.argval if instruction.opname == "LOAD_CONST" else None
+    except (Exception, SystemExit):
+        logging.getLogger(__name__).debug("无法读取冻结更新模块的构建号", exc_info=True)
+    return None
+
+
+def known_builtin_shell_build() -> int | None:
+    """Return the running EXE build only when its identity is known."""
+    if not getattr(sys, "frozen", False):
+        return APP_BUILD
+    manifest = sys.modules.get("launcher.release_manifest")
+    build = getattr(manifest, "BUILTIN_EXE_BUILD", None)
+    if type(build) is int and build > 0:
+        return build
+    token = _frozen_runtime_token()
+    cache = {}
+    if manifest is not None and token is not None:
+        cache = vars(manifest).setdefault("_FROZEN_SHELL_BUILD_CACHE", {})
+    key = (sys.executable, token)
+    if key in cache:
+        return cache[key]
+    build = _extract_frozen_app_build()
+    if build is None:
+        loader = getattr(sys.modules.get(__name__), "__loader__", None)
+        if type(loader).__name__ in ("PyiFrozenLoader", "PyiFrozenImporter"):
+            build = APP_BUILD
+    if type(build) is int and build > 0:
+        return cache.setdefault(key, build)
+    return None
+
+
+def builtin_shell_build() -> int:
+    """Compatibility fallback for callers that require a numeric build."""
+    return known_builtin_shell_build() or APP_BUILD
+
+
+_PENDING_EXE_KEYS = ("pending_exe", "pending_exe_sha256", "pending_exe_build")
+
+
 def _current_state(state: dict) -> dict:
     # Never promote a previous shell's resource pins when saving a routine check.
+    shell = known_builtin_shell_build()
+    if shell is None:
+        return state
     build = _safe_int(state.get("build"))
-    if build < APP_BUILD:
-        # A repair may stage a different executable with the same build number.
-        for key in ("resource_archive_sha256", "resource_archive_url", "launcher_hashes", "stat_cache",
-                    "pending_exe", "pending_exe_sha256"):
+    if build < shell:
+        for key in ("resource_archive_sha256", "resource_archive_url", "launcher_hashes", "stat_cache"):
+            state.pop(key, None)
+    # A locked shell may be older than its accompanying code update.
+    if build < shell or _safe_int(state.get("pending_exe_build"), build) < shell:
+        for key in _PENDING_EXE_KEYS:
             state.pop(key, None)
     return state
 
@@ -382,10 +525,44 @@ def _safe_int(value: object, default: int = 0) -> int:
         return default
 
 
+def _installed_exe_build(state: dict, local_exe_sha: str | None, cur_build: int) -> int:
+    state_exe_build = _safe_int(state.get("exe_build"), 0)
+    state_exe_sha = str(state.get("exe_sha256") or "").strip().lower()
+    if getattr(sys, "frozen", False):
+        shell = known_builtin_shell_build()
+        if shell is not None:
+            if state_exe_build > shell and local_exe_sha and local_exe_sha == state_exe_sha:
+                return state_exe_build
+            return shell
+    # On legacy shells the last verified build still identifies a damaged EXE for repair.
+    return state_exe_build if state_exe_build > 0 else cur_build
+
+
+def _preserved_exe_identity(root: Path, previous: dict) -> dict:
+    """Only preserve a recorded identity if the live EXE still has those exact bytes."""
+    build = previous.get("exe_build")
+    digest = previous.get("exe_sha256")
+    live = root / "VoiceExtractor.exe"
+    if (type(build) is int and build > 0 and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
+            and live.is_file() and sha256_file(live) == digest):
+        return {"exe_build": build, "exe_sha256": digest}
+    return {}
+
+
+def _matching_exe_identity(root: Path, exe_meta: object, default_build: int) -> dict:
+    """Only associate a build with bytes verified against that build's digest."""
+    if not isinstance(exe_meta, dict):
+        return {}
+    build = _safe_int(exe_meta.get("build"), default_build)
+    expected = str(exe_meta.get("sha256") or "").strip().lower()
+    return _preserved_exe_identity(root, {"exe_build": build, "exe_sha256": expected})
+
+
 def local_version_info(install_root: Path) -> dict[str, object]:
     state = load_update_state(install_root)
     state_build = _safe_int(state.get("build"), 0)
-    if state_build >= APP_BUILD and state.get("version"):
+    shell = known_builtin_shell_build()
+    if state_build >= (shell or 1) and state.get("version"):
         return {
             "version": str(state["version"]),
             "build": state_build,
@@ -394,10 +571,26 @@ def local_version_info(install_root: Path) -> dict[str, object]:
         }
     return {
         "version": APP_VERSION,
-        "build": APP_BUILD,
+        "build": shell or APP_BUILD,
         "updated_at": str(state.get("updated_at") or ""),
         "last_checked_at": str(state.get("last_checked_at") or ""),
     }
+
+
+def _valid_http_url(url: object) -> bool:
+    if not isinstance(url, str) or not url or re.search(r"[\s\\\x00-\x1f\x7f]", url):
+        return False
+    try:
+        parts = urlsplit(url)
+        return (parts.scheme in ("http", "https") and bool(parts.netloc) and bool(parts.hostname)
+                and parts.port != 0)
+    except ValueError:
+        return False
+
+
+def _valid_archive_source(meta: object) -> bool:
+    return (isinstance(meta, dict) and _valid_http_url(meta.get("url"))
+            and isinstance(meta.get("sha256"), str) and bool(re.fullmatch(r"[0-9a-fA-F]{64}", meta["sha256"])))
 
 
 def validate_manifest(data: object) -> dict:
@@ -408,12 +601,35 @@ def validate_manifest(data: object) -> dict:
     files = data.get("files")
     if not version or build <= 0 or not isinstance(files, dict) or not files:
         raise ValueError("更新清单缺少版本号或文件校验表")
+    packs = data.get("packs")
+    if packs is None:
+        packs = {}
+    if not isinstance(packs, dict):
+        raise ValueError("更新清单分包表无效")
+    for pack_id, pack in packs.items():
+        if not isinstance(pack_id, str) or not PACK_ID_PATTERN.fullmatch(pack_id):
+            raise ValueError(f"更新清单分包名称无效：{pack_id}")
+        if not _valid_archive_source(pack) or pack["sha256"] != pack["sha256"].lower():
+            raise ValueError(f"更新清单分包地址或校验值无效：{pack_id}")
+        size = pack.get("size")
+        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+            raise ValueError(f"更新清单分包大小无效：{pack_id}")
+    seen_keys: set[str] = set()
     for rel, meta in files.items():
-        if not _is_safe_rel_path(str(rel)) or not isinstance(meta, dict):
+        if not isinstance(rel, str) or not _is_safe_rel_path(rel) or not isinstance(meta, dict):
             raise ValueError(f"更新清单包含非法路径：{rel}")
+        key = _resource_key(rel)
+        if key.startswith("launcher/") and key.endswith(".py") and rel != rel.lower():
+            raise ValueError(f"更新清单启动器模块完整路径必须为小写：{rel}")
+        if key in seen_keys:
+            raise ValueError(f"更新清单包含大小写冲突路径：{rel}")
+        seen_keys.add(key)
         digest = str(meta.get("sha256") or "").lower()
         if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
             raise ValueError(f"更新清单文件校验值无效：{rel}")
+        pack_id = meta.get("pack")
+        if pack_id not in (None, "") and (not isinstance(pack_id, str) or pack_id not in packs):
+            raise ValueError(f"更新清单文件引用了无效分包：{rel}")
     return data
 
 
@@ -522,6 +738,7 @@ def compute_update_plan(
     *,
     include_exe: bool | None = None,
     allow_repair: bool = False,
+    include_missing_models: bool = False,
 ) -> UpdatePlan:
     """Compute exact file-level delta between local installation and remote manifest."""
     validate_manifest(manifest)
@@ -566,6 +783,8 @@ def compute_update_plan(
         changelog=[str(x) for x in (manifest.get("changelog") or ()) if str(x).strip()],
         patch_archive=patch_meta,
         full_archive=full_meta if isinstance(full_meta, dict) else None,
+        packs={key: {**meta, "sha256": meta["sha256"].lower()}
+               for key, meta in (manifest.get("packs") or {}).items()},
         manifest=manifest,
     )
     try:
@@ -583,8 +802,11 @@ def compute_update_plan(
     plan.update_resources = plan.is_newer_version or allow_repair or not installed.get("files")
     if not installed.get("files"):
         old_stat_cache.clear()
-    partial_install = (bool(installed.get("files")) and not allow_repair and
-                       _read_json_dict(resource / "voice_extractor_installation.json").get("partial_install") is True)
+    installed_keys = {_resource_key(p) for p in (installed.get("files") or ()) if isinstance(p, str)}
+    required_model_keys = {_resource_key(p) for p in REQUIRED_MODEL_FILES}
+    required_program_keys = {_resource_key(p) for p in REQUIRED_PROGRAM_FILES}
+    models_separate = bool(state.get("models_managed_separately"))
+    is_partial_install = _read_json_dict(resource / "voice_extractor_installation.json").get("partial_install") is True
     active_stat_cache: dict[str, list] = {}
     raw_base = str(manifest.get("raw_base_url") or "").rstrip("/")
     remote_files: dict[str, dict] = manifest["files"]
@@ -602,32 +824,41 @@ def compute_update_plan(
         expected_sha = str(meta["sha256"]).lower()
         size = _safe_int(meta.get("size"), 0)
         file_url = str(meta.get("url") or "").strip()
-        in_patch = bool(meta.get("in_patch", False))
+        in_patch = meta.get("in_patch") is True
+        pack_id = str(meta.get("pack") or "").strip()
+        if pack_id not in plan.packs:
+            pack_id = ""
+        key = _resource_key(rel)
+        media_tool = key in {"tools/ffmpeg.exe", "tools/ffprobe.exe"}
+        required_model = key in required_model_keys
         # Older releases list the media tools without a URL or an explicit archive flag.
         in_full = bool(meta.get("in_full_archive")) or (
-            not file_url and not in_patch and bool(plan.full_archive and plan.full_archive.get("url"))
-            and _resource_key(rel) in {"tools/ffmpeg.exe", "tools/ffprobe.exe"})
-        if in_full:
+            not pack_id and not file_url and not in_patch and media_tool
+            and bool(plan.full_archive and plan.full_archive.get("url")))
+        if in_full and not pack_id:
             file_url = ""
             in_patch = False
-        elif not file_url and raw_base:
+        elif not pack_id and not file_url and raw_base:
             file_url = f"{raw_base}/{rel}"
         # Casing and content are independent: unchanged files need no download.
-        old_rel = previous.pop(_resource_key(rel), None)
+        old_rel = previous.pop(key, None)
         rename = old_rel is not None and old_rel != rel and (resource / old_rel).is_file()
         if rename:
             plan.case_renames.append((old_rel, rel))
         local_file = resource / (old_rel if rename else rel)
         local_sha, rel_key = _cached_local_sha256(local_file, root, old_stat_cache)
-        if partial_install and local_sha is None and rel in REQUIRED_MODEL_FILES:
+        # A code upgrade or repair must not opt the user into additional model groups.
+        if (local_sha is None and required_model and not include_missing_models
+                and (is_partial_install or models_separate or (installed_keys and key not in installed_keys))):
             continue
         if local_sha is not None and rel_key in old_stat_cache:
             active_stat_cache[rel_key] = old_stat_cache[rel_key]
-        if (plan.update_resources or in_full) and local_sha != expected_sha:
-            if in_full:
+        check_content = plan.update_resources or in_full or required_model or (pack_id and media_tool)
+        if check_content and local_sha != expected_sha:
+            if in_full and not pack_id:
                 if not plan.full_archive or not plan.full_archive.get("url") or not plan.full_archive.get("sha256"):
                     raise ValueError(f"更新清单缺少完整资源包地址或校验值：{rel}")
-            elif not file_url and not (in_patch and manifest.get("patch_archive")):
+            elif not pack_id and not file_url and not (in_patch and manifest.get("patch_archive")):
                 if not plan.full_archive or not plan.full_archive.get("url") or not plan.full_archive.get("sha256"):
                     raise ValueError(f"更新清单缺少必要文件下载来源：{rel}")
                 in_full = True
@@ -641,11 +872,14 @@ def compute_update_plan(
                     in_patch=in_patch,
                     action="modify" if local_sha is not None else "add",
                     in_full_archive=in_full,
+                    pack=pack_id,
                 )
             )
 
     for old_rel in sorted(previous.values()):
         if (resource / old_rel).is_file():
+            if _resource_key(old_rel) in required_program_keys:
+                raise ValueError(f"更新清单缺少必要运行文件：{old_rel}")
             plan.removed_files.append(old_rel)
 
     # Check EXE shell delta (including repairing deferred/unswapped EXE at target build)
@@ -653,7 +887,7 @@ def compute_update_plan(
     check_exe = (getattr(sys, "frozen", False) or exe_path.is_file()) if include_exe is None else include_exe
     exe_meta = manifest.get("exe")
     if check_exe and isinstance(exe_meta, dict) and exe_meta.get("url") and exe_meta.get("sha256"):
-        expected_exe_sha = str(exe_meta["sha256"]).lower()
+        expected_exe_sha = str(exe_meta["sha256"]).strip().lower()
         exe_build = _safe_int(exe_meta.get("build"), rem_build)
         # A deferred swap can leave the old shell at the target build. Don't reuse its cached hash.
         local_exe_sha = None
@@ -661,11 +895,11 @@ def compute_update_plan(
             st_exe = exe_path.stat()
             local_exe_sha = sha256_file(exe_path)
             active_stat_cache[_stat_cache_key(exe_path, root)] = [st_exe.st_size, st_exe.st_mtime_ns, local_exe_sha]
-        if local_exe_sha != expected_exe_sha and (
-            exe_build > cur_build
-            or (exe_build == cur_build and rem_build == cur_build and local_exe_sha is not None)
-            or (exe_build == cur_build and (state.get("pending_exe") or allow_repair))
-        ):
+        shell_build = _installed_exe_build(state, local_exe_sha, cur_build)
+        repair_shell = exe_build == shell_build and (
+            local_exe_sha is not None or bool(state.get("pending_exe")) or allow_repair
+        )
+        if local_exe_sha != expected_exe_sha and (exe_build > shell_build or repair_shell):
             plan.exe_update = ExeDelta(
                 version=str(exe_meta.get("version") or rem_ver),
                 build=exe_build,
@@ -674,7 +908,8 @@ def compute_update_plan(
                 size=_safe_int(exe_meta.get("size"), 0),
             )
 
-    patchable = [f for f in plan.changed_files if f.in_patch]
+    patchable = [f for f in plan.changed_files
+                 if f.in_patch and not (f.pack and f.pack in plan.packs) and not f.in_full_archive]
     if patch_meta and patch_meta.get("url") and patch_meta.get("sha256") and patchable:
         patch_size = _safe_int(patch_meta.get("size"), 0)
         raw_sum = sum(f.size for f in patchable)
@@ -688,6 +923,10 @@ def compute_update_plan(
 
 class _ChecksumMismatchError(RuntimeError):
     """Raised when downloaded bytes fail SHA-256 verification (never retried or masked)."""
+
+
+class UpdateRollbackError(RuntimeError):
+    """A failed update left some original files unrestored."""
 
 
 def _download_verified(
@@ -736,6 +975,21 @@ def _verify_staged_file(path: Path, expected: str, label: str) -> None:
         raise RuntimeError(f"更新暂存文件缺失：{label}")
     if sha256_file(path) != expected.lower():
         raise _ChecksumMismatchError(f"更新暂存文件 SHA-256 校验失败：{label}")
+
+
+def _pack_groups(deltas: list[FileDelta], packs: dict[str, dict]) -> dict[str, list[FileDelta]]:
+    groups: dict[str, list[FileDelta]] = {}
+    for delta in deltas:
+        if delta.pack and delta.pack in packs:
+            groups.setdefault(delta.pack, []).append(delta)
+    return groups
+
+
+def _download_pack(pack_id: str, meta: dict, stage_dir: Path, on_chunk: Callable[[int], None]) -> Path:
+    archive = stage_dir / f"pack_{pack_id}.zip"
+    _download_verified(meta["url"], archive, expected_sha256=meta["sha256"],
+                       on_chunk=on_chunk, timeout=180.0, retries=3)
+    return archive
 
 
 def _stage_from_patch_archive(
@@ -821,7 +1075,7 @@ def apply_update_plan(
         result = _apply_code_update(root, plan, code_report)
     else:
         result = {"version": plan.current_version, "build": plan.current_build,
-                  "updated_files": 0, "removed_files": 0, "exe_updated": False}
+                  "updated_files": 0, "removed_files": 0, "exe_updated": False, "launcher_updated": False}
     if migration is None:
         return result
 
@@ -870,6 +1124,11 @@ def _rename_resource_case(resource: Path, renames: list[tuple[str, str]], moves:
 
 def _apply_code_update(root: Path, plan: UpdatePlan, report: Callable[[float, str], None]) -> dict[str, object]:
     """Download, verify SHA-256 in staging, and atomically commit an incremental update with rollback."""
+    required = {_resource_key(rel) for rel in REQUIRED_PROGRAM_FILES}
+    for rem_rel in plan.removed_files:
+        if _resource_key(rem_rel) in required:
+            raise ValueError(f"拒绝删除必要运行文件：{rem_rel}")
+
     resource = root / "resource"
     temp_root = resource / "temp"
     temp_root.mkdir(parents=True, exist_ok=True)
@@ -890,7 +1149,32 @@ def _apply_code_update(root: Path, plan: UpdatePlan, report: Callable[[float, st
         backup_root = stage_dir / "backup"
         backup_root.mkdir(parents=True, exist_ok=True)
 
-        full_deltas = [f for f in plan.changed_files if f.in_full_archive]
+        pack_groups = _pack_groups(plan.changed_files, plan.packs)
+        direct_fallback = set()
+        for pack_id in sorted(pack_groups):
+            deltas = pack_groups[pack_id]
+            meta = plan.packs[pack_id]
+            label = f"正在下载资源分包 {pack_id}（{format_bytes(meta['size'])}）……"
+            report(0.05, label)
+            try:
+                archive = _download_pack(pack_id, meta, stage_dir, lambda n: add_bytes(n, label))
+            except _ChecksumMismatchError:
+                raise
+            except OSError as exc:
+                if all(f.in_full_archive for f in deltas) and _valid_archive_source(plan.full_archive):
+                    fallback_label = "完整资源包"
+                elif all(_valid_http_url(f.url) or (f.in_patch and _valid_archive_source(plan.patch_archive))
+                         for f in deltas):
+                    direct_fallback.add(pack_id)
+                    fallback_label = "增量文件"
+                else:
+                    raise
+                logging.getLogger(__name__).warning("资源分包 %s 下载失败，改用%s：%s", pack_id, fallback_label, exc)
+                continue
+            _stage_archive_members(archive, deltas, staged_files_root, allow_missing=False)
+
+        full_deltas = [f for f in plan.changed_files if f.in_full_archive and f.pack not in direct_fallback
+                       and not (staged_files_root / f.path).is_file()]
         if full_deltas:
             full = plan.full_archive
             if not full or not full.get("url") or not full.get("sha256"):
@@ -912,7 +1196,7 @@ def _apply_code_update(root: Path, plan: UpdatePlan, report: Callable[[float, st
                 fetch_archive(fallback["url"])
             _stage_archive_members(archive, full_deltas, staged_files_root)
 
-        direct_deltas = [f for f in plan.changed_files if not f.in_full_archive]
+        direct_deltas = [f for f in plan.changed_files if not (staged_files_root / f.path).is_file()]
         can_use_patch = bool(
             plan.patch_archive
             and plan.patch_archive.get("url")
@@ -921,7 +1205,8 @@ def _apply_code_update(root: Path, plan: UpdatePlan, report: Callable[[float, st
         )
 
         # 1. Primary Patch ZIP fast-path when selected
-        if plan.use_patch_archive and can_use_patch and plan.patch_archive is not None:
+        needs_patch = plan.use_patch_archive or any(f.in_patch and not f.url for f in direct_deltas)
+        if needs_patch and can_use_patch and plan.patch_archive is not None:
             try:
                 _stage_from_patch_archive(
                     plan.patch_archive,
@@ -1043,8 +1328,11 @@ def _apply_code_update(root: Path, plan: UpdatePlan, report: Callable[[float, st
 
             exe_swapped = False
             pending_exe_rel: str | None = None
-            if staged_exe is not None:
+            if staged_exe is not None and plan.exe_update is not None:
                 live_exe = root / "VoiceExtractor.exe"
+                preserved = _preserved_exe_identity(root, _read_json_dict(update_state_path(root)))
+                if preserved and preserved["exe_build"] > plan.exe_update.build:
+                    raise RuntimeError("拒绝将已验证的更高版本主程序外壳降级")
                 if live_exe.exists():
                     old_bak = temp_root / f"prev_VoiceExtractor_{time.time_ns()}.bak"
                     try:
@@ -1094,8 +1382,25 @@ def _apply_code_update(root: Path, plan: UpdatePlan, report: Callable[[float, st
                     failures.append(f"{after} -> {before} ({exc})")
             if failures:
                 recovery = temp_root / f"recovery_{time.time_ns()}"
-                backup_root.rename(recovery)
-                raise RuntimeError(f"热更新失败，回滚受阻，原文件备份保留在 {recovery}：" + "、".join(failures)) from error
+                # The running EXE was renamed outside staging. Keep it out of the
+                # prev_VoiceExtractor_*.bak sweep on the next launch.
+                for dst, bak in replaced_records:
+                    if bak is not None and not bak.is_relative_to(backup_root) and bak.is_file():
+                        try:
+                            shutil.move(str(bak), str(backup_root / dst.relative_to(root)))
+                        except OSError as exc:
+                            failures.append(f"无法转存备份 {bak} ({exc})")
+                try:
+                    backup_root.rename(recovery)
+                except OSError:
+                    try:
+                        shutil.copytree(backup_root, recovery)
+                    except OSError as exc:
+                        failures.append(f"无法完整保存备份至 {recovery} ({exc})")
+                        raise UpdateRollbackError("热更新失败，回滚受阻：" + "、".join(failures)) from error
+                raise UpdateRollbackError(
+                    f"热更新失败，回滚受阻，原文件备份保留在 {recovery}：" + "、".join(failures)
+                ) from error
             raise
 
         for sub in ("extractor", "launcher"):
@@ -1103,17 +1408,30 @@ def _apply_code_update(root: Path, plan: UpdatePlan, report: Callable[[float, st
                 shutil.rmtree(pyc, ignore_errors=True)
 
     report(1.0, f"已成功增量更新至 v{plan.remote_version}！")
+    updated_paths = {f.path for f in plan.changed_files} | {new for _, new in plan.case_renames}
     return {
         "version": plan.remote_version,
         "build": plan.remote_build,
-        "updated_files": len({f.path for f in plan.changed_files} | {new for _, new in plan.case_renames}),
+        "updated_files": len(updated_paths),
         "removed_files": len(plan.removed_files),
         "exe_updated": bool(plan.exe_update is not None),
+        "launcher_updated": any(_is_launcher_module(_resource_key(rel))
+                                for rel in updated_paths.union(plan.removed_files)),
     }
 
 
 def _commit_update_metadata(root: Path, plan: UpdatePlan, exe_swapped: bool, pending_exe_rel: str | None, backup):
     resource = root / "resource"
+    pm_path = resource / "program_manifest.json"
+    previous = _read_json_dict(pm_path)
+    files = {_resource_key(rel): rel for rel in (previous.get("files") or ())
+             if isinstance(rel, str) and _is_safe_rel_path(rel)}
+    previously_complete = all(_resource_key(rel) in files for rel in REQUIRED_PROGRAM_FILES)
+    missing = [rel for rel in REQUIRED_PROGRAM_FILES if not (resource / rel).is_file()]
+    if missing and (previously_complete or (plan.update_resources and len(missing) < len(REQUIRED_PROGRAM_FILES))):
+        raise RuntimeError(f"更新后缺少必要运行文件：{missing[0]}")
+
+    model_keys = {_resource_key(rel) for rel in REQUIRED_MODEL_FILES}
     previous_state = load_update_state(root)
     stat_cache: dict[str, list] = {}
     live_exe_file = root / "VoiceExtractor.exe"
@@ -1134,24 +1452,44 @@ def _commit_update_metadata(root: Path, plan: UpdatePlan, exe_swapped: bool, pen
         "last_checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "stat_cache": stat_cache,
     }
-    previous_pending = {key: previous_state.pop(key) for key in ("pending_exe", "pending_exe_sha256")
-                        if key in previous_state}
+    if previous_state.get("models_managed_separately"):
+        new_state["models_managed_separately"] = True
+    if exe_swapped and plan.exe_update is not None:
+        new_state.update(exe_build=plan.exe_update.build, exe_sha256=plan.exe_update.sha256)
+    else:
+        identity = _matching_exe_identity(root, plan.manifest.get("exe"), plan.remote_build)
+        if not identity or (identity["exe_sha256"] == previous_state.get("exe_sha256")
+                            and identity["exe_build"] < _safe_int(previous_state.get("exe_build"))):
+            identity = {k: previous_state[k] for k in ("exe_build", "exe_sha256") if k in previous_state}
+        new_state.update(identity)
+
+    previous_pending = {key: previous_state.pop(key) for key in _PENDING_EXE_KEYS if key in previous_state}
+    stale_pending = None
     if pending_exe_rel is not None and plan.exe_update is not None:
-        new_state.update(pending_exe=pending_exe_rel, pending_exe_sha256=plan.exe_update.sha256)
-    elif not exe_swapped and _safe_int(previous_state.get("build")) == plan.remote_build:
+        new_state.update(pending_exe=pending_exe_rel, pending_exe_sha256=plan.exe_update.sha256,
+                         pending_exe_build=plan.exe_update.build)
+    elif previous_pending and not exe_swapped and _safe_int(previous_state.get("build")) == plan.remote_build:
         # A same-build tool/resource repair can run before the pending restart.
-        new_state.update(previous_pending)
-    pm_path = resource / "program_manifest.json"
-    previous = _read_json_dict(pm_path)
+        if _pending_exe_is_downgrade(root, {**previous_state, **new_state, **previous_pending}):
+            stale_pending = previous_pending
+        else:
+            new_state.update(previous_pending)
+
+    def publish_state(state: dict) -> None:
+        backup(update_state_path(root))
+        save_update_state(root, state)
+        # A failed metadata commit must still be able to roll back to the pending file.
+        if stale_pending is not None:
+            _discard_stale_pending_exe(root, stale_pending)
+
     if not (plan.update_resources or plan.is_newer_version):
         # A shell/tool repair cannot certify the rest of the installation.
         if plan.changed_files and isinstance(previous.get("files"), list):
-            files = {_resource_key(rel): rel for rel in previous["files"]}
             files.update((_resource_key(delta.path), delta.path) for delta in plan.changed_files)
+            installed = sorted(rel for key, rel in files.items() if key not in model_keys or (resource / rel).is_file())
             backup(pm_path)
-            _save_json(pm_path, {**previous, "files": sorted(files.values())})
-        backup(update_state_path(root))
-        save_update_state(root, {**previous_state, **new_state})
+            _save_json(pm_path, {**previous, "files": installed})
+        publish_state({**previous_state, **new_state})
         return
 
     launcher_hashes: dict[str, str] = {}
@@ -1168,7 +1506,7 @@ def _commit_update_metadata(root: Path, plan: UpdatePlan, exe_swapped: bool, pen
                 stat_cache[key] = [st.st_size, st.st_mtime_ns, verified[rel]]
             elif isinstance(prior, list) and prior[:2] == [st.st_size, st.st_mtime_ns]:
                 stat_cache[key] = prior
-            if rel.startswith("launcher/") and rel.endswith(".py"):
+            if _is_launcher_module(rel):
                 launcher_hashes[rel] = str(plan.manifest["files"][rel]["sha256"]).lower()
 
     res_arch = plan.manifest.get("resource_archive")
@@ -1195,21 +1533,38 @@ def _commit_update_metadata(root: Path, plan: UpdatePlan, exe_swapped: bool, pen
     archive_sha = res_arch_meta.get("resource_archive_sha256") or previous.get("sha256") or RESOURCE_SHA256
     if archive_sha and (previous.get("files") or set(REQUIRED_PROGRAM_FILES).issubset(tracked_list)):
         removed = {_resource_key(rel) for rel in plan.removed_files}
-        files = {_resource_key(rel): rel for rel in previous.get("files", ())
-                 if isinstance(rel, str) and _is_safe_rel_path(rel) and _resource_key(rel) not in removed}
+        for key in removed:
+            files.pop(key, None)
         files.update((_resource_key(rel), rel) for rel in tracked_list if _syncable_resource(rel))
-        required = sorted(rel for rel in files.values()
-                          if rel in plan.manifest["files"] or (resource / rel).is_file())
-        for rel in required:
-            if rel not in REQUIRED_MODEL_FILES and not (resource / rel).is_file():
+        installed = []
+        for key, rel in files.items():
+            if (resource / rel).is_file():
+                installed.append(rel)
+            elif key not in model_keys and rel in plan.manifest["files"]:
                 raise RuntimeError(f"更新后缺少必要运行文件：{rel}")
         backup(pm_path)
-        _save_json(pm_path, {"sha256": archive_sha, "files": required})
-    backup(update_state_path(root))
-    save_update_state(root, new_state)
+        _save_json(pm_path, {"sha256": archive_sha, "files": sorted(installed)})
+    publish_state(new_state)
 
 
-def _resolve_pending_exe(root: Path, state: dict) -> Path | None:
+def _pending_exe_is_downgrade(root: Path, state: dict) -> bool:
+    """Reject older shells and redundant swaps of the exact verified live EXE."""
+    pending_build = _safe_int(state.get("pending_exe_build"), _safe_int(state.get("build"), 0))
+    if pending_build <= 0:
+        return False
+    known = known_builtin_shell_build()
+    if known is not None and known > pending_build:
+        return True
+    preserved = _preserved_exe_identity(root, state)
+    if not preserved:
+        return False
+    pending_sha = str(state.get("pending_exe_sha256") or "").strip().lower()
+    return (preserved["exe_build"] > pending_build
+            or (preserved["exe_build"] == pending_build and preserved["exe_sha256"] == pending_sha))
+
+
+def _verified_pending_exe(root: Path, state: dict) -> Path | None:
+    """Check the staged path and bytes independently of whether a swap is allowed."""
     raw_pending = str(state.get("pending_exe") or "").strip()
     if not raw_pending:
         return None
@@ -1225,24 +1580,59 @@ def _resolve_pending_exe(root: Path, state: dict) -> Path | None:
     return resolved
 
 
-def _swap_pending_exe(pending_exe: Path, live_exe: Path) -> None:
+def _discard_stale_pending_exe(root: Path, state: dict) -> None:
+    # Stale metadata must never turn an unrelated file into a deletion target.
+    staged = root / str(state.get("pending_exe") or "").strip()
+    if staged != root / "resource/temp/VoiceExtractor.pending.exe":
+        return
     try:
+        leftover = _verified_pending_exe(root, state)
+        if leftover is not None:
+            leftover.unlink(missing_ok=True)
+    except OSError:
+        logging.getLogger(__name__).warning("无法清理过期的待更新主程序", exc_info=True)
+
+
+def _resolve_pending_exe(root: Path, state: dict) -> Path | None:
+    if not state.get("pending_exe") or _pending_exe_is_downgrade(root, state):
+        return None
+    return _verified_pending_exe(root, state)
+
+
+def _swap_pending_exe(pending_exe: Path, live_exe: Path) -> None:
+    if not live_exe.is_file():
         os.replace(pending_exe, live_exe)
         return
-    except PermissionError:
-        if not live_exe.is_file():
-            raise
-    # Windows may allow renaming a running executable but deny replacing it in place.
+    # Until the replacement succeeds the only original must survive every startup sweep.
     temp_root = live_exe.parent / "resource" / "temp"
-    temp_root.mkdir(parents=True, exist_ok=True)
-    old_bak = temp_root / f"prev_VoiceExtractor_{time.time_ns()}.bak"
-    os.replace(live_exe, old_bak)
+    recovery_dir = temp_root / f"recovery_exe_{time.time_ns()}"
+    recovery_dir.mkdir(parents=True)
+    old_bak = recovery_dir / live_exe.name
     try:
-        os.replace(pending_exe, live_exe)
-    except OSError:
-        if not live_exe.exists():
-            os.replace(old_bak, live_exe)
-        raise
+        os.replace(live_exe, old_bak)
+        try:
+            os.replace(pending_exe, live_exe)
+        except OSError:
+            if live_exe.exists():
+                logging.getLogger(__name__).error("延迟换壳失败，目标已存在，原主程序保留在 %s", old_bak)
+            else:
+                try:
+                    os.replace(old_bak, live_exe)
+                except OSError:
+                    logging.getLogger(__name__).error(
+                        "延迟换壳失败，无法恢复原主程序，备份保留在 %s", old_bak, exc_info=True
+                    )
+            raise
+        try:
+            os.replace(old_bak, temp_root / f"prev_VoiceExtractor_{time.time_ns()}.bak")
+        except OSError:
+            logging.getLogger(__name__).warning("换壳已成功，原主程序备份仍保留在 %s", old_bak, exc_info=True)
+    finally:
+        try:
+            if not old_bak.exists():
+                recovery_dir.rmdir()
+        except OSError:
+            logging.getLogger(__name__).warning("无法清理换壳恢复目录 %s", recovery_dir, exc_info=True)
 
 
 def apply_pending_exe_if_ready(install_root: Path) -> bool:
@@ -1250,15 +1640,16 @@ def apply_pending_exe_if_ready(install_root: Path) -> bool:
     root = install_root.resolve()
     raw = _read_json_dict(update_state_path(root))
     state = _current_state(raw.copy())
-    if state != raw:
-        try:
+    try:
+        has_pending = any(key in state for key in _PENDING_EXE_KEYS)
+        if state != raw or (has_pending and _pending_exe_is_downgrade(root, state)):
+            for key in _PENDING_EXE_KEYS:
+                state.pop(key, None)
             save_update_state(root, state)
-            if raw.get("pending_exe") == "resource/temp/VoiceExtractor.pending.exe":
-                leftover = _resolve_pending_exe(root, raw)
-                if leftover is not None:
-                    leftover.unlink(missing_ok=True)
-        except OSError:
-            logging.getLogger(__name__).warning("无法清理旧版本更新状态", exc_info=True)
+            _discard_stale_pending_exe(root, raw)
+            return False
+    except OSError:
+        logging.getLogger(__name__).warning("无法校验或清理旧版本更新状态", exc_info=True)
         return False
     expected_sha = str(state.get("pending_exe_sha256") or "").strip().lower()
     if not expected_sha:
@@ -1267,11 +1658,11 @@ def apply_pending_exe_if_ready(install_root: Path) -> bool:
     try:
         # A successful PowerShell Move-Item has already consumed the staged file.
         if live_exe.is_file() and sha256_file(live_exe) == expected_sha:
-            leftover = _resolve_pending_exe(root, state)
+            leftover = _verified_pending_exe(root, state)
             if leftover is not None:
                 leftover.unlink(missing_ok=True)
         else:
-            pending_exe = _resolve_pending_exe(root, state)
+            pending_exe = _verified_pending_exe(root, state)
             if pending_exe is None:
                 return False
             _swap_pending_exe(pending_exe, live_exe)
@@ -1282,7 +1673,14 @@ def apply_pending_exe_if_ready(install_root: Path) -> bool:
     except OSError:
         logging.getLogger(__name__).warning("无法完成 EXE 替换或校验，保留待更新状态", exc_info=True)
         return False
-    cleaned = {k: v for k, v in state.items() if k not in {"pending_exe", "pending_exe_sha256"}}
+    cleaned = {k: v for k, v in state.items() if k not in _PENDING_EXE_KEYS}
+    legacy_build = _safe_int(state.get("build"), known_builtin_shell_build() or 0)
+    pending_build = _safe_int(state.get("pending_exe_build"), legacy_build)
+    if pending_build > 0:
+        cleaned["exe_build"] = pending_build
+    else:
+        cleaned.pop("exe_build", None)
+    cleaned["exe_sha256"] = expected_sha
     sc = dict(cleaned["stat_cache"]) if isinstance(cleaned.get("stat_cache"), dict) else {}
     sc[_stat_cache_key(live_exe, root)] = [st_exe.st_size, st_exe.st_mtime_ns, expected_sha]
     cleaned["stat_cache"] = sc
@@ -1330,3 +1728,9 @@ def relaunch_application(install_root: Path) -> None:
         if not entry.is_file():
             entry = Path(__file__).resolve().with_name("voice_extractor_desktop.py")
         subprocess.Popen([sys.executable, str(entry)], cwd=root)
+
+
+# Pin the legacy shell while its PYZ is still readable, before any hot reload or EXE replacement.
+if (getattr(sys, "frozen", False)
+        and not getattr(sys.modules.get("launcher.release_manifest"), "BUILTIN_EXE_BUILD", None)):
+    known_builtin_shell_build()

@@ -1,0 +1,899 @@
+"""Offline split-archive updates and frozen first-install transactions."""
+from __future__ import annotations
+
+import hashlib
+from importlib.machinery import ModuleSpec
+from importlib.util import module_from_spec, spec_from_file_location
+import io
+from itertools import product
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+if not sys.path or sys.path[0] != str(ROOT):
+    sys.path.insert(0, str(ROOT))
+
+from launcher import app_updater as updater, desktop_bootstrap, portable_resources as portable
+from launcher import release_manifest, runtime_profile
+
+
+def metadata(data, **extra):
+    return dict(sha256=hashlib.sha256(data).hexdigest(), size=len(data), **extra)
+
+
+def archive(files):
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as package:
+        for name, content in files.items():
+            package.writestr(zipfile.ZipInfo(name), content)
+    return stream.getvalue()
+
+
+def snapshot(directory):
+    return {p.relative_to(directory).as_posix(): p.read_bytes() if p.is_file() else None
+            for p in directory.rglob("*")}
+
+
+def frozen_archive(build):
+    code = compile(f"APP_BUILD = {build}\nraise AssertionError('must not run')\n",
+                   "<frozen launcher.app_updater>", "exec")
+    return SimpleNamespace(extract=Mock(return_value=code))
+
+
+class PyiFrozenLoader:
+    def __init__(self, archive):
+        self._pyz_archive = archive
+
+    def get_code(self, fullname):
+        return self._pyz_archive.extract(fullname)
+
+
+class PyiFrozenFinder:
+    def __init__(self, loader=None):
+        self.loader = loader
+
+    def find_spec(self, fullname):
+        if self.loader is None:
+            raise ModuleNotFoundError(fullname)
+        return ModuleSpec(fullname, self.loader)
+
+
+class SplitPackTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.resource = self.root / "resource"
+        self.resource.mkdir()
+        self.marker = self.resource / "program_manifest.json"
+        self.state = self.resource / "update_state.json"
+        self.requests = []
+        self.sources = {}
+        self.report = Mock()
+        self.start(patch.object(sys, "frozen", True, create=True))
+        self.start(patch.dict(vars(release_manifest), BUILTIN_EXE_BUILD=updater.APP_BUILD))
+        self.start(patch.object(runtime_profile, "inspect_installed_runtime", return_value={}))
+        self.fetch = self.start(patch.object(updater, "fetch_remote_manifest"))
+        self.start(patch.object(updater, "_urlopen", side_effect=self.open_source))
+        self.start(patch.object(updater, "_use_curl", return_value=False))
+        self.start(patch.object(updater.time, "sleep"))
+        self.start(patch.object(portable.urllib.request, "urlopen", side_effect=self.open_source))
+
+    def start(self, patcher):
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def open_source(self, request, timeout):
+        self.requests.append(request.full_url)
+        content = self.sources[request.full_url]
+        if isinstance(content, Exception):
+            raise content
+        response = io.BytesIO(content)
+        response.getcode = lambda: 200
+        response.headers = {"Content-Length": str(len(content))}
+        return response
+
+    def source(self, name, content):
+        url = "https://offline.invalid/" + name
+        self.sources[url] = content
+        return metadata(content, url=url)
+
+    def manifest(self, files, **extra):
+        return dict(version="1.4.1", build=updater.APP_BUILD + 1, files=files, **extra)
+
+    def tool_release(self):
+        self.tools = {"tools/ffmpeg.exe": b"new ffmpeg", "tools/ffprobe.exe": b"new probe"}
+        self.pack = self.source("tools.zip", archive(self.tools))
+        self.full = self.source("full.zip", archive({**self.tools, "other": b"not needed"}))
+        return self.manifest({rel: metadata(data, pack="tools", in_full_archive=True)
+                              for rel, data in self.tools.items()},
+                             packs={"tools": self.pack}, full_archive=self.full)
+
+    def program_release(self, updater_source=None):
+        manifest = self.tool_release()
+        hot = {rel: rel.encode("utf-8") for rel in updater.REQUIRED_PROGRAM_FILES if rel not in self.tools}
+        if updater_source is not None:
+            hot["launcher/app_updater.py"] = updater_source
+        theme = {"themes/bg.webp": b"image"}
+        labels = "models/panns/class_labels_indices.csv"
+        self.program = {**hot, **self.tools, **theme, labels: b"labels"}
+        self.patch = self.source("patch.zip", archive(hot))
+        self.theme = self.source("themes.zip", archive(theme))
+        self.direct = self.source(labels, self.program[labels])
+        self.baseline = self.source("VoiceExtractor_resources.zip", archive(self.program))
+        self.start(patch.object(portable, "RESOURCE_URL", self.baseline["url"]))
+        self.start(patch.object(portable, "RESOURCE_SHA256", self.baseline["sha256"]))
+        manifest.update(resource_archive=self.baseline, full_archive=self.baseline, patch_archive=self.patch,
+                        commit="offline")
+        manifest["packs"]["themes"] = self.theme
+        manifest["files"].update({rel: metadata(data, in_patch=True) for rel, data in hot.items()})
+        manifest["files"].update({rel: metadata(data, pack="themes") for rel, data in theme.items()})
+        manifest["files"][labels] = self.direct
+        for rel in (*updater.REQUIRED_MODEL_FILES, *updater.SKIP_MANIFEST_SYNC_FILES,
+                    "python/embedded.exe", "voice_extractor_settings.json"):
+            manifest["files"][rel] = metadata(b"not program content", in_full_archive=True)
+        self.fetch.return_value = manifest
+        return manifest
+
+    def legacy_release(self, updater_source=None):
+        self.program_release(updater_source)
+        manifest = self.manifest({rel: metadata(body) for rel, body in self.program.items()},
+                                 resource_archive=self.baseline)
+        self.fetch.return_value = manifest
+        return manifest
+
+    def test_manifest_rejects_unsafe_or_inconsistent_pack_metadata(self):
+        manifest = self.tool_release()
+        self.assertIs(updater.validate_manifest(manifest), manifest)
+        for packs in ([], {"tools": self.pack, "../tools": self.pack}, {"tools": self.pack, "a" * 65: self.pack},
+                      {"tools": None},
+                      *({"tools": {**self.pack, key: value}} for key, value in (
+                          ("url", "file:///tools.zip"), ("url", "https:///missing-host"),
+                          ("sha256", "g" * 64), ("sha256", "A" * 64), ("size", -1), ("size", True),
+                          ("size", "12")))):
+            with self.subTest(packs=packs), self.assertRaises(ValueError):
+                updater.validate_manifest({**manifest, "packs": packs})
+        for ref in ("unknown", 7, ["tools"]):
+            with self.subTest(ref=ref), self.assertRaises(ValueError):
+                updater.validate_manifest({**manifest, "files": {"a": metadata(b"a", pack=ref)}})
+        legacy = self.manifest({"a": metadata(b"a")}, packs=None)
+        self.assertIs(updater.validate_manifest(legacy), legacy)
+
+    def test_manifest_rejects_case_collisions_and_unloadable_launcher_paths(self):
+        with self.assertRaisesRegex(ValueError, "大小写冲突路径"):
+            updater.validate_manifest(self.manifest({"Image.png": metadata(b"a"), "image.png": metadata(b"b")}))
+        for name in ("launcher/Voice_Extractor_Desktop.py", "Launcher/app.py", "launcher/Panel.PY"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "启动器模块完整路径必须为小写"):
+                updater.validate_manifest(self.manifest({name: metadata(b"module")}))
+
+    def test_planner_counts_shared_packs_once_and_excludes_them_from_patch_selection(self):
+        manifest = self.tool_release()
+        theme = self.source("themes.zip", archive({"theme": b"bg"}))
+        manifest["packs"]["themes"] = theme
+        manifest["patch_archive"] = self.source("patch.zip", archive({"theme": b"bg"}))
+        manifest["files"]["theme"] = metadata(b"bg", in_patch=True, pack="themes")
+        manifest["files"]["small"] = dict(self.source("small", b"raw"), in_patch="true")
+        plan = updater.compute_update_plan(self.root, manifest)
+        self.assertFalse(next(f for f in plan.changed_files if f.path == "small").in_patch)
+        self.assertFalse(plan.use_patch_archive)
+        self.assertEqual(plan.download_bytes, self.pack["size"] + theme["size"] + 3)
+
+    def test_same_build_tool_repair_needs_only_one_pack_and_no_full_archive(self):
+        manifest = self.tool_release()
+        manifest.pop("full_archive")
+        manifest["build"] = updater.APP_BUILD
+        for meta in manifest["files"].values():
+            meta.pop("in_full_archive")
+        self.marker.write_text(json.dumps({"files": sorted(self.tools)}), encoding="utf-8")
+        probe = self.resource / "tools/ffprobe.exe"
+        probe.parent.mkdir()
+        probe.write_bytes(b"damaged")
+        plan = updater.compute_update_plan(self.root, manifest)
+        self.assertFalse(plan.update_resources)
+        self.assertEqual([(d.path, d.action) for d in plan.changed_files],
+                         [("tools/ffmpeg.exe", "add"), ("tools/ffprobe.exe", "modify")])
+        result = updater._apply_code_update(self.root, plan, self.report)
+        self.assertEqual(self.requests, [self.pack["url"]])
+        self.assertFalse(result["launcher_updated"])
+        self.assertEqual({rel: (self.resource / rel).read_bytes() for rel in self.tools}, self.tools)
+
+    def test_bad_pack_or_bad_member_never_falls_back_or_publishes(self):
+        manifest = self.tool_release()
+        first = self.resource / "tools/ffmpeg.exe"
+        first.parent.mkdir()
+        first.write_bytes(b"installed")
+        wrong_member = archive({**self.tools, "tools/ffprobe.exe": b"BAD probe"})
+        for checked_archive in (False, True):
+            with self.subTest(archive_hash_ok=checked_archive):
+                self.sources[self.pack["url"]] = wrong_member
+                if checked_archive:
+                    self.pack.update(metadata(wrong_member))
+                plan = updater.compute_update_plan(self.root, manifest)
+                self.requests.clear()
+                with self.assertRaises(updater._ChecksumMismatchError):
+                    updater._apply_code_update(self.root, plan, self.report)
+                self.assertEqual(self.requests, [self.pack["url"]])
+                self.assertEqual(first.read_bytes(), b"installed")
+                self.assertFalse(first.with_name("ffprobe.exe").exists())
+
+    def test_pack_io_failure_uses_verified_full_archive(self):
+        manifest = self.tool_release()
+        for rel in updater.REQUIRED_PROGRAM_FILES:
+            if rel not in self.tools:
+                installed = self.resource / rel
+                installed.parent.mkdir(parents=True, exist_ok=True)
+                installed.write_bytes(b"installed")
+                manifest["files"][rel] = metadata(b"installed")
+        self.sources[self.pack["url"]] = OSError("offline")
+        plan = updater.compute_update_plan(self.root, manifest)
+        updater._apply_code_update(self.root, plan, self.report)
+        self.assertEqual(self.requests, [self.pack["url"]] * 3 + [self.full["url"]])
+        self.assertEqual({rel: (self.resource / rel).read_bytes() for rel in self.tools}, self.tools)
+        self.assertFalse((self.resource / "other").exists())
+
+    def test_pack_io_failure_requires_a_source_for_every_member(self):
+        pack = self.source("cold.zip", b"unreachable")
+        self.sources[pack["url"]] = OSError("offline")
+        direct = self.source("raw", b"raw")
+        module = "launcher/panel.py"
+        files = {module: metadata(b"code", pack="cold"), "asset": dict(direct, pack="cold")}
+        manifest = self.manifest(files, packs={"cold": pack})
+        with self.assertRaisesRegex(OSError, "offline"):
+            updater._apply_code_update(self.root, updater.compute_update_plan(self.root, manifest), self.report)
+        self.assertNotIn(direct["url"], self.requests)
+        files[module]["in_patch"] = True
+        patch_meta = self.source("patch.zip", archive({module: b"code"}))
+        manifest["patch_archive"] = patch_meta
+        result = updater._apply_code_update(self.root, updater.compute_update_plan(self.root, manifest), self.report)
+        self.assertTrue(result["launcher_updated"])
+        self.assertEqual(self.requests[-2:], [patch_meta["url"], direct["url"]])
+        self.assertEqual((self.resource / module).read_bytes(), b"code")
+        self.assertEqual((self.resource / "asset").read_bytes(), b"raw")
+
+    def test_launcher_case_rename_alone_requests_reload(self):
+        old, new = "launcher/Panel.PY", "launcher/panel.py"
+        (self.resource / "launcher").mkdir()
+        (self.resource / old).write_bytes(b"same")
+        self.marker.write_text(json.dumps({"files": [old]}), encoding="utf-8")
+        manifest = self.manifest({new: metadata(b"same")})
+        plan = updater.compute_update_plan(self.root, manifest)
+        self.assertEqual(plan.changed_files, [])
+        result = updater._apply_code_update(self.root, plan, self.report)
+        self.assertTrue(result["launcher_updated"])
+        self.assertEqual(self.requests, [])
+
+    def test_required_worker_cannot_be_removed_by_manifest_or_stale_plan(self):
+        manifest = self.program_release()
+        portable.ensure_program_files(self.root, self.report)
+        manifest["build"] += 1
+        worker = "desktop_worker.py"
+        meta = manifest["files"].pop(worker)
+        with self.assertRaisesRegex(ValueError, "更新清单缺少必要运行文件：desktop_worker.py"):
+            updater.compute_update_plan(self.root, manifest)
+
+        # A stale plan must not bypass the second check at publication time.
+        manifest["files"][worker] = meta
+        plan = updater.compute_update_plan(self.root, manifest)
+        plan.manifest["files"].pop(worker)
+        plan.removed_files.append(worker)
+        before = self.marker.read_bytes(), self.state.read_bytes()
+        for update_resources in (True, False):
+            with self.subTest(update_resources=update_resources):
+                plan.update_resources = update_resources
+                if not update_resources:
+                    plan.remote_build = plan.current_build
+                    self.marker.unlink()
+                with self.assertRaisesRegex(ValueError, "拒绝删除必要运行文件：desktop_worker.py"):
+                    updater.apply_update_plan(self.root, plan)
+                self.assertEqual((self.resource / worker).read_bytes(), self.program[worker])
+                self.assertEqual(self.state.read_bytes(), before[1])
+                if update_resources:
+                    self.assertEqual(self.marker.read_bytes(), before[0])
+                else:
+                    self.assertFalse(self.marker.exists())
+
+    def test_frozen_importer_reads_only_the_literal_build_without_running_the_module(self):
+        del release_manifest.BUILTIN_EXE_BUILD
+        shell = updater.APP_BUILD
+        self.start(patch.object(updater, "APP_BUILD", shell + 1))
+        code = compile(f"APP_BUILD = True\nother = 12345\nAPP_BUILD = other\nAPP_BUILD = {shell}\n"
+                       "raise AssertionError('must not run')\n", "<frozen launcher.app_updater>", "exec")
+
+        class PyiFrozenImporter:
+            find_spec = Mock(return_value=None)
+            get_code = Mock(return_value=code)
+
+        finder = PyiFrozenImporter()
+        with patch.object(sys, "meta_path", [finder, *sys.meta_path]):
+            self.assertEqual(updater.known_builtin_shell_build(), shell)
+            finder.get_code.side_effect = ImportError("bytecode unavailable")
+            self.assertEqual(updater.known_builtin_shell_build(), shell)
+            finder.get_code.assert_called_once_with("launcher.app_updater")
+        unavailable = PyiFrozenImporter()
+        with patch.object(sys, "meta_path", [unavailable, *sys.meta_path]):
+            self.assertIsNone(updater.known_builtin_shell_build())
+            with patch.object(updater, "__loader__", unavailable):
+                self.assertEqual(updater.known_builtin_shell_build(), updater.APP_BUILD)
+
+    def test_pyinstaller6_archive_and_loader_fallbacks_without_builtin_build(self):
+        del release_manifest.BUILTIN_EXE_BUILD
+        shell = updater.APP_BUILD
+        archive = frozen_archive(shell)
+        importer = SimpleNamespace(pyz_archive=archive)
+        finder = PyiFrozenFinder()
+        finder._pyz_archive = archive
+        with patch.object(updater, "APP_BUILD", shell + 2):
+            with patch.dict(sys.modules, {"pyimod02_importers": importer}):
+                self.assertEqual(updater.known_builtin_shell_build(), shell)
+                archive.extract.assert_called_once_with("launcher.app_updater")
+                # A different runtime has no cached identity. A missing PYZ must allow loader fallback.
+                importer.pyz_archive = SimpleNamespace(extract=Mock(side_effect=SystemExit(1)))
+                with patch.dict(sys.path_importer_cache, {
+                    "unrelated-prefix": PyiFrozenFinder(),
+                    "launcher-prefix": PyiFrozenFinder(PyiFrozenLoader(archive)),
+                }):
+                    self.assertEqual(updater.known_builtin_shell_build(), shell)
+                    importer.pyz_archive.extract.assert_called_once_with("launcher.app_updater")
+            with patch.dict(sys.path_importer_cache, {"pyz-prefix": finder}):
+                self.assertEqual(updater.known_builtin_shell_build(), shell)
+            with patch.object(release_manifest, "__loader__", PyiFrozenLoader(archive)):
+                self.assertEqual(updater.known_builtin_shell_build(), shell)
+        with patch.object(updater, "__loader__", PyiFrozenLoader(None)):
+            self.assertEqual(updater.known_builtin_shell_build(), shell)
+
+    def test_legacy_shell_repairs_the_locked_exe_across_code_builds_then_upgrades(self):
+        del release_manifest.BUILTIN_EXE_BUILD
+        shell = updater.APP_BUILD
+        manifest = self.program_release()
+        hot = manifest["build"]
+        archive = frozen_archive(shell)
+        # Import a distinct startup module. Only release_manifest survives into the hot updater.
+        spec = spec_from_file_location("launcher._startup_updater", updater.__file__)
+        startup = module_from_spec(spec)
+        self.start(patch.dict(sys.modules, {
+            spec.name: startup,
+            "pyimod02_importers": SimpleNamespace(pyz_archive=archive),
+        }))
+        spec.loader.exec_module(startup)
+        archive.extract.assert_called_once_with("launcher.app_updater")
+        self.start(patch.object(updater, "APP_BUILD", hot))
+        live = self.root / "VoiceExtractor.exe"
+        live.write_bytes(b"pinned")
+        pinned = dict(self.source("pinned.exe", b"pinned"), build=shell)
+        future = dict(self.source("future.exe", b"future"), build=shell + 2)
+        manifest["exe"] = pinned
+        portable.ensure_program_files(self.root, self.report)
+        self.assertNotIn(self.baseline["url"], self.requests)
+        for build, exe, failure in (
+            (hot, pinned, None),
+            (hot + 1, pinned, OSError("unreadable archive")),
+            (hot + 1, pinned, SystemExit(1)),
+            (hot + 1, future, None),
+        ):
+            case = self.subTest(code_build=build, exe_build=exe["build"], failure=failure)
+            with case, patch.object(updater, "APP_BUILD", build):
+                if exe is pinned:
+                    archive.extract.return_value = None
+                    archive.extract.side_effect = failure
+                    live.write_bytes(b"damaged")
+                    # Old check records may contain only the hot code build.
+                    updater.save_update_state(self.root, dict(version=manifest["version"], build=build))
+                self.assertEqual(updater.known_builtin_shell_build(), shell)
+                manifest.update(build=build, exe=exe)
+                plan = updater.compute_update_plan(self.root, manifest)
+                self.assertEqual(plan.exe_update.build, exe["build"])
+                updater.apply_update_plan(self.root, plan)
+                state = updater.load_update_state(self.root)
+                self.assertEqual((state["build"], state["exe_build"], state["exe_sha256"]),
+                                 (build, exe["build"], exe["sha256"]))
+                self.assertEqual(live.read_bytes(), self.sources[exe["url"]])
+        archive.extract.assert_called_once_with("launcher.app_updater")
+
+    def test_locked_shell_repair_matching_shell_and_skipped_upgrade(self):
+        exe = self.root / "VoiceExtractor.exe"
+        exe.write_bytes(b"damaged")
+        worker = self.resource / "desktop_worker.py"
+        worker.write_bytes(b"code")
+        shell = dict(self.source("shell.exe", b"pinned"), build=updater.APP_BUILD)
+        manifest = self.manifest({worker.name: metadata(b"code")}, exe=shell)
+        state = dict(version=manifest["version"], build=manifest["build"])
+        updater.save_update_state(self.root, state)
+        self.assertEqual(updater.compute_update_plan(self.root, manifest).exe_update.build, updater.APP_BUILD)
+        exe.write_bytes(b"pinned")
+        current = updater.compute_update_plan(self.root, manifest)
+        self.assertIsNone(current.exe_update)
+        self.assertEqual(current.download_bytes, 0)
+        exe.write_bytes(b"old")
+        manifest["build"] = updater.APP_BUILD
+        self.assertIsNone(updater.compute_update_plan(self.root, manifest, allow_repair=True).exe_update)
+        manifest["build"] = updater.APP_BUILD + 2
+        updater.save_update_state(self.root, dict(state, pending_exe="resource/temp/VoiceExtractor.pending.exe"))
+        self.assertEqual(updater.compute_update_plan(self.root, manifest).exe_update.build, updater.APP_BUILD)
+        updater.save_update_state(self.root, dict(state, build=updater.APP_BUILD))
+        shell["build"] = updater.APP_BUILD + 1
+        self.assertEqual(updater.compute_update_plan(self.root, manifest).exe_update.build, shell["build"])
+
+    def test_shell_identity_survives_code_updates_repairs_and_a_deferred_upgrade(self):
+        shell_build = updater.APP_BUILD
+        live = self.root / "VoiceExtractor.exe"
+        live.write_bytes(b"pinned")
+        manifest = self.program_release()
+        manifest["build"] = shell_build
+        portable.ensure_program_files(self.root, self.report)
+        self.assertEqual(updater.load_update_state(self.root)["exe_build"], shell_build)
+
+        manifest["build"] += 1
+        manifest["exe"] = dict(self.source("older.exe", b"older"), build=shell_build - 1)
+        self.assertIsNone(updater.compute_update_plan(self.root, manifest, allow_repair=True).exe_update)
+        shell = dict(self.source("pinned.exe", b"pinned"), build=shell_build)
+        manifest["exe"] = shell
+        live.write_bytes(b"damaged")
+        repair = updater.compute_update_plan(self.root, manifest)
+        self.assertEqual(repair.exe_update.build, shell_build)
+        self.assertTrue(updater.apply_update_plan(self.root, repair)["exe_updated"])
+        state = updater.load_update_state(self.root)
+        self.assertEqual((state["build"], state["exe_build"], state["exe_sha256"]),
+                         (manifest["build"], shell_build, shell["sha256"]))
+        live.write_bytes(b"damaged again")
+        self.assertEqual(updater.compute_update_plan(self.root, manifest).exe_update.build, shell_build)
+
+        # A deferred EXE may have a different build from both the live shell and the new code.
+        future = dict(self.source("future.exe", b"future"), build=shell_build + 2)
+        manifest.update(build=shell_build + 3, exe=future)
+        upgrade = updater.compute_update_plan(self.root, manifest)
+        self.assertEqual(upgrade.exe_update.build, future["build"])
+        replace = os.replace
+
+        def locked(src, dst):
+            if Path(src) == live:
+                raise PermissionError("running")
+            return replace(src, dst)
+
+        with patch.object(os, "replace", locked):
+            updater.apply_update_plan(self.root, upgrade)
+        pending = updater.load_update_state(self.root)
+        self.assertEqual((pending["exe_build"], pending["pending_exe_build"]), (shell_build, future["build"]))
+        self.assertTrue(updater.apply_pending_exe_if_ready(self.root))
+        state = updater.load_update_state(self.root)
+        self.assertEqual((state["exe_build"], state["exe_sha256"]), (future["build"], future["sha256"]))
+        self.assertNotIn("pending_exe_build", state)
+        manifest["exe"] = shell
+        self.assertIsNone(updater.compute_update_plan(self.root, manifest).exe_update)
+
+    def test_pack_repair_preserves_upgraded_exe_and_commit_rejects_a_forced_downgrade(self):
+        shell = updater.APP_BUILD
+        live = self.root / "VoiceExtractor.exe"
+        live.write_bytes(b"pinned")
+        pinned = dict(self.source("pinned.exe", b"pinned"), build=shell)
+        future = dict(self.source("future.exe", b"upgraded"), build=shell + 2)
+        manifest = self.program_release()
+        manifest["exe"] = pinned
+        portable.ensure_program_files(self.root, self.report)
+
+        # The old process continues to run after the new EXE has landed on disk.
+        manifest.update(build=future["build"], exe=future)
+        updater.apply_update_plan(self.root, updater.compute_update_plan(self.root, manifest))
+        self.assertEqual(live.read_bytes(), b"upgraded")
+        manifest["exe"] = pinned
+        worker = self.resource / "desktop_worker.py"
+        worker.unlink()
+        self.requests.clear()
+        portable.ensure_program_files(self.root, self.report, sync_on_repair=True)
+        self.assertIn(self.pack["url"], self.requests)
+        state = updater.load_update_state(self.root)
+        self.assertEqual((state["exe_build"], state["exe_sha256"]), (future["build"], future["sha256"]))
+
+        manifest["files"][worker.name] = self.source("worker.py", b"changed")
+        plan = updater.compute_update_plan(self.root, manifest, allow_repair=True)
+        self.assertIsNone(plan.exe_update)
+        self.assertEqual([f.path for f in plan.changed_files], [worker.name])
+        plan.exe_update = updater.ExeDelta(version=manifest["version"], **pinned)
+        before = self.state.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, "拒绝将已验证的更高版本主程序外壳降级"):
+            updater.apply_update_plan(self.root, plan)
+        self.assertEqual(live.read_bytes(), b"upgraded")
+        self.assertEqual(worker.read_bytes(), self.program[worker.name])
+        self.assertEqual(self.state.read_bytes(), before)
+
+    def test_verified_exe_rejects_stale_pending_swap_on_relaunch_startup_and_tool_repair(self):
+        shell = updater.APP_BUILD
+        live = self.root / "VoiceExtractor.exe"
+        live.write_bytes(b"already upgraded")
+        pending_rel = "resource/temp/VoiceExtractor.pending.exe"
+        pending = self.root / pending_rel
+        pending.parent.mkdir()
+        manifest = self.tool_release()
+        manifest["build"] = shell + 2
+        self.marker.write_text(json.dumps({"files": sorted(self.tools)}), encoding="utf-8")
+        identity = dict(exe_build=shell + 2, exe_sha256=updater.sha256_file(live))
+        for action, build, content in (
+            ("startup", shell + 1, b"obsolete"),
+            ("tool repair", shell + 1, b"obsolete"),
+            ("already installed", shell + 2, b"already upgraded"),
+        ):
+            with self.subTest(action=action):
+                pending.write_bytes(content)
+                state = dict(version=manifest["version"], build=manifest["build"], **identity,
+                             pending_exe=pending_rel, pending_exe_build=build,
+                             pending_exe_sha256=updater.sha256_file(pending))
+                updater.save_update_state(self.root, state)
+                if action == "tool repair":
+                    plan = updater.compute_update_plan(self.root, manifest)
+                    self.assertFalse(plan.update_resources)
+                    updater.apply_update_plan(self.root, plan)
+                    tool = "tools/ffmpeg.exe"
+                    self.assertEqual((self.resource / tool).read_bytes(), self.tools[tool])
+                else:
+                    with patch.object(updater.subprocess, "Popen") as spawn:
+                        updater.relaunch_application(self.root)
+                    spawn.assert_called_once()
+                    self.assertEqual(spawn.call_args.args[0], [str(live)])
+                    self.assertFalse(updater.apply_pending_exe_if_ready(self.root))
+                saved = json.loads(self.state.read_text(encoding="utf-8"))
+                self.assertTrue(set(updater._PENDING_EXE_KEYS).isdisjoint(saved))
+                self.assertEqual({key: saved[key] for key in identity}, identity)
+                self.assertFalse(pending.exists())
+                self.assertEqual(live.read_bytes(), b"already upgraded")
+
+    def test_blocked_exe_restore_keeps_original_in_reported_recovery_directory(self):
+        live = self.root / "VoiceExtractor.exe"
+        live.write_bytes(b"original")
+        future = dict(self.source("future.exe", b"upgraded"), build=updater.APP_BUILD + 1)
+        manifest = self.manifest({"asset": self.source("asset", b"asset")}, exe=future)
+        plan = updater.compute_update_plan(self.root, manifest)
+        replace = os.replace
+        save_json = updater._save_json
+
+        def publish(path, state):
+            if path == self.state:
+                raise PermissionError("cannot publish state")
+            return save_json(path, state)
+
+        def locked(src, dst):
+            if Path(dst) == live and Path(src).suffix == ".bak":
+                raise PermissionError("cannot restore EXE")
+            return replace(src, dst)
+
+        with patch.object(updater, "_save_json", publish), patch.object(os, "replace", locked):
+            with self.assertRaises(updater.UpdateRollbackError) as failure:
+                updater.apply_update_plan(self.root, plan)
+        recovery, = (self.resource / "temp").glob("recovery_*")
+        self.assertEqual(str(failure.exception.__cause__), "cannot publish state")
+        self.assertIn(str(recovery), str(failure.exception))
+        self.assertIn("cannot restore EXE", str(failure.exception))
+        updater.cleanup_old_exe_backups(self.root)
+        self.assertEqual((recovery / live.name).read_bytes(), b"original")
+
+    def test_pending_swap_and_restore_failures_preserve_original_across_cleanup(self):
+        live = self.root / "VoiceExtractor.exe"
+        live.write_bytes(b"original")
+        temp = self.resource / "temp"
+        temp.mkdir()
+        pending = temp / "VoiceExtractor.pending.exe"
+        pending.write_bytes(b"upgraded")
+        replace = os.replace
+        moves = []
+
+        def locked(src, dst):
+            moves.append((Path(src), Path(dst)))
+            if Path(dst) == live:
+                if Path(src) == pending:
+                    raise PermissionError("cannot install EXE")
+                raise PermissionError("cannot restore EXE")
+            return replace(src, dst)
+
+        with patch.object(os, "replace", locked), patch.object(updater.shutil, "move", side_effect=OSError) as transfer:
+            with self.assertLogs(updater.__name__, level="ERROR") as logs, self.assertRaisesRegex(
+                PermissionError, "cannot install EXE"
+            ):
+                updater._swap_pending_exe(pending, live)
+        recovery, = temp.glob("recovery_exe_*/VoiceExtractor.exe")
+        self.assertEqual(moves, [(live, recovery), (pending, live), (recovery, live)])
+        transfer.assert_not_called()
+        self.assertIn(str(recovery), "\n".join(logs.output))
+        updater.cleanup_old_exe_backups(self.root)
+        self.assertFalse(live.exists())
+        self.assertEqual(recovery.read_bytes(), b"original")
+        self.assertEqual(pending.read_bytes(), b"upgraded")
+
+    def test_renamed_shell_cannot_overwrite_verified_newer_installed_exe(self):
+        renamed = self.root / "old-shell.exe"
+        renamed.write_bytes(b"old")
+        live = self.root / "VoiceExtractor.exe"
+        live.write_bytes(b"upgraded")
+        identity = dict(exe_build=updater.APP_BUILD + 2, exe_sha256=updater.sha256_file(live))
+        updater.save_update_state(self.root, identity)
+        layout = desktop_bootstrap.InstallLayout(self.root)
+        self.start(patch.object(sys, "executable", str(renamed)))
+        for known in (True, False):
+            with self.subTest(known=known), patch.dict(vars(release_manifest)):
+                if not known:
+                    del release_manifest.BUILTIN_EXE_BUILD
+                self.assertEqual(desktop_bootstrap.install_executable(layout), live)
+                self.assertEqual(live.read_bytes(), b"upgraded")
+        live.write_bytes(b"damaged")
+        desktop_bootstrap.install_executable(layout)
+        self.assertEqual(live.read_bytes(), renamed.read_bytes())
+
+    def test_bootstrap_needs_complete_program_coverage_without_the_full_archive(self):
+        manifest = self.program_release()
+        manifest["packs"]["media"] = manifest["packs"].pop("tools")
+        files = manifest["files"]
+        for rel in self.tools:
+            files[rel]["pack"] = "media"
+        files["Desktop_Worker.py"] = files.pop("desktop_worker.py")
+        self.assertTrue(portable._can_bootstrap_from_packs(manifest))
+        for change in (dict(build=updater.APP_BUILD - 1), dict(patch_archive={}),
+                       dict(files={k: v for k, v in files.items() if k != "Desktop_Worker.py"}),
+                       dict(files={**files, "extra": metadata(b"extra", in_full_archive=True)})):
+            with self.subTest(change=change.keys()):
+                self.assertFalse(portable._can_bootstrap_from_packs({**manifest, **change}))
+
+    def test_fresh_install_assembles_packs_patch_and_direct_files_with_no_model_download(self):
+        manifest = self.program_release()
+        (self.root / "VoiceExtractor.exe").write_bytes(b"shell")
+        manifest["exe"] = dict(self.source("shell.exe", b"shell"), build=updater.APP_BUILD)
+        updater.save_update_state(self.root, {"runtime_profile": "cu118"})
+        resource = portable.ensure_program_files(self.root, self.report)
+        self.assertTrue(portable.program_ready(resource))
+        self.assertEqual(self.requests, [d["url"] for d in (self.theme, self.pack, self.patch, self.direct)])
+        self.assertEqual({p.relative_to(resource).as_posix(): p.read_bytes() for p in resource.rglob("*")
+                          if p.is_file() and p not in (self.marker, self.state)}, self.program)
+        marker = json.loads(self.marker.read_text(encoding="utf-8"))
+        state = updater.load_update_state(self.root)
+        self.assertEqual(marker, {"files": sorted(self.program), "sha256": self.baseline["sha256"]})
+        self.assertEqual(state["tracked_files"], marker["files"])
+        self.assertEqual(state["resource_archive_sha256"], marker["sha256"])
+        self.assertEqual(state["resource_archive_url"], self.baseline["url"])
+        self.assertEqual(state["runtime_profile"], "cu118")
+        self.assertEqual((state["exe_build"], state["exe_sha256"]), (updater.APP_BUILD, manifest["exe"]["sha256"]))
+        self.assertEqual(state["build"], manifest["build"])
+        self.assertEqual(state["launcher_hashes"], {p: metadata(b)["sha256"] for p, b in self.program.items()
+                                                   if p.startswith("launcher/") and p.endswith(".py")})
+        self.assertEqual(set(state["stat_cache"]), {"resource/" + rel for rel in self.program})
+        plan = updater.compute_update_plan(self.root, manifest)
+        self.assertFalse(plan.has_update)
+        self.assertEqual(plan.download_bytes, 0)
+        portable.ensure_program_files(self.root, self.report)
+        self.fetch.assert_called_once()
+
+    def test_pack_install_preserves_model_selection_across_updates_and_repairs(self):
+        manifest = self.program_release()
+        portable.ensure_program_files(self.root, self.report)
+        self.assertTrue(updater.load_update_state(self.root)["models_managed_separately"])
+        installation = self.resource / "voice_extractor_installation.json"
+        self.requests.clear()
+        for newer, partial, repair in product((False, True), repeat=3):
+            with self.subTest(newer=newer, partial=partial, allow_repair=repair):
+                installation.write_text(json.dumps({"partial_install": partial}), encoding="utf-8")
+                remote = dict(manifest, build=manifest["build"] + int(newer))
+                plan = updater.compute_update_plan(self.root, remote, allow_repair=repair)
+                self.assertEqual(plan.changed_files, [])
+                self.assertEqual(plan.download_bytes, 0)
+                self.assertEqual(plan.is_newer_version, newer)
+        explicit = updater.compute_update_plan(self.root, manifest, include_missing_models=True)
+        self.assertCountEqual([f.path for f in explicit.changed_files], updater.REQUIRED_MODEL_FILES)
+
+        selected = min(updater.REQUIRED_MODEL_FILES)
+        local = self.resource / selected
+        local.parent.mkdir(parents=True, exist_ok=True)
+        local.write_bytes(b"old model")
+        manifest["files"][selected] = self.source("selected.model", b"updated model")
+        manifest["build"] += 1
+        plan = updater.compute_update_plan(self.root, manifest)
+        self.assertEqual([(f.path, f.action) for f in plan.changed_files], [(selected, "modify")])
+        updater.apply_update_plan(self.root, plan)
+        self.assertEqual(self.requests, [manifest["files"][selected]["url"]])
+        self.assertEqual(local.read_bytes(), b"updated model")
+        self.assertTrue(updater.load_update_state(self.root)["models_managed_separately"])
+        files = json.loads(self.marker.read_text(encoding="utf-8"))["files"]
+        self.assertEqual(set(files).intersection(updater.REQUIRED_MODEL_FILES), {selected})
+
+    def test_locked_marker_restores_files_stale_entries_and_update_state(self):
+        manifest = self.program_release()
+        manifest.pop("resource_archive")
+        self.start(patch.object(portable, "RESOURCE_SHA256", ""))
+        stale = self.resource / "obsolete.py"
+        stale.write_bytes(b"obsolete")
+        old = self.resource / "desktop_worker.py"
+        old.write_bytes(b"old")
+        self.marker.write_text(json.dumps({"files": [stale.name, "Desktop_Worker.py"]}), encoding="utf-8")
+        updater.save_update_state(self.root, {"runtime_profile": "cpu"})
+        original = snapshot(self.resource)
+        replace = os.replace
+
+        def locked(src, dst):
+            if Path(dst) == self.marker:
+                self.assertFalse(stale.exists())
+                self.assertEqual(old.read_bytes(), self.program[old.name])
+                marker = json.loads(Path(src).read_text(encoding="utf-8"))
+                self.assertRegex(marker["sha256"], r"^[0-9a-f]{64}$")
+                self.assertEqual(updater.load_update_state(self.root)["resource_archive_sha256"], marker["sha256"])
+                raise PermissionError("marker locked")
+            return replace(src, dst)
+
+        with patch.object(os, "replace", locked), self.assertRaisesRegex(PermissionError, "marker locked"):
+            portable.ensure_program_files(self.root, self.report, sync_on_repair=True)
+        self.assertEqual(snapshot(self.resource), original)
+        self.assertNotIn(self.baseline["url"], self.requests)
+
+    def test_unreachable_release_channel_keeps_the_verified_baseline_usable(self):
+        self.program_release()
+        self.fetch.side_effect = OSError("offline")
+        resource = portable.ensure_program_files(self.root, self.report)
+        self.assertTrue(portable.program_ready(resource))
+        self.assertEqual(self.requests, [self.baseline["url"]])
+        self.fetch.assert_called_once_with(timeout=8.0)
+        self.assertFalse(self.state.exists())
+
+    def test_bootstrap_checksum_failure_discards_staging_before_baseline_install(self):
+        self.program_release()
+        self.sources[self.pack["url"]] += b"tampered"
+        resource = portable.ensure_program_files(self.root, self.report)
+        self.fetch.assert_called_once_with(timeout=8.0)
+        self.report.assert_any_call(0.0, "远端分包校验失败，已切换至内置校验基线安装包……")
+        self.assertEqual(self.requests, [self.theme["url"], self.pack["url"], self.baseline["url"]])
+        self.assertTrue(portable.program_ready(resource))
+        self.assertFalse(any(resource.glob("program_packs_*")))
+        self.assertFalse(self.state.exists())
+
+    def test_missing_pack_member_installs_baseline_without_retrying_the_broken_release(self):
+        manifest = self.program_release()
+        missing = "tools/ffmpeg.exe"
+        manifest["files"][missing] = metadata(b"newer than baseline", pack="tools", in_full_archive=True)
+        incomplete = archive({name: data for name, data in self.tools.items() if name != missing})
+        self.pack.update(self.source("tools.zip", incomplete))
+        resource = portable.ensure_program_files(self.root, self.report)
+        self.assertEqual(self.requests, [self.theme["url"], self.pack["url"], self.baseline["url"]])
+        self.assertEqual((resource / missing).read_bytes(), self.tools[missing])
+        self.assertFalse(self.state.exists())
+
+    def test_older_or_unknown_shell_blocks_pack_bootstrap_and_baseline_hotfix(self):
+        shell = updater.APP_BUILD
+        manifest = self.program_release()
+        manifest.update(build=shell + 2, exe=dict(self.source("new.exe", b"new shell"), build=shell + 1))
+        manifest["files"]["desktop_worker.py"] = self.source("worker.py", b"requires new shell")
+        self.start(patch.object(updater, "APP_BUILD", shell + 1))
+        live = self.root / "VoiceExtractor.exe"
+        live.write_bytes(b"already upgraded on disk")
+        identity = dict(exe_build=shell + 2, exe_sha256=updater.sha256_file(live))
+        planner = self.start(patch.object(updater, "compute_update_plan", wraps=updater.compute_update_plan))
+        for cached, recorded in product((True, False), repeat=2):
+            with self.subTest(cached=cached, recorded=recorded), patch.dict(vars(release_manifest)):
+                if not cached:
+                    del release_manifest.BUILTIN_EXE_BUILD
+                self.requests.clear()
+                self.marker.unlink(missing_ok=True)
+                self.state.unlink(missing_ok=True)
+                if recorded:
+                    updater.save_update_state(self.root, dict(version=manifest["version"], build=shell + 1, **identity))
+                self.assertFalse(portable._can_bootstrap_from_packs(manifest, root=self.root))
+                resource = portable.ensure_program_files(self.root, self.report)
+                self.assertTrue(portable.program_ready(resource))
+                self.assertEqual(self.requests, [self.baseline["url"]])
+                planner.assert_not_called()
+                if recorded:
+                    state = updater.load_update_state(self.root)
+                    self.assertEqual({key: state[key] for key in identity}, identity)
+                else:
+                    self.assertFalse(self.state.exists())
+
+    def test_repair_under_hot_launcher_restores_baseline_then_reactivates_hotfix(self):
+        shell, version = updater.APP_BUILD, updater.APP_VERSION
+        source = (f'APP_VERSION = "{version}"\nAPP_BUILD: int = {shell}\n'
+                  'raise AssertionError("archive code must never run")\n').encode("utf-8")
+        manifest = self.legacy_release(source)
+        module = "launcher/app_updater.py"
+        hot = 'APP_VERSION = "{}"\nAPP_BUILD = {}\n'.format(manifest["version"], manifest["build"]).encode("utf-8")
+        manifest["files"][module] = self.source("hot.py", hot)
+        self.start(patch.object(updater, "APP_BUILD", manifest["build"]))
+        self.start(patch.object(updater, "APP_VERSION", manifest["version"]))
+        (self.root / "VoiceExtractor.exe").write_bytes(b"shell")
+        stale = dict(launcher_hashes={module: metadata(hot)["sha256"]}, stat_cache={"old": []},
+                     pending_exe="resource/temp/VoiceExtractor.pending.exe", pending_exe_sha256="a" * 64,
+                     pending_exe_build=shell, models_managed_separately=True)
+        compute = updater.compute_update_plan
+
+        def record_baseline(root, remote, **kwargs):
+            baselines.append(json.loads(self.state.read_text(encoding="utf-8")))
+            self.assertEqual(updater.load_update_state(root), baselines[-1])
+            plans.append(compute(root, remote, **kwargs))
+            return plans[-1]
+
+        self.start(patch.object(updater, "compute_update_plan", record_baseline))
+        for cached, sync in product((True, False), (False, True)):
+            with self.subTest(cached=cached, sync_on_repair=sync), patch.dict(vars(release_manifest)):
+                self.fetch.reset_mock()
+                identity = dict(runtime_profile="cu118")
+                if cached:
+                    # A verified on-disk upgrade must also survive a full baseline repair.
+                    identity.update(exe_build=shell + 2, exe_sha256=metadata(b"shell")["sha256"])
+                else:
+                    del release_manifest.BUILTIN_EXE_BUILD
+                expected_exe = identity.get("exe_build", shell)
+                baselines, plans = [], []
+                self.marker.write_text(json.dumps({"sha256": self.baseline["sha256"], "files": sorted(self.program)}),
+                                       encoding="utf-8")
+                (self.resource / "desktop_worker.py").unlink(missing_ok=True)
+                updater.save_update_state(self.root, dict(version=manifest["version"], build=manifest["build"],
+                                                          **identity, **stale))
+                portable.ensure_program_files(self.root, self.report, sync_on_repair=sync)
+                if sync:
+                    self.fetch.assert_called_once_with(timeout=8.0)
+                else:
+                    self.fetch.assert_not_called()
+                    updater.apply_update_plan(self.root, updater.compute_update_plan(self.root, manifest))
+
+                baseline, = baselines
+                self.assertEqual((baseline["version"], baseline["build"], baseline["exe_build"]),
+                                 (version, shell, expected_exe))
+                self.assertTrue(stale.keys().isdisjoint(baseline))
+                self.assertEqual({k: baseline[k] for k in identity}, identity)
+                plan, = plans
+                self.assertEqual((plan.current_build, plan.remote_build), (shell, manifest["build"]))
+                self.assertTrue(plan.is_newer_version)
+                state = updater.load_update_state(self.root)
+                self.assertEqual((state["build"], state["exe_build"]), (manifest["build"], expected_exe))
+                self.assertEqual((self.resource / module).read_bytes(), hot)
+                self.assertEqual(state["launcher_hashes"], {
+                    p: updater.sha256_file(self.resource / p) for p in self.program if updater._is_launcher_module(p)
+                })
+
+    def test_baseline_with_an_incomplete_updater_cannot_inherit_hot_build(self):
+        self.legacy_release(b'APP_VERSION = "1.4.0"\n')
+        previous = dict(version="1.4.1", build=updater.APP_BUILD + 1)
+        updater.save_update_state(self.root, previous)
+        with self.assertRaisesRegex(RuntimeError, "程序版本或构建号无效"):
+            portable.ensure_program_files(self.root, self.report)
+        self.assertEqual(updater.load_update_state(self.root), previous)
+        self.assertFalse(self.marker.exists())
+
+    def test_baseline_sync_propagates_incomplete_rollback(self):
+        manifest = self.legacy_release()
+        manifest["files"]["desktop_worker.py"] = self.source("worker.py", b"hotfix")
+        failure = updater.UpdateRollbackError("回滚受阻")
+        with patch.object(updater, "apply_update_plan", side_effect=failure), self.assertRaises(
+                updater.UpdateRollbackError) as raised:
+            portable.ensure_program_files(self.root, self.report)
+        self.assertIs(raised.exception, failure)
+
+    def test_legacy_baseline_gets_latest_hotfix_without_downloading_an_exe(self):
+        manifest = self.legacy_release()
+        updater.save_update_state(self.root, dict(version=manifest["version"], build=manifest["build"]))
+        worker = "desktop_worker.py"
+        hotfix = self.source("worker.py", b"latest")
+        manifest["files"][worker] = hotfix
+        (self.root / "VoiceExtractor.exe").write_bytes(b"pinned")
+        manifest["exe"] = dict(self.source("shell.exe", b"pinned"), build=updater.APP_BUILD)
+        resource = portable.ensure_program_files(self.root, self.report)
+        self.fetch.assert_called_once_with(timeout=8.0)
+        self.assertEqual(updater.load_update_state(self.root)["exe_sha256"], manifest["exe"]["sha256"])
+        self.assertEqual(self.requests, [self.baseline["url"], hotfix["url"]])
+        self.assertEqual((resource / worker).read_bytes(), b"latest")
+        self.assertEqual(updater.local_version_info(self.root)["build"], manifest["build"])
+        self.assertTrue(portable.program_ready(resource))
+
+    def test_post_install_sync_skips_full_archive_plans(self):
+        manifest = self.legacy_release()
+        manifest["files"]["tools/ffmpeg.exe"] = metadata(b"changed", in_full_archive=True)
+        resource = portable.ensure_program_files(self.root, self.report)
+        self.assertEqual(self.requests, [self.baseline["url"]])
+        self.assertTrue(portable.program_ready(resource))
+        self.assertEqual(updater.local_version_info(self.root)["build"], updater.APP_BUILD)
+
+    def test_post_install_pack_outage_never_downloads_the_baseline_twice(self):
+        manifest = self.legacy_release()
+        manifest["packs"] = {"tools": self.pack}
+        manifest["files"]["tools/ffmpeg.exe"] = metadata(b"changed", pack="tools", in_full_archive=True)
+        self.sources[self.pack["url"]] = OSError("offline")
+        resource = portable.ensure_program_files(self.root, self.report)
+        self.assertEqual(self.requests, [self.baseline["url"]] + [self.pack["url"]] * 3)
+        self.assertTrue(portable.program_ready(resource))
+        self.assertEqual((resource / "tools/ffmpeg.exe").read_bytes(), self.tools["tools/ffmpeg.exe"])

@@ -93,6 +93,14 @@ def boot() -> int:
         install_root = Path(sys.executable).resolve().parent
         from launcher.app_updater import APP_BUILD, apply_pending_exe_if_ready, cleanup_old_exe_backups
 
+        # This module alone survives the launcher reload. Its build belongs to the frozen EXE.
+        try:
+            from launcher import release_manifest
+        except ImportError:
+            pass
+        else:
+            vars(release_manifest).setdefault("BUILTIN_EXE_BUILD", int(APP_BUILD))
+
         cleanup_old_exe_backups(install_root)
         apply_pending_exe_if_ready(install_root)
         _activate_hot_updated_launcher(install_root, APP_BUILD)

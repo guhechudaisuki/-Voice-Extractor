@@ -4,6 +4,7 @@ import hashlib
 import glob
 import http.client
 import json
+import logging
 import os
 import re
 import shutil
@@ -20,6 +21,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 from urllib.parse import urlsplit
 
+from launcher import app_updater
 from launcher.app_updater import APP_VERSION
 from launcher.portable_resources import (configure_embedded_paths, copy_if_missing, download,
     ensure_program_files, ensure_source_dependencies, extract_checked, install_embedded_python,
@@ -1923,10 +1925,19 @@ def install_executable(layout: InstallLayout) -> Path:
     destination = layout.root / "VoiceExtractor.exe"
     if getattr(sys, "frozen", False) and executable != destination:
         try:
-            if not destination.is_file() or _sha256(destination) != _sha256(executable):
-                shutil.copy2(executable, destination)
+            if destination.is_file():
+                state = app_updater._read_json_dict(app_updater.update_state_path(layout.root))
+                preserved = app_updater._preserved_exe_identity(layout.root, state)
+                if preserved:
+                    known_shell = app_updater.known_builtin_shell_build()
+                    if known_shell is None or preserved["exe_build"] > known_shell:
+                        return destination
+                digest = preserved.get("exe_sha256") or _sha256(destination)
+                if digest == _sha256(executable):
+                    return destination
+            shutil.copy2(executable, destination)
         except OSError:
-            pass
+            logging.getLogger(__name__).warning("无法校验或安装主程序至 %s", destination, exc_info=True)
     return destination if destination.is_file() else executable
 
 
@@ -2150,7 +2161,7 @@ def finalize_inspected_context(
     if getattr(sys, "frozen", False) and portable_bundle_ready(layout.resource):
         source_root = layout.resource
     else:
-        source_root = ensure_program_files(layout.root, reporter)
+        source_root = ensure_program_files(layout.root, reporter, sync_on_repair=True)
     layout.prepare()
     reporter(0.15, "正在保存目录内环境检查缓存")
     install_executable(layout)
@@ -2254,7 +2265,7 @@ def _prepare_context(install_root, preferred_python, reporter, *, portable, sele
     if (skip_runtime or portable) and portable_bundle_ready(layout.resource):
         source_root = layout.resource
     else:
-        source_root = ensure_program_files(layout.root, reporter)
+        source_root = ensure_program_files(layout.root, reporter, sync_on_repair=True)
     if not portable and not skip_runtime:
         if not (source_root / "desktop_worker.py").is_file():
             raise RuntimeError("运行文件内缺少 desktop_worker.py")

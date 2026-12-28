@@ -1,21 +1,25 @@
 """Download and contain the portable desktop's program files."""
 from __future__ import annotations
 
+import ast
 import hashlib
 import http.client
 import json
+import logging
 import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
 import sys
 import tempfile
+import time
 from typing import Callable, Iterable
 import urllib.error
 from urllib.parse import urlsplit
 import urllib.request
 import zipfile
 
+from launcher import app_updater
 from launcher.app_updater import (
     REQUIRED_MODEL_FILES, REQUIRED_PROGRAM_FILES, RESOURCE_SHA256, RESOURCE_URL, load_update_state,
 )
@@ -272,6 +276,7 @@ def _publish_program_files(resource: Path, changes: list[tuple[Path | None, Path
     # Keep recovery copies outside the auto-cleaned extraction directory.
     backup = Path(tempfile.mkdtemp(prefix='program_backup_', dir=resource))
     replaced = []
+    created_dirs = set()
     failures = []
     try:
         for source, target in changes:
@@ -285,6 +290,10 @@ def _publish_program_files(resource: Path, changes: list[tuple[Path | None, Path
             if source is None:
                 target.unlink()
             else:
+                parent = target.parent
+                while parent != resource and not parent.exists():
+                    created_dirs.add(parent)
+                    parent = parent.parent
                 target.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(source, target)
             replaced.append((target, saved))
@@ -297,6 +306,13 @@ def _publish_program_files(resource: Path, changes: list[tuple[Path | None, Path
                     os.replace(saved, target)
             except OSError as exc:
                 failures.append(f'{target} ({exc})')
+        for directory in sorted(created_dirs, key=lambda path: len(path.parts), reverse=True):
+            try:
+                directory.rmdir()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                failures.append(f'{directory} ({exc})')
         if failures:
             raise RuntimeError(f'运行文件回滚受阻，备份保留在 {backup}：' + '、'.join(failures)) from error
         raise
@@ -305,12 +321,263 @@ def _publish_program_files(resource: Path, changes: list[tuple[Path | None, Path
             shutil.rmtree(backup, ignore_errors=True)
 
 
-def ensure_program_files(root: Path, reporter) -> Path:
+def _program_file(rel: str) -> bool:
+    key = app_updater._resource_key(rel)
+    return app_updater._syncable_resource(rel) and all(key != app_updater._resource_key(p) for p in REQUIRED_MODEL_FILES)
+
+
+def _publish_staged_program(resource: Path, staged: Path, files: list[str], archive_sha: str,
+                            state: dict | None = None) -> None:
+    marker = resource / 'program_manifest.json'
+    old_files = app_updater._read_json_dict(marker).get('files')
+    retained = {app_updater._resource_key(name) for name in files}
+    changes = [(staged / name, resource / name) for name in files]
+    for name in old_files if isinstance(old_files, list) else ():
+        if not isinstance(name, str):
+            continue
+        relative = PurePosixPath(name.replace('\\', '/')).as_posix()
+        key = app_updater._resource_key(relative)
+        if key in retained or not app_updater._is_safe_rel_path(relative) or not _program_file(relative):
+            continue
+        stale = resource / relative
+        if _is_within_root(stale, resource) and stale.is_file():
+            changes.append((None, stale))
+            retained.add(key)
+    if state is not None:
+        state_path = staged / 'update_state.json'
+        app_updater._save_json(state_path, state)
+        changes.append((state_path, resource / state_path.name))
+    temporary = staged / marker.name
+    app_updater._save_json(temporary, {'sha256': archive_sha, 'files': files})
+    changes.append((temporary, marker))
+    _publish_program_files(resource, changes)
+    for sub in ('extractor', 'launcher'):
+        for cache in (resource / sub).rglob('__pycache__'):
+            shutil.rmtree(cache, ignore_errors=True)
+
+
+def _shell_compatible_with_manifest(root: Path | None, manifest: dict) -> bool:
+    exe = manifest.get('exe')
+    if not isinstance(exe, dict):
+        return True
+    exe_build = app_updater._safe_int(exe.get('build'), app_updater._safe_int(manifest.get('build'), 0))
+    # An EXE already replaced on disk says nothing about the process still running.
+    shell = app_updater.known_builtin_shell_build()
+    return shell is not None and exe_build <= shell
+
+
+def _can_bootstrap_from_packs(manifest: dict, root: Path | None = None) -> bool:
+    try:
+        app_updater.validate_manifest(manifest)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if (not _shell_compatible_with_manifest(root, manifest) or int(manifest['build']) < app_updater.APP_BUILD
+            or not app_updater._valid_archive_source(manifest.get('patch_archive'))):
+        return False
+    archive = manifest.get('resource_archive') or {}
+    if (not isinstance(archive, dict)
+            or (archive.get('sha256') and not re.fullmatch(r'[0-9a-fA-F]{64}', str(archive['sha256'])))
+            or (archive.get('url') and not app_updater._valid_http_url(archive['url']))):
+        return False
+    packs = manifest.get('packs')
+    if not packs:
+        return False
+    files = {}
+    for rel, meta in manifest['files'].items():
+        if not _program_file(rel):
+            continue
+        key = app_updater._resource_key(rel)
+        if not (meta.get('pack') in packs or meta.get('in_patch') is True
+                or app_updater._valid_http_url(meta.get('url'))):
+            return False
+        files[key] = meta
+    if not all(app_updater._resource_key(rel) in files for rel in REQUIRED_PROGRAM_FILES):
+        return False
+    return 'tools' in packs or all(files.get(key, {}).get('pack') in packs
+                                   for key in ('tools/ffmpeg.exe', 'tools/ffprobe.exe'))
+
+
+class _BootstrapSourceError(RuntimeError):
+    """A remote source failed before publication. The pinned baseline can still be installed."""
+
+
+class _BootstrapChecksumError(_BootstrapSourceError):
+    """The current release must not be retried during this installation."""
+
+
+def _stage_bootstrap_files(manifest: dict, directory: Path, staged: Path, reporter) -> dict[str, str]:
+    deltas = [
+        app_updater.FileDelta(path=rel, sha256=str(meta['sha256']).lower(), size=app_updater._safe_int(meta.get('size')),
+                              url=meta.get('url') or '', in_patch=meta.get('in_patch') is True,
+                              pack=meta.get('pack') or '')
+        for rel, meta in sorted(manifest['files'].items()) if _program_file(rel)
+    ]
+    packs = manifest['packs']
+    groups = app_updater._pack_groups(deltas, packs)
+    patch = manifest['patch_archive']
+    patched = [delta for delta in deltas if not delta.pack and delta.in_patch]
+    direct = [delta for delta in deltas if not delta.pack and not delta.in_patch]
+    total = sum(packs[key]['size'] for key in groups) + sum(delta.size for delta in direct)
+    if patched:
+        total += app_updater._safe_int(patch.get('size'))
+    received = 0
+
+    def on_chunk(size: int) -> None:
+        nonlocal received
+        received += size
+        reporter(min(0.95, received / max(1, total)), f'正在下载{label}，已接收 {app_updater.format_bytes(received)}')
+
+    try:
+        for pack_id in sorted(groups):
+            label = f'资源分包 {pack_id}'
+            archive = app_updater._download_pack(pack_id, packs[pack_id], directory, on_chunk)
+            app_updater._stage_archive_members(archive, groups[pack_id], staged, allow_missing=False)
+        if patched:
+            label = '程序补丁包'
+            archive = directory / 'patch.zip'
+            app_updater._download_verified(patch['url'], archive, patch['sha256'], on_chunk=on_chunk,
+                                           timeout=90.0, retries=3)
+            app_updater._stage_archive_members(archive, patched, staged, allow_missing=False)
+        for delta in direct:
+            label = delta.path
+            app_updater._download_verified(delta.url, staged / delta.path, delta.sha256, on_chunk=on_chunk)
+        for delta in deltas:
+            app_updater._verify_staged_file(staged / delta.path, delta.sha256, delta.path)
+        if not all((staged / rel).is_file() for rel in REQUIRED_PROGRAM_FILES):
+            raise RuntimeError('分包缺少必要运行文件')
+    except (OSError, http.client.HTTPException) as exc:
+        raise _BootstrapSourceError(str(exc)) from exc
+    except (RuntimeError, ValueError, zipfile.BadZipFile, EOFError) as exc:
+        # A verified archive missing its declared members will fail again after baseline installation.
+        raise _BootstrapChecksumError(str(exc)) from exc
+    return {delta.path: delta.sha256 for delta in deltas}
+
+
+def _program_exe_identity(root: Path, previous: dict, manifest: dict, build: int, *,
+                          baseline_build: int | None = None) -> dict:
+    """Program-only installs must keep a newer, verified EXE already on disk."""
+    preserved = app_updater._preserved_exe_identity(root, previous)
+    matched = app_updater._matching_exe_identity(root, manifest.get('exe'), build)
+    if preserved and (not matched or preserved['exe_build'] >= matched['exe_build']):
+        return preserved
+    if matched:
+        return matched
+    known = app_updater.known_builtin_shell_build()
+    if known is not None:
+        return {'exe_build': known} if getattr(sys, 'frozen', False) else {}
+    previous_build = app_updater._safe_int(previous.get('exe_build'), 0)
+    shell = baseline_build or previous_build
+    return {'exe_build': shell} if shell > 0 else {}
+
+
+def _install_program_from_packs(root: Path, manifest: dict, reporter) -> Path:
+    resource = root / 'resource'
+    resource.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='program_packs_', dir=resource) as directory:
+        staged = Path(directory) / 'files'
+        staged.mkdir()
+        hashes = _stage_bootstrap_files(manifest, Path(directory), staged, reporter)
+
+        archive = manifest.get('resource_archive') or {}
+        archive_sha = str(archive.get('sha256') or RESOURCE_SHA256 or '').lower()
+        if not archive_sha:
+            archive_sha = hashlib.sha256(json.dumps(sorted(hashes.items())).encode('utf-8')).hexdigest()
+        stat_cache = {}
+        for rel, digest in hashes.items():
+            stat = (staged / rel).stat()
+            stat_cache[f'resource/{rel}'] = [stat.st_size, stat.st_mtime_ns, digest]
+        now = time.strftime('%Y-%m-%d %H:%M:%S')
+        files = sorted(hashes)
+        state = {
+            'schema': 1, 'version': manifest['version'], 'build': int(manifest['build']),
+            'commit': str(manifest.get('commit') or ''), 'updated_at': now, 'last_checked_at': now,
+            'tracked_files': files, 'stat_cache': stat_cache, 'models_managed_separately': True,
+            'launcher_hashes': {rel: digest for rel, digest in hashes.items() if app_updater._is_launcher_module(rel)},
+            'resource_archive_sha256': archive_sha, 'resource_archive_url': archive.get('url') or RESOURCE_URL,
+        }
+        previous = app_updater._read_json_dict(app_updater.update_state_path(root))
+        state.update(_program_exe_identity(root, previous, manifest, state['build']))
+        if 'runtime_profile' in previous:
+            state['runtime_profile'] = previous['runtime_profile']
+        reporter(0.98, '运行文件校验通过，正在安装')
+        _publish_staged_program(resource, staged, files, archive_sha, state)
+    return resource
+
+
+def _sync_hotfix_after_baseline(root: Path, reporter, *, manifest: dict) -> None:
+    if not _shell_compatible_with_manifest(root, manifest):
+        return
+    try:
+        # Planning persists a check record, which a fresh baseline does not need.
+        if int(manifest['build']) <= app_updater.local_version_info(root)['build']:
+            return
+        plan = app_updater.compute_update_plan(root, manifest, include_exe=False)
+        if not (plan.is_newer_version and plan.has_code_update):
+            return
+        if any(f.in_full_archive and not (f.pack and f.pack in plan.packs) for f in plan.changed_files):
+            logging.getLogger(__name__).warning('跳过需要重新下载完整资源包的安装后更新')
+            return
+        # A cold pack network failure must not trigger a second baseline download.
+        plan.full_archive = None
+        app_updater.apply_update_plan(root, plan, reporter=reporter)
+    except app_updater.UpdateRollbackError:
+        raise
+    except Exception as exc:
+        logging.getLogger(__name__).warning('基线已安装，暂时无法同步增量更新：%s', exc)
+
+
+def _extract_baseline_identity(staged: Path) -> tuple[str, int]:
+    """Read top-level literals from the verified archive without importing its launcher."""
+    source = staged / 'launcher/app_updater.py'
+    if not source.exists():
+        return app_updater.APP_VERSION, app_updater.known_builtin_shell_build() or app_updater.APP_BUILD
+    tree = ast.parse(source.read_text(encoding='utf-8-sig'), filename=str(source))
+    values = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets = [node.target]
+        else:
+            continue
+        for target in targets:
+            if isinstance(target, ast.Name) and target.id in ('APP_VERSION', 'APP_BUILD'):
+                if not isinstance(node.value, ast.Constant):
+                    raise RuntimeError(f'基线安装包中的 {target.id} 必须是字面量')
+                values[target.id] = node.value.value
+    version, build = values.get('APP_VERSION'), values.get('APP_BUILD')
+    if not isinstance(version, str) or not version.strip() or type(build) is not int or build <= 0:
+        raise RuntimeError('基线安装包的程序版本或构建号无效')
+    return version, build
+
+
+def ensure_program_files(root: Path, reporter, *, sync_on_repair: bool = False) -> Path:
     if not getattr(sys, 'frozen', False):
         return Path(__file__).resolve().parents[1]
     resource = root / 'resource'
     if program_ready(resource):
         return resource
+    # First installs use the release channel. Standalone repairs keep their pinned source
+    # unless the installation workflow explicitly requests the latest program files.
+    sync_remote = sync_on_repair or not (resource / 'program_manifest.json').is_file()
+    fetched_manifest = None
+    skip_post_sync = False
+    if sync_remote:
+        try:
+            fetched_manifest = app_updater.fetch_remote_manifest(timeout=8.0)
+        except Exception as exc:
+            skip_post_sync = True
+            logging.getLogger(__name__).warning('无法获取分包清单，改用基线资源包：%s', exc)
+        else:
+            if _can_bootstrap_from_packs(fetched_manifest, root):
+                try:
+                    return _install_program_from_packs(root, fetched_manifest, reporter)
+                except _BootstrapChecksumError as exc:
+                    skip_post_sync = True
+                    reporter(0.0, '远端分包校验失败，已切换至内置校验基线安装包……')
+                    logging.getLogger(__name__).warning('远端分包校验失败，改用基线资源包并跳过同步：%s', exc)
+                except _BootstrapSourceError as exc:
+                    logging.getLogger(__name__).warning('分包下载失败，改用基线资源包：%s', exc)
     _, target_url, target_sha = _accepted_resource_hashes(resource)
     if not target_sha:
         raise RuntimeError('EXE 缺少运行文件校验清单，请下载完整发布版本')
@@ -323,37 +590,31 @@ def ensure_program_files(root: Path, reporter) -> Path:
             extract_checked(archive, staged)
             if not all((staged / name).is_file() for name in REQUIRED_PROGRAM_FILES):
                 raise RuntimeError('运行文件不完整，请重新下载发布版本')
-            old_files: set[str] = set()
-            marker = resource / 'program_manifest.json'
-            if marker.is_file():
-                try:
-                    old_files = set(json.loads(marker.read_text(encoding='utf-8')).get('files') or ())
-                except (OSError, ValueError, TypeError):
-                    old_files = set()
             files = sorted(path.relative_to(staged).as_posix() for path in staged.rglob('*')
-                           if path.is_file() and path != staged / marker.name)
-            retained = {name.casefold() for name in files}
-            retained.add(marker.name.casefold())
-            changes = [(staged / name, resource / name) for name in files]
-            for name in old_files:
-                if not isinstance(name, str):
-                    continue
-                relative = PurePosixPath(name.replace('\\', '/'))
-                key = relative.as_posix().casefold()
-                if key in retained or relative.is_absolute() or '..' in relative.parts or ':' in name:
-                    continue
-                stale = resource / relative
-                if _is_within_root(stale, resource) and stale.is_file():
-                    changes.append((None, stale))
-                    retained.add(key)
-            temporary = staged / marker.name
-            temporary.write_text(json.dumps({'sha256': target_sha, 'files': files}), encoding='utf-8')
-            changes.append((temporary, marker))
-            _publish_program_files(resource, changes)
-            for pyc_dir in ('extractor/__pycache__', 'extractor/stages/__pycache__', 'extractor/nextgen/__pycache__', 'launcher/__pycache__'):
-                shutil.rmtree(resource / pyc_dir, ignore_errors=True)
+                           if path.is_file() and path not in (staged / 'program_manifest.json', staged / 'update_state.json'))
+            previous = app_updater._read_json_dict(app_updater.update_state_path(root))
+            baseline_state = None
+            # A fallback APP_BUILD from hot code cannot establish the legacy EXE's build.
+            pinned_source = (target_sha.lower() == RESOURCE_SHA256.lower()
+                             and (staged / 'launcher/app_updater.py').is_file())
+            if previous or (pinned_source and app_updater.known_builtin_shell_build() is None):
+                # A repaired baseline no longer contains the old hotfix. Keeping its
+                # build would make the subsequent check skip that very same hotfix.
+                version, build = _extract_baseline_identity(staged)
+                baseline_state = {
+                    'schema': 1, 'version': version, 'build': build,
+                    'resource_archive_sha256': target_sha, 'resource_archive_url': target_url,
+                    'tracked_files': files, 'updated_at': time.strftime('%Y-%m-%d %H:%M:%S'),
+                }
+                if 'runtime_profile' in previous:
+                    baseline_state['runtime_profile'] = previous['runtime_profile']
+                baseline_state.update(_program_exe_identity(
+                    root, previous, fetched_manifest or {}, build, baseline_build=build if pinned_source else None))
+            _publish_staged_program(resource, staged, files, target_sha, baseline_state)
     finally:
         archive.unlink(missing_ok=True)
+    if fetched_manifest is not None and not skip_post_sync:
+        _sync_hotfix_after_baseline(root, reporter, manifest=fetched_manifest)
     return resource
 
 

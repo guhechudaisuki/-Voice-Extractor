@@ -1,5 +1,8 @@
 * text=auto eol=lf
 *.ps1 text eol=crlf
+scripts/build_launcher.ps1 text eol=lf
+scripts/package_release.ps1 text eol=lf
+scripts/package_hotfix.ps1 text eol=lf
 *.bat text eol=crlf
 *.cmd text eol=crlf
 *.onnx binary

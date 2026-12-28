@@ -11,7 +11,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 CLOUD = ROOT.parent / "VoiceExtractor-Cloud"
 OBSOLETE = ("check_global_workbench.py", "check_peripheral_workbench.py", "check_peripheral_webui.cjs")
-BUILD_SCRIPTS = {ROOT / "scripts" / name for name in ("build_launcher.ps1", "package_release.ps1")}
+BUILD_SCRIPTS = {ROOT / "scripts" / name for name in ("build_launcher.ps1", "package_release.ps1", "package_hotfix.ps1")}
 
 # Only these specific lazy dependencies belong to portable workers. Never
 # exempt an entire module, or a new import in an existing worker function.
