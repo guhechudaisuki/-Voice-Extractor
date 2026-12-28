@@ -1,0 +1,130 @@
+name: Publish immutable cold asset packs
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: Existing Release tag containing VoiceExtractor_resources.zip
+        default: v1.4.0
+        required: true
+      cold_tag:
+        description: Immutable cold packs Release tag
+        default: assets-v1
+        required: true
+      cold_version:
+        description: Cold pack version suffix (e.g. v1)
+        default: v1
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build and publish immutable tools & themes cold packs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_TAG: ${{ inputs.source_tag }}
+          COLD_TAG: ${{ inputs.cold_tag }}
+          COLD_VERSION: ${{ inputs.cold_version }}
+        run: |
+          python - <<'PY'
+          import hashlib, json, os, re, subprocess, zipfile
+          from pathlib import Path
+          from urllib.parse import quote
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          source_tag = os.environ["SOURCE_TAG"].strip()
+          cold_tag = os.environ["COLD_TAG"].strip()
+          cold_ver = os.environ["COLD_VERSION"].strip()
+          for val in (source_tag, cold_tag, cold_ver):
+              if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", val):
+                  raise ValueError(f"Invalid tag/version: {val}")
+
+          subprocess.run(
+              ["gh", "release", "download", source_tag, "--repo", repo,
+               "--pattern", "VoiceExtractor_resources.zip"],
+              check=True,
+          )
+          src_zip = Path("VoiceExtractor_resources.zip")
+          fixed_dt = (2026, 1, 1, 0, 0, 0)
+          tool_files = ("tools/ffmpeg.exe", "tools/ffprobe.exe")
+
+          with zipfile.ZipFile(src_zip, "r") as rz:
+              names = set(rz.namelist())
+              for req in tool_files:
+                  if req not in names:
+                      raise RuntimeError(f"Missing {req} in {source_tag}/VoiceExtractor_resources.zip")
+              theme_files = sorted(n for n in names if n.startswith("themes/") and not n.endswith("/"))
+              if not theme_files:
+                  raise RuntimeError("No themes/* files found in source resource archive")
+
+              groups = {"tools": list(tool_files), "themes": theme_files}
+              packs = {}
+              history = {}
+              encoded_tag = quote(cold_tag, safe="")
+              outputs = []
+              for pack_id, members in groups.items():
+                  asset = f"VoiceExtractor_{pack_id}_{cold_ver}.zip"
+                  out_path = Path(asset)
+                  files_meta = {}
+                  with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as pz:
+                      for member in sorted(members):
+                          data = rz.read(member)
+                          digest = hashlib.sha256(data).hexdigest()
+                          info = zipfile.ZipInfo(member, date_time=fixed_dt)
+                          info.compress_type = zipfile.ZIP_DEFLATED
+                          info.create_system = 0
+                          info.external_attr = 0o644 << 16
+                          pz.writestr(info, data, compresslevel=6)
+                          files_meta[member] = {"sha256": digest, "size": len(data)}
+                  h = hashlib.sha256()
+                  with out_path.open("rb") as f:
+                      for blk in iter(lambda: f.read(1024 * 1024), b""):
+                          h.update(blk)
+                  pack_sha = h.hexdigest()
+                  url = f"https://github.com/{repo}/releases/download/{encoded_tag}/{asset}"
+                  packs[pack_id] = {
+                      "asset_name": asset,
+                      "url": url,
+                      "sha256": pack_sha,
+                      "size": out_path.stat().st_size,
+                      "files": files_meta,
+                  }
+                  history[url] = pack_sha
+                  outputs.append(str(out_path))
+                  print(f"BUILT {asset}: size={out_path.stat().st_size:,} sha256={pack_sha}")
+
+          descriptor = {
+              "schema": 1,
+              "release_tag": cold_tag,
+              "packs": packs,
+              "history": dict(sorted(history.items())),
+          }
+          desc_path = Path("cold_packs.json")
+          desc_path.write_bytes((json.dumps(descriptor, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+          outputs.append(str(desc_path))
+
+          # Ensure immutable release exists; refuse to clobber existing differing cold packs
+          view = subprocess.run(["gh", "release", "view", cold_tag, "--repo", repo, "--json", "assets"],
+                                capture_output=True, text=True)
+          if view.returncode != 0:
+              subprocess.run(
+                  ["gh", "release", "create", cold_tag, *outputs, "--repo", repo,
+                   "--title", f"Voice Extractor Cold Assets ({cold_tag})",
+                   "--notes", "Immutable cold asset packs (tools & themes) shared across releases."],
+                  check=True,
+              )
+          else:
+              existing = {a["name"] for a in json.loads(view.stdout).get("assets", [])}
+              for asset_name in (packs["tools"]["asset_name"], packs["themes"]["asset_name"]):
+                  if asset_name in existing:
+                      raise RuntimeError(f"Refusing to overwrite existing immutable cold pack: {cold_tag}/{asset_name}")
+              subprocess.run(
+                  ["gh", "release", "upload", cold_tag, *outputs, "--repo", repo, "--clobber"],
+                  check=True,
+              )
+          print(f"PUBLISHED {cold_tag} SUCCESSFULLY")
+          PY
