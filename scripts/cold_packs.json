@@ -1,0 +1,50 @@
+{
+  "schema": 1,
+  "release_tag": "assets-v1",
+  "packs": {
+    "tools": {
+      "asset_name": "VoiceExtractor_tools_v1.zip",
+      "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/assets-v1/VoiceExtractor_tools_v1.zip",
+      "sha256": "8ee83d88a35b4073af88fa1d38596952c15c21c7b19a5017097d29db1f3a1cb1",
+      "size": 71143320,
+      "files": {
+        "tools/ffmpeg.exe": {
+          "sha256": "b6a4d917a444790f4c06ada640c1c0c95aecde2f8953ed8d0dfb19352500bfcd",
+          "size": 52925440
+        },
+        "tools/ffprobe.exe": {
+          "sha256": "2da5b980a9a14a808f423d181c4ed51c2b8af11b1366699f3f7eab0609926f8f",
+          "size": 122135040
+        }
+      }
+    },
+    "themes": {
+      "asset_name": "VoiceExtractor_themes_v1.zip",
+      "url": "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/assets-v1/VoiceExtractor_themes_v1.zip",
+      "sha256": "7a652577124cbf260d2c2532ad6dc1320745f255581f027346a9030a137420bd",
+      "size": 2356713,
+      "files": {
+        "themes/assets/eupho_kumiko.jpg": {
+          "sha256": "0fdd78a2b5e68cfae24f4469fda308576f2e641a599b441b9abb73e12b4d3487",
+          "size": 65552
+        },
+        "themes/assets/kon_yui.png": {
+          "sha256": "8bf905aac89280f0b3efa9418e6486a6d693c29311aea69dab25ddba3f6326c7",
+          "size": 2289972
+        },
+        "themes/eupho_kumiko.json": {
+          "sha256": "268d4be7dfa3074c5454458d3e788350a70987ac3d3a76b218361a25f2f950c1",
+          "size": 302
+        },
+        "themes/kon_yui.json": {
+          "sha256": "768748931323ed7393d941b6c60a59f9f230e25f1929feece30a767cd54df22e",
+          "size": 294
+        }
+      }
+    }
+  },
+  "history": {
+    "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/assets-v1/VoiceExtractor_themes_v1.zip": "7a652577124cbf260d2c2532ad6dc1320745f255581f027346a9030a137420bd",
+    "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/assets-v1/VoiceExtractor_tools_v1.zip": "8ee83d88a35b4073af88fa1d38596952c15c21c7b19a5017097d29db1f3a1cb1"
+  }
+}
