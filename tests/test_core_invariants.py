@@ -1,8 +1,9 @@
 """CPU-only tests for the extraction pipeline and its durable checkpoints."""
+from __future__ import annotations
 
 import argparse
 import ast
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import csv
 import hashlib
 import importlib.util
@@ -793,6 +794,117 @@ class TranscriptionTests(unittest.TestCase):
                 self.assertEqual([(r.start, r.text) for r in results], [(0, "我们走吧"), (2, "好的")])
                 self.assertEqual(engine.last_batch_errors, 1)
                 self.assertEqual([r.diagnostics["asr_batch_errors"] for r in results], [1, 1])
+
+    def test_whisper_punctuation_prompt_languages(self):
+        from extractor.languages import whisper_punctuation_prompt
+
+        self.assertIn("えっ、本当！？そうだよ。", whisper_punctuation_prompt("Japanese"))
+        self.assertIn("标点符号", whisper_punctuation_prompt("zh"))
+        self.assertEqual(whisper_punctuation_prompt("zh-hk"), whisper_punctuation_prompt("zh"))
+        self.assertIn("exclamation marks", whisper_punctuation_prompt("en"))
+        self.assertIn("느낌표", whisper_punctuation_prompt("ko"))
+        for language in (None, "auto", "fr", "unknown"):
+            with self.subTest(language=language):
+                self.assertIsNone(whisper_punctuation_prompt(language))
+
+    def test_transcript_punctuation(self):
+        from extractor.languages import normalize_transcript_punctuation
+
+        for language, raw, expected in (
+            ("auto", "  ", ""),
+            ("auto", "「ねえ,どこへ行くの」", "「ねえ、どこへ行くの？」"),
+            ("ja", "そんな...嘘でしょ", "そんな……嘘でしょ！"),
+            ("ja", "待って", "待って！"),
+            ("ja", "吹かないでよ。お姉ちゃんこそ大学生にもなって、いちいち帰ってこないでよ。",
+             "吹かないでよ！お姉ちゃんこそ大学生にもなって、いちいち帰ってこないでよ！"),
+            ("ja", "ふざけないで", "ふざけないで！"),
+            ("ja", "信じられない", "信じられない！"),
+            ("ja", "ふざけないで。信じられない。", "ふざけないで！信じられない！"),
+            ("ja", "大会が始まって", "大会が始まって。"),
+            ("ja", "大会が始まって。", "大会が始まって。"),
+            ("ja", "まって", "まって！"),
+            ("ja", "ちょっとまって。", "ちょっとまって！"),
+            ("ja", "待って。", "待って！"),
+            ("ja", "本当ですか", "本当ですか？"),
+            ("ja", "本当ですか。", "本当ですか？"),
+            ("ja", "なんでここにいるの。", "なんでここにいるの？"),
+            ("ja", "行くものか", "行くものか。"),
+            ("ja", "行くのか。行くものか。", "行くのか？行くものか。"),
+            ("ja", "わかってるよ。", "わかってるよ。"),
+            ("ja", "明日は雨でしょう。", "明日は雨でしょう。"),
+            ("ja", "いいかな。", "いいかな。"),
+            ("ja", "いいかな", "いいかな？"),
+            ("ja", "『えっ?!』", "『えっ！？』"),
+            ("ja", "本当に！？いや・・・", "本当に！？いや……"),
+            ("ja", "集合は10:30で、距離は62.5キロです", "集合は10:30で、距離は62.5キロです。"),
+            ("zh", "别走!你听得到吗", "别走！你听得到吗？"),
+            ("zh", "别走。你听得到吗。", "别走！你听得到吗？"),
+            ("zh", "等等,你怎么来了", "等等，你怎么来了？"),
+            ("zh", "有没有什么办法", "有没有什么办法？"),
+            ("zh", "没有什么办法", "没有什么办法。"),
+            ("zh", "没有什么办法。", "没有什么办法。"),
+            ("zh", "你是谁？我不知道他是谁", "你是谁？我不知道他是谁。"),
+            ("zh", "他说 Hello, world! 然后走了", "他说 Hello, world! 然后走了。"),
+            ("zh", "小心", "小心！"),
+            ("zh", "“真的？！不可能……”", "“真的？！不可能……”"),
+            ("zh", "10:30", "10:30"),
+            ("yue", "真係咩", "真係咩？"),
+            ("yue", "真係咩。", "真係咩？"),
+            ("ko", "같이 갈까", "같이 갈까?"),
+            ("ko", "좋아요", "좋아요."),
+            ("en", "We're ready for round 2", "We're ready for round 2."),
+            ("en", "Hello, world!", "Hello, world!"),
+            ("en", "OK", "OK"),
+        ):
+            with self.subTest(language=language, raw=raw):
+                self.assertEqual(normalize_transcript_punctuation(raw, language), expected)
+                self.assertEqual(normalize_transcript_punctuation(expected, language), expected)
+
+        for raw, expected in (
+            ("え?ちょっと待って", "え？ちょっと待って"),
+            ("誰？ 私の。待って。えっ！うん……まだ", "誰？ 私の。待って！えっ！うん……まだ"),
+        ):
+            with self.subTest(raw=raw, ensure_terminal=False):
+                self.assertEqual(normalize_transcript_punctuation(raw, "ja", ensure_terminal=False), expected)
+                self.assertEqual(normalize_transcript_punctuation(expected, "ja", ensure_terminal=False), expected)
+
+    def test_studio_direct_stt_normalizes_punctuation_for_detected_language(self):
+        from launcher import studio_backend
+
+        backend = Mock(spec=studio_backend.StudioBackend)
+        backend._stt_ready = nullcontext()
+        backend._get_vulkan_server.return_value.transcribe_wav_bytes.return_value = ("같이 갈까", "ko", [])
+        with patch.object(studio_backend, "audio_file_to_wav16k_bytes", return_value=b"wav"), \
+                patch.object(studio_backend, "load_settings") as load_settings, \
+                patch.object(studio_backend, "_ASRApi") as api:
+            api.return_value.send.return_value = {"text": "先生,本当?", "language": "ja"}
+            for engine, expected, language in (("openai_api", "先生、本当？", "JA"),
+                                               ("whisper_vulkan", "같이 갈까?", "KO")):
+                with self.subTest(engine=engine):
+                    settings = {"asr_engine": engine}
+                    load_settings.return_value = settings
+                    result = studio_backend.StudioBackend._request_direct_stt(backend, Path("clip.wav"), "auto", settings)
+                    self.assertEqual(result, {"text": expected, "language": language})
+
+    def test_whisper_batch_punctuation_prompt(self):
+        from extractor.languages import whisper_punctuation_prompt
+        from extractor.whisper_backend import FasterWhisperBackend
+
+        backend = FasterWhisperBackend.__new__(FasterWhisperBackend)
+        backend.model, backend.batch_size = object(), 1
+        transcribe = Mock(return_value=([], None))
+        pipeline = SimpleNamespace(transcribe=transcribe)
+        module = SimpleNamespace(__version__="1.1.1", BatchedInferencePipeline=Mock(return_value=pipeline))
+        waves = [np.zeros(160, dtype=np.float32)]
+        with patch.dict(sys.modules, {"faster_whisper": module}):
+            backend._batch(waves, "ja")
+            self.assertEqual(transcribe.call_args.kwargs["initial_prompt"], whisper_punctuation_prompt("ja"))
+            backend._batch(waves, "zh", initial_prompt="")
+            self.assertEqual(transcribe.call_args.kwargs["initial_prompt"], whisper_punctuation_prompt("zh"))
+            backend._batch(waves, "ja", initial_prompt="固有名詞の指定")
+            self.assertEqual(transcribe.call_args.kwargs["initial_prompt"], "固有名詞の指定")
+            backend._batch(waves, "auto")
+            self.assertNotIn("initial_prompt", transcribe.call_args.kwargs)
 
     def test_english_only_whisper_skips_language_detection_in_auto_mode(self):
         from extractor.whisper_backend import FasterWhisperBackend

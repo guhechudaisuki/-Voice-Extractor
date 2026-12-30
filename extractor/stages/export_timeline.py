@@ -5,6 +5,7 @@ from bisect import bisect_left, bisect_right
 from collections import Counter
 from copy import deepcopy
 
+from ..languages import normalize_transcript_punctuation
 from ..types import CandidateSentence
 from .direct_refinement import refine_direct_selections
 
@@ -123,9 +124,11 @@ def attach_transcripts(candidates, fragments, *, forced_language=None):
             text = S06TranscriptionMethods._join_transcript_text(text, raw_part)
         languages = Counter(p.language for p in kept_parts if p.language and p.language != "auto")
         cleaned = text.strip()
-        candidate.text = candidate.whisper_text = cleaned
         base_lang = languages.most_common(1)[0][0] if languages else "auto"
         candidate.language = _language_from_text(cleaned, base_lang, forced_language=forced_language)
+        if cleaned:
+            cleaned = normalize_transcript_punctuation(cleaned, candidate.language)
+        candidate.text = candidate.whisper_text = cleaned
         candidate.diagnostics.update(
             transcript_pending=not bool(cleaned),
             stt_fragment_count=len(kept_parts),

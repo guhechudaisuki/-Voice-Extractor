@@ -39,7 +39,9 @@ from extractor.asr_backend import (
     ASR_ENGINES, _ASRApi, detect_local_asr_engine, normalize_audio_transcriptions_url, resolve_asr_model,
     test_asr_api_connection, validate_asr_api_config,
 )
-from extractor.languages import STT_LANGUAGE_CATALOG, normalize_stt_language, resolve_detected_language
+from extractor.languages import (
+    STT_LANGUAGE_CATALOG, normalize_stt_language, normalize_transcript_punctuation, resolve_detected_language,
+)
 from extractor.llm_correction import (
     SubtitleContextIndex, correct_transcripts_with_llm, normalize_chat_completions_url, test_llm_connection,
 )
@@ -3468,6 +3470,8 @@ class StudioBackend:
                                 "asr_engine", "asr_model", "asr_model_path")):
                             raise ValueError("ASR 模型已变更，请重新转写") from None
                         server = self._get_vulkan_server(current)
+        if text:
+            text = normalize_transcript_punctuation(text, detected)
         return {"text": text, "language": detected.upper()}
 
     def _request_stt(self, audio, language, settings):

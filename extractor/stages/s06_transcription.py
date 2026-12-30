@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .. import pipeline_common as common
+from ..languages import normalize_transcript_punctuation
 from ..llm_correction import is_runaway_repetition
 
 
@@ -287,6 +288,10 @@ class S06TranscriptionMethods:
             corrected, correction_info = self._correct_text_with_subtitle(
                 text, sentence_language, audio_start, audio_end,
                 self._subtitle_guide)
+            if text:
+                changed = corrected != text
+                text = normalize_transcript_punctuation(text, sentence_language)
+                corrected = normalize_transcript_punctuation(corrected, sentence_language) if changed else text
             sentence = common.CandidateSentence(
                 start=audio_start,
                 end=audio_end,

@@ -88,3 +88,121 @@ def resolve_detected_language(text: str, reported: str | None = "auto", *,
     if language == "auto" and re.search(r"[\u3400-\u9fff]", text):
         return "zh"
     return language
+
+
+_WHISPER_PUNCTUATION_PROMPTS = {
+    "ja": "以下は日本語の自然な会話です。句読点や感嘆符、疑問符を正しく付けてください。えっ、本当！？そうだよ。",
+    "zh": "以下是自然的中文对话，请正确添加标点符号，包括逗号、句号、问号和感叹号。",
+    "en": ("This is natural spoken dialogue with proper punctuation, including commas, periods, "
+           "question marks, and exclamation marks."),
+    "ko": "다음은 자연스러운 한국어 대화입니다. 쉼표, 마침표, 물음표, 느낌표를 정확히 붙여 주세요.",
+}
+
+
+def whisper_punctuation_prompt(language: str | None) -> str | None:
+    """Leave detection and languages without a matching prompt unconditioned."""
+    try:
+        code = normalize_stt_language(language)
+    except ValueError:
+        return None
+    return _WHISPER_PUNCTUATION_PROMPTS.get("zh" if code == "yue" else code)
+
+
+_CJK_CHAR = re.compile(r"[\u3005\u3040-\u30ff\u3400-\u9fff\uff66-\uff9f]")
+_CJK_MARKS = re.compile(r"[!?]+|,|\.{3,}|・{3,}")
+_JA_EXCLAMATIONS = (
+    "ないでよ", "やめてよ", "待って", "やばい", "ヤバい", "嘘でしょ", "嘘だ", "だめだよ",
+    "ダメだよ", "無理だよ", "ひどい", "すごい", "やった", "しまった", "気をつけて", "頑張れ",
+    "頑張って", "お願い", "助けて", "危ない", "ふざけないで", "信じられない",
+)
+_JA_WAIT = re.compile(r"(?:^|[、\s]|ちょっと)まって$")
+_JA_QUESTION_ENDINGS = ("ですか", "ますか", "だろうか", "でしょうか", "っけ", "のか")
+_JA_SOFT_QUESTION_ENDINGS = ("かな", "かなー", "でしょ", "でしょう")
+_JA_QUESTION_WORD = re.compile(r"なんで|なぜ|どう|どこ|誰|だれ|何|なに|いつ|どれ|どの|いくら|どんな")
+_ZH_EXCLAMATIONS = ("太好了", "救命", "天哪", "糟糕", "小心", "加油", "快点", "别走", "不要啊", "好厉害")
+_ZH_QUESTION = re.compile(r"什么|怎么|为什么|哪里|哪儿|谁|多少|是不是|能不能|有没有|好不好|行不行")
+_ZH_STATEMENT_PREFIX = re.compile(
+    r"不管|无论|不论|没(?:有)?$"
+    r"|^不(?:知道|清楚|确定)|(?:[我他她]们?|大家)(?:也|都|已经|还|并|想)?不?(?:知道|清楚|明白|记得|确定)"
+)
+
+
+def _normalize_cjk_marks(text: str, language: str) -> str:
+    def replace(match: re.Match) -> str:
+        mark = match[0]
+        start, end = match.span()
+        if end < len(text) and not (_CJK_CHAR.match(text, end) or (start and _CJK_CHAR.match(text, start - 1))):
+            return mark
+        if mark == ",":
+            return "、" if language == "ja" else "，"
+        if mark[0] in ".・":
+            return "……"
+        if mark == "?!":
+            return "！？"
+        return mark.replace("!", "！").replace("?", "？")
+
+    return _CJK_MARKS.sub(replace, text)
+
+
+def _is_chinese_question(text: str) -> bool:
+    if text.endswith(("吗", "呢", "啥", "嘛", "咩", "嗎")):
+        return True
+    question = _ZH_QUESTION.search(text)
+    if not question:
+        return text.endswith("么")
+    # Check the context of the first question word: 有没有什么办法 vs. 没有什么办法.
+    return not (_ZH_STATEMENT_PREFIX.search(text[:question.start()])
+                or text.startswith(("都", "也"), question.end()))
+
+
+def _terminal_punctuation(text: str, language: str, *, has_period: bool = False) -> str:
+    if language == "ko":
+        return "?" if text.endswith(("까", "나요", "가요", "니", "냐")) else "."
+    if language == "en":
+        words = re.findall(r"\b[A-Za-z]+(?:['’-][A-Za-z]+)*\b", text)
+        return "." if len(words) >= 2 and text[-1].isascii() and text[-1].isalnum() else ""
+
+    if language == "ja":
+        # 嘘でしょ is more specific than the question ending でしょ.
+        if text.endswith(_JA_EXCLAMATIONS) or _JA_WAIT.search(text):
+            return "！"
+        if text.endswith(_JA_QUESTION_ENDINGS) and not text.endswith("ものか"):
+            return "？"
+        if not has_period and text.endswith(_JA_SOFT_QUESTION_ENDINGS):
+            return "？"
+        if text.endswith("の") and _JA_QUESTION_WORD.search(text):
+            return "？"
+    elif language in ("zh", "yue"):
+        if text.endswith(_ZH_EXCLAMATIONS):
+            return "！"
+        if _is_chinese_question(text):
+            return "？"
+    return "。"
+
+
+def normalize_transcript_punctuation(text: str, language: str | None = "auto", *, ensure_terminal: bool = True) -> str:
+    """Normalize finished dialogue without changing punctuation inside embedded English or numbers."""
+    text = text.strip()
+    if not text:
+        return ""
+    language = resolve_detected_language(text, language)
+    if language not in ("ja", "zh", "yue", "ko", "en"):
+        return text
+
+    body = text.rstrip("\"'”’」』）】》)]}").rstrip()
+    closing = text[len(body):]
+    ensure_terminal = ensure_terminal and any(char.isalpha() for char in body)
+    if language in ("ja", "zh", "yue"):
+        body = _normalize_cjk_marks(body, language)
+        if ensure_terminal:
+            body = body.rstrip("、，").rstrip()
+        # Keep delimiters at odd indices so question words stay local to each clause.
+        parts = re.split(r"([。！？…!?])", body)
+        for i in range(1, len(parts), 2):
+            if parts[i] == "。":
+                parts[i] = _terminal_punctuation(parts[i - 1].strip(), language, has_period=True)
+    else:
+        parts = [body]
+    if ensure_terminal and body[-1] not in "。！？….!?":
+        parts.append(_terminal_punctuation(parts[-1].strip(), language))
+    return "".join(parts) + closing

@@ -18,7 +18,7 @@ from urllib import error, request
 import uuid
 import wave
 
-from .languages import normalize_stt_language, resolve_detected_language
+from .languages import normalize_stt_language, resolve_detected_language, whisper_punctuation_prompt
 
 
 LOGGER = logging.getLogger(__name__)
@@ -248,8 +248,10 @@ class WhisperVulkanServer:
         self, wav_bytes: bytes, language: str = "auto", timeout: float = 120.0,
     ) -> tuple[str, str, list[dict]]:
         language = normalize_stt_language(language)
-        body, mime = _multipart(wav_bytes, {"response_format": "verbose_json", "temperature": "0.0",
-                                            "language": language})
+        fields = {"response_format": "verbose_json", "temperature": "0.0", "language": language}
+        if language != "auto" and (prompt := whisper_punctuation_prompt(language)):
+            fields["prompt"] = prompt
+        body, mime = _multipart(wav_bytes, fields)
         with self._request_lock:
             while True:
                 try:

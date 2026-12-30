@@ -10,7 +10,9 @@ import socket
 import time
 from urllib import error, parse, request
 
-from .languages import normalize_stt_language, resolve_detected_language
+from .languages import (
+    normalize_stt_language, normalize_transcript_punctuation, resolve_detected_language, whisper_punctuation_prompt,
+)
 from .model_pool import MODEL_POOL, resource_key
 from .types import CandidateSentence, TimeSpan
 from .whisper_vulkan import (
@@ -211,6 +213,8 @@ class _ASRApi:
         fields = {"model": self.model, "response_format": self.format}
         if language != "auto":
             fields["language"] = language
+            if prompt := whisper_punctuation_prompt(language):
+                fields["prompt"] = prompt
         body, mime = _multipart(audio, fields)
         try:
             message = request.Request(self.url, data=body, headers={
@@ -404,7 +408,10 @@ class ASRTranscriber:
             if not S06TranscriptionMethods._is_hallucinated_text(part.whisper_text):
                 text = S06TranscriptionMethods._join_transcript_text(text, part.whisper_text)
                 reported = part.language
-        return {"text": text, "language": resolve_detected_language(text, reported)}
+        detected = resolve_detected_language(text, reported)
+        if text:
+            text = normalize_transcript_punctuation(text, detected)
+        return {"text": text, "language": detected}
 
 
 def transcribe_audio_spans(audio_path, spans, *, language="auto", asr_engine="auto", asr_model="whisper_turbo",

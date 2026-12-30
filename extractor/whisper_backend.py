@@ -1,4 +1,6 @@
 """Local CTranslate2 Whisper batches with explicit, independent audio fences."""
+from __future__ import annotations
+
 from collections import defaultdict
 import gc
 import hashlib
@@ -13,7 +15,7 @@ import time
 import numpy as np
 
 from .config import CACHE_ROOT
-from .languages import WHISPER_LANGUAGE_CODES, normalize_stt_language
+from .languages import WHISPER_LANGUAGE_CODES, normalize_stt_language, whisper_punctuation_prompt
 from .model_pool import MODEL_POOL, is_cuda_runtime_error, is_memory_error, resource_key
 from .model_store import file_sha256
 
@@ -433,6 +435,11 @@ class FasterWhisperBackend:
         if self._batched_pipeline is None:
             self._batched_pipeline = BatchedInferencePipeline(self.model)
         opts = dict(kwargs)
+        prompt = opts.pop('initial_prompt', None)
+        if not prompt or (isinstance(prompt, str) and not prompt.strip()):
+            prompt = whisper_punctuation_prompt(language)
+        if prompt is not None:
+            opts['initial_prompt'] = prompt
         no_speech_thr = opts.pop('no_speech_threshold', 0.6)
         log_prob_thr = opts.pop('log_prob_threshold', -1.0)
         comp_thr = opts.pop('compression_ratio_threshold', 2.4)
