@@ -31,7 +31,6 @@ export function getAuthToken() {
 
 export function mediaUrl(filePath) {
   const params = new URLSearchParams({ path: String(filePath || "") });
-  if (_authToken) params.set("token", _authToken);
   return `/api/media?${params.toString()}`;
 }
 
@@ -41,7 +40,6 @@ export function mediaSliceUrl(filePath, start, end) {
     start: Number(start || 0).toFixed(4),
     end: Number(end || 0).toFixed(4),
   });
-  if (_authToken) params.set("token", _authToken);
   return `/api/media-slice?${params.toString()}`;
 }
 
@@ -51,7 +49,6 @@ export function videoSliceUrl(filePath, start, end) {
     start: Number(start || 0).toFixed(4),
     end: Number(end || 0).toFixed(4),
   });
-  if (_authToken) params.set("token", _authToken);
   return `/api/video-slice?${params.toString()}`;
 }
 
@@ -63,14 +60,154 @@ export function waveformUrl(filePath, bins = 520, start = null, end = null) {
   if (end !== null && end !== undefined && Number.isFinite(Number(end))) {
     params.set("end", Number(end).toFixed(4));
   }
-  if (_authToken) params.set("token", _authToken);
   return `/api/waveform?${params.toString()}`;
 }
 
 export function backgroundUrl(version = 0) {
   const params = new URLSearchParams({ v: String(version ?? 0) });
-  if (_authToken) params.set("token", _authToken);
   return `/api/background?${params.toString()}`;
+}
+
+const _PREFETCH_CACHE_MAX_ENTRIES = 6;
+const _PREFETCH_CACHE_MAX_BYTES = 24 * 1024 * 1024;
+const _PREFETCH_CACHE_MAX_ITEM_BYTES = 12 * 1024 * 1024;
+
+const _prefetchedMediaCache = new Map();
+let _prefetchedMediaBytes = 0;
+let _prefetchCacheEpoch = 0;
+const _pinnedMediaObjectUrls = new Map();
+const _deferredRevokeObjectUrls = new Set();
+
+function _safeRevokeObjectUrl(objectUrl) {
+  if (!objectUrl || typeof URL === "undefined" || typeof URL.revokeObjectURL !== "function") return;
+  try {
+    URL.revokeObjectURL(objectUrl);
+  } catch {
+    // Ignore revoke failures in restricted environments
+  }
+}
+
+function _releaseOrDeferObjectUrl(objectUrl) {
+  if (!objectUrl) return;
+  if ((_pinnedMediaObjectUrls.get(objectUrl) || 0) > 0) {
+    _deferredRevokeObjectUrls.add(objectUrl);
+    return;
+  }
+  _deferredRevokeObjectUrls.delete(objectUrl);
+  _safeRevokeObjectUrl(objectUrl);
+}
+
+function _evictPrefetchedMediaEntry(url) {
+  const entry = _prefetchedMediaCache.get(url);
+  if (!entry) return;
+  _prefetchedMediaCache.delete(url);
+  _prefetchedMediaBytes = Math.max(0, _prefetchedMediaBytes - (entry.bytes || 0));
+  _releaseOrDeferObjectUrl(entry.objectUrl);
+}
+
+export function retainPrefetchedMediaUrl(objectUrl) {
+  if (!objectUrl) return;
+  _pinnedMediaObjectUrls.set(objectUrl, (_pinnedMediaObjectUrls.get(objectUrl) || 0) + 1);
+}
+
+export function releasePrefetchedMediaUrl(objectUrl) {
+  if (!objectUrl) return;
+  const count = _pinnedMediaObjectUrls.get(objectUrl) || 0;
+  if (count <= 1) {
+    _pinnedMediaObjectUrls.delete(objectUrl);
+    if (_deferredRevokeObjectUrls.has(objectUrl)) {
+      _deferredRevokeObjectUrls.delete(objectUrl);
+      _safeRevokeObjectUrl(objectUrl);
+    }
+    return;
+  }
+  _pinnedMediaObjectUrls.set(objectUrl, count - 1);
+}
+
+export function resolvePrefetchedMediaUrl(url) {
+  if (!url) return url;
+  const entry = _prefetchedMediaCache.get(url);
+  if (!entry) return url;
+  _prefetchedMediaCache.delete(url);
+  _prefetchedMediaCache.set(url, entry);
+  return entry.objectUrl;
+}
+
+export function clearPrefetchedMediaCache() {
+  _prefetchCacheEpoch += 1;
+  for (const entry of _prefetchedMediaCache.values()) {
+    _releaseOrDeferObjectUrl(entry.objectUrl);
+  }
+  _prefetchedMediaCache.clear();
+  _prefetchedMediaBytes = 0;
+}
+
+export async function prefetchMedia(url, { signal } = {}) {
+  if (!url || signal?.aborted) return false;
+  const existing = _prefetchedMediaCache.get(url);
+  if (existing) {
+    _prefetchedMediaCache.delete(url);
+    _prefetchedMediaCache.set(url, existing);
+    return true;
+  }
+  if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
+    return false;
+  }
+  const epoch = _prefetchCacheEpoch;
+  try {
+    const res = await fetch(url, {
+      method: "GET",
+      credentials: "same-origin",
+      priority: "low",
+      signal,
+    });
+    if (!res || !res.ok || signal?.aborted || epoch !== _prefetchCacheEpoch) {
+      res?.body?.cancel?.()?.catch?.(() => {});
+      return false;
+    }
+    const rawLen = typeof res.headers?.get === "function" ? res.headers.get("content-length") : null;
+    const declaredBytes = rawLen !== null && rawLen !== "" ? Number(rawLen) : NaN;
+    if (Number.isFinite(declaredBytes) && declaredBytes > _PREFETCH_CACHE_MAX_ITEM_BYTES) {
+      res.body?.cancel?.()?.catch?.(() => {});
+      return false;
+    }
+    let blob = null;
+    if (typeof res.blob === "function") {
+      blob = await res.blob();
+    } else if (typeof res.arrayBuffer === "function") {
+      const buf = await res.arrayBuffer();
+      const mime = typeof res.headers?.get === "function" ? res.headers.get("content-type") || "" : "";
+      if (typeof Blob !== "undefined") {
+        blob = new Blob([buf], mime ? { type: mime } : undefined);
+      }
+    }
+    if (!blob || signal?.aborted || epoch !== _prefetchCacheEpoch) return false;
+    const bytes = Number(blob.size || 0);
+    if (!Number.isFinite(bytes) || bytes <= 0 || bytes > _PREFETCH_CACHE_MAX_ITEM_BYTES) {
+      return false;
+    }
+    const objectUrl = URL.createObjectURL(blob);
+    if (signal?.aborted || epoch !== _prefetchCacheEpoch) {
+      _safeRevokeObjectUrl(objectUrl);
+      return false;
+    }
+    if (_prefetchedMediaCache.has(url)) {
+      _evictPrefetchedMediaEntry(url);
+    }
+    _prefetchedMediaCache.set(url, { blob, objectUrl, bytes });
+    _prefetchedMediaBytes += bytes;
+    while (
+      _prefetchedMediaCache.size > _PREFETCH_CACHE_MAX_ENTRIES ||
+      _prefetchedMediaBytes > _PREFETCH_CACHE_MAX_BYTES
+    ) {
+      const oldestKey = _prefetchedMediaCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      _evictPrefetchedMediaEntry(oldestKey);
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // ============================================================================
@@ -622,8 +759,7 @@ class EventBus {
       }
       this._es = null;
     }
-    const url = _authToken ? `/api/events?token=${encodeURIComponent(_authToken)}` : "/api/events";
-    const es = new EventSource(url);
+    const es = new EventSource("/api/events");
     this._es = es;
 
     es.onopen = () => {
@@ -862,7 +998,6 @@ export const store = {
     llm_api_key_masked: "",
     use_overlap_detector: true,
     use_singing_detector: true,
-    branch_validation: false,
     export_all_sentences: false,
     export_video_clips: false,
     export_sample_rate: 16000,
@@ -2717,6 +2852,11 @@ const _ctx = {
   videoSliceUrl,
   waveformUrl,
   backgroundUrl,
+  prefetchMedia,
+  resolvePrefetchedMediaUrl,
+  clearPrefetchedMediaCache,
+  retainPrefetchedMediaUrl,
+  releasePrefetchedMediaUrl,
   APPEARANCE_DEFAULTS,
   CONTRAST_TEXT_LIGHT,
   CONTRAST_TEXT_DARK,

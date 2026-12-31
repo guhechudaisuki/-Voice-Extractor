@@ -302,6 +302,13 @@ def _is_launcher_module(rel: str) -> bool:
     return rel == rel.lower() and rel.startswith("launcher/") and rel.endswith(".py")
 
 
+def _is_launcher_hash_target(rel: str) -> bool:
+    # The 1.4.0 shell skips only non-Python web assets when building its import list.
+    if rel.startswith("launcher/web/"):
+        return not rel.lower().endswith(".py")
+    return _is_launcher_module(rel)
+
+
 def _syncable_resource(rel: str) -> bool:
     key = _resource_key(rel)
     return (key not in SKIP_MANIFEST_SYNC_FILES and key not in PROTECTED_RESOURCE_FILES
@@ -1506,7 +1513,7 @@ def _commit_update_metadata(root: Path, plan: UpdatePlan, exe_swapped: bool, pen
                 stat_cache[key] = [st.st_size, st.st_mtime_ns, verified[rel]]
             elif isinstance(prior, list) and prior[:2] == [st.st_size, st.st_mtime_ns]:
                 stat_cache[key] = prior
-            if _is_launcher_module(rel):
+            if _is_launcher_hash_target(rel):
                 launcher_hashes[rel] = str(plan.manifest["files"][rel]["sha256"]).lower()
 
     res_arch = plan.manifest.get("resource_archive")

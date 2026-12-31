@@ -7,7 +7,8 @@ import math
 
 import torch
 
-from .model_pool import ModelPool, cuda_with_fp32_retry, is_memory_error
+from .model_pool import (ModelPool, adaptive_batch_size, batch_size_for_length, cuda_with_fp32_retry,
+                         is_memory_error, reduced_batch_budget, run_single_torch_cpu)
 from .types import CandidateSentence
 
 LOGGER = logging.getLogger(__name__)
@@ -35,7 +36,7 @@ def pooled_features_batch(
     processor,
     device,
     waves: list[torch.Tensor],
-    batch_size: int = 32,
+    batch_size: int | None = None,
 ) -> torch.Tensor:
     cur_device = torch.device('cpu' if getattr(encoder, '_local_force_cpu_fallback', False) else device)
     if not waves:
@@ -46,11 +47,12 @@ def pooled_features_batch(
         groups.setdefault(flat.numel(), []).append((idx, flat))
     outputs: list[torch.Tensor | None] = [None] * len(waves)
 
-    def infer(fp32):
-        if fp32 and cur_device.type == 'cuda' and not getattr(encoder, '_local_disable_cudnn', False):
+    def infer(fp32, target=None):
+        target = cur_device if target is None else target
+        if fp32 and target.type == 'cuda' and not getattr(encoder, '_local_disable_cudnn', False):
             encoder.float()
         output = encoder.wavlm(
-            data.input_values.to(cur_device, dtype=torch.float32),
+            data.input_values.to(target, dtype=torch.float32),
             output_hidden_states=encoder.config.use_weighted_layer_sum,
             return_dict=True,
         )
@@ -68,11 +70,15 @@ def pooled_features_batch(
             dim=-1,
         )
         if not bool(torch.isfinite(pooled).all()):
-            raise RuntimeError(f'WavLM 局部身份特征在 {cur_device} 上含 NaN/Inf')
+            raise RuntimeError(f'WavLM 局部身份特征在 {target} 上含 NaN/Inf')
         return pooled
 
-    for group in groups.values():
-        step = max(1, int(batch_size))
+    base_step = (adaptive_batch_size(cur_device, 32, tier_8gb=64, tier_16gb=96, tier_24gb=128)
+                 if batch_size is None else max(1, int(batch_size)))
+    for length, group in sorted(groups.items(), reverse=True):
+        step = base_step
+        if batch_size is None and cur_device.type == 'cuda':
+            step = batch_size_for_length(step, length, getattr(encoder, '_oom_sample_budget', None))
         offset = 0
         while offset < len(group):
             chunk = group[offset : offset + step]
@@ -94,16 +100,21 @@ def pooled_features_batch(
                         LOGGER.warning('WavLM 局部身份特征禁用 cuDNN 后仍异常，永久切换至 FP32 CPU：%s', err)
                     pooled = None
                 if pooled is None:
-                    if oom and step > 1:
-                        ModelPool._release_cuda_cache()
-                        step = max(1, step // 2)
+                    if oom and len(chunk) > 1:
+                        step = ModelPool._halve_cuda_batch(len(chunk), 'WavLM 局部身份特征')
+                        encoder._oom_sample_budget = reduced_batch_budget(
+                            getattr(encoder, '_oom_sample_budget', None), step, length)
                         continue
-                    encoder.to("cpu", dtype=torch.float32)
-                    cur_device = torch.device("cpu")
-                    if not oom:
+                    if oom:
+                        pooled, cur_device = run_single_torch_cpu(
+                            encoder, cur_device, 'WavLM 局部身份特征', lambda cpu: infer(True, cpu))
+                    else:
+                        encoder.to("cpu", dtype=torch.float32)
+                        cur_device = torch.device("cpu")
                         encoder._local_force_cpu_fallback = True
-                    ModelPool._release_cuda_cache()
-            if cur_device.type == 'cpu':
+                        ModelPool._release_cuda_cache()
+                        pooled = infer(True)
+            else:
                 pooled = infer(True)
             for (orig_idx, _), vec in zip(chunk, pooled):
                 outputs[orig_idx] = vec
@@ -117,7 +128,7 @@ def score_window(models: tuple, wave: torch.Tensor) -> float:
 
 
 @torch.no_grad()
-def score_windows(models: tuple, waves: list[torch.Tensor], batch_size: int = 32) -> list[float]:
+def score_windows(models: tuple, waves: list[torch.Tensor], batch_size: int | None = None) -> list[float]:
     if not waves:
         return []
     encoder, processor, classifier, _threshold, device = models
@@ -171,7 +182,8 @@ def reference_conditioned_classifier(encoder, processor, device, paths, *, calib
             ref_slices.append(wave[offset:offset+28800])
     if not ref_slices:
         raise ValueError('参考音频没有可用的声纹特征')
-    pooled_all = pooled_features_batch(encoder, processor, device, ref_slices, batch_size=16)
+    ref_batch = adaptive_batch_size(device, 16, tier_8gb=32, tier_16gb=48, tier_24gb=64)
+    pooled_all = pooled_features_batch(encoder, processor, device, ref_slices, batch_size=ref_batch)
     width = pooled_all.shape[-1] // 3
     encoder.feature_extractor.to(pooled_all.device)
     vectors = [

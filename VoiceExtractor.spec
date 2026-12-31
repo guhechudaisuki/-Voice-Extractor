@@ -67,6 +67,7 @@ a = Analysis(
         "launcher.media_probe",
         "extractor",
         "extractor.asr_backend",
+        "extractor.asr_transport",
         "extractor.whisper_vulkan",
         "extractor.sensevoice_onnx",
         "extractor.languages",

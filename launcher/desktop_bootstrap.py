@@ -123,6 +123,7 @@ COMPONENTS = (
             DirectFile(
                 "HP2_all_vocals.pth",
                 "https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main/uvr5_weights/HP2_all_vocals.pth?download=true",
+                "39796caa5db18d7f9382d8ac997ac967bfd85f7761014bb807d2543cc844ef05",
             ),
         ),
         check_file="HP2_all_vocals.pth",
@@ -137,6 +138,7 @@ COMPONENTS = (
             DirectFile(
                 "pretrained_eres2netv2w24s4ep4.ckpt",
                 "https://huggingface.co/lj1995/GPT-SoVITS/resolve/main/sv/pretrained_eres2netv2w24s4ep4.ckpt?download=true",
+                "4f5a0bf73c61eb41b174e1bb54e7ee3c83233892be8e0af1f187024e8e581a35",
             ),
         ),
         check_file="pretrained_eres2netv2w24s4ep4.ckpt",
@@ -167,10 +169,12 @@ COMPONENTS = (
             DirectFile(
                 "config.json",
                 "https://huggingface.co/microsoft/wavlm-base-plus-sv/resolve/feb593a6c23c1cc3d9510425c29b0a14d2b07b1e/config.json?download=true",
+                "c6ac8c0ce55b18d4612677931036fe5ce78093e87361c552a173f00a0bb07514",
             ),
             DirectFile(
                 "preprocessor_config.json",
                 "https://huggingface.co/microsoft/wavlm-base-plus-sv/resolve/feb593a6c23c1cc3d9510425c29b0a14d2b07b1e/preprocessor_config.json?download=true",
+                "99272fe8ccfab114b68b478681ea47ee3a1ce62bb788cb92dd6e4f69fb1f1da2",
             ),
             DirectFile(
                 "pytorch_model.bin",
@@ -226,6 +230,7 @@ COMPONENTS = (
             DirectFile(
                 "class_labels_indices.csv",
                 f"{REPO_RAW}/models/panns/class_labels_indices.csv",
+                "cdd1049833c4b86127c2773ac0d14a2754b6a6d0d1798002ed5c66e699708429",
                 fallback_urls=("https://storage.googleapis.com/us_audioset/youtube_corpus/v1/csv/class_labels_indices.csv",),
             ),
         ),
@@ -343,9 +348,15 @@ COMPONENTS = (
     ),
     ComponentSpec(
         "sensevoice_small", "SenseVoiceSmall ONNX（中粤英日韩）", "model/stt/sensevoice-small-onnx",
-        "direct", 230, tuple(DirectFile(name, "https://huggingface.co/csukuangfj/"
-                                      "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/"
-                                      f"{name}?download=true") for name in ("model.int8.onnx", "tokens.txt")),
+        "direct", 230, tuple(
+            DirectFile(name, "https://huggingface.co/csukuangfj/"
+                       "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/"
+                       f"{name}?download=true", digest)
+            for name, digest in (
+                ("model.int8.onnx", "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51"),
+                ("tokens.txt", "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc"),
+            )
+        ),
         check_file="model.int8.onnx", optional=True,
     ),
 )

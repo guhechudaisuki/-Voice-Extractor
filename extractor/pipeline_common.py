@@ -121,8 +121,7 @@ class PipelineOptions:
     # rescue a stem rejection after singing/overlap gates have passed.
     use_raw_speaker_rescue: bool = True
     export_all_sentences: bool = False
-    # Optional extra validation after each track's continuous decoder.
-    # Disabled: preserve the direct union of the two selected timelines.
+    # Deprecated. Old scripts and batch checkpoints can still supply this field.
     branch_validation: bool = False
     export_video_clips: bool = False
     export_sample_rate: int = 16000
@@ -152,6 +151,7 @@ class PipelineOptions:
     use_llm_correction: bool = False
 
     def __post_init__(self) -> None:
+        self.branch_validation = False
         if self.asr_engine not in ASR_ENGINES:
             raise ValueError("未知 ASR 引擎")
         if self.asr_model_path:

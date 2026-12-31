@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import http.client
+from importlib.util import find_spec
 import json
 import logging
 import os
@@ -10,15 +11,14 @@ import socket
 import time
 from urllib import error, parse, request
 
+from .asr_transport import (
+    _NoRedirect, _multipart, _timed_words, _wav, parse_verbose_json, samples_to_wav16k_bytes,
+)
 from .languages import (
     normalize_stt_language, normalize_transcript_punctuation, resolve_detected_language, whisper_punctuation_prompt,
 )
 from .model_pool import MODEL_POOL, resource_key
 from .types import CandidateSentence, TimeSpan
-from .whisper_vulkan import (
-    WhisperVulkanServer, _multipart, _NoRedirect, _wav, parse_verbose_json, resolve_ggml_model,
-    resolve_vulkan_runtime, samples_to_wav16k_bytes,
-)
 
 
 LOGGER = logging.getLogger(__name__)
@@ -38,6 +38,14 @@ ASR_PRESETS = {
     "funasr_paraformer": dict(engine="funasr", model_id="iic/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-pytorch",
                               component_key="paraformer_model"),
 }
+
+# The cloud package omits the desktop-only whisper.cpp server.
+_HAS_VULKAN = find_spec(f"{__package__}.whisper_vulkan") is not None
+if _HAS_VULKAN:
+    from .whisper_vulkan import WhisperVulkanServer, resolve_ggml_model, resolve_vulkan_runtime
+else:
+    ASR_ENGINES = tuple(engine for engine in ASR_ENGINES if engine != "whisper_vulkan")
+    ASR_PRESETS = {name: preset for name, preset in ASR_PRESETS.items() if preset["engine"] in ASR_ENGINES}
 
 
 def _hf_weights(directory: Path) -> bool:
@@ -81,10 +89,13 @@ def detect_local_asr_engine(model_path: str | Path) -> str:
             return "funasr"
         if _snapshot(directory, _hf_weights):
             return "transformers"
-        if any(item.is_file() for pattern in ("ggml-*.bin", "*.gguf") for item in directory.glob(pattern)):
+        if _HAS_VULKAN and any(
+                item.is_file() for pattern in ("ggml-*.bin", "*.gguf") for item in directory.glob(pattern)):
             return "whisper_vulkan"
-    elif model_path and directory.suffix.lower() in (".bin", ".gguf") and directory.is_file():
+    elif _HAS_VULKAN and model_path and directory.suffix.lower() in (".bin", ".gguf") and directory.is_file():
         return "whisper_vulkan"
+    if not _HAS_VULKAN:
+        raise ValueError(f"无法识别本地 ASR 模型目录格式：{directory}，请指定 Whisper、SenseVoice、FunASR 或 HF 模型目录")
     raise ValueError(f"无法识别本地 ASR 模型格式：{directory}，请指定 Whisper、SenseVoice、FunASR、HF 目录或 GGML 模型")
 
 
@@ -136,7 +147,7 @@ def resolve_asr_model(engine, model, model_path=""):
         if Path(model).expanduser().exists():
             model_path = model
     if model == "custom" and not model_path:
-        raise ValueError("请指定自定义 ASR 模型文件或目录")
+        raise ValueError("请指定自定义 ASR 模型文件或目录" if _HAS_VULKAN else "请指定自定义 ASR 模型目录")
     if engine == "auto":
         engine = detect_local_asr_engine(model_path) if model_path else ASR_PRESETS.get(model, {}).get("engine")
     if engine == "whisper":

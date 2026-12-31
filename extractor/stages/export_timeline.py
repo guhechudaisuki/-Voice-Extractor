@@ -103,7 +103,14 @@ def union_selected(first, second, *, change_points=()):
     return output, audit
 
 
-def attach_transcripts(candidates, fragments, *, forced_language=None):
+def normalize_candidate_punctuation(candidates):
+    for candidate in candidates:
+        if candidate.text:
+            candidate.text = candidate.whisper_text = normalize_transcript_punctuation(
+                candidate.text, candidate.language)
+
+
+def attach_transcripts(candidates, fragments, *, forced_language=None, normalize_punctuation: bool = True):
     """Attach actual ASR text/words by input index; keep every audio fence."""
     from .s06_transcription import S06TranscriptionMethods
     from ..pipeline_common import _language_from_text
@@ -126,11 +133,11 @@ def attach_transcripts(candidates, fragments, *, forced_language=None):
         cleaned = text.strip()
         base_lang = languages.most_common(1)[0][0] if languages else "auto"
         candidate.language = _language_from_text(cleaned, base_lang, forced_language=forced_language)
-        if cleaned:
-            cleaned = normalize_transcript_punctuation(cleaned, candidate.language)
         candidate.text = candidate.whisper_text = cleaned
+        if normalize_punctuation:
+            normalize_candidate_punctuation((candidate,))
         candidate.diagnostics.update(
-            transcript_pending=not bool(cleaned),
+            transcript_pending=not bool(candidate.text),
             stt_fragment_count=len(kept_parts),
             word_timestamps=[
                 word for part in kept_parts for word in part.diagnostics.get("word_timestamps", ())
@@ -139,4 +146,4 @@ def attach_transcripts(candidates, fragments, *, forced_language=None):
     return candidates
 
 
-__all__ = ["union_selected", "refine_direct_selections", "attach_transcripts"]
+__all__ = ["union_selected", "refine_direct_selections", "attach_transcripts", "normalize_candidate_punctuation"]

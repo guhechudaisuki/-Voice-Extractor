@@ -1,4 +1,4 @@
-"""One continuous identity decoder followed by exact-interval certification."""
+"""Select a speaker timeline from continuous identity evidence."""
 from dataclasses import dataclass, field, replace
 import hashlib
 from pathlib import Path
@@ -182,14 +182,11 @@ class ContinuousIdentityStage(Stage[IdentityInput, IdentityOutput]):
             'speech_ratio':speech_ratio(value.vad,s.start,s.end),
             'speech_seconds':speech_ratio(value.vad,s.start,s.end)*s.duration}) for s in value.spans]
         value.progress(.63, f'连续证据场：登记 {len(proposals)} 个独立区间')
-        direct_enforce = (
-            not getattr(p.options, 'branch_validation', True)
-            and getattr(p.options, 'cluster_identity_mode', '') == 'enforce'
-        )
+        mode = p.options.cluster_identity_mode
         scored = []
         accepted = certify_exact(p,proposals,value.rejected,value.verifier,value.profile,
             value.waveform,value.exclusions,ledger=ledger,origin='initial_exact_audio',
-            scored=scored,fast_direct=direct_enforce)
+            scored=scored, fast_direct=mode == 'enforce')
         record_step('initial_exact', accepted)
         from .sentence_recovery import recover_sentences
         analysis_spans = recover_sentences(value,accepted,scored,ledger)
@@ -197,7 +194,6 @@ class ContinuousIdentityStage(Stage[IdentityInput, IdentityOutput]):
         # TemporalMiner uses EpisodeManifold for reference/rival relations and
         # IdentityTrajectory for multiscale decoding. No earlier heuristic
         # rescue may promote a candidate around this one shared field.
-        mode = p.options.cluster_identity_mode
         cluster_accepted, cluster_rejected = accepted, value.rejected
         if mode == 'audit':
             # The gate also annotates whole-sentence protection and identity conflicts.
@@ -212,63 +208,9 @@ class ContinuousIdentityStage(Stage[IdentityInput, IdentityOutput]):
             p._cluster_accepted_spans = None
             p._last_episode_cross_vectors = ()
             p._last_episode_cross_context = None
-        if not getattr(p.options, 'branch_validation', True):
-            # Selection is explicit export policy, not an invented acoustic
-            # certificate. Off/audit retain the independently accepted path;
-            # enforce uses the continuous decoder's own selected intervals.
-            record_step('direct_timeline_selection', accepted)
-            p._trace_spans('identity_accepted_before_stt', accepted)
-            if p._stage_audit is not None:
-                p._stage_audit['candidate_ledger'] = ledger.to_dict()
-            return IdentityOutput(sorted(accepted,key=lambda c:(c.start,c.end)),ledger)
-        p._apply_user_marked_exclusions(accepted,value.rejected,
-            [TimeSpan(*s) for s in p.options.user_excluded_spans],value.verifier,
-            value.profile,value.waveform,value.exclusions,p.options.speaker_threshold)
-        record_step('user_exclusions', accepted)
-        p._enforce_atomic_boundaries(accepted,value.rejected,value.verifier,value.profile,
-                                    value.waveform,value.exclusions)
-        record_step('atomic_boundaries', accepted)
-        models = p._ensure_tail_scorer()
-        if models is not None and p._local_identity_reject_threshold is not None:
-            from ..local_identity_classifier import audit_candidates
-            _, trims = audit_candidates(accepted,value.rejected,value.waveform,
-                lambda wave: p._score_local_window(models,wave),p._local_identity_reject_threshold,
-                model_sha256=p._local_identity_model_sha256)
-            # Trims are proposals only. The same exact-audio gate sees them.
-            accepted.extend(CandidateSentence(*t['span'],'',diagnostics={'classifier_veto_trim':{
-                'parent_span': t['parent_span'], 'kept_span':t['span']}}) for t in trims)
-        record_step('local_classifier', accepted)
-        accepted = certify_exact(p,accepted,value.rejected,value.verifier,value.profile,
-            value.waveform,value.exclusions,ledger=ledger)
-        record_step('exact_after_guards', accepted)
-        from ..sentence_continuity import merge_certified_contiguous
-        from ..utterance_assembly import gap_verifier
-        regions = ((p._cluster_report or {}).get('diagnostics', {}).get('trajectory_spans', ())
-                   if mode == 'enforce' else ())
-        blocked = [(s.start,s.end) for s in p._raw_blocked_spans]
-        parts = list(accepted)
-        merged = merge_certified_contiguous(parts,regions=regions,blocked=blocked,
-            maximum_seconds=min(20.,p.options.max_sentence_seconds),
-            maximum_gap_seconds=p.options.silence_split_seconds,
-            gap_verified=gap_verifier(value.waveform,regions=regions,sources=parts,blocked=blocked))
-        accepted = []
-        original_ids = {id(c) for c in parts}
-        for candidate in merged:
-            if id(candidate) in original_ids:
-                accepted.append(candidate)
-                continue
-            checked = certify_exact(p,[candidate],value.rejected,value.verifier,value.profile,
-                value.waveform,value.exclusions,ledger=ledger,origin='joined_exact_audio')
-            accepted.extend(checked or [c for c in parts
-                if candidate.start <= c.start and c.end <= candidate.end])
-        record_step('contiguous_merge', accepted)
-        p._refine_cropped_sentences(accepted,value.waveform,p._raw_blocked_spans)
-        accepted = certify_exact(p,accepted,value.rejected,value.verifier,value.profile,
-            value.waveform,value.exclusions,ledger=ledger,origin='pre_stt_exact_audio')
-        record_step('pre_stt_exact', accepted)
-        p._filter_pitch_register(accepted,value.rejected,value.waveform)
-        record_step('pitch_filter', accepted)
-        p._trace_spans('identity_accepted_before_stt',accepted)
+        # Off and audit keep the independent speaker decisions. Enforce uses the decoder's selection.
+        record_step('direct_timeline_selection', accepted)
+        p._trace_spans('identity_accepted_before_stt', accepted)
         if p._stage_audit is not None:
             p._stage_audit['candidate_ledger'] = ledger.to_dict()
-        return IdentityOutput(sorted(accepted,key=lambda c:(c.start,c.end)),ledger)
+        return IdentityOutput(sorted(accepted, key=lambda c: (c.start, c.end)), ledger)

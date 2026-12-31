@@ -18,7 +18,7 @@ TEXT_SUBTITLE_CODECS: dict[str, str] = {
     "text": ".srt",
 }
 
-CONTAINER_MEDIA_SUFFIXES = {".mkv", ".mp4", ".m4v", ".mov", ".webm", ".avi", ".ts", ".m2ts"}
+CONTAINER_MEDIA_SUFFIXES = {".mkv", ".mp4", ".m4v", ".mov", ".webm", ".avi", ".ts", ".m2ts", ".vob", ".mpg", ".mpeg"}
 
 _COMMENTARY_MARKERS = re.compile(
     r"\b(?:commentary|cast|director|staff|audio description)\b"

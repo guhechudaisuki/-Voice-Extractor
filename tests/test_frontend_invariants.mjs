@@ -88,6 +88,7 @@ class Control {
     };
   }
   appendChild(child) { return this.insertBefore(child, null); }
+  append(...nodes) { for (const node of nodes) this.appendChild(node); }
   insertBefore(child, before) {
     // 虚拟列表保留编辑行，只把模板片段中的相邻行移入列表。
     const nodes = child.tagName === "#DOCUMENT-FRAGMENT" ? child.children.splice(0) : [child];
@@ -368,7 +369,7 @@ const app = await import(moduleUrl("app.js", [
 ]));
 const { initReviewView } = await import(reviewUrl);
 const { initExtractView } = await import(extractUrl);
-const { initSettingsView, openRuntimeSwitchModal, renderSetupGate } = await import(settingsUrl);
+const { initSettingsView, openRuntimeSwitchModal, openUpdaterModal, renderSetupGate } = await import(settingsUrl);
 
 function modalHost() {
   return {
@@ -428,12 +429,13 @@ function harness() {
   ]);
   async function request(method, path, body) {
     const key = method + " " + path.split("?")[0];
-    calls.push({ key, body });
+    calls.push({ key, path, body });
     if (!routes.has(key)) return unexpectedRequest(key);
-    return routes.get(key)(body);
+    return routes.get(key)(body, path);
   }
   const ctx = {
     ...app._ctx,
+    prefetchMedia: () => Promise.resolve(false),
     store: {
       ...app.store, bootstrap: {}, activeView: "extract",
       settings: {
@@ -3032,6 +3034,870 @@ await check("应用设置串行提交，前一笔失败后仍持久化后一笔�
     app.api.post = post;
     app.store.settings = settings;
   }
+});
+
+await check("Batch 2D #9 标注 409 冲突最多尝试 5 次（首次 + 4 次退避合并），切批时中止退避重试", async () => {
+  const h = review();
+  const delays = [];
+  h.ctx.sleep = (ms) => {
+    delays.push(ms);
+    return Promise.resolve();
+  };
+  h._applyBatchDetail({ ...h.state.detail, review_revision: 1 }, { keepSpeaker: true, keepOrdinal: 1 });
+  await h.edit("连续冲突本地稿");
+
+  let serverRev = 1;
+  h.routes.set("GET /api/batches/A", () => ({
+    ...h.state.detail,
+    review_revision: serverRev,
+    reviews: { 2: { ordinal: 2, filename: "2.wav", revised_text: "服务端版本" + serverRev } },
+  }));
+  h.routes.set(reviewPost, ({ base_revision }) => {
+    if (base_revision < 5) {
+      serverRev = base_revision + 1;
+      throw Object.assign(new Error("标注版本冲突"), { status: 409, code: "review_conflict" });
+    }
+    return { review_revision: 6 };
+  });
+
+  assert.deepEqual(await h.$("exp-save-review-btn").fire("click"), [true]);
+  assert.deepEqual(delays, [60, 120, 220, 350]);
+  assert.deepEqual(h.requests(reviewPost).map((p) => p.base_revision), [1, 2, 3, 4, 5]);
+  assert.equal(h.requests("GET /api/batches/A").length, 4);
+  assert.equal(h.requests(reviewPost)[4].reviews[1].revised_text, "连续冲突本地稿");
+  assert.equal(h.requests(reviewPost)[4].reviews[2].revised_text, "服务端版本5");
+  assert.equal(h.state.reviewRevision, 6);
+  assert.equal(h.sync.dirtyOrdCount, 0);
+
+  // 连续 5 次均冲突时在第 5 次后报错并保留本地脏数据。
+  delays.length = 0;
+  await h.edit("全部冲突保留稿");
+  h.routes.set("GET /api/batches/A", () => ({
+    ...h.state.detail,
+    review_revision: ++serverRev,
+  }));
+  h.routes.set(reviewPost, () => {
+    throw Object.assign(new Error("标注版本冲突"), { status: 409, code: "review_conflict" });
+  });
+  assert.deepEqual(await h.$("exp-save-review-btn").fire("click"), [false]);
+  assert.deepEqual(delays, [60, 120, 220, 350]);
+  assert.equal(h.requests(reviewPost).length, 10);
+  assert.equal(h.requests("GET /api/batches/A").length, 8);
+  assert.equal(h.$("rev-save-status").textContent, "保存冲突");
+  assert.ok(h.messages.some((m) => m.level === "error" && /标注保存冲突/.test(m.message)));
+  assert.equal(h.state.reviews[1].revised_text, "全部冲突保留稿");
+  assert.equal(h.sync.isOrdDirty(1), true);
+
+  // 退避等待期间切换批次，唤醒后不再拉取旧批次详情或继续提交。
+  const wait = deferred();
+  const msgCountBefore = h.messages.length;
+  h.ctx.sleep = (ms) => {
+    delays.push(ms);
+    return wait.promise;
+  };
+  const saving = h.sync.saveNow(true);
+  await tick();
+  assert.equal(h.requests(reviewPost).length, 11);
+  assert.equal(h.requests("GET /api/batches/A").length, 8);
+  h.state.currentBatch = "B";
+  wait.resolve();
+  assert.equal(await saving, false);
+  assert.equal(h.requests("GET /api/batches/A").length, 8);
+  assert.equal(h.requests(reviewPost).length, 11);
+  assert.equal(h.messages.length, msgCountBefore);
+});
+
+await check("Batch 2D #12 媒体、波形、背景与 SSE URL 不再拼接明文 ?token=，API 仍携带 X-VE-Token", async () => {
+  const prevLocation = window.location;
+  const prevHistory = window.history;
+  const prevEventSource = globalThis.EventSource;
+  const prevFetch = globalThis.fetch;
+  const prevCloseFlush = window.__veStartCloseFlush;
+  const prevCtxListeners = new Set(window.listeners.get("contextmenu"));
+  const prevKeyListeners = new Set(window.listeners.get("keydown"));
+  const replaced = [];
+  const sseUrls = [];
+  const fetches = [];
+  let tokenApp = null;
+  try {
+    window.location = { search: "?token=ve-secret-token&view=review", pathname: "/studio", hash: "#top" };
+    window.history = { replaceState: (_state, _title, url) => replaced.push(url) };
+    const appSource = rewriteImports(
+      "app.js",
+      sources.get("app.js").replace("\nboot();", "\nexport { EventBus };"),
+      new Map()
+    );
+    tokenApp = await import(
+      "data:text/javascript;base64," + Buffer.from(appSource + "\n// token-url-audit\n").toString("base64")
+    );
+    assert.equal(tokenApp.getAuthToken(), "ve-secret-token");
+    assert.deepEqual(replaced, ["/studio?view=review#top"]);
+
+    const urls = [
+      tokenApp.mediaUrl("A/1.wav"),
+      tokenApp.mediaSliceUrl("A/stem.wav", 1.25, 3.5),
+      tokenApp.videoSliceUrl("A/1.mp4", 1.25, 3.5),
+      tokenApp.waveformUrl("A/1.wav", 520, 0.5, 2.5),
+      tokenApp.backgroundUrl(7),
+    ];
+    for (const url of urls) {
+      assert.doesNotMatch(url, /(?:^|[?&])token=/i, url);
+      assert.ok(!url.includes("ve-secret-token"), url);
+    }
+    assert.equal(tokenApp.backgroundUrl(7), "/api/background?v=7");
+
+    globalThis.EventSource = class extends Control {
+      constructor(url) {
+        super("es");
+        sseUrls.push(url);
+      }
+      close() {}
+    };
+    new tokenApp.EventBus().connect();
+    assert.deepEqual(sseUrls, ["/api/events"]);
+
+    globalThis.fetch = async (path, init) => {
+      fetches.push({ path, init });
+      if (path === "/api/settings") {
+        return { ok: true, status: 200, json: async () => ({ ok: true, data: { ok: 1 } }) };
+      }
+      if (path === "/api/media?path=A%2F2.wav") {
+        return { ok: true, status: 200, arrayBuffer: async () => new ArrayBuffer(8) };
+      }
+      if (path === "/api/media?path=missing.wav") {
+        return { ok: false, status: 404 };
+      }
+      throw new Error("network aborted");
+    };
+    const settings = await tokenApp.api.get("/api/settings");
+    assert.deepEqual(settings, { ok: 1 });
+    assert.equal(fetches[0].init.headers["X-VE-Token"], "ve-secret-token");
+    assert.equal(fetches[0].init.credentials, "same-origin");
+
+    const ac = new AbortController();
+    assert.equal(await tokenApp.prefetchMedia("/api/media?path=A%2F2.wav", { signal: ac.signal }), true);
+    assert.equal(fetches[1].init.method, "GET");
+    assert.equal(fetches[1].init.credentials, "same-origin");
+    assert.equal(fetches[1].init.priority, "low");
+    assert.equal(fetches[1].init.signal, ac.signal);
+    assert.equal(await tokenApp.prefetchMedia("/api/media?path=missing.wav"), false);
+    assert.equal(await tokenApp.prefetchMedia("/api/media?path=broken.wav"), false);
+  } finally {
+    tokenApp?.clearPrefetchedMediaCache?.();
+    window.location = prevLocation;
+    if (prevHistory === undefined) delete window.history;
+    else window.history = prevHistory;
+    if (prevEventSource === undefined) delete globalThis.EventSource;
+    else globalThis.EventSource = prevEventSource;
+    globalThis.fetch = prevFetch;
+    window.__veStartCloseFlush = prevCloseFlush;
+    for (const fn of [...(window.listeners.get("contextmenu") || [])]) {
+      if (!prevCtxListeners.has(fn)) window.removeEventListener("contextmenu", fn);
+    }
+    for (const fn of [...(window.listeners.get("keydown") || [])]) {
+      if (!prevKeyListeners.has(fn)) window.removeEventListener("keydown", fn);
+    }
+  }
+});
+
+await check("Batch 2D #13 更新弹窗提供校验并修复程序文件入口，支持无损提示与损坏一键修复", async () => {
+  const h = harness();
+  const baseModal = modalHost();
+  const origOpen = baseModal.open.bind(baseModal);
+  baseModal.open = (options) => {
+    const handle = origOpen(options);
+    handle.body = new ReviewMarkup("div");
+    handle.body.innerHTML = options.bodyHtml || "";
+    handle.footer = new ReviewMarkup("div");
+    return handle;
+  };
+  h.ctx.modal = baseModal;
+  const getPaths = [];
+  const baseInfo = {
+    has_update: false,
+    has_code_update: false,
+    is_newer_version: false,
+    current_version: "1.4.1",
+    current_build: 141,
+    remote_version: "1.4.1",
+    remote_build: 141,
+    runtime_migration: null,
+  };
+  let nextReply = () => ({ ...baseInfo });
+  h.routes.set("GET /api/updates/check", (_body, path) => {
+    getPaths.push(path);
+    return nextReply(path);
+  });
+  h.routes.set("POST /api/updates/apply", () => ({ started: true }));
+
+  // Case 1：普通检查已是最新 -> 底部包含「校验并修复程序文件」和「重新检查」
+  await openUpdaterModal(h.ctx);
+  const { handle } = h.ctx.modal;
+  assert.deepEqual(getPaths, ["/api/updates/check"]);
+  assert.equal(handle.body.querySelector(".updater-uptodate-title").textContent, "当前已是最新版本");
+  const findFooterBtn = (id) => handle.footer.children.find((btn) => btn.id === id);
+  const repairBtn1 = findFooterBtn("upd-repair-btn");
+  const recheckBtn1 = findFooterBtn("upd-recheck-btn");
+  assert.equal(repairBtn1?.textContent, "校验并修复程序文件");
+  assert.equal(recheckBtn1?.textContent, "重新检查");
+
+  // 点击校验修复 -> 展示完整性校验加载文案，无差异时提示程序文件完整无损
+  const intactDeferred = deferred();
+  nextReply = () => intactDeferred.promise;
+  const checkingIntact = repairBtn1.fire("click");
+  assert.equal(handle.body.querySelector(".updater-loading-text").textContent, "正在校验本地程序文件完整性…");
+  intactDeferred.resolve({ ...baseInfo });
+  await checkingIntact;
+  assert.equal(getPaths.at(-1), "/api/updates/check?repair=1");
+  assert.equal(
+    handle.body.querySelector(".updater-uptodate-title").textContent,
+    "程序文件完整无损（所有受管文件校验通过）"
+  );
+
+  // Case 2：代码最新但显卡驱动告警阻断运行库升级 -> 同样保留校验并修复按钮且无损提示清晰
+  const driverWarnInfo = {
+    ...baseInfo,
+    runtime_migration: {
+      from_profile: "cu118",
+      to_profile: "cu128",
+      driver_warning: "请先升级 NVIDIA 驱动至 570 以上",
+    },
+  };
+  nextReply = () => driverWarnInfo;
+  await findFooterBtn("upd-recheck-btn").fire("click");
+  assert.equal(handle.body.querySelector(".updater-uptodate-title").textContent, "程序代码已是最新版本");
+  const repairBtn2 = findFooterBtn("upd-repair-btn");
+  assert.equal(repairBtn2?.textContent, "校验并修复程序文件");
+  await repairBtn2.fire("click");
+  assert.equal(getPaths.at(-1), "/api/updates/check?repair=1");
+  assert.equal(
+    handle.body.querySelector(".updater-uptodate-title").textContent,
+    "程序文件完整无损（所有受管文件校验通过）"
+  );
+
+  // Case 4：repair=1 检测到损坏/缺失文件 -> 复用更新详情与一键应用修复流程
+  nextReply = () => ({
+    ...baseInfo,
+    has_update: true,
+    has_code_update: true,
+    is_newer_version: false,
+    download_size: "18.2 KB",
+    changed_files: [{ path: "launcher/web/app.js", action: "repair" }],
+    removed_files: [],
+    changelog: [],
+  });
+  await findFooterBtn("upd-repair-btn").fire("click");
+  assert.equal(getPaths.at(-1), "/api/updates/check?repair=1");
+  assert.equal(
+    handle.body.querySelector(".updater-header-title").textContent,
+    "检测到缺失或损坏的程序文件，可一键修复"
+  );
+  assert.ok(handle.body.innerHTML.includes("launcher/web/app.js"));
+  const applyRestartBtn = handle.footer.children.at(-1);
+  await applyRestartBtn.fire("click");
+  assert.deepEqual(h.requests("POST /api/updates/apply"), [
+    { relaunch: true, apply_runtime_migration: false, allow_repair: true },
+  ]);
+  handle.close();
+});
+
+await check("Batch 2 审查修复 P1-3/P2-2/P2-3：更新弹窗透传 allow_repair、运行库分支保留修复入口、未校验不误报无损", async () => {
+  const makeUpdaterHarness = () => {
+    const h = harness();
+    const baseModal = modalHost();
+    const origOpen = baseModal.open.bind(baseModal);
+    baseModal.open = (options) => {
+      const handle = origOpen(options);
+      handle.body = new ReviewMarkup("div");
+      handle.body.innerHTML = options.bodyHtml || "";
+      handle.footer = new ReviewMarkup("div");
+      return handle;
+    };
+    h.ctx.modal = baseModal;
+    return h;
+  };
+
+  const h = makeUpdaterHarness();
+  const getPaths = [];
+  const baseInfo = {
+    has_update: false,
+    has_code_update: false,
+    is_newer_version: false,
+    current_version: "1.4.2",
+    current_build: 142,
+    remote_version: "1.4.1",
+    remote_build: 141,
+    runtime_migration: null,
+  };
+  let nextCheckReply = () => ({ ...baseInfo, repair_mode: false, repair_verified: false });
+  let nextApplyReply = () => ({ started: true });
+  h.routes.set("GET /api/updates/check", (_body, path) => {
+    getPaths.push(path);
+    return nextCheckReply(path);
+  });
+  h.routes.set("POST /api/updates/apply", (body) => nextApplyReply(body));
+
+  // P2-3：普通检查返回 repair_mode: false, repair_verified: false 时，仍正常显示已是最新版本
+  await openUpdaterModal(h.ctx);
+  const { handle } = h.ctx.modal;
+  const findFooterBtn = (id) => handle.footer.children.find((btn) => btn.id === id);
+  assert.equal(handle.body.querySelector(".updater-uptodate-title").textContent, "当前已是最新版本");
+
+  // P2-3 Case 1：repair=1 返回 repair_verified: false -> 提示未执行校验，绝不误报完整无损
+  nextCheckReply = () => ({ ...baseInfo, repair_mode: true, repair_verified: false });
+  await findFooterBtn("upd-repair-btn").fire("click");
+  assert.equal(getPaths.at(-1), "/api/updates/check?repair=1");
+  const unverifiedTitle1 = handle.body.querySelector(".updater-uptodate-title").textContent;
+  assert.equal(unverifiedTitle1, "未执行文件完整性校验（远端清单版本低于当前本地版本）");
+  assert.doesNotMatch(unverifiedTitle1, /完整无损|校验通过/);
+  const unverifiedBadge1 = handle.body.querySelector(".updater-uptodate-card").querySelector(".pill-amber");
+  assert.equal(unverifiedBadge1?.textContent, "未校验");
+  assert.equal(handle.body.querySelector(".updater-uptodate-card").querySelector(".pill-success"), null);
+
+  // P2-3 Case 2：驱动告警阻断运行库升级 + repair_verified: false -> 同样不误报完整无损
+  nextCheckReply = () => ({
+    ...baseInfo,
+    repair_mode: true,
+    repair_verified: false,
+    runtime_migration: {
+      from_profile: "cu118",
+      to_profile: "cu128",
+      driver_warning: "请先升级 NVIDIA 驱动",
+    },
+  });
+  await findFooterBtn("upd-repair-btn").fire("click");
+  assert.equal(
+    handle.body.querySelector(".updater-uptodate-title").textContent,
+    "未执行文件完整性校验（远端清单版本低于当前本地版本）"
+  );
+
+  // P2-2 & P2-3 Case 3（纯运行库升级分支）：存在 #upd-repair-btn，升级中禁用、失败后恢复，并可触发 ?repair=1
+  const runtimeOnlyInfo = {
+    ...baseInfo,
+    has_update: true,
+    has_code_update: false,
+    repair_mode: false,
+    repair_verified: false,
+    runtime_migration: {
+      from_profile: "cu118",
+      to_profile: "cu128",
+      archive_size: 3 * 1024 * 1024 * 1024,
+    },
+  };
+  nextCheckReply = () => runtimeOnlyInfo;
+  await findFooterBtn("upd-recheck-btn").fire("click");
+  const case3RepairBtn = findFooterBtn("upd-repair-btn");
+  assert.equal(case3RepairBtn?.textContent, "校验并修复程序文件");
+  assert.equal(case3RepairBtn.disabled, false);
+
+  // Case 3 运行库升级进行中禁用 #upd-repair-btn，SSE 报错后恢复
+  const rtApplyBtn = handle.footer.children.at(-1);
+  await rtApplyBtn.fire("click");
+  assert.equal(case3RepairBtn.disabled, true);
+  assert.deepEqual(h.requests("POST /api/updates/apply").at(-1), {
+    relaunch: true,
+    apply_runtime_migration: true,
+    allow_repair: false,
+  });
+  h.ctx.bus.emit("update_progress", { status: "error", error: "运行库下载中断" });
+  assert.equal(case3RepairBtn.disabled, false);
+
+  // Case 3 点击 #upd-repair-btn 触发 ?repair=1；返回 repair_verified: false 不误报完整无损
+  nextCheckReply = () => ({
+    ...runtimeOnlyInfo,
+    repair_mode: true,
+    repair_verified: false,
+  });
+  await case3RepairBtn.fire("click");
+  assert.equal(getPaths.at(-1), "/api/updates/check?repair=1");
+  const case3UnverifiedTitle = handle.body.querySelector(".updater-header-title").textContent;
+  assert.equal(
+    case3UnverifiedTitle,
+    "未执行文件完整性校验（远端清单版本低于当前本地版本），检测到可为当前显卡升级专用运行库"
+  );
+  assert.doesNotMatch(case3UnverifiedTitle, /完整无损|校验通过/);
+
+  // Case 3 再次点 #upd-repair-btn 返回 repair_verified: true -> 正确显示校验通过
+  nextCheckReply = () => ({
+    ...runtimeOnlyInfo,
+    remote_version: "1.4.2",
+    remote_build: 142,
+    repair_mode: true,
+    repair_verified: true,
+  });
+  await findFooterBtn("upd-repair-btn").fire("click");
+  assert.equal(
+    handle.body.querySelector(".updater-header-title").textContent,
+    "程序文件完整无损（所有受管文件校验通过），检测到可为当前显卡升级专用运行库"
+  );
+
+  // P1-3：修复模式检测到损坏文件 -> 首次应用、SSE 下载失败后重试、apply 接口异常后重试，均携带 allow_repair: true
+  nextCheckReply = () => ({
+    ...baseInfo,
+    remote_version: "1.4.2",
+    remote_build: 142,
+    has_update: true,
+    has_code_update: true,
+    is_newer_version: false,
+    repair_mode: true,
+    repair_verified: true,
+    download_size: "24.0 KB",
+    changed_files: [{ path: "launcher/web/settings.js", action: "repair" }],
+    removed_files: [],
+    changelog: [],
+  });
+  await findFooterBtn("upd-repair-btn").fire("click");
+  const repairNoRestartBtn = handle.footer.children.at(-2);
+  const repairRestartBtn = handle.footer.children.at(-1);
+  assert.equal(repairNoRestartBtn.textContent, "仅下载并修复");
+  assert.equal(repairRestartBtn.textContent, "一键修复并重启");
+
+  // 1) 首次点击应用修复
+  await repairRestartBtn.fire("click");
+  assert.deepEqual(h.requests("POST /api/updates/apply").at(-1), {
+    relaunch: true,
+    apply_runtime_migration: false,
+    allow_repair: true,
+  });
+
+  // 2) 下载失败（SSE error）后再次点击重试（仅下载并修复）
+  h.ctx.bus.emit("update_progress", { status: "error", error: "校验失败，请重试" });
+  assert.equal(repairNoRestartBtn.disabled, false);
+  assert.equal(repairRestartBtn.disabled, false);
+  nextApplyReply = () => {
+    throw new Error("临时网络错误");
+  };
+  await repairNoRestartBtn.fire("click");
+  assert.deepEqual(h.requests("POST /api/updates/apply").at(-1), {
+    relaunch: false,
+    apply_runtime_migration: false,
+    allow_repair: true,
+  });
+
+  // 3) apply 接口报错恢复后再次点击重试（一键修复并重启）
+  nextApplyReply = () => ({ started: true });
+  await repairRestartBtn.fire("click");
+  assert.deepEqual(h.requests("POST /api/updates/apply").at(-1), {
+    relaunch: true,
+    apply_runtime_migration: false,
+    allow_repair: true,
+  });
+  handle.close();
+
+  // 普通新版本更新模式：POST /api/updates/apply 显式携带 allow_repair: false
+  nextCheckReply = () => ({
+    ...baseInfo,
+    remote_version: "1.5.0",
+    remote_build: 150,
+    has_update: true,
+    has_code_update: true,
+    is_newer_version: true,
+    repair_mode: false,
+    repair_verified: false,
+    download_size: "120 KB",
+    changed_files: [{ path: "launcher/web/app.js", action: "modify" }],
+    removed_files: [],
+    changelog: ["修复更新流程"],
+  });
+  await openUpdaterModal(h.ctx);
+  await h.ctx.modal.handle.footer.children.at(-1).fire("click");
+  assert.deepEqual(h.requests("POST /api/updates/apply").at(-1), {
+    relaunch: true,
+    apply_runtime_migration: false,
+    allow_repair: false,
+  });
+  h.ctx.modal.handle.close();
+});
+
+await check("Batch 2D #15 F2 快捷键直接编辑当前句台词，锁定/编辑中/无当前句/带修饰键时安全忽略", async () => {
+  const h = reviewWithShortcuts();
+  let prevented = false;
+  h.keydown({ key: "F2", shiftKey: true, preventDefault: () => { prevented = true; } });
+  h.keydown({ key: "F2", ctrlKey: true, preventDefault: () => { prevented = true; } });
+  h.keydown({ key: "F2", altKey: true, preventDefault: () => { prevented = true; } });
+  assert.equal(prevented, false);
+  assert.equal(h.state.inlineEditOrd, null);
+
+  // 正常按下 F2 立即进入当前句行内编辑
+  h.keydown({ key: "F2", preventDefault: () => { prevented = true; } });
+  assert.equal(prevented, true);
+  const input = h.row(0).querySelector("input.seg-inline-edit");
+  assert.ok(input, "按下 F2 未进入行内编辑");
+  assert.equal(document.activeElement, input);
+  assert.equal(input.value, "台词1");
+
+  // 已处于文本编辑态时再次按 F2 不抢占输入事件
+  let nestedPrevented = false;
+  h.keydown({ key: "F2", target: input, preventDefault: () => { nestedPrevented = true; } });
+  assert.equal(nestedPrevented, false);
+
+  await h.typeText(input, "F2 校对台词");
+  await h.viewport.fire("keydown", { target: input, key: "Enter" });
+  assert.equal(h.preview(), "F2 校对台词");
+
+  // 交互锁定时按 F2 阻止默认行为但不启动编辑
+  h.state.batchSwitching = true;
+  let lockedPrevented = false;
+  h.keydown({ key: "F2", preventDefault: () => { lockedPrevented = true; } });
+  assert.equal(lockedPrevented, true);
+  assert.equal(h.state.inlineEditOrd, null);
+  h.state.batchSwitching = false;
+
+  // 无当前句时按 F2 安全忽略
+  h.state.currentSegIndex = -1;
+  let emptyPrevented = false;
+  h.keydown({ key: "F2", preventDefault: () => { emptyPrevented = true; } });
+  assert.equal(emptyPrevented, true);
+  assert.equal(h.state.inlineEditOrd, null);
+});
+
+await check("Batch 2D #15 切句时轻量低优先级预取 N+1 音频，支持取消、去重、切批清理和静默容错", async () => {
+  const h = review();
+  const prefetches = [];
+  h.ctx.prefetchMedia = (url, { signal } = {}) => {
+    const req = deferred();
+    prefetches.push({ url, signal, req });
+    return req.promise;
+  };
+
+  // 选中第 0 句 -> 仅预取下一句（N+1，第 1 句）
+  h.selectSegment(0, false);
+  assert.equal(prefetches.length, 1);
+  assert.equal(prefetches[0].url, app.mediaUrl("A/2.wav"));
+  assert.equal(prefetches[0].signal.aborted, false);
+
+  // 连续快切到第 1 句 -> 取消未完成的旧预取并开始预取第 2 句
+  h.selectSegment(1, false);
+  assert.equal(prefetches[0].signal.aborted, true);
+  assert.equal(prefetches.length, 2);
+  assert.equal(prefetches[1].url, app.mediaUrl("A/3.wav"));
+  assert.equal(prefetches[1].signal.aborted, false);
+
+  // 第 2 句预取完成后，回到第 0 句会重试此前被取消的第 1 句；第 1 句完成后再切到第 1 句命中去重缓存
+  prefetches[1].req.resolve(true);
+  await tick();
+  h.selectSegment(0, false);
+  assert.equal(prefetches.length, 3);
+  assert.equal(prefetches[2].url, app.mediaUrl("A/2.wav"));
+  prefetches[2].req.resolve(true);
+  await tick();
+
+  h.selectSegment(1, false);
+  assert.equal(prefetches.length, 3);
+
+  // 切到最后一句（无 N+1）不发新请求
+  h.selectSegment(2, false);
+  assert.equal(prefetches.length, 3);
+
+  // 下一句带上下文窗口时预取对应的 /api/media-slice URL，且预取失败静默忽略绝不弹 toast
+  h.state.detail.segments[1].context = {
+    available: true,
+    stem_path: "A/stem.wav",
+    core_start: 10,
+    core_end: 13,
+    stem_duration: 30,
+    default_pad: 0.8,
+    max_pad: 30,
+  };
+  h.selectSegment(0, false);
+  assert.equal(prefetches.length, 4);
+  assert.equal(prefetches[3].url, app.mediaSliceUrl("A/stem.wav", 9.2, 13.8));
+  prefetches[3].req.reject(new Error("local server busy"));
+  await tick();
+  assert.deepEqual(h.messages, []);
+
+  // 再次发起未完成预取后切批 -> 中止旧批次预取并清空去重缓存
+  h.selectSegment(0, false);
+  assert.equal(prefetches.length, 5);
+  assert.equal(prefetches[4].signal.aborted, false);
+  h._applyBatchDetail({
+    name: "B",
+    speakers: [],
+    segments: [
+      { ordinal: 1, filename: "1.wav", path: "A/2.wav", duration: 3, text: "B1", row: {} },
+      { ordinal: 2, filename: "2.wav", path: "A/3.wav", duration: 3, text: "B2", row: {} },
+    ],
+    reviews: {},
+    manifest: {},
+    seed_overrides: {},
+  });
+  assert.equal(prefetches[4].signal.aborted, true);
+  assert.equal(prefetches.length, 6);
+  assert.equal(prefetches[5].url, app.mediaUrl("A/3.wav"));
+
+  // 离开复核页时取消进行中的预取
+  h.onDeactivate();
+  assert.equal(prefetches[5].signal.aborted, true);
+});
+
+await check("Batch 2 审查修复 P2-1：内存 Blob/ObjectURL 预取缓存复用、LRU 淘汰与活跃播放 URL 保护", async () => {
+  const prevFetch = globalThis.fetch;
+  const prevCreateObjectURL = URL.createObjectURL;
+  const prevRevokeObjectURL = URL.revokeObjectURL;
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 6; i++) await tick();
+  };
+
+  let blobSeq = 0;
+  const created = new Map();
+  const revoked = [];
+  const fetched = [];
+  const sizeByUrl = new Map();
+  const headerLenByUrl = new Map();
+  const cancelledBodies = [];
+
+  try {
+    app.clearPrefetchedMediaCache();
+    URL.createObjectURL = (blob) => {
+      const objUrl = `blob:test-prefetch/${++blobSeq}`;
+      created.set(objUrl, blob);
+      return objUrl;
+    };
+    URL.revokeObjectURL = (objUrl) => {
+      revoked.push(objUrl);
+    };
+    globalThis.fetch = async (url, init) => {
+      fetched.push({ url, init });
+      if (headerLenByUrl.has(url)) {
+        const declared = headerLenByUrl.get(url);
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: (k) => (k.toLowerCase() === "content-length" ? String(declared) : "audio/wav") },
+          body: { cancel: async () => { cancelledBodies.push(url); } },
+          blob: async () => assert.fail("超过单条上限的 Content-Length 不应继续读取 blob"),
+        };
+      }
+      if (sizeByUrl.has(url)) {
+        const size = sizeByUrl.get(url);
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => null },
+          blob: async () => ({ size }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (k) => (k.toLowerCase() === "content-type" ? "audio/wav" : null) },
+        blob: async () => new Blob([new Uint8Array(64)], { type: "audio/wav" }),
+      };
+    };
+
+    // 1) 基础缓存命中、重复预取不重发请求、单条超 12 MiB 跳过缓存
+    const u1 = "/api/media?path=cache%2F1.wav";
+    assert.equal(app.resolvePrefetchedMediaUrl(u1), u1);
+    assert.equal(await app.prefetchMedia(u1), true);
+    const obj1 = app.resolvePrefetchedMediaUrl(u1);
+    assert.match(obj1, /^blob:test-prefetch\//);
+    assert.equal(fetched.length, 1);
+    assert.equal(await app.prefetchMedia(u1), true);
+    assert.equal(fetched.length, 1);
+
+    const bigHeaderUrl = "/api/media?path=cache%2Ftoo-big-header.wav";
+    headerLenByUrl.set(bigHeaderUrl, 12 * 1024 * 1024 + 1);
+    assert.equal(await app.prefetchMedia(bigHeaderUrl), false);
+    assert.equal(app.resolvePrefetchedMediaUrl(bigHeaderUrl), bigHeaderUrl);
+    assert.deepEqual(cancelledBodies, [bigHeaderUrl]);
+
+    const bigBlobUrl = "/api/media?path=cache%2Ftoo-big-blob.wav";
+    sizeByUrl.set(bigBlobUrl, 12 * 1024 * 1024 + 1);
+    assert.equal(await app.prefetchMedia(bigBlobUrl), false);
+    assert.equal(app.resolvePrefetchedMediaUrl(bigBlobUrl), bigBlobUrl);
+
+    // 2) LRU 条数上限（6 条）：访问 u1 刷新热度后写入 u7，淘汰最久未用的 u2 并 revokeObjectURL
+    const urls = [u1];
+    const objUrls = [obj1];
+    for (let i = 2; i <= 6; i++) {
+      const u = `/api/media?path=cache%2F${i}.wav`;
+      urls.push(u);
+      assert.equal(await app.prefetchMedia(u), true);
+      objUrls.push(app.resolvePrefetchedMediaUrl(u));
+    }
+    assert.equal(app.resolvePrefetchedMediaUrl(u1), obj1);
+    const u7 = "/api/media?path=cache%2F7.wav";
+    assert.equal(await app.prefetchMedia(u7), true);
+    const obj7 = app.resolvePrefetchedMediaUrl(u7);
+    assert.equal(app.resolvePrefetchedMediaUrl(urls[1]), urls[1]);
+    assert.equal(app.resolvePrefetchedMediaUrl(u1), obj1);
+    assert.equal(app.resolvePrefetchedMediaUrl(u7), obj7);
+    assert.deepEqual(revoked, [objUrls[1]]);
+
+    // 3) clearPrefetchedMediaCache 清空剩余 6 条并逐一 revokeObjectURL
+    app.clearPrefetchedMediaCache();
+    assert.equal(revoked.length, 7);
+    for (const expectedObj of [obj1, ...objUrls.slice(2), obj7]) {
+      assert.ok(revoked.includes(expectedObj), "未释放 ObjectURL: " + expectedObj);
+    }
+    assert.equal(app.resolvePrefetchedMediaUrl(u1), u1);
+    assert.equal(app.resolvePrefetchedMediaUrl(u7), u7);
+
+    // 4) LRU 总字节上限（24 MiB）：3 条 9 MiB 连续入缓存时自动淘汰最老的第 1 条
+    revoked.length = 0;
+    const b1 = "/api/media?path=bytes%2F1.wav";
+    const b2 = "/api/media?path=bytes%2F2.wav";
+    const b3 = "/api/media?path=bytes%2F3.wav";
+    for (const u of [b1, b2, b3]) sizeByUrl.set(u, 9 * 1024 * 1024);
+    assert.equal(await app.prefetchMedia(b1), true);
+    const b1Obj = app.resolvePrefetchedMediaUrl(b1);
+    assert.equal(await app.prefetchMedia(b2), true);
+    const b2Obj = app.resolvePrefetchedMediaUrl(b2);
+    assert.equal(await app.prefetchMedia(b3), true);
+    const b3Obj = app.resolvePrefetchedMediaUrl(b3);
+    assert.deepEqual(revoked, [b1Obj]);
+    assert.equal(app.resolvePrefetchedMediaUrl(b1), b1);
+    assert.equal(app.resolvePrefetchedMediaUrl(b2), b2Obj);
+    assert.equal(app.resolvePrefetchedMediaUrl(b3), b3Obj);
+    app.clearPrefetchedMediaCache();
+    assert.deepEqual(revoked, [b1Obj, b2Obj, b3Obj]);
+
+    // 5) review.js + WaveformDeck 联调：N+1 预取瞬时复用 blob URL、同逻辑 URL 不重复 load、活跃 URL 防提前 revoke
+    revoked.length = 0;
+    const h = review();
+    h.ctx.prefetchMedia = app.prefetchMedia;
+    let audioLoadCalls = 0;
+    const origAudioLoad = h.deck.audio.load.bind(h.deck.audio);
+    h.deck.audio.load = () => {
+      audioLoadCalls += 1;
+      return origAudioLoad();
+    };
+
+    h.selectSegment(0, false);
+    await flushMicrotasks();
+    const seg2LogicalUrl = app.mediaUrl("A/2.wav");
+    const seg2BlobUrl = app.resolvePrefetchedMediaUrl(seg2LogicalUrl);
+    assert.match(seg2BlobUrl, /^blob:test-prefetch\//);
+
+    const loadsBeforeSeg2 = audioLoadCalls;
+    h.selectSegment(1, false);
+    await flushMicrotasks();
+    assert.equal(h.deck.audio.src, seg2BlobUrl);
+    assert.equal(audioLoadCalls, loadsBeforeSeg2 + 1);
+    const seg3LogicalUrl = app.mediaUrl("A/3.wav");
+    const seg3BlobUrl = app.resolvePrefetchedMediaUrl(seg3LogicalUrl);
+    assert.match(seg3BlobUrl, /^blob:test-prefetch\//);
+
+    // 同一逻辑 URL 再次 load（如更新边界/区间）不把 blob: URL 误判成不同资源重复 audio.load()
+    await h.deck.load({ path: "A/2.wav", durationHint: 3, leftDelta: 0.1 });
+    assert.equal(audioLoadCalls, loadsBeforeSeg2 + 1);
+    assert.equal(h.deck.audio.src, seg2BlobUrl);
+
+    // 离页触发清空缓存：未活跃的 seg3BlobUrl 立即 revoke，但正在播放持有的 seg2BlobUrl 受保护不提前 revoke
+    h.onDeactivate();
+    assert.ok(revoked.includes(seg3BlobUrl), "离页未释放非活跃预取 ObjectURL");
+    assert.equal(revoked.includes(seg2BlobUrl), false, "不得提前撤销当前活跃播放的 ObjectURL");
+
+    // 切到第 2 句（卸载旧活跃音频）后，受保护的 seg2BlobUrl 立即延迟释放
+    h.selectSegment(2, false);
+    await flushMicrotasks();
+    assert.ok(revoked.includes(seg2BlobUrl), "切换音频后未释放已淘汰的旧活跃 ObjectURL");
+
+    // 6) 结构性切句（split）与撤销（undo）自动清空预取缓存，防旧切句音频残留
+    revoked.length = 0;
+    h.selectSegment(0, false);
+    await flushMicrotasks();
+    const preSplitBlobUrl = app.resolvePrefetchedMediaUrl(app.mediaUrl("A/2.wav"));
+    assert.match(preSplitBlobUrl, /^blob:test-prefetch\//);
+
+    const [seg0, ...restSegs] = h.state.detail.segments;
+    const splitLeft = { ...seg0, duration: 1.5 };
+    const splitRight = { ...seg0, ordinal: 4, filename: "4.wav", relative: "4.wav", path: "A/4.wav", duration: 1.5, row: {} };
+    const splitDetail = { ...h.state.detail, segments: [splitLeft, splitRight, ...restSegs] };
+    const origDetail = { ...h.state.detail, segments: [...h.state.detail.segments] };
+    h.routes.set("POST /api/batches/A/segments/split", () => ({
+      created_ordinals: [1, 4],
+      op_id: "op-split-1",
+      detail: splitDetail,
+    }));
+    Object.assign(h.deck, { duration: 3, _playheadSec: 1.5 });
+    await h.splitCurrentSegment();
+    await flushMicrotasks();
+    assert.ok(revoked.includes(preSplitBlobUrl), "切句后未清空旧预取缓存");
+
+    // 切句后新 N+1（A/4.wav）已进入缓存，执行结构性撤销后同样清空并 revoke
+    const postSplitBlobUrl = app.resolvePrefetchedMediaUrl(app.mediaUrl("A/4.wav"));
+    assert.match(postSplitBlobUrl, /^blob:test-prefetch\//);
+    h.routes.set("POST /api/batches/A/undo-edit", () => ({ detail: origDetail }));
+    await h.undoLast();
+    await flushMicrotasks();
+    assert.ok(revoked.includes(postSplitBlobUrl), "结构性撤销后未清空旧预取缓存");
+
+    h.deck.destroy();
+  } finally {
+    app.clearPrefetchedMediaCache();
+    globalThis.fetch = prevFetch;
+    URL.createObjectURL = prevCreateObjectURL;
+    URL.revokeObjectURL = prevRevokeObjectURL;
+  }
+});
+
+await check("Batch 4B：移除已下线的双路合流追加校验开关，旧设置含 branch_validation 时安全忽略且提交不含该字段", async () => {
+  assert.equal(Object.prototype.hasOwnProperty.call(app.store.settings, "branch_validation"), false);
+
+  const prevAppSettings = app.store.settings;
+  try {
+    app.syncSettings({ ...prevAppSettings, branch_validation: true });
+  } finally {
+    app.store.settings = prevAppSettings;
+    app.applyAppearance(prevAppSettings);
+  }
+
+  const extract = harness();
+  extract.ctx.store.bootstrap = {
+    inspection: {
+      asr_models: [{ id: "whisper_turbo", engine: "whisper", label: "Whisper Turbo", ready: true, default: true }],
+    },
+  };
+  Object.assign(extract.ctx.store.settings, { branch_validation: true });
+  extract.routes.set("POST /api/jobs/start", () => ({ id: "job-b4b" }));
+  const extractView = initExtractView(extract.root, extract.ctx);
+
+  const extractDom = new ReviewMarkup();
+  extractDom.innerHTML = extract.root.innerHTML;
+  assert.equal(extractDom.querySelector("#opt-branch"), null);
+  assert.doesNotMatch(extract.root.innerHTML, /opt-branch|branch_validation|双路合流/);
+  assert.equal(extract.root.nodes.has("#opt-branch"), false);
+  for (const id of ["#opt-overlap", "#opt-singing", "#opt-all-sent", "#opt-cleanup"]) {
+    assert.ok(extractDom.querySelector(id), "提取页缺失同组开关 " + id);
+  }
+  assert.equal(Object.prototype.hasOwnProperty.call(extractView.state.options, "branch_validation"), false);
+
+  extract.ctx.bus.emit("settings:change", {
+    ...extract.ctx.store.settings,
+    branch_validation: true,
+    use_overlap_detector: false,
+  });
+  assert.equal(extract.root.nodes.has("#opt-branch"), false);
+  assert.equal(extractView.state.options.use_overlap_detector, false);
+  assert.equal(extract.$("opt-overlap").checked, false);
+  assert.equal(Object.prototype.hasOwnProperty.call(extractView.state.options, "branch_validation"), false);
+
+  await extractView.handleNativeDrop(["C:/media/ep01.mkv"], { zone: "targets" });
+  await extract.$("btn-start-job").fire("click");
+  const [jobPayload] = extract.requests("POST /api/jobs/start");
+  assert.ok(jobPayload, "未触发提取任务提交");
+  assert.equal(Object.prototype.hasOwnProperty.call(jobPayload, "branch_validation"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(jobPayload.options, "branch_validation"), false);
+  assert.equal(jobPayload.options.use_overlap_detector, false);
+
+  const settings = harness();
+  Object.assign(settings.ctx.store.settings, { branch_validation: true });
+  initSettingsView(settings.root, settings.ctx);
+
+  const settingsDom = new ReviewMarkup();
+  settingsDom.innerHTML = settings.root.innerHTML;
+  assert.equal(settingsDom.querySelector("#set-branch"), null);
+  assert.doesNotMatch(settings.root.innerHTML, /set-branch|branch_validation|双路合流/);
+  assert.equal(settings.root.nodes.has("#set-branch"), false);
+  for (const id of ["#set-overlap", "#set-singing", "#set-cleanup"]) {
+    assert.ok(settingsDom.querySelector(id), "设置页缺失同组开关 " + id);
+  }
+
+  Object.assign(settings.ctx.store.settings, { branch_validation: true, use_overlap_detector: false });
+  settings.ctx.bus.emit("settings:change", settings.ctx.store.settings);
+  assert.equal(settings.root.nodes.has("#set-branch"), false);
+  assert.equal(settings.$("set-overlap").checked, false);
 });
 
 console.log("前端回归检查通过，共 " + passed + " 项");

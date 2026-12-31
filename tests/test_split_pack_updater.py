@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -20,8 +21,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if not sys.path or sys.path[0] != str(ROOT):
     sys.path.insert(0, str(ROOT))
 
-from launcher import app_updater as updater, desktop_bootstrap, portable_resources as portable
-from launcher import release_manifest, runtime_profile
+from launcher import app_entry, app_updater as updater, desktop_bootstrap, portable_resources as portable
+from launcher import release_manifest, runtime_profile, studio_backend, studio_server
 
 
 def metadata(data, **extra):
@@ -119,6 +120,8 @@ class SplitPackTests(unittest.TestCase):
     def program_release(self, updater_source=None):
         manifest = self.tool_release()
         hot = {rel: rel.encode("utf-8") for rel in updater.REQUIRED_PROGRAM_FILES if rel not in self.tools}
+        hot.update({"launcher/web/index.html": b"<html>Studio</html>", "launcher/web/review/UI.js": b"render()",
+                    "launcher/web/ignored.py": b"# not a launcher module"})
         if updater_source is not None:
             hot["launcher/app_updater.py"] = updater_source
         theme = {"themes/bg.webp": b"image"}
@@ -148,6 +151,194 @@ class SplitPackTests(unittest.TestCase):
                                  resource_archive=self.baseline)
         self.fetch.return_value = manifest
         return manifest
+
+    def assert_launcher_hashes(self, state):
+        expected = {p for p in self.program if p.startswith("launcher/") and p.endswith(".py")
+                    and not p.startswith("launcher/web/")}
+        expected.update(("launcher/web/index.html", "launcher/web/review/UI.js"))
+        self.assertEqual(state["launcher_hashes"], {
+            p: metadata((self.resource / p).read_bytes())["sha256"] for p in expected
+        })
+
+    def test_theme_export_requires_json_before_replacing_an_existing_file(self):
+        backend = studio_backend.StudioBackend(self.root)
+        self.start(patch.dict(os.environ, VOICE_EXTRACT_DATA_ROOT=str(self.root)))
+        for name in ("theme.txt", "theme.exe", "theme"):
+            with self.subTest(name=name):
+                dest = self.root / name
+                dest.write_bytes(b"original")
+                with self.assertRaisesRegex(ValueError, r"外观预设导出路径必须为 \.json 文件"):
+                    backend.export_theme_preset(str(dest), {})
+                self.assertEqual(dest.read_bytes(), b"original")
+        for name in ("theme.json", "theme.JSON"):
+            dest = self.root / name
+            backend.export_theme_preset(str(dest), {"name": "测试预设"})
+            self.assertEqual(json.loads(dest.read_text(encoding="utf-8"))["name"], "测试预设")
+
+    def test_studio_update_check_repairs_same_build_only_when_requested(self):
+        backend = studio_backend.StudioBackend(self.root)
+        rel = "launcher/web/index.html"
+        manifest = self.manifest({rel: self.source(rel, b"restored")})
+        manifest["build"] = updater.APP_BUILD
+        self.marker.write_text(json.dumps({"files": [rel]}), encoding="utf-8")
+        self.start(patch.object(studio_backend, "fetch_remote_manifest", return_value=manifest))
+        plan = self.start(patch.object(studio_backend, "compute_update_plan", wraps=updater.compute_update_plan))
+        normal = backend.check_updates()
+        self.assertIs(normal["repair_mode"], False)
+        self.assertIs(normal["repair_verified"], False)
+        self.assertEqual(normal["changed_files"], [])
+        plan.assert_called_once_with(self.root, manifest, allow_repair=False)
+        repaired = backend.check_updates(allow_repair=True)
+        plan.assert_called_with(self.root, manifest, allow_repair=True)
+        self.assertIs(repaired["repair_mode"], True)
+        self.assertIs(repaired["repair_verified"], True)
+        self.assertEqual([item["path"] for item in repaired["changed_files"]], [rel])
+
+        handler = object.__new__(studio_server.StudioRequestHandler)
+        handler.server = SimpleNamespace(backend=backend)
+        handler.command = "GET"
+        handler._auth = Mock()
+        handler._json = Mock()
+        for query, expected in (("?repair=1", True), ("?repair=%20YES%20", True), ("", False)):
+            with self.subTest(query=query):
+                handler.path = "/api/updates/check" + query
+                handler.do_GET()
+                status, response = handler._json.call_args.args
+                self.assertEqual(status, 200, response)
+                self.assertIs(response["data"]["repair_mode"], expected)
+                plan.assert_called_with(self.root, manifest, allow_repair=expected)
+        self.assertEqual(self.requests, [])
+
+        # The last request was a silent check. The earlier repair must still be ready to apply.
+        plan.reset_mock()
+        self.start(patch.object(backend, "_background_task", side_effect=lambda name, event, work: work(self.report)))
+        url = manifest["files"][rel]["url"]
+        with patch.dict(self.sources, {url: OSError("下载中断")}), self.assertRaisesRegex(OSError, "下载中断"):
+            backend.apply_updates({"allow_repair": True})
+        plan.assert_not_called()
+        result = backend.apply_updates({"allow_repair": True})
+        plan.assert_called_once_with(self.root, manifest, allow_repair=True)
+        self.assertEqual(result["updated_files"], 1)
+        self.assertEqual((self.resource / rel).read_bytes(), b"restored")
+
+        manifest["build"] = updater.APP_BUILD - 1
+        skipped = backend.check_updates(allow_repair=True)
+        self.assertIs(skipped["repair_verified"], False)
+        self.assertIn("低于本地", skipped["repair_skip_reason"])
+
+    def test_direct_model_downloads_require_sha256(self):
+        direct = {spec.key: spec.files for spec in desktop_bootstrap.COMPONENTS if spec.kind == "direct"}
+        self.assertTrue({"uvr_model", "sv_model", "wavlm_model", "panns_model", "sensevoice_small"} <= direct.keys())
+        for key, files in direct.items():
+            self.assertTrue(files, key)
+            for item in files:
+                with self.subTest(component=key, filename=item.filename):
+                    self.assertRegex(item.expected_hash or "", r"^[0-9a-fA-F]{64}$")
+
+    def queued_stt_batch(self, *, reviews=None, flush_interval=60.0):
+        backend = studio_backend.StudioBackend(self.root)
+        batch = backend.output_root / "batch"
+        batch.mkdir(parents=True)
+        rows = [dict(audio_file=f"{i}.wav", accepted=True, start=i, end=i + 1, text="旧稿") for i in range(1, 16)]
+        for row in rows:
+            (batch / row["audio_file"]).touch()
+        manifest = batch / "batch_manifest.json"
+        manifest.write_text(json.dumps({"sentences": rows}), encoding="utf-8")
+        if reviews:
+            studio_backend.write_review(batch, {"reviews": reviews})
+        settings = {"asr_engine": "openai_api", "stt_language": "zh"}
+        self.start(patch.object(backend, "_stt_selection", return_value=(settings, [], True)))
+        self.start(patch.object(backend, "_stt_ffmpeg"))
+        self.start(patch.object(backend, "_ensure_stt_consumer"))
+        self.start(patch.object(backend, "_request_stt", side_effect=lambda path, *_: {"text": f"新稿{path.stem}"}))
+        self.start(patch.object(studio_backend, "_STT_FLUSH_INTERVAL", flush_interval))
+        queued = backend.transcribe_batch_segments(batch.name, {"scope": "all_missing", "force": True})
+        self.assertEqual(queued["queued"], len(rows))
+        return backend, manifest
+
+    def test_batch_stt_coalesces_manifest_without_overrides(self):
+        backend, manifest = self.queued_stt_batch()
+        with patch.object(studio_backend, "_atomic_json", wraps=studio_backend._atomic_json) as writes:
+            backend._stt_queue.put(None)
+            backend._consume_stt()
+        self.assertEqual(writes.call_count, 2)
+        rows = json.loads(manifest.read_text(encoding="utf-8"))["sentences"]
+        self.assertEqual([row["text"] for row in rows], [f"新稿{i}" for i in range(1, 16)])
+
+    def test_forced_stt_keeps_manual_text_when_manifest_write_fails(self):
+        manual = dict(ordinal=1, filename="1.wav", label="correct", revised_text="人工修订")
+        backend, manifest = self.queued_stt_batch(reviews={"1": manual})
+        batch = manifest.parent
+        token = backend._pending_stt[batch, "1.wav"][1]
+        original = studio_backend.review_path(batch).read_bytes()
+        with patch.object(studio_backend, "_atomic_json", side_effect=OSError("清单写入失败")), \
+                self.assertRaisesRegex(OSError, "清单写入失败"):
+            backend._stt_segment(batch, "1.wav", 1, token, force=token.force)
+        self.assertEqual(studio_backend.review_path(batch).read_bytes(), original)
+        self.assertEqual(studio_backend.read_review(batch)["reviews"]["1"]["revised_text"], "人工修订")
+
+    def test_forced_stt_commits_each_override_and_coalesces_feedback(self):
+        reviews = {str(i): dict(ordinal=i, filename=f"{i}.wav", label="correct", revised_text="旧标注")
+                   for i in range(1, 16)}
+        backend, manifest = self.queued_stt_batch(reviews=reviews)
+        events = backend.events.subscribe()
+        writes = self.start(patch.object(studio_backend, "_atomic_json", wraps=studio_backend._atomic_json))
+        feedback = self.start(patch.object(studio_backend, "sync_reviews"))
+        backend._stt_queue.put(None)
+        backend._consume_stt()
+        self.assertEqual(writes.call_count, len(reviews))
+        self.assertEqual(feedback.call_count, 2)
+        rows = json.loads(manifest.read_text(encoding="utf-8"))["sentences"]
+        self.assertEqual([row["text"] for row in rows], [f"新稿{i}" for i in range(1, 16)])
+        self.assertFalse(any(row.get("stt_pending") for row in rows))
+        saved = studio_backend.read_review(manifest.parent)
+        self.assertFalse(any("revised_text" in item for item in saved["reviews"].values()))
+        for i in range(1, 16):
+            for status in ("running", "done"):
+                name, event = events.get_nowait()
+                self.assertEqual((name, event["ordinal"], event["status"]), ("segment_stt", i, status))
+            self.assertEqual(event["review_revision"], i + 1)
+        self.assertEqual(event["review_revision"], saved["revision"])
+
+    def test_batch_stt_deadline_flushes_while_the_next_result_is_outstanding(self):
+        backend, manifest = self.queued_stt_batch(flush_interval=0.05)
+        saved = threading.Event()
+        write = studio_backend._atomic_json
+
+        def record_save(path, data):
+            write(path, data)
+            saved.set()
+
+        token = backend._pending_stt[manifest.parent, "1.wav"][1]
+        with patch.object(studio_backend, "_atomic_json", side_effect=record_save):
+            backend._stt_segment(manifest.parent, "1.wav", 1, token, force=token.force)
+            self.assertTrue(saved.wait(timeout=3), "转写仍在排队时未按时写入清单")
+        rows = json.loads(manifest.read_text(encoding="utf-8"))["sentences"]
+        self.assertEqual(rows[0]["text"], "新稿1")
+        self.assertTrue(rows[1]["stt_pending"])
+
+    def test_batch_stt_flushes_before_detail_save_and_close_while_work_remains(self):
+        backend, manifest = self.queued_stt_batch()
+        batch = manifest.parent
+        manual = dict(ordinal=1, filename="1.wav", label="correct", revised_text="人工修订")
+        for i in range(1, 10):
+            relative = f"{i}.wav"
+            token = backend._pending_stt[batch, relative][i]
+            backend._stt_segment(batch, relative, i, token, force=token.force)
+            if i == 3:
+                detail = backend.batch_detail(batch.name)
+                self.assertEqual(detail["segments"][i - 1]["text"], f"新稿{i}")
+            elif i == 6:
+                backend.save_review(batch.name, {"reviews": {"1": manual}, "manual_text_ordinals": [1]})
+            elif i == 9:
+                backend.close()
+            else:
+                continue
+            rows = json.loads(manifest.read_text(encoding="utf-8"))["sentences"]
+            self.assertEqual([row["text"] for row in rows[:i]], [f"新稿{j}" for j in range(1, i + 1)])
+            self.assertFalse(any(row.get("stt_pending") for row in rows[:i]))
+            self.assertTrue(all(row.get("stt_pending") for row in rows[i:]))
+        self.assertEqual(studio_backend.read_review(batch)["reviews"]["1"], manual)
 
     def test_manifest_rejects_unsafe_or_inconsistent_pack_metadata(self):
         manifest = self.tool_release()
@@ -268,6 +459,112 @@ class SplitPackTests(unittest.TestCase):
         result = updater._apply_code_update(self.root, plan, self.report)
         self.assertTrue(result["launcher_updated"])
         self.assertEqual(self.requests, [])
+
+    def test_hot_launcher_verifies_modules_and_web_assets_before_activation(self):
+        self.start(patch.dict(sys.modules))
+        self.start(patch.object(sys, "meta_path", sys.meta_path[:]))
+        entry = "launcher/voice_extractor_desktop.py"
+        asset = "launcher/web/index.html"
+        web = self.resource / "launcher/web"
+        web.mkdir(parents=True)
+        files = {entry: b"# desktop", asset: b"<html>Studio</html>", "launcher/web/app.js": b"render()"}
+        for rel, data in files.items():
+            (self.resource / rel).write_bytes(data)
+        hashes = {rel: metadata(data)["sha256"] for rel, data in files.items()}
+        build = updater.APP_BUILD + 1
+        updater.save_update_state(self.root, dict(build=build, launcher_hashes=hashes))
+        release_manifest.HOT_LAUNCHER_ACTIVE = True
+        release_manifest.HOT_WEB_ROOT = str(web)
+
+        for rel, data in files.items():
+            with self.subTest(damaged=rel), patch.dict(vars(release_manifest)):
+                (self.resource / rel).write_bytes(b"damaged")
+                with self.assertLogs(app_entry.__name__, level="WARNING") as logs:
+                    self.assertFalse(app_entry._activate_hot_updated_launcher(self.root, updater.APP_BUILD))
+                self.assertIn(rel, logs.output[0])
+                self.assertIn("SHA-256", logs.output[0])
+                self.assertIs(release_manifest.HOT_LAUNCHER_ACTIVE, False)
+                self.assertIsNone(release_manifest.HOT_WEB_ROOT)
+            (self.resource / rel).write_bytes(data)
+
+        self.assertFalse(app_entry._activate_hot_updated_launcher(self.root, build))
+        self.assertIs(release_manifest.HOT_LAUNCHER_ACTIVE, False)
+        self.assertIsNone(release_manifest.HOT_WEB_ROOT)
+        self.assertTrue(app_entry._activate_hot_updated_launcher(self.root, updater.APP_BUILD))
+        self.assertIs(sys.modules["launcher.release_manifest"], release_manifest)
+        self.assertIs(release_manifest.HOT_LAUNCHER_ACTIVE, True)
+        self.assertEqual(release_manifest.HOT_WEB_ROOT, str(web.resolve()))
+        self.assertEqual(sys.meta_path[0].verified_rels, {entry})
+
+    def test_hot_launcher_logs_invalid_state_and_requires_index_even_for_legacy_hashes(self):
+        self.start(patch.dict(sys.modules))
+        self.start(patch.object(sys, "meta_path", sys.meta_path[:]))
+        entry = "launcher/voice_extractor_desktop.py"
+        web = self.resource / "launcher/web"
+        web.mkdir(parents=True)
+        (self.resource / entry).write_bytes(b"# desktop")
+        modules = {entry: metadata(b"# desktop")["sha256"]}
+        current = {**modules, "launcher/web/index.html": metadata(b"Studio")["sha256"]}
+
+        def state(hashes):
+            return json.dumps(dict(build=updater.APP_BUILD + 1, launcher_hashes=hashes))
+
+        for data, reason in (
+            ("{", "JSONDecodeError"),
+            ("[]", "JSON 对象"),
+            (state(modules), "launcher/web/index.html"),
+            (state(current), "launcher/web/index.html"),
+        ):
+            with self.subTest(state=data):
+                self.state.write_text(data, encoding="utf-8")
+                release_manifest.HOT_LAUNCHER_ACTIVE = True
+                release_manifest.HOT_WEB_ROOT = str(web)
+                with self.assertLogs(app_entry.__name__, level="WARNING") as logs:
+                    self.assertFalse(app_entry._activate_hot_updated_launcher(self.root, updater.APP_BUILD))
+                self.assertIn(reason, logs.output[0])
+                self.assertIs(release_manifest.HOT_LAUNCHER_ACTIVE, False)
+                self.assertIsNone(release_manifest.HOT_WEB_ROOT)
+        self.assertIn("JSONDecodeError", (self.root / "logs/desktop_startup.log").read_text(encoding="utf-8"))
+        (web / "index.html").write_bytes(b"Studio")
+        self.state.write_text(state(modules), encoding="utf-8")
+        self.assertTrue(app_entry._activate_hot_updated_launcher(self.root, updater.APP_BUILD))
+
+    def test_frozen_web_root_follows_activation_even_with_update_hashes_on_disk(self):
+        bundle = self.root / "_MEIPASS"
+        builtin_web = bundle / "launcher/web"
+        hot_web = self.resource / "launcher/web"
+        for web in (builtin_web, hot_web):
+            web.mkdir(parents=True)
+            (web / "index.html").write_bytes(b"Studio")
+        self.start(patch.object(sys, "executable", str(self.root / "VoiceExtractor.exe")))
+        self.start(patch.object(sys, "_MEIPASS", str(bundle), create=True))
+        updater.save_update_state(self.root, dict(build=updater.APP_BUILD + 1, launcher_hashes={
+            "launcher/voice_extractor_desktop.py": metadata(b"# desktop")["sha256"],
+        }))
+
+        for active, module_web, expected in (
+            (False, builtin_web, builtin_web),
+            (False, hot_web, builtin_web),
+            (True, builtin_web, hot_web),
+            (None, builtin_web, builtin_web),
+            (None, hot_web, builtin_web),
+        ):
+            module = module_web.parent / "studio_server.py"
+            with self.subTest(active=active, module=module), patch.object(studio_server, "__file__", str(module)):
+                if active is None:
+                    vars(release_manifest).pop("HOT_LAUNCHER_ACTIVE", None)
+                    vars(release_manifest).pop("HOT_WEB_ROOT", None)
+                else:
+                    release_manifest.HOT_LAUNCHER_ACTIVE = active
+                    release_manifest.HOT_WEB_ROOT = str(hot_web)
+                self.assertEqual(studio_server.default_web_root(), expected)
+
+        finder = app_entry._VerifiedResourceLauncherFinder(self.resource, frozenset({"launcher/studio_server.py"}))
+        with patch.object(sys, "meta_path", [finder, *sys.meta_path]), \
+                patch.object(studio_server, "__file__", str(hot_web.parent / "studio_server.py")):
+            self.assertEqual(studio_server.default_web_root(), hot_web)
+            (hot_web / "index.html").unlink()
+            self.assertEqual(studio_server.default_web_root(), builtin_web)
 
     def test_required_worker_cannot_be_removed_by_manifest_or_stale_plan(self):
         manifest = self.program_release()
@@ -655,8 +952,7 @@ class SplitPackTests(unittest.TestCase):
         self.assertEqual(state["runtime_profile"], "cu118")
         self.assertEqual((state["exe_build"], state["exe_sha256"]), (updater.APP_BUILD, manifest["exe"]["sha256"]))
         self.assertEqual(state["build"], manifest["build"])
-        self.assertEqual(state["launcher_hashes"], {p: metadata(b)["sha256"] for p, b in self.program.items()
-                                                   if p.startswith("launcher/") and p.endswith(".py")})
+        self.assert_launcher_hashes(state)
         self.assertEqual(set(state["stat_cache"]), {"resource/" + rel for rel in self.program})
         plan = updater.compute_update_plan(self.root, manifest)
         self.assertFalse(plan.has_update)
@@ -842,9 +1138,7 @@ class SplitPackTests(unittest.TestCase):
                 state = updater.load_update_state(self.root)
                 self.assertEqual((state["build"], state["exe_build"]), (manifest["build"], expected_exe))
                 self.assertEqual((self.resource / module).read_bytes(), hot)
-                self.assertEqual(state["launcher_hashes"], {
-                    p: updater.sha256_file(self.resource / p) for p in self.program if updater._is_launcher_module(p)
-                })
+                self.assert_launcher_hashes(state)
 
     def test_baseline_with_an_incomplete_updater_cannot_inherit_hot_build(self):
         self.legacy_release(b'APP_VERSION = "1.4.0"\n')

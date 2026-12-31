@@ -622,6 +622,7 @@ export function createDeckViewController(svc) {
 
     renderDeck();
     loadSegmentIntoDeck(seg, { autoPlay: false });
+    svc.prefetchNextSegmentAudio?.(state.currentSegIndex);
     if (wasClamped && !seg.video_is_clip && state.videoPreviewEnabled) {
       svc.video.syncVideoSource(seg);
     }
@@ -640,6 +641,7 @@ export function createDeckViewController(svc) {
     if (svc.sync.hasSaveTimer() || svc.sync.isDirty()) svc.sync.saveNow(true, { commitInline: true });
     state.currentSegIndex = -1;
     state.hoveredNeighborSegIdx = -1;
+    svc.cancelAudioPrefetch?.();
     svc.sync.clearTranscriptDirty();
     deck.setNeighbors([]);
     deck.load({ path: "" });
@@ -675,6 +677,7 @@ export function createDeckViewController(svc) {
     if (segIdx < 0 || segIdx >= segs.length) {
       state.currentSegIndex = -1;
       state.hoveredNeighborSegIdx = -1;
+      svc.cancelAudioPrefetch?.();
       if (resetTranscriptDirty) svc.sync.clearTranscriptDirty();
       deck.setNeighbors([]);
       deck.load({ path: "" });
@@ -715,6 +718,7 @@ export function createDeckViewController(svc) {
     loadSegmentIntoDeck(seg, { autoPlay });
     svc.video.syncVideoSource(seg);
     svc.ops.renderSpanBar();
+    svc.prefetchNextSegmentAudio?.(segIdx);
 
     if (seg.stt_pending) svc.setSaveIndicator("stt", "STT 识别中…");
     else syncIdleSaveIndicator();
@@ -830,6 +834,9 @@ export function createDeckViewController(svc) {
   }
 
   function renderAll() {
+    if (!state.currentBatch) {
+      svc.cancelAudioPrefetch?.({ clearCache: true });
+    }
     container.querySelector("#rev-blind-chk").checked = Boolean(store.settings.blind_mode);
     container.querySelector("#rev-autonext-chk").checked = Boolean(store.settings.auto_next_on_rate);
     svc.exportPanel.syncExportEdgeControls();

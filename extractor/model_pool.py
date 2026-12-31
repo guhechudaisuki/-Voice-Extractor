@@ -5,11 +5,77 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
 import logging
+import math
 import os
 import re
 import threading
 
 LOGGER = logging.getLogger(__name__)
+
+
+def _positive_env_float(name):
+    value = os.environ.get(name)
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except ValueError:
+        return None
+    return number if math.isfinite(number) and number > 0 else None
+
+
+def cuda_vram_gb(device='cuda') -> float:
+    """Total VRAM for a CUDA device or ONNX provider, in GiB."""
+    if device is None or 'cuda' not in str(device).lower():
+        return 0.0
+    override = _positive_env_float('VOICE_EXTRACT_VRAM_GB')
+    if override is not None:
+        return override
+    try:
+        import torch
+    except ImportError:
+        return 0.0
+    try:
+        if not torch.cuda.is_available():
+            return 0.0
+        if isinstance(device, str):
+            match = re.fullmatch(r'cuda:(\d+)', device.strip().lower())
+            index = int(match[1]) if match else torch.cuda.current_device()
+        elif isinstance(device, torch.device) and device.type == 'cuda' and device.index is not None:
+            index = device.index
+        else:
+            index = torch.cuda.current_device()
+        return float(torch.cuda.get_device_properties(index).total_memory) / (1024.0 ** 3)
+    except Exception:
+        return 0.0
+
+
+def adaptive_batch_size(device, base, *, tier_8gb=None, tier_16gb=None, tier_24gb=None) -> int:
+    """Select a batch limit with headroom for cards reporting slightly less VRAM."""
+    base = max(1, int(base))
+    vram_gb = cuda_vram_gb(device)
+    if vram_gb < 7.0:
+        selected = base
+    elif vram_gb < 14.0:
+        selected = base * 2 if tier_8gb is None else int(tier_8gb)
+    elif vram_gb < 22.0:
+        selected = base * 3 if tier_16gb is None else int(tier_16gb)
+    else:
+        selected = base * 4 if tier_24gb is None else int(tier_24gb)
+    scale = _positive_env_float('VOICE_EXTRACT_BATCH_SCALE')
+    if scale is not None:
+        selected = round(selected * min(4.0, max(0.25, scale)))
+    return max(1, int(selected))
+
+
+def batch_size_for_length(limit, length, budget):
+    """Cap a batch by its total frames or samples, keeping a single item runnable."""
+    return limit if budget is None else min(limit, max(1, budget // max(1, length)))
+
+
+def reduced_batch_budget(previous, step, length):
+    budget = step * max(1, length)
+    return budget if previous is None else min(previous, budget)
 
 
 def resource_key(name, *paths):
@@ -70,6 +136,33 @@ def is_ort_fallback_error(error) -> bool:
     )
 
 
+def onnx_primary_provider(session) -> str:
+    providers = session.get_providers()
+    if not providers:
+        return ''
+    provider = providers[0]
+    return provider[0] if isinstance(provider, tuple) else provider
+
+
+def _switch_onnx_provider(value, device):
+    session = value.session
+    providers = ['CPUExecutionProvider']
+    if device == 'cuda':
+        providers.insert(0, 'CUDAExecutionProvider')
+        cuda_opts = getattr(value, '_cuda_provider_options',
+                            {'cudnn_conv_algo_search': 'HEURISTIC', 'arena_extend_strategy': 'kSameAsRequested'})
+        try:
+            session.set_providers(providers, [cuda_opts, {}])
+        except TypeError:
+            session.set_providers(providers)
+    else:
+        session.set_providers(providers)
+    actual = onnx_primary_provider(session)
+    if not actual:
+        raise RuntimeError(f'{type(value).__name__} 切换至 {providers[0]} 后 ORT 会话没有可用的执行器')
+    return actual
+
+
 def cuda_with_fp32_retry(infer, *, disable_cudnn, label, logger):
     """Return the checked result and whether future GPU calls should bypass cuDNN."""
     import torch
@@ -96,13 +189,32 @@ class ModelPool:
     Torch engines can move to CPU RAM without deserializing their weights.
     Other runtimes may implement ``to_device`` (e.g. CTranslate2 unload/load).
     """
-    def __init__(self, max_gpu_models=3):
-        self.max_gpu_models = max(1, int(max_gpu_models))
+    def __init__(self, max_gpu_models=None):
+        self.max_gpu_models = max_gpu_models
         self._models = OrderedDict()
         self._lock = threading.RLock()
         self._active = set()
         self._cpu_pinned = set()
         self.loads = {}
+
+    @property
+    def max_gpu_models(self):
+        if self._max_gpu_models is not None:
+            return self._max_gpu_models
+        override = os.environ.get('VOICE_EXTRACT_GPU_MODEL_LIMIT')
+        if override is not None:
+            return int(override)
+        # Keep CUDA discovery out of the frozen launcher's import path.
+        vram = cuda_vram_gb('cuda')
+        if 0 < vram < 7.0:
+            return 3
+        if 7.0 <= vram < 14.0:
+            return 5
+        return 10
+
+    @max_gpu_models.setter
+    def max_gpu_models(self, value):
+        self._max_gpu_models = None if value is None else int(value)
 
     def get(self, key, factory, *, device='cpu'):
         with self._lock:
@@ -130,6 +242,13 @@ class ModelPool:
             pass
 
     @staticmethod
+    def _halve_cuda_batch(size, label):
+        ModelPool._release_cuda_cache()
+        step = max(1, size // 2)
+        LOGGER.warning('%s 显存不足，批大小从 %d 降至 %d 重试', label, size, step)
+        return step
+
+    @staticmethod
     def _move(value, device):
         import torch
         if hasattr(value, 'to_device'):
@@ -152,23 +271,15 @@ class ModelPool:
             return True
         session = getattr(value, 'session', None)
         if session is not None and hasattr(session, 'set_providers'):
-            providers = ['CPUExecutionProvider']
-            if device == 'cuda':
-                providers.insert(0, 'CUDAExecutionProvider')
-                cuda_opts = getattr(
-                    value,
-                    '_cuda_provider_options',
-                    {'cudnn_conv_algo_search': 'HEURISTIC', 'arena_extend_strategy': 'kSameAsRequested'},
-                )
-                try:
-                    session.set_providers(providers, [cuda_opts, {}])
-                except TypeError:
-                    session.set_providers(providers)
-            else:
-                session.set_providers(providers)
-            actual = session.get_providers()[0]
-            if isinstance(actual, tuple):
-                actual = actual[0]
+            try:
+                actual = _switch_onnx_provider(value, device)
+            except Exception as error:
+                if device != 'cpu' or not hasattr(value, 'cpu_fallback'):
+                    raise
+                LOGGER.warning('%s 切换至 CPU 失败，重新创建会话：%s', type(value).__name__, error)
+                value.cpu_fallback()
+                ModelPool._release_cuda_cache()
+                return True
             value.device = (actual if 'ExecutionProvider' in str(getattr(value, 'device', ''))
                             else 'cuda' if actual == 'CUDAExecutionProvider' else 'cpu')
             if device == 'cuda' and actual != 'CUDAExecutionProvider':
@@ -191,9 +302,10 @@ class ModelPool:
 
     def _make_room(self, exclude=None):
         resident = sum(self._on_gpu(v) for v in self._models.values())
+        limit = self.max_gpu_models
         moved_any = False
         for key, value in self._models.items():
-            if resident < self.max_gpu_models:
+            if resident < limit:
                 break
             if key != exclude and key not in self._active and self._on_gpu(value):
                 if self._evict_to_cpu(key, value):
@@ -203,11 +315,13 @@ class ModelPool:
             self._release_cuda_cache()
 
     def evict_all_gpu(self, exclude=None):
-        """Offload all inactive pooled models from GPU and release CUDA blocks."""
+        """Offload idle models, release external GPU memory and clear the CUDA cache."""
         with self._lock:
             moved_any = False
             for key, value in list(self._models.items()):
-                if key != exclude and key not in self._active and self._on_gpu(value):
+                if key == exclude or key in self._active:
+                    continue
+                if self._on_gpu(value):
                     try:
                         if self._evict_to_cpu(key, value):
                             moved_any = True
@@ -218,6 +332,12 @@ class ModelPool:
                             if hasattr(value, 'cpu_fallback'):
                                 value.cpu_fallback()
                                 moved_any = True
+                try:
+                    release_vram = getattr(value, 'release_vram', None)
+                    if callable(release_vram) and release_vram():
+                        moved_any = True
+                except Exception as error:
+                    LOGGER.warning('%s 释放显存失败：%s', type(value).__name__, error)
             if moved_any:
                 import gc
                 gc.collect()
@@ -280,13 +400,22 @@ class ModelPool:
                 self._active.discard(key)
 
     def clear_task_state(self):
-        """Release content embeddings and caller caches after every episode."""
+        """Release episode embeddings and forget temporary OOM limits."""
         with self._lock:
             self._cpu_pinned.clear()
             for value in self._models.values():
                 cache = getattr(value, 'feature_cache', None)
                 if cache is not None:
                     cache.memory.clear()
+                for target in (value, getattr(value, 'model', None)):
+                    for attr in ('_oom_batch_cap', '_oom_budget_samples', '_oom_sample_budget',
+                                 '_oom_frame_budget', '_uvr_batch_size'):
+                        if hasattr(target, attr):
+                            setattr(target, attr, None)
+                if hasattr(value, '_oom_batch_reduced'):
+                    if value._oom_batch_reduced and hasattr(value, '_default_batch_size'):
+                        value.batch_size = value._default_batch_size()
+                    value._oom_batch_reduced = False
 
     def clear(self):
         with self._lock:
@@ -310,7 +439,7 @@ class _PooledEngine:
             value = getattr(self._pool._models[self._key], name)
         if not callable(value):
             return value
-        def invoke(*args, **kwargs):
+        def invoke(*args, _defer_oom=False, **kwargs):
             with self._pool.lease(self._key, self._device) as engine:
                 try:
                     return getattr(engine, name)(*args, **kwargs)
@@ -318,7 +447,8 @@ class _PooledEngine:
                     if not self._pool._on_gpu(engine):
                         raise
                     permanent = is_cuda_runtime_error(error)
-                    if not permanent and not is_memory_error(error):
+                    # An outer batch loop can retry smaller inputs on this same GPU.
+                    if not permanent and (_defer_oom or not is_memory_error(error)):
                         raise
                     reason = f'{name}: {error}'
                 self._pool._fallback_to_cpu(self._key, engine, permanent=permanent, reason=reason)
@@ -337,7 +467,78 @@ class _PooledEngine:
         return self.__getattr__('__call__')(*args, **kwargs)
 
 
-MODEL_POOL = ModelPool(int(os.environ.get('VOICE_EXTRACT_GPU_MODEL_LIMIT', '10')))
+def effective_device(engine):
+    """Device the next lease will request, including CPU fallback and task pinning."""
+    if isinstance(engine, _PooledEngine):
+        with engine._pool._lock:
+            raw = engine._pool._models[engine._key]
+            if engine._key in engine._pool._cpu_pinned or getattr(raw, '_force_cpu_fallback', False):
+                return 'cpu'
+            return engine._device
+    return 'cpu' if getattr(engine, '_force_cpu_fallback', False) else getattr(engine, 'device', 'cpu')
+
+
+MODEL_POOL = ModelPool()
+
+
+def run_single_torch_cpu(model, device, label, infer, *, owner=None):
+    """Retry one oversized input in FP32, restoring residency before lease exit."""
+    import torch
+
+    gpu_dtype = getattr(owner, '_pool_gpu_dtype', None)
+    if gpu_dtype is None:
+        parameter = next(model.parameters(), None) if hasattr(model, 'parameters') else None
+        gpu_dtype = parameter.dtype if parameter is not None else getattr(model, 'dtype', torch.float32)
+        if owner is not None:
+            owner._pool_gpu_dtype = gpu_dtype
+    cpu = torch.device('cpu')
+    LOGGER.warning('%s 单条输入超出显存，仅此条改用 FP32 CPU', label)
+    model.to('cpu', dtype=torch.float32)
+    if owner is not None:
+        owner.device = cpu
+    ModelPool._release_cuda_cache()
+    try:
+        result = infer(cpu)
+    finally:
+        ModelPool._release_cuda_cache()
+        try:
+            model.to(device, dtype=gpu_dtype)
+        except Exception as error:
+            # Module.to may have moved only a prefix of the parameters.
+            model.to('cpu', dtype=torch.float32)
+            ModelPool._release_cuda_cache()
+            if not is_memory_error(error):
+                raise
+            LOGGER.warning('%s 恢复 GPU 驻留时显存不足，本集继续使用 CPU：%s', label, error)
+            device = cpu
+        if owner is not None:
+            owner.device = device
+    return result, device
+
+
+def run_single_onnx_cpu(owner, infer):
+    """Temporarily switch providers for one window without pinning a healthy session."""
+    label = type(owner).__name__
+    LOGGER.warning('%s 单条输入超出显存，仅此条改用 CPU', label)
+    ModelPool._release_cuda_cache()
+    if not ModelPool._move(owner, 'cpu'):
+        raise RuntimeError(f'{label} 无法切换至 CPU 执行单条推理')
+    try:
+        return infer()
+    finally:
+        ModelPool._release_cuda_cache()
+        try:
+            ModelPool._move(owner, 'cuda')
+        except Exception as error:
+            # ORT destroys the old session before building the new one.
+            owner.cpu_fallback()
+            if is_memory_error(error):
+                LOGGER.warning('%s 恢复 CUDA 会话时显存不足，本集继续使用 CPU：%s', label, error)
+            elif is_ort_fallback_error(error):
+                owner._force_cpu_fallback = True
+                LOGGER.warning('%s 恢复 CUDA 会话异常，永久切换至 CPU：%s', label, error)
+            else:
+                raise
 
 
 def pooled_encoder(factory, device, *weights, **kwargs):

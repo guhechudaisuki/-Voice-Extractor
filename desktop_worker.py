@@ -207,7 +207,6 @@ def main() -> int:
             silence_max_seconds=float(max_seconds),
             use_overlap_detector=bool(options_data.get("use_overlap_detector", True)),
             use_singing_detector=bool(options_data.get("use_singing_detector", True)),
-            branch_validation=bool(options_data.get("branch_validation", False)),
             export_all_sentences=bool(options_data.get("export_all_sentences", False)),
             export_video_clips=bool(options_data.get("export_video_clips", False)),
             export_sample_rate=int(options_data.get('export_sample_rate', 16000)),

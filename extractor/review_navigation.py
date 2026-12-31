@@ -21,7 +21,7 @@ def annotate_navigation(candidates, waveform, verifier, profile):
     embeddings = {}
     for name,encoder,reference in channels:
         try:
-            values = encoder._embeddings_from_waveforms(waves,batch_size=24)
+            values = encoder._embeddings_from_waveforms(waves)
             if not isinstance(values,torch.Tensor) or values.ndim != 2 or len(values) != len(candidates):
                 raise ValueError('导航嵌入未返回每句独立向量')
             values = F.normalize(values.detach().float().cpu(),dim=-1)

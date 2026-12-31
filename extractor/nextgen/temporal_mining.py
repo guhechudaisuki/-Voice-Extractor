@@ -3,13 +3,14 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from dataclasses import replace
+from functools import cached_property
 
 import numpy as np
 
 from .bootstrap_bank import BootstrapVector, compatible_bank, evidence_spans, independent_vectors, merge_profile
-from .embedding_cache import canonical_interval, sample_bounds
+from .embedding_cache import cache_key, canonical_interval, sample_bounds
 from .episode_manifold import Anchor, EpisodeManifold
-from .identity_cluster import UNION_STRONG_PRIMARY, UNION_STRONG_SECONDARY, Cluster, cohort_as_norm_z
+from .identity_cluster import UNION_STRONG_PRIMARY, UNION_STRONG_SECONDARY, Cluster, cohort_as_norm_z, profile_score
 from .scene_dialogue import SceneDialogue
 from .feature_pyramid import MIN_MICRO_SECONDS, pyramid_spans
 from ..recall import subtract_intervals
@@ -153,6 +154,12 @@ class TemporalMiner:
         }
 
 
+    @cached_property
+    def noise_floor(self):
+        # The analyzer can load its stem lazily during prefetch.
+        from .quality_fusion import estimate_noise_floor
+        return estimate_noise_floor(getattr(self.analyzer, "waveform", None))
+
     def _vectors(self, start, end):
         ckey = canonical_interval(start, end)
         if ckey in self.turn_vectors:
@@ -245,6 +252,14 @@ class TemporalMiner:
             anime = self._anime_scores(start, end)
             exact_turn = self._turn_by_canonical.get(canonical_interval(start, end))
             char_score, va_score = anime if anime is not None else (None, None)
+            if anime is not None and hasattr(self.analyzer, "embed_anime"):
+                pair = self.analyzer.embed_anime(start, end)
+                if pair is not None:
+                    vectors.update(anime_char=pair[0], anime_va=pair[1])
+                    # Cached scores belong to the user profile, not the merged centroid.
+                    if profile.anime_char_centroid is not self.profile.anime_char_centroid:
+                        char_score = profile_score(pair[0], profile.anime_char_centroid,
+                                                   profile.anime_char_references)
             tertiary = self.analyzer.tertiary_score(exact_turn) if exact_turn is not None else None
             tertiary_vector = exact_turn.tertiary if tertiary is not None else None
             has_target_support = (p_score >= p_floor - .06 or s_score >= s_floor - .06
@@ -259,10 +274,6 @@ class TemporalMiner:
                     tertiary = float(self.unit(tertiary_vector) @ self.unit(profile.tertiary_centroid))
             observations = {"primary": p_score, "secondary": s_score,
                             "anime_char": char_score, "anime_va": va_score, "tertiary": tertiary}
-            if anime is not None and hasattr(self.analyzer, "embed_anime"):
-                pair = self.analyzer.embed_anime(start, end)
-                if pair is not None:
-                    vectors.update(anime_char=pair[0], anime_va=pair[1])
             if tertiary is not None:
                 vectors["tertiary"] = tertiary_vector
             independent_margins = {}
@@ -297,8 +308,9 @@ class TemporalMiner:
             if wave is not None:
                 from .quality_fusion import measure_quality
                 if (start,end) not in self.quality_cache:
-                    self.quality_cache[start,end] = measure_quality(wave,start,end,
-                        getattr(self.analyzer,'raw_waveform',None),len(self.competitors))
+                    self.quality_cache[start,end] = measure_quality(
+                        wave, start, end, getattr(self.analyzer, 'raw_waveform', None),
+                        len(self.competitors), noise_floor=self.noise_floor)
                 physical = self.quality_cache[start,end]
             raw_evidence = None
             if physical is not None and physical.get('high_band_loss',0.)>.15:
@@ -532,7 +544,7 @@ class TemporalMiner:
         if used:
             key = str(turn.index)
             self.supports[key] = tuple(sorted(set(self.supports.get(key, ()))
-                                               | set(evidence_spans(vectors))))
+                                               | set(evidence_spans(vectors, profile=self.profile))))
             if label == "cross_episode":
                 self.cross_rescued.add(turn.index)
         return combined
@@ -707,6 +719,24 @@ class TemporalMiner:
                     for a, b in clean) else row for row in rows]
         return clean, rows
 
+    def _cached_anchor_characters(self, anchors):
+        characters, pending = {}, {}
+        cache = getattr(self.analyzer, "anime_cache", None)
+        for anchor in anchors:
+            span = (anchor.start, anchor.end)
+            interval = canonical_interval(*span)
+            character = getattr(self._turn_by_canonical.get(interval), "anime_char", None)
+            if character is not None:
+                characters[span] = character
+            elif cache is not None:
+                key = cache_key(self.analyzer.source_hash, *interval, self.analyzer.anime_hash)
+                pending[key] = span
+        # A missing sub-window must never trigger a new encoder pass.
+        if pending:
+            for key, pair in cache.get_many(pending).items():
+                characters[pending[key]] = pair[0]
+        return characters
+
     def _collect_prototypes(self):
         candidates = []
         for turn in self.turns:
@@ -762,8 +792,10 @@ class TemporalMiner:
                                      [anchor for anchor in anchors if anchor.turn in complete],
                                      self.manifold.scales)
         self.high_confidence = [(a.start, a.end) for a in anchors]
+        characters = self._cached_anchor_characters(anchors)
         self.prototypes = [BootstrapVector(self.analyzer.source_hash, a.start, a.end,
-                           a.end - a.start, a.primary, a.secondary, a.confidence, a.supports) for a in anchors]
+                           a.end - a.start, a.primary, a.secondary, a.confidence, a.supports,
+                           anime_char=characters.get((a.start, a.end))) for a in anchors]
 
     def run(self):
         if self.dominance_conflict:

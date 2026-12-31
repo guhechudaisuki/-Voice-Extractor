@@ -16,7 +16,8 @@ import numpy as np
 
 from .config import CACHE_ROOT
 from .languages import WHISPER_LANGUAGE_CODES, normalize_stt_language, whisper_punctuation_prompt
-from .model_pool import MODEL_POOL, is_cuda_runtime_error, is_memory_error, resource_key
+from .model_pool import (MODEL_POOL, adaptive_batch_size, cuda_vram_gb, is_cuda_runtime_error,
+                         is_memory_error, resource_key)
 from .model_store import file_sha256
 
 LOGGER = logging.getLogger(__name__)
@@ -191,7 +192,7 @@ class FasterWhisperBackend:
         conversion_progress = None if progress is None else lambda value, message: progress(0.8 * value, message)
         self.path = converted_model(snapshot, progress=conversion_progress)
         self.device = device
-        self.batch_size = 16
+        self._oom_batch_reduced = False
         self.model = None
         self._batched_pipeline = None
         self._force_cpu_fallback = False
@@ -200,24 +201,40 @@ class FasterWhisperBackend:
         report(f'Whisper：正在加载模型到 {device} ({_compute_type(device)})…')
         failure = None
         try:
-            try:
-                self.model = self._load_model(device)
-            except (OSError, RuntimeError, ValueError) as error:
-                # Native CT2 directories belong to the user. Only repair managed conversions.
-                if self.path == Path(snapshot) or is_memory_error(error):
-                    raise
-                if _convert_locked(Path(snapshot), self.path, conversion_progress, repair=True) is None:
-                    raise
-                self.model = self._load_model(device)
-        except (RuntimeError, ValueError, MemoryError) as error:
-            if device != 'cuda' or not _is_whisper_cuda_error(error):
+            self.model = self._load_initial_model(device, Path(snapshot), conversion_progress)
+        except Exception as error:
+            oom = is_memory_error(error)
+            if device != 'cuda' or not (oom or _is_whisper_cuda_error(error)):
                 raise
-            self._initialized_after_oom = is_memory_error(error)
+            self._initialized_after_oom = oom
             failure = f'初始化：{error}'
         if failure is not None:
             self.cpu_fallback(permanent=not self._initialized_after_oom, reason=failure, report=report)
+        else:
+            self.batch_size = self._default_batch_size()
         if progress is not None:
             progress(1.0, f'Whisper：模型已就绪（{self.device} / {_compute_type(self.device)}）')
+
+    def _default_batch_size(self):
+        return adaptive_batch_size(self.device, 16, tier_8gb=32, tier_16gb=48, tier_24gb=64)
+
+    def _load_initial_model(self, device, snapshot, conversion_progress):
+        try:
+            return self._load_model(device)
+        except Exception as error:
+            if is_memory_error(error):
+                if device != 'cuda':
+                    raise
+                LOGGER.warning('Whisper 首次加载显存不足，释放闲置模型后重试 CUDA：%s', error)
+            else:
+                # Native CT2 directories belong to the user. Only repair managed conversions.
+                if self.path == snapshot or not isinstance(error, (OSError, RuntimeError, ValueError)):
+                    raise
+                if _convert_locked(snapshot, self.path, conversion_progress, repair=True) is None:
+                    raise
+                return self._load_model(device)
+        MODEL_POOL.evict_all_gpu()
+        return self._load_model(device)
 
     def _load_model(self, device):
         from faster_whisper import WhisperModel
@@ -263,6 +280,8 @@ class FasterWhisperBackend:
                     raise
             else:
                 self.device = 'cuda'
+                if not getattr(self, '_oom_batch_reduced', False):
+                    self.batch_size = self._default_batch_size()
                 self._last_cuda_error = ''
                 self._oom_during_evict = False
                 return True
@@ -293,6 +312,8 @@ class FasterWhisperBackend:
         MODEL_POOL._release_cuda_cache()
         self.model = self._load_model('cpu')
         self.device = 'cpu'
+        if not getattr(self, '_oom_batch_reduced', False):
+            self.batch_size = self._default_batch_size()
         if report is not None:
             report(f'Whisper：CUDA 异常，已回退 CPU int8（{self._last_cuda_error}）')
 
@@ -389,6 +410,7 @@ class FasterWhisperBackend:
                         batch_limit = len(batch) // 2
                         if not requested_batch:
                             self.batch_size = batch_limit
+                            self._oom_batch_reduced = True
                         message = f'Whisper：显存不足，批大小降至 {batch_limit} 重试（{error}）'
                         LOGGER.warning('%s', message)
                         report(message)
@@ -504,7 +526,7 @@ def whisper_pool_key(snapshot, device):
 
 def whisper_backend(snapshot, device, progress=None):
     key = whisper_pool_key(snapshot, device)
-    if device == 'cuda':
+    if device == 'cuda' and cuda_vram_gb(device) < 14.0:
         MODEL_POOL.evict_all_gpu(exclude=key)
     created = False
 

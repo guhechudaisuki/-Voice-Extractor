@@ -75,7 +75,7 @@ class LocalIdentityEngine:
     def score(self, classifier, wave):
         return self.score_batch(classifier, [wave], batch_size=1)[0]
 
-    def score_batch(self, classifier, waves, batch_size=32):
+    def score_batch(self, classifier, waves, batch_size=None):
         if not waves:
             return []
         from .local_identity_classifier import pooled_features_batch

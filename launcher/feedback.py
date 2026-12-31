@@ -34,7 +34,7 @@ _OPTIONS = (
     'silence_split_seconds silence_max_seconds overlap_threshold singing_threshold '
     'min_sentence_seconds min_output_seconds max_sentence_seconds pad_seconds keep_rejected '
     'use_singing_detector use_overlap_detector use_raw_speaker_rescue export_all_sentences '
-    'branch_validation export_video_clips export_sample_rate normalize_lufs target_lufs cleanup_work '
+    'export_video_clips export_sample_rate normalize_lufs target_lufs cleanup_work '
     'cluster_target_margin cluster_keep_narration cluster_embedding_cache cluster_require_dominant '
     'cluster_bootstrap cluster_bootstrap_max_rounds cluster_wavlm_channel cluster_wespeaker_arbitration '
     'cluster_raw_crosscheck cluster_cross_episode_pool use_shot_boundaries'
@@ -64,7 +64,7 @@ _FAILURES = (
 _STAGES = (
     ('export', '打包|导出|写入|生成片段'),
     ('transcription', '转写|语音识别|asr|whisper|sensevoice|paraformer|ctranslate2|ct2'),
-    ('identity', '声纹|说话人|聚类|角色|身份|连续解码器|局部核验|分流检验|微窗换人|连续证据场|预计算'),
+    ('identity', '声纹|说话人|聚类|角色|身份|连续解码器|局部核验|微窗换人|连续证据场|预计算'),
     ('filter', '过滤|重叠|歌声|纯度'),
     ('segmentation', '切分|分段|vad|静音'), ('separation', '分离|uvr'),
     ('input', '参考音频|读取|加载|检查|音频解码|视频解码|解码音频|解码视频|ffmpeg|ffprobe'),

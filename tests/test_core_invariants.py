@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 import ast
-from contextlib import ExitStack, nullcontext
+from contextlib import ContextDecorator, ExitStack, nullcontext
 import csv
 import hashlib
 import importlib.util
@@ -70,16 +70,28 @@ class Samples(np.ndarray):
 
 def setUpModule():
     global audio, common, media_cache, transcription, multi, s01_media, s02_separation, IdentityInput
+    # Retain the optional CPU FFT implementation before installing the model guards.
+    global cpu_torch
+    try:
+        import torch as cpu_torch
+    except (ImportError, OSError):
+        cpu_torch = None
+
     # Replace model entry points before importing the real stage modules. A call
     # to any unavailable encoder must fail immediately, even on a GPU host.
     def unexpected(*args, **kwargs):
         raise AssertionError("A regression check attempted model inference")
 
+    # Direct selection checks the model types before attempting refinement.
+    class UnavailableSpeakerModel:
+        __init__ = unexpected
+
     speaker = SimpleNamespace(**{name: unexpected for name in (
-        "CAMPlusProfile", "DualSpeakerVerifier", "ExclusionSpeakerProfile", "LocalSpeakerTurnSplitter",
-        "SpeakerBoundary", "SpeakerMatchDecision", "SpeakerMatchProfile", "SpeakerProfile", "optional_speaker_call",
+        "CAMPlusProfile", "ExclusionSpeakerProfile", "LocalSpeakerTurnSplitter",
+        "SpeakerBoundary", "SpeakerMatchDecision", "SpeakerProfile", "optional_speaker_call",
         "wavlm_features",
     )})
+    speaker.DualSpeakerVerifier = speaker.SpeakerMatchProfile = UnavailableSpeakerModel
     modules = patch.dict(sys.modules, {
         "torch": SimpleNamespace(Tensor=Samples, maximum=np.maximum, sqrt=np.sqrt, from_numpy=lambda a: a.view(Samples)),
         "torchaudio": SimpleNamespace(load=unexpected),
@@ -100,6 +112,1016 @@ def read_json(path):
 
 def write_json(path, data):
     path.write_bytes(json.dumps(data, ensure_ascii=False).encode("utf-8"))
+
+
+class _BatchDevice:
+    def __init__(self, value):
+        self.type, _, index = str(value).partition(":")
+        self.index = int(index) if index else None
+
+    def __str__(self):
+        return self.type if self.index is None else f"{self.type}:{self.index}"
+
+
+class _BatchTensor(Samples):
+    """Keep tensors on the CPU even when testing a simulated CUDA device."""
+    device = "cpu"
+
+    def to(self, device=None, **kwargs):
+        result = self.view(_BatchTensor)
+        result.device = self.device if device is None else device
+        return result
+
+    @staticmethod
+    def stack(rows, dim=0):
+        result = np.stack(rows, axis=dim).view(_BatchTensor)
+        result.device = getattr(rows[0], "device", "cpu")
+        return result
+
+    def half(self):
+        return self.astype(np.float16)
+
+
+class _NoGrad(nullcontext, ContextDecorator):
+    pass
+
+
+class _BatchModel:
+    def __init__(self):
+        self.device = _BatchDevice("cuda:1")
+        self.dtype = np.float16
+        self.moves = []
+        self.fail_restore = False
+
+    def parameters(self):
+        return iter((self,))
+
+    def to(self, device, *, dtype):
+        self.device, self.dtype = _BatchDevice(device), dtype
+        self.moves.append((str(device), dtype))
+        if self.fail_restore and self.device.type == "cuda":
+            raise RuntimeError("CUDA out of memory while restoring weights")
+        return self
+
+
+class _BatchLimit:
+    """Return the input row IDs, failing oversized model calls before any output."""
+    def __init__(self, limit, *, measure=len):
+        self.limit = limit
+        self.measure = measure
+        self.calls = []
+
+    def __call__(self, batch):
+        self.calls.append(len(batch))
+        if self.measure(batch) > self.limit:
+            raise RuntimeError("CUDA out of memory")
+        return batch.reshape(len(batch), -1)[:, :1]
+
+
+class _BatchOrtSession:
+    def __init__(self, providers=None):
+        self.providers = providers if providers is not None else ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        self.moves = []
+        self.fail_restore = False
+        self.failed_providers = None
+
+    def get_providers(self):
+        return self.providers
+
+    def set_providers(self, providers, options=None):
+        self.moves.append(providers[0])
+        self.providers = self.failed_providers
+        if self.fail_restore and providers[0] == "CUDAExecutionProvider":
+            raise RuntimeError("CUDA out of memory while restoring session")
+        self.providers = providers
+
+    def get_inputs(self):
+        return [SimpleNamespace(name="x", shape=[None, 1, 160000])]
+
+    def get_outputs(self):
+        return [SimpleNamespace(name="embedding")]
+
+
+def _wave(row, samples=8000):
+    return np.broadcast_to(np.float32(row), (samples,)).view(_BatchTensor)
+
+
+class AdaptiveBatchTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Load the real batching code in isolation from setUpModule's model guards.
+        stack = ExitStack()
+        cls.addClassCleanup(stack.close)
+        nn = SimpleNamespace(Module=type("Module", (), {}), functional=SimpleNamespace())
+        cls.torch = SimpleNamespace(
+            Tensor=_BatchTensor, nn=nn, device=_BatchDevice, cuda=SimpleNamespace(is_available=lambda: False),
+            float16=np.float16, float32=np.float32, float64=np.float64, isfinite=np.isfinite, get_num_threads=lambda: 1,
+            no_grad=_NoGrad, inference_mode=_NoGrad, autocast=lambda *a, **kw: nullcontext(),
+            from_numpy=lambda array: array.view(_BatchTensor),
+            stack=_BatchTensor.stack,
+            cat=lambda rows, dim=0: np.concatenate(rows, axis=dim).view(_BatchTensor),
+        )
+        cls.ort = SimpleNamespace(SessionOptions=SimpleNamespace,
+                                  get_available_providers=lambda: ["CUDAExecutionProvider"])
+        stack.enter_context(patch.dict(sys.modules, {
+            "torch": cls.torch, "torch.nn": nn, "torch.nn.functional": nn.functional, "onnxruntime": cls.ort,
+        }))
+        for name in ("filters", "speaker", "uvr_memory", "local_identity_classifier"):
+            spec = importlib.util.spec_from_file_location(f"extractor.{name}", ROOT / "extractor" / f"{name}.py")
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = module
+            spec.loader.exec_module(module)
+            setattr(cls, name, module)
+
+    def setUp(self):
+        env = patch.dict(os.environ, {"VOICE_EXTRACT_VRAM_GB": "24", "VOICE_EXTRACT_BATCH_SCALE": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("VOICE_EXTRACT_GPU_MODEL_LIMIT", None)
+
+    def test_vram_tiers_device_selection_and_overrides(self):
+        from extractor.model_pool import adaptive_batch_size, cuda_vram_gb
+
+        for device in (None, "cpu", "CPUExecutionProvider", "parked", "unloaded"):
+            self.assertEqual(cuda_vram_gb(device), 0.0)
+            self.assertEqual(adaptive_batch_size(device, 5), 5)
+        for gb, default, custom in ((4, 5, 5), (7.6, 10, 13), (15.6, 15, 21), (23.6, 20, 34), (32, 20, 34)):
+            os.environ["VOICE_EXTRACT_VRAM_GB"] = str(gb)
+            self.assertEqual(cuda_vram_gb("CUDAExecutionProvider"), gb)
+            self.assertEqual(adaptive_batch_size("cuda", 5), default)
+            self.assertEqual(adaptive_batch_size("cuda", 5, tier_8gb=13, tier_16gb=21, tier_24gb=34), custom)
+        for scale, expected in (("0.01", 5), ("1.25", 25), ("8", 80), ("0", 20), ("-1", 20),
+                                ("bad", 20), ("nan", 20), ("inf", 20)):
+            os.environ["VOICE_EXTRACT_BATCH_SCALE"] = scale
+            self.assertEqual(adaptive_batch_size("cuda", 5), expected)
+        os.environ["VOICE_EXTRACT_BATCH_SCALE"] = "0.25"
+        self.assertEqual(adaptive_batch_size("cpu", 8), 2)
+        self.assertEqual(adaptive_batch_size("cpu", 0), 1)
+
+        properties = Mock(side_effect=lambda i: SimpleNamespace(total_memory=(i + 1) * 1024 ** 3))
+        cuda = SimpleNamespace(is_available=lambda: True, current_device=lambda: 2, get_device_properties=properties)
+        with patch.object(self.torch, "cuda", cuda):
+            for invalid in ("", "bad", "0", "-1", "nan", "inf"):
+                os.environ["VOICE_EXTRACT_VRAM_GB"] = invalid
+                self.assertEqual(cuda_vram_gb("CUDAExecutionProvider"), 3.0)
+            del os.environ["VOICE_EXTRACT_VRAM_GB"]
+            self.assertEqual(cuda_vram_gb("cuda:1"), 2.0)
+            self.assertEqual(cuda_vram_gb("CUDA:1"), 2.0)
+            self.assertEqual(cuda_vram_gb(" cuda:0 "), 1.0)
+            self.assertEqual(cuda_vram_gb(_BatchDevice("cuda:0")), 1.0)
+            self.assertEqual(cuda_vram_gb(_BatchDevice("cuda")), 3.0)
+            properties.side_effect = RuntimeError("device unavailable")
+            self.assertEqual(cuda_vram_gb(), 0.0)
+
+    def test_gpu_residency_limit_is_lazy_and_follows_vram_unless_overridden(self):
+        from extractor.model_pool import MODEL_POOL, ModelPool
+
+        with patch("extractor.model_pool.cuda_vram_gb", side_effect=AssertionError("eager CUDA probe")):
+            pool = ModelPool()
+            fixed = ModelPool(max_gpu_models=8)
+            self.assertEqual(fixed.max_gpu_models, 8)
+        for gb, expected in ((4, 3), (7, 5), (12, 5), (14, 10), (24, 10)):
+            os.environ["VOICE_EXTRACT_VRAM_GB"] = str(gb)
+            self.assertEqual(MODEL_POOL.max_gpu_models, expected)
+            self.assertEqual(pool.max_gpu_models, expected)
+        del os.environ["VOICE_EXTRACT_VRAM_GB"]
+        self.assertEqual(pool.max_gpu_models, 10)
+        os.environ["VOICE_EXTRACT_GPU_MODEL_LIMIT"] = "6"
+        self.assertEqual(pool.max_gpu_models, 6)
+        self.assertEqual(fixed.max_gpu_models, 8)
+        pool.max_gpu_models = 2
+        self.assertEqual(pool.max_gpu_models, 2)
+
+    def test_pool_clears_episode_limits_but_keeps_permanent_cpu_fallback(self):
+        from extractor.model_pool import ModelPool, effective_device
+
+        pool = ModelPool()
+        raw = SimpleNamespace(device="cpu", _initialized_after_oom=True, feature_cache=SimpleNamespace(memory={"k": 1}),
+                              _oom_batch_cap=2, _oom_budget_samples=32000, _oom_sample_budget=16000,
+                              _oom_frame_budget=64, _uvr_batch_size=1, _oom_batch_reduced=True)
+        raw.model = SimpleNamespace(**vars(raw))
+        engine = pool.get("encoder", lambda: raw, device="cuda")
+        self.assertEqual(effective_device(engine), "cpu")
+        pool.clear_task_state()
+        self.assertEqual(effective_device(engine), "cuda")
+        self.assertEqual(effective_device(raw), "cpu")
+        self.assertEqual(raw.feature_cache.memory, {})
+        for attr in ("_oom_batch_cap", "_oom_budget_samples", "_oom_sample_budget", "_oom_frame_budget",
+                     "_uvr_batch_size"):
+            self.assertIsNone(getattr(raw, attr), attr)
+            self.assertIsNone(getattr(raw.model, attr), attr)
+        self.assertIs(raw._oom_batch_reduced, False)
+        raw.device = "CUDAExecutionProvider"
+        self.assertEqual(effective_device(raw), raw.device)
+        raw._force_cpu_fallback = True
+        pool.clear_task_state()
+        self.assertEqual(effective_device(engine), "cpu")
+        self.assertEqual(effective_device(raw), "cpu")
+
+    def test_uvr_matches_single_windows_and_retries_without_losing_frames(self):
+        infer = self.uvr_memory._uvr_inference
+        spectrum = np.arange(2 * 3 * 29, dtype=np.float32).reshape(2, 3, 29) * (1 + 2j)
+        calls, reductions = [], []
+        limit = 4
+
+        def predict(batch, aggressiveness):
+            calls.append(len(batch))
+            if len(batch) > limit:
+                raise RuntimeError("CUDA out of memory")
+            return batch[..., 2:-2] * np.arange(1, 7, dtype=np.float32)
+
+        model = SimpleNamespace(offset=2, parameters=lambda: iter(()), eval=Mock(), predict=predict)
+        device = _BatchDevice("cuda")
+        for tta in (False, True):
+            data = {"window_size": 10, "tta": tta}
+            single = infer(spectrum, device, model, None, data, batch_size=1)
+            calls.clear()
+            packed = infer(spectrum, device, model, None, data, batch_size=4)
+            self.assertEqual(calls, [4, 1, 4, 2] if tta else [4, 1])
+            for actual, expected in zip(packed, single):
+                np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-7)
+            weights = np.arange(29) % 6 + 1
+            if tta:
+                weights = (weights + (np.arange(29) + 3) % 6 + 1) * 0.5
+            np.testing.assert_allclose(packed[0], np.abs(spectrum) * weights, rtol=1e-6)
+            np.testing.assert_allclose(packed[1] * packed[2], spectrum, rtol=1e-6)
+
+        limit = 1
+        calls.clear()
+        retried = infer(spectrum, device, model, None, data, batch_size=4, on_oom_batch=reductions.append)
+        self.assertEqual(reductions, [2, 1])
+        self.assertEqual(calls, [4, 2] + [1] * 11)
+        np.testing.assert_allclose(retried[0], single[0], rtol=1e-6, atol=1e-7)
+        calls.clear()
+        for silent in (np.zeros_like(spectrum), spectrum[:, :, :0]):
+            pred, mag, phase = infer(silent, device, model, None, data)
+            np.testing.assert_array_equal(pred, np.abs(silent))
+            self.assertTrue(np.isfinite(phase).all())
+        self.assertFalse(calls)
+        limit = 0
+        with self.assertRaisesRegex(RuntimeError, "out of memory"):
+            infer(spectrum, device, model, None, data, batch_size=1)
+
+    def test_uvr_cpu_istft_reconstructs_stereo_in_double_precision(self):
+        if not hasattr(cpu_torch, "istft"):
+            self.skipTest("PyTorch CPU FFT is unavailable")
+        n_fft, hop = 320, 80
+        phase = np.arange(640) * 2 * np.pi / 37
+        stereo = .25 * np.stack([np.sin(phase), np.cos(phase)])
+        padded = np.pad(stereo, ((0, 0), (n_fft // 2, n_fft // 2)), mode="reflect")
+        frames = np.lib.stride_tricks.sliding_window_view(padded, n_fft, axis=-1)[:, ::hop]
+        spectrum = np.fft.rfft(frames * np.hanning(n_fft + 1)[:-1]).transpose(0, 2, 1)
+        band = dict(n_fft=n_fft, hl=hop, sr=7350, crop_start=0, crop_stop=161, hpf_start=0)
+        mp = SimpleNamespace(param=dict(band={1: band}, mid_side=False, mid_side_b2=False, reverse=False))
+        uvr = self.uvr_memory
+        with patch.dict(sys.modules, {"torch": cpu_torch}), patch.object(uvr, "torch", cpu_torch), \
+                patch.object(uvr, "_HANN_WINDOWS", {}):
+            result = uvr._cmb_spectrogram_to_wave(spectrum, mp, 0, None, SimpleNamespace())
+            self.assertEqual(uvr._HANN_WINDOWS[n_fft].device.type, "cpu")
+            self.assertEqual(uvr._HANN_WINDOWS[n_fft].dtype, cpu_torch.float64)
+        self.assertEqual(result.dtype, np.float64)
+        np.testing.assert_allclose(result, stereo.T, rtol=0, atol=1e-12)
+
+    def test_uvr_reuses_hann_window_skips_equal_rates_and_falls_back(self):
+        uvr = self.uvr_memory
+        band = dict(n_fft=8, hl=2, sr=7350, crop_start=0, crop_stop=5, hpf_start=0, hpf_stop=1,
+                    lpf_start=4, lpf_stop=5)
+        bands = {1: band, 2: band, 3: dict(band, sr=14700, hl=4)}
+        mp = SimpleNamespace(param=dict(band=bands, mid_side=False, mid_side_b2=False, reverse=False))
+        spectrum = np.ones((2, 15, 3), dtype=np.complex128) * (1 + 2j)
+        librosa = SimpleNamespace(resample=Mock(side_effect=lambda wave, **kw: np.repeat(wave, 2, axis=1)))
+
+        def reconstruct(spec, hop):
+            return np.repeat(spec[:, :1, 0].real, hop * 2, axis=1).view(_BatchTensor)
+
+        legacy = SimpleNamespace(spectrogram_to_wave=Mock(side_effect=lambda spec, hop, *flags: reconstruct(spec, hop)))
+        hann = Mock(return_value=object())
+        istft = Mock(side_effect=lambda spec, **kw: reconstruct(spec, kw["hop_length"]))
+        with patch.dict(sys.modules, {"librosa": librosa}), patch.object(uvr, "_HANN_WINDOWS", {}):
+            expected = uvr._cmb_spectrogram_to_wave(spectrum, mp, 0, None, legacy)
+            self.assertEqual(legacy.spectrogram_to_wave.call_count, 3)
+            librosa.resample.assert_called_once()
+            self.assertEqual(librosa.resample.call_args.kwargs, dict(orig_sr=7350, target_sr=14700, res_type="scipy"))
+            legacy.spectrogram_to_wave.reset_mock()
+            with patch.object(self.torch, "hann_window", hann, create=True), \
+                    patch.object(self.torch, "istft", istft, create=True):
+                actual = uvr._cmb_spectrogram_to_wave(spectrum, mp, 0, None, legacy)
+                np.testing.assert_array_equal(actual, expected)
+                legacy.spectrogram_to_wave.assert_not_called()
+                hann.assert_called_once_with(8, dtype=self.torch.float64, device="cpu")
+                self.assertEqual(istft.call_count, 3)
+                for call, hop in zip(istft.call_args_list, (2, 2, 4)):
+                    self.assertTrue(call.args[0].flags.c_contiguous)
+                    self.assertEqual(call.args[0].dtype, np.complex128)
+                    self.assertEqual(call.kwargs, dict(n_fft=8, hop_length=hop, window=hann.return_value))
+                mp.param["band"] = {1: band}
+                istft.side_effect = RuntimeError("FFT unavailable")
+                with self.assertLogs(uvr.LOGGER, level="WARNING"):
+                    result = uvr._cmb_spectrogram_to_wave(spectrum, mp, 0, None, legacy)
+                np.testing.assert_array_equal(result, np.ones((4, 2)))
+                legacy.spectrogram_to_wave.assert_called_once()
+                istft.reset_mock()
+                for flag in ("mid_side", "mid_side_b2", "reverse"):
+                    mp.param[flag] = True
+                    uvr._cmb_spectrogram_to_wave(spectrum, mp, 0, None, legacy)
+                    self.assertEqual(legacy.spectrogram_to_wave.call_args.args[2:],
+                                     tuple(name == flag for name in ("mid_side", "mid_side_b2", "reverse")))
+                    mp.param[flag] = False
+                istft.assert_not_called()
+
+    def test_whisper_and_overlap_use_actual_device_and_respect_graph_shape(self):
+        from extractor import whisper_backend
+
+        detector = self.filters.OverlapDetector
+        session = Mock()
+        session.get_providers.return_value = ["CUDAExecutionProvider"]
+        session.get_inputs.return_value = [SimpleNamespace(shape=[None, 1, 160000])]
+        backend = whisper_backend.FasterWhisperBackend
+        with patch.object(whisper_backend, "converted_model", return_value=ROOT), patch.object(backend, "_load_model"), \
+                patch.object(self.ort, "InferenceSession", return_value=session, create=True):
+            for gb, expected in (("4", 16), ("8", 32), ("16", 48), ("24", 64)):
+                os.environ["VOICE_EXTRACT_VRAM_GB"] = gb
+                self.assertEqual(backend(ROOT, "cuda").batch_size, expected)
+                self.assertEqual(detector().batch_size, expected)
+            self.assertEqual(detector(batch_size=7).batch_size, 7)
+            session.get_providers.return_value = ["CPUExecutionProvider"]
+            self.assertEqual(detector().batch_size, 16)
+            session.get_providers.return_value = ["CUDAExecutionProvider"]
+            session.get_inputs.return_value[0].shape[0] = 1
+            self.assertEqual(detector(batch_size=7).batch_size, 1)
+
+    def test_overlap_caps_actual_tail_for_one_task_and_recovers_after_a_single_oom(self):
+        from extractor.model_pool import ModelPool
+
+        session = _BatchOrtSession()
+        calls = []
+        limit = 1
+
+        def run(_, inputs):
+            rows = inputs["x"][:, 0, 0]
+            calls.append((detector.device, len(rows)))
+            self.assertEqual(session.providers[0], detector.device.upper() + "ExecutionProvider")
+            if detector.device == "cuda" and (len(rows) > limit or rows[0] == 1):
+                raise RuntimeError("CUDA out of memory")
+            return [np.stack((rows, np.zeros_like(rows)), axis=-1)[:, None, :]]
+
+        session.run = run
+        with patch.object(self.ort, "InferenceSession", return_value=session, create=True):
+            detector = self.filters.OverlapDetector(batch_size=64)
+        detector.SAMPLE_RATE = detector.WINDOW_SAMPLES = 1
+        pool = ModelPool()
+        pool.get("overlap", lambda: detector, device="cuda")
+        waveform = np.arange(3, dtype=np.float32)
+        plans = [(i, i + 1) for i in range(3)]
+        with pool.lease("overlap", "cuda"):
+            result = list(detector._infer_windows(waveform, plans))
+        self.assertEqual([plan for plan, _ in result], plans)
+        np.testing.assert_allclose([p[0, 0] for _, p in result], 1 / (1 + np.exp(-waveform)))
+        self.assertEqual(calls, [("cuda", 3), ("cuda", 1), ("cuda", 1), ("cpu", 1), ("cuda", 1)])
+        self.assertEqual((detector.batch_size, detector._oom_batch_cap), (64, 1))
+        self.assertNotIn("overlap", pool._cpu_pinned)
+        self.assertFalse(detector._force_cpu_fallback)
+        pool.clear_task_state()
+        limit = 3
+        self.assertIsNone(detector._oom_batch_cap)
+        self.assertEqual(len(list(detector._infer_windows(waveform, plans))), 3)
+        self.assertEqual(calls[-1], ("cuda", 3))
+        session.fail_restore = True
+        cpu = _BatchOrtSession(["CPUExecutionProvider"])
+        with patch.object(self.ort, "InferenceSession", return_value=cpu, create=True), pool.lease("overlap", "cuda"):
+            self.assertEqual(len(list(detector._infer_windows(waveform, plans[1:2]))), 1)
+        self.assertIsNone(session.providers)
+        self.assertIs(detector.session, cpu)
+        self.assertEqual((detector.device, cpu.providers), ("cpu", ["CPUExecutionProvider"]))
+        self.assertIn("overlap", pool._cpu_pinned)
+
+    def test_whisper_vulkan_reuses_process_until_idle_eviction_then_restarts(self):
+        from extractor.model_pool import ModelPool, resource_key
+
+        pool = ModelPool()
+        self.addCleanup(pool.clear)
+        runtime, model = ROOT / "whisper-server.exe", ROOT / "ggml-test.bin"
+        key = resource_key("whisper-vulkan", runtime, model)
+        server = whisper_vulkan.WhisperVulkanServer(model, runtime)
+        backend = pool.get(key, lambda: server)
+        first, second = Mock(), Mock()
+        first.poll.return_value = second.poll.return_value = None
+        samples = np.zeros(1600, dtype=np.float32)
+        with patch.object(whisper_vulkan, "socket") as sockets, \
+                patch.object(whisper_vulkan.subprocess, "Popen", side_effect=[first, second]) as start, \
+                patch.object(server, "_wait_ready"), \
+                patch.object(server, "_inference", return_value=("你好", "zh", [])), \
+                patch.object(server, "_stop_process", wraps=server._stop_process) as stop:
+            sockets.socket.return_value.__enter__.return_value.getsockname.return_value = ("127.0.0.1", 12345)
+            backend.transcribe_pcm(samples)
+            with pool.lease(key, "cpu"):
+                pool.evict_all_gpu()
+            pool.evict_all_gpu(exclude=key)
+            backend.transcribe_pcm(samples)
+            start.assert_called_once()
+            stop.assert_not_called()
+
+            pool.evict_all_gpu()
+            first.terminate.assert_called_once_with()
+            first.wait.assert_called_once()
+            self.assertIsNone(server._process)
+            self.assertFalse(server._closed.is_set())
+            self.assertFalse(server.release_vram())
+
+            self.assertEqual(backend.transcribe_pcm(samples)[0], "你好")
+            self.assertEqual(start.call_count, 2)
+            self.assertIs(server._process, second)
+            second.poll.return_value = 0
+            self.assertFalse(server.release_vram())
+            stop.assert_called_once_with()
+
+    def test_whisper_initial_oom_evicts_only_inactive_models_before_retrying_cuda(self):
+        from extractor import whisper_backend
+        from extractor.model_pool import ModelPool
+
+        pool = ModelPool()
+        events = []
+        for key in ("active", "idle"):
+            raw = SimpleNamespace(device="cuda")
+
+            def move(device, model=raw, name=key):
+                events.append((name, device))
+                model.device = device
+
+            raw.to_device = move
+            pool.get(key, lambda: raw, device="cuda")
+
+        def load(device):
+            events.append(("load", device))
+            if len(events) == 1:
+                raise RuntimeError("CUDA out of memory")
+            return object()
+
+        with patch.object(whisper_backend, "MODEL_POOL", pool), \
+                patch.object(whisper_backend, "converted_model", return_value=ROOT), \
+                patch.object(whisper_backend.FasterWhisperBackend, "_load_model", side_effect=load), \
+                pool.lease("active", "cuda"):
+            pipe = whisper_backend.whisper_backend(Path(__file__), "cuda")
+        self.assertEqual(events, [("load", "cuda"), ("idle", "cpu"), ("load", "cuda")])
+        self.assertEqual((pipe.device, pipe.batch_size), ("cuda", 64))
+        self.assertNotIn(pipe._key, pool._cpu_pinned)
+
+    def test_whisper_reloads_at_the_gpu_tier_and_keeps_reductions_until_task_end(self):
+        from extractor import whisper_backend
+        from extractor.model_pool import ModelPool
+
+        cls = whisper_backend.FasterWhisperBackend
+        pool = ModelPool()
+        with patch.object(whisper_backend, "MODEL_POOL", pool), \
+                patch.object(whisper_backend, "converted_model", return_value=ROOT), \
+                patch.object(cls, "_load_model", side_effect=[
+                    RuntimeError("CUDA out of memory"), MemoryError(), object(), Mock()]) as load:
+            backend = cls(ROOT, "cuda")
+            self.assertEqual([call.args[0] for call in load.call_args_list], ["cuda", "cuda", "cpu"])
+            self.assertEqual((backend.device, backend.batch_size), ("cpu", 16))
+            pool.get("whisper", lambda: backend, device="cuda")
+            self.assertIn("whisper", pool._cpu_pinned)
+            pool.clear_task_state()
+            self.assertTrue(backend.to_device("cuda"))
+            self.assertEqual(backend.batch_size, 64)
+            expected = [{"text": str(i)} for i in range(4)]
+            backend._batch = Mock(side_effect=[RuntimeError("CUDA out of memory"), expected[:2], expected[2:]])
+            self.assertEqual(backend.recognize_many([_wave(i) for i in range(4)], language="en"), expected)
+            self.assertEqual([call.kwargs["batch_size"] for call in backend._batch.call_args_list], [4, 2, 2])
+            self.assertTrue(backend._oom_batch_reduced)
+            self.assertTrue(backend.to_device("cpu"))
+            self.assertTrue(backend.to_device("cuda"))
+            self.assertEqual(backend.batch_size, 2)
+            pool.clear_task_state()
+            self.assertFalse(backend._oom_batch_reduced)
+            self.assertEqual(backend.batch_size, 64)
+
+    def test_whisper_evicts_other_models_only_below_14_gib_on_cuda(self):
+        from extractor import whisper_backend
+
+        for device, gb, evict in (("cuda", 13.9, True), ("cuda", 14, False), ("cuda", 24, False), ("cpu", 8, False)):
+            with self.subTest(device=device, gb=gb), patch.object(whisper_backend, "MODEL_POOL") as pool:
+                os.environ["VOICE_EXTRACT_VRAM_GB"] = str(gb)
+                whisper_backend.whisper_backend(Path(__file__), device)
+                if evict:
+                    pool.evict_all_gpu.assert_called_once_with(exclude=pool.get.call_args.args[0])
+                else:
+                    pool.evict_all_gpu.assert_not_called()
+
+    def test_singing_limits_audio_seconds_and_remembers_oom_in_the_same_scan(self):
+        cls = self.filters.SingingDetector
+        detector = cls.__new__(cls)
+        detector.device = _BatchDevice("cuda")
+        detector._disable_cudnn = False
+        detector._oom_budget_samples = None
+        detector.SAMPLE_RATE = 8
+        detector._metrics = lambda scores: [self.filters._EMPTY_SCORES] * len(scores)
+        detector.model = _BatchLimit(128)
+        wave = _wave(1, detector.SAMPLE_RATE * 10)
+        for gb, short, long in (("4", 12, 4), ("24", 128, 64)):
+            os.environ["VOICE_EXTRACT_VRAM_GB"] = gb
+            spans = [TimeSpan(0, 4)] * (short + 1) + [TimeSpan(0, 10)] * (long + 1)
+            detector.model.calls.clear()
+            detector._score_views([(wave, spans)])
+            self.assertEqual(detector.model.calls, [long, 1, short, 1])
+        os.environ["VOICE_EXTRACT_VRAM_GB"] = "4"
+        detector.model = _BatchLimit(6 * 4 * detector.SAMPLE_RATE, measure=np.size)
+        spans = [TimeSpan(0, 2)] * 13 + [TimeSpan(0, 4)] * 28
+        scores, = detector._score_views([(wave, spans)])
+        self.assertEqual(len(scores), len(spans))
+        self.assertEqual(detector.model.calls, [12, 6, 6, 6, 6, 4, 12, 1])
+        self.assertEqual(detector._oom_budget_samples, 6 * 4 * detector.SAMPLE_RATE)
+        detector._score_views([(wave, [TimeSpan(0, 4)] * 7)])
+        self.assertEqual(detector.model.calls[-2:], [6, 1])
+        detector._oom_budget_samples = None
+        detector.model = _BatchLimit(4)
+        rows = np.arange(64, dtype=np.float32)[:, None].view(_BatchTensor)
+        np.testing.assert_array_equal(detector._scores(rows), rows)
+        self.assertEqual(detector.model.calls, [64, 32, 16, 8] + [4] * 16)
+        detector.model = Mock()
+        detector.cpu_fallback()
+        self.assertIsNone(detector._oom_budget_samples)
+
+    def test_cached_speaker_defaults_follow_device_and_explicit_batches(self):
+        from extractor.embedding_reuse import cached_batch
+
+        seen = []
+
+        @cached_batch
+        def encode(owner, waves, batch_size=None, progress=None):
+            seen.append((batch_size, [wave.numel() for wave in waves]))
+            return self.torch.stack([wave[:1] for wave in waves])
+
+        waves = [_wave(1), _wave(2, 16000), _wave(1)]
+        owner = SimpleNamespace(feature_version="test", feature_cache=SimpleNamespace(
+            get_many=lambda keys: {}, put_many=Mock()))
+        np.testing.assert_array_equal(encode(owner, waves).ravel(), [1, 2, 1])
+        self.assertEqual(seen, [(None, [16000]), (None, [8000])])
+        owner.feature_cache = None
+        encode(owner, waves, batch_size=1)
+        self.assertEqual(seen[-1][0], 1)
+
+        for cls, cpu, gpu in ((self.speaker.SpeakerVerifier, 48, 256), (self.speaker.CAMPlusVerifier, 64, 256),
+                              (self.speaker.WavLMSpeakerVerifier, 16, 64), (self.speaker.WeSpeakerVerifier, 64, 256)):
+            verifier = cls.__new__(cls)
+            verifier.device = "CUDAExecutionProvider" if cls is self.speaker.WeSpeakerVerifier else _BatchDevice("cuda")
+            self.assertEqual(verifier._default_batch_size(), gpu)
+            verifier.device = _BatchDevice("cpu")
+            self.assertEqual(verifier._default_batch_size(), cpu)
+
+    def test_fbank_oom_preserves_frame_groups_output_order_and_progress(self):
+        os.environ["VOICE_EXTRACT_VRAM_GB"] = "4"
+        cls = self.speaker.SpeakerVerifier
+        owner = cls.__new__(cls)
+        owner.device = _BatchDevice("cuda")
+        limit = _BatchLimit(3 * 40, measure=np.size)
+        done = []
+
+        def checked(model, owner, device, label, inputs, **kwargs):
+            return limit(inputs[0]), device
+
+        def embed(waves, batch_size=None):
+            return self.speaker._embed_fbank_batches(
+                object(), owner.device, waves, lambda w: w[:w.numel() // 4000, None],
+                batch_size, lambda n, total: done.append(n), owner=owner)
+
+        lengths = [8000] * 49 + [80000] * 7 + [160000] * 6
+        waves = [_wave(i, n) for i, n in enumerate(lengths)]
+        with patch.object(self.speaker, "_checked_torch_batch", checked):
+            np.testing.assert_array_equal(embed(waves).ravel(), np.arange(len(waves)))
+            self.assertEqual(limit.calls, [6, 3, 3, 6, 1, 48, 1])
+            self.assertEqual(done, [3, 6, 12, 13, 61, 62])
+            self.assertEqual(owner._oom_frame_budget, 3 * 40)
+            limit.calls.clear()
+            embed(waves[-4:])
+            embed(waves[:2], batch_size=1)
+            self.assertEqual(limit.calls, [3, 1, 1, 1])
+
+    def test_wavlm_limits_long_sentences_and_retries_only_the_failed_batch(self):
+        cls = self.speaker.WavLMSpeakerVerifier
+        verifier = cls.__new__(cls)
+        verifier.model, verifier.device = _BatchModel(), _BatchDevice("cuda")
+        verifier.feature_extractor = lambda waves, **kw: {
+            "input_values": np.stack(waves).view(_BatchTensor)}
+        limit = _BatchLimit(9 * 160000, measure=np.size)
+        lengths = [8000] * 65 + [80000] * 19 + [160000] * 20
+        waves = [_wave(i, n) for i, n in enumerate(lengths)]
+
+        def checked(model, owner, device, label, inputs, **kwargs):
+            return limit(inputs[0]), device
+
+        with patch.object(self.speaker, "_checked_torch_batch", checked):
+            results = verifier._embeddings_from_waveforms(waves)
+            np.testing.assert_array_equal(results.ravel(), np.arange(len(waves)))
+            self.assertEqual(limit.calls, [19, 9, 9, 2, 18, 1, 64, 1])
+            self.assertEqual(verifier._oom_sample_budget, 9 * 160000)
+            limit.limit = 20 * 160000
+            verifier._embeddings_from_waveforms(waves[-20:], batch_size=20)
+            self.assertEqual(limit.calls[-1], 20)
+            mixed = verifier._embeddings_from_waveforms([_wave(1), _wave(2, 16000), _wave(3)])
+            np.testing.assert_array_equal(mixed.ravel(), [1, 2, 3])
+            self.assertEqual(limit.calls[-2:], [1, 2])
+            limit.limit = 0
+            with self.assertRaisesRegex(RuntimeError, "out of memory"):
+                verifier._embedding_from_waveform(waves[0])
+            self.assertEqual(verifier.device.type, "cuda")
+
+    def test_torch_speakers_restore_device_and_dtype_after_one_oversized_row(self):
+        from extractor.model_pool import ModelPool
+
+        waves = [_wave(0), _wave(1, 16000), _wave(2)]
+        for cls in (self.speaker.SpeakerVerifier, self.speaker.CAMPlusVerifier, self.speaker.WavLMSpeakerVerifier):
+            pool = ModelPool()
+            raw = cls.__new__(cls)
+            raw.model = _BatchModel()
+            raw.device = raw.model.device
+            raw.feature_extractor = lambda waves, **kw: {"input_values": np.stack(waves).view(_BatchTensor)}
+            calls = []
+
+            def checked(model, owner, device, label, inputs, **kwargs):
+                self.assertEqual(str(device), str(model.device))
+                self.assertEqual(str(device), str(owner.device))
+                calls.append((str(device), len(inputs[0])))
+                if device.type == "cuda" and inputs[0].shape[1] > 8000:
+                    raise RuntimeError("CUDA out of memory")
+                return inputs[0].reshape(len(inputs[0]), -1)[:, :1], device
+
+            def fbank(wave, *args):
+                return wave[:, None]
+
+            engine = pool.get("speaker", lambda: raw, device="cuda")
+            with self.subTest(encoder=cls.__name__), patch.object(self.speaker, "_checked_torch_batch", checked), \
+                    patch.object(self.speaker, "shared_fbank", fbank), \
+                    patch.object(self.speaker, "shared_fbank_centered", fbank):
+                np.testing.assert_array_equal(engine._embeddings_from_waveforms(waves).ravel(), [0, 1, 2])
+                engine._embedding_from_waveform(waves[0])
+                self.assertEqual(calls, [("cuda:1", 1), ("cpu", 1), ("cuda:1", 2), ("cuda:1", 1)])
+                self.assertEqual(raw.model.moves, [("cpu", np.float32), ("cuda:1", np.float16)])
+                self.assertNotIn("speaker", pool._cpu_pinned)
+                self.assertFalse(getattr(raw, "_force_cpu_fallback", False))
+                raw.model.fail_restore = True
+                engine._embedding_from_waveform(waves[1])
+                self.assertIn("speaker", pool._cpu_pinned)
+                self.assertEqual((str(raw.device), str(raw.model.device), raw.model.dtype), ("cpu", "cpu", np.float32))
+                engine._embedding_from_waveform(waves[0])
+                self.assertEqual(calls[-1], ("cpu", 1))
+
+    def test_uncaught_oom_still_pins_the_engine_for_the_task(self):
+        from extractor.model_pool import ModelPool
+
+        pool = ModelPool()
+        raw = SimpleNamespace(device="cuda", run=Mock(side_effect=[RuntimeError("CUDA out of memory"), 1, 2]))
+        raw.to_device = lambda device: setattr(raw, "device", device)
+        engine = pool.get("unbatched", lambda: raw, device="cuda")
+        self.assertEqual(engine.run(), 1)
+        self.assertIn("unbatched", pool._cpu_pinned)
+        self.assertEqual(engine.run(), 2)
+        self.assertEqual(raw.device, "cpu")
+
+    def test_wespeaker_single_oom_restores_onnx_before_shorter_windows(self):
+        from extractor.model_pool import ModelPool
+
+        cls = self.speaker.WeSpeakerVerifier
+        raw = cls.__new__(cls)
+        raw.session = _BatchOrtSession()
+        raw.device = raw._primary_provider()
+        raw._fbank = lambda wave: wave[:wave.numel() // 4000, None]
+        calls = []
+
+        def checked(batch):
+            calls.append((raw._primary_provider(), len(batch)))
+            if raw._primary_provider() == "CUDAExecutionProvider" and batch.shape[1] > 2:
+                raise RuntimeError("CUDA out of memory")
+            return batch[:, 0, :]
+
+        raw._checked_window_batch = checked
+        pool = ModelPool()
+        engine = pool.get("we", lambda: raw, device="cuda")
+        waves = [_wave(0), _wave(1, 16000), _wave(2)]
+        vectors, _ = engine._window_embeddings_uncached(waves)
+        np.testing.assert_array_equal(vectors.ravel(), [0, 1, 2])
+        engine._window_embeddings_uncached(waves[:1])
+        self.assertEqual(calls, [("CUDAExecutionProvider", 1), ("CPUExecutionProvider", 1),
+                                 ("CUDAExecutionProvider", 2), ("CUDAExecutionProvider", 1)])
+        self.assertEqual(raw.device, "CUDAExecutionProvider")
+        self.assertNotIn("we", pool._cpu_pinned)
+
+    def test_wespeaker_rebuilds_cpu_session_after_cuda_oom_across_episodes(self):
+        from extractor.model_pool import ModelPool, effective_device
+
+        model = ROOT / "test-wespeaker.onnx"
+
+        def create_session(path, *, sess_options, providers):
+            session = _BatchOrtSession(providers)
+            session.fail_restore = True
+            session.failed_providers = cleared
+            return session
+
+        def checked(batch):
+            if raw._primary_provider() == "CUDAExecutionProvider":
+                raise RuntimeError("CUDA out of memory")
+            self.assertEqual(raw._primary_provider(), "CPUExecutionProvider")
+            return batch[:, 0, :]
+
+        for cleared in (None, []):
+            with self.subTest(cleared=cleared), patch.object(
+                    self.ort, "InferenceSession", side_effect=create_session, create=True) as create:
+                with patch.object(self.speaker, "WESPEAKER_MODEL", model), patch.object(self.speaker, "configure_cache"):
+                    raw = self.speaker.WeSpeakerVerifier()
+                options = create.call_args.kwargs["sess_options"]
+                raw._fbank = lambda wave: wave[:2, None]
+                raw._checked_window_batch = checked
+                pool = ModelPool()
+                engine = pool.get("we", lambda: raw, device="cuda")
+                for episode in range(2):
+                    if episode:
+                        pool.clear_task_state()
+                    self.assertEqual(effective_device(engine), "cuda")
+                    previous = raw.session
+                    vectors, _ = engine._window_embeddings_uncached([_wave(3)])
+                    np.testing.assert_array_equal(vectors.ravel(), [3])
+                    self.assertIn("CUDAExecutionProvider", previous.moves)
+                    self.assertIs(previous.get_providers(), cleared)
+                    self.assertIsNot(raw.session, previous)
+                    create.assert_called_with(str(model), sess_options=options, providers=["CPUExecutionProvider"])
+                    self.assertIs(create.call_args.kwargs["sess_options"], options)
+                    self.assertFalse(raw._force_cpu_fallback)
+                    self.assertEqual(effective_device(engine), "cpu")
+                    self.assertEqual(engine._primary_provider(), "CPUExecutionProvider")
+                    self.assertEqual(raw.session.moves, [])
+
+    def test_wespeaker_and_pooled_anime_retry_on_cuda_before_cpu_fallback(self):
+        from extractor.model_pool import ModelPool
+        from extractor.nextgen.pyramid_batching import anime_batch
+
+        waves = [_wave(i) for i in range(5)]
+        cls = self.speaker.WeSpeakerVerifier
+        verifier = cls.__new__(cls)
+        verifier.device = "CUDAExecutionProvider"
+        verifier._primary_provider = lambda: verifier.device
+        verifier._fbank = lambda wave: wave[:wave.numel() // 4000, None]
+        verifier._checked_window_batch = _BatchLimit(2 * 6, measure=np.size)
+        mixed = waves + [_wave(i, 24000) for i in range(5, 10)]
+        vectors, ranges = verifier._window_embeddings_uncached(mixed)
+        np.testing.assert_array_equal(vectors.ravel(), np.arange(len(mixed)))
+        self.assertEqual(ranges, [(i, i + 1) for i in range(len(mixed))])
+        self.assertEqual(verifier._checked_window_batch.calls, [5, 2, 2, 1, 5])
+        self.assertEqual(verifier._oom_frame_budget, 2 * 6)
+
+        limit = _BatchLimit(2)
+        eye = np.eye(192, dtype=np.float32)
+        raw = SimpleNamespace(
+            device="CUDAExecutionProvider", feature_version="anime",
+            feature_cache=SimpleNamespace(memory={}, get_many=lambda keys: {}, put_many=Mock()),
+            run_features=lambda batch: eye[limit(batch).ravel().astype(int)],
+            cpu_fallback=Mock(side_effect=AssertionError("Unexpected CPU fallback")),
+        )
+        raw.to_device = lambda device: setattr(raw, "device", device.upper() + "ExecutionProvider")
+        pool = ModelPool()
+        encoder = pool.get("anime", lambda: raw, device="cuda")
+        frontend = SimpleNamespace(speechbrain_compatible_fbank=verifier._fbank, InsufficientSpeech=ValueError)
+        with patch.dict(sys.modules, {"extractor.nextgen.anime_embedding": frontend}):
+            pairs = anime_batch([encoder], waves)
+            self.assertEqual(limit.calls, [5, 2, 2, 1])
+            self.assertEqual(raw._oom_frame_budget, 4)
+            np.testing.assert_array_equal([pair[0] for pair in pairs], eye[:5])
+            raw.cpu_fallback.assert_not_called()
+            pool.evict_all_gpu()
+            self.assertEqual(raw.device, "CPUExecutionProvider")
+            limit.limit = 192
+            limit.calls.clear()
+            pairs = anime_batch([encoder], waves)
+            self.assertEqual(raw.device, "CUDAExecutionProvider")
+            self.assertEqual(limit.calls, [2, 2, 1])
+            np.testing.assert_array_equal([pair[0] for pair in pairs], eye[:5])
+            pool.clear_task_state()
+            self.assertIsNone(raw._oom_frame_budget)
+            limit.calls.clear()
+            pairs = anime_batch([encoder], [_wave(i) for i in range(192)])
+            self.assertEqual(limit.calls, [192])
+            np.testing.assert_array_equal([pair[0] for pair in pairs], eye)
+            limit.limit = 12
+            limit.measure = np.size
+            limit.calls.clear()
+            pairs = anime_batch([encoder], mixed)
+            self.assertEqual(limit.calls, [5, 2, 2, 1, 5])
+            self.assertEqual(raw._oom_frame_budget, 12)
+            np.testing.assert_array_equal([pair[0] for pair in pairs], eye[:10])
+            limit.limit = 0
+            with self.assertRaisesRegex(RuntimeError, "out of memory"):
+                anime_batch([raw], waves[:1])
+            limit.limit = 4
+            raw.run_features_cpu = Mock(return_value=eye[[1]])
+            limit.calls.clear()
+            pairs = anime_batch([encoder], [waves[0], _wave(1, 24000), waves[2]])
+            np.testing.assert_array_equal([pair[0] for pair in pairs], eye[:3])
+            self.assertEqual(limit.calls, [1, 2])
+            self.assertEqual(raw.run_features_cpu.call_args.args[0].shape, (1, 6, 1))
+            self.assertEqual(len(raw.feature_cache.put_many.call_args.args[0]), 3)
+            self.assertNotIn("anime", pool._cpu_pinned)
+            self.assertEqual(raw.device, "CUDAExecutionProvider")
+            self.assertFalse(getattr(raw, "_force_cpu_fallback", False))
+            raw.cpu_fallback.assert_not_called()
+
+    def test_prefetch_clusters_variable_lengths_and_preserves_scalar_padding(self):
+        from extractor.nextgen.cluster_runtime import ClusterAnalyzer
+
+        batches = []
+
+        def embed(waves, batch_size):
+            batches.append((batch_size, [w.numel() for w in waves]))
+            return np.array([[w[0]] for w in waves]).view(Samples)
+
+        encoder = SimpleNamespace(_supports_variable_wave_batch=True, _default_batch_size=lambda: 96,
+                                  _embeddings_from_waveforms=embed, device="cuda")
+        missing = [(i, _wave(i, (8000, 28800, 6400)[i % 3])) for i in range(401)]
+        expected = {key: key for key, _ in missing}
+        vectors = ClusterAnalyzer._prefetch_vectors(encoder, missing)
+        self.assertEqual({key: int(v[0]) for key, v in vectors.items()}, expected)
+        self.assertEqual([(size, len(lengths)) for size, lengths in batches], [(None, 384), (None, 17)])
+        self.assertEqual([n for _, lengths in batches for n in lengths],
+                         sorted((w.numel() for _, w in missing), reverse=True))
+        batches.clear()
+        encoder._supports_variable_wave_batch = False
+        vectors = ClusterAnalyzer._prefetch_vectors(encoder, missing)
+        self.assertEqual({key: int(v[0]) for key, v in vectors.items()}, expected)
+        self.assertTrue(all(size is None and len(lengths) <= 96 for size, lengths in batches))
+        self.assertEqual(batches[0][1][0], 28800)
+        for _, lengths in batches:
+            self.assertEqual(len({max(8000, n) for n in lengths}), 1)
+        del encoder._default_batch_size
+        ClusterAnalyzer._prefetch_vectors(encoder, missing[:1])
+        self.assertEqual(batches[-1][0], 96)
+        ClusterAnalyzer._prefetch_vectors(encoder, missing[:1], batch_size=3)
+        self.assertEqual(batches[-1][0], 3)
+
+    def test_temporal_prefetch_batches_whole_meso_and_micro_with_raw_and_tertiary(self):
+        from extractor.nextgen.feature_pyramid import pyramid_spans
+        from extractor.nextgen.temporal_prefetch import prefetch_temporal_windows
+
+        turns = [SimpleNamespace(index=i, start=3 * i, end=3 * i + 2.5) for i in range(4)]
+        analyzer = SimpleNamespace(encoders=(object(),), _prefetch_vectors=Mock(), prefetch=Mock(),
+                                   waveform=object(), raw_waveform=object(), embed=Mock(return_value=(1, 2)),
+                                   scores=Mock(return_value=((.1, .1), None)), anime_scores=Mock(return_value=None))
+        miner = SimpleNamespace(
+            analyzer=analyzer, turns=turns, competitors=[object()], _eligible=lambda turn: turn.index != 2,
+            previous=[SimpleNamespace(membership=[False, True, False, False])], quality_cache={},
+            profile=SimpleNamespace(primary_reference_floor=.6, secondary_reference_floor=.6))
+        expected = []
+        for turn in (turns[0], turns[3]):
+            expected.append((turn.start, turn.end))
+            levels = dict(pyramid_spans(turn.start, turn.end))
+            expected.extend(levels["micro"])
+            expected.extend(levels["meso"])
+        with patch("extractor.nextgen.quality_fusion.measure_quality", return_value={"high_band_loss": .2}):
+            prefetch_temporal_windows(miner)
+        analyzer.prefetch.assert_called_once()
+        args, kwargs = analyzer.prefetch.call_args
+        self.assertCountEqual(args[0], expected)
+        self.assertCountEqual(kwargs["raw_spans"], expected)
+        analyzer.embed.assert_not_called()
+        self.assertTrue(kwargs["tertiary_filter"](0, 2.5))
+        self.assertFalse(kwargs["tertiary_filter"](0, .5))
+        analyzer.embed.assert_called_once_with(0, .5)
+
+    def test_prefetch_releases_cuda_only_between_torch_and_missing_anime(self):
+        from extractor.nextgen.cluster_runtime import ClusterAnalyzer
+        from extractor.nextgen import pyramid_batching
+
+        analyzer = ClusterAnalyzer.__new__(ClusterAnalyzer)
+        analyzer.source_hash, analyzer.raw_hash = "stem", "raw"
+        analyzer.model_hash, analyzer.anime_hash, analyzer.tertiary_hash = "dual", "anime", "wavlm"
+        analyzer.waveform = analyzer.raw_waveform = _wave(1, 32000)
+        analyzer.encoders = (object(), object())
+        analyzer.anime_encoders, analyzer.tertiary = (object(), object()), object()
+        caches = [embedding_cache.EmbeddingCache(ROOT, enabled=False) for _ in range(4)]
+        analyzer.cache, analyzer.raw_cache, analyzer.anime_cache, analyzer.tertiary_cache = caches
+        for cache in caches:
+            cache.put_many = Mock(wraps=cache.put_many)
+        vector = np.ones(2, dtype=np.float32)
+        analyzer._prefetch_vectors = Mock(side_effect=lambda encoder, missing, **kw: {
+            key: vector for key, _ in missing})
+        cuda = SimpleNamespace(is_available=lambda: True, empty_cache=Mock())
+        spans = [(0, 1), (1, 2)]
+
+        def prefetch():
+            analyzer.prefetch(spans, raw_spans=spans, tertiary_filter=lambda a, b: True)
+
+        with patch.object(self.torch, "cuda", cuda), patch.object(
+                pyramid_batching, "anime_batch", return_value=[(vector, vector)] * len(spans)) as anime:
+            prefetch()
+            cuda.empty_cache.assert_called_once_with()
+            self.assertEqual(analyzer._prefetch_vectors.call_count, 5)
+            anime.assert_called_once()
+            for cache in caches:
+                cache.put_many.assert_called_once()
+                cache.put_many.reset_mock()
+            cuda.empty_cache.reset_mock()
+            analyzer._prefetch_vectors.reset_mock()
+            anime.reset_mock()
+            prefetch()
+            cuda.empty_cache.assert_not_called()
+            analyzer._prefetch_vectors.assert_not_called()
+            anime.assert_not_called()
+            for cache in caches:
+                cache.put_many.assert_not_called()
+            analyzer.anime_cache.memory.clear()
+            prefetch()
+            anime.assert_called_once()
+            cuda.empty_cache.assert_not_called()
+            analyzer._prefetch_vectors.assert_not_called()
+            analyzer.cache.memory.clear()
+            prefetch()
+            self.assertEqual(analyzer._prefetch_vectors.call_count, 2)
+            cuda.empty_cache.assert_not_called()
+
+    def test_local_identity_batches_follow_device_and_explicit_scalar_requests(self):
+        local = self.local_identity_classifier
+        calls = []
+
+        def processor(waves, **kwargs):
+            calls.append(len(waves))
+            return SimpleNamespace(input_values=np.array([[w[0]] for w in waves]).view(_BatchTensor))
+
+        def wavlm(values, **kwargs):
+            frames = SimpleNamespace(mean=lambda dim: values, max=lambda dim: SimpleNamespace(values=values),
+                                     std=lambda dim: values * 0)
+            return SimpleNamespace(last_hidden_state=frames)
+
+        encoder = SimpleNamespace(config=SimpleNamespace(use_weighted_layer_sum=False),
+                                  wavlm=wavlm, projector=lambda x: x, tdnn=[])
+        classifier = Mock(side_effect=lambda pooled: pooled[:, :1])
+        models = (encoder, processor, classifier, 0.0, "cuda")
+        waves = [_wave(i) for i in range(130)]
+        for gb, expected in (("4", [32, 32, 32, 32, 2]), ("24", [128, 2])):
+            os.environ["VOICE_EXTRACT_VRAM_GB"] = gb
+            calls.clear()
+            pooled = local.pooled_features_batch(encoder, processor, "cuda", waves, batch_size=None)
+            np.testing.assert_array_equal(pooled[:, 0], np.arange(130))
+            self.assertEqual(calls, expected)
+            calls.clear()
+            self.assertEqual(local.score_windows(models, waves), list(range(130)))
+            self.assertEqual(calls, expected)
+        calls.clear()
+        self.assertEqual(local.score_windows(models, waves[:3], batch_size=1), [0, 1, 2])
+        self.assertEqual(calls, [1, 1, 1])
+        encoder.to = Mock()
+        with patch.object(local, "cuda_with_fp32_retry", side_effect=RuntimeError("CUDA error")) as gpu:
+            self.assertEqual(local.score_windows(models, waves[:2]), [0, 1])
+            self.assertEqual(local.score_windows(models, waves[:1]), [0])
+            gpu.assert_called_once()
+        self.assertTrue(encoder._local_force_cpu_fallback)
+        encoder.to.assert_called_once_with("cpu", dtype=self.torch.float32)
+
+    def test_local_identity_shares_wavlm_without_pinning_it_after_one_long_row(self):
+        from extractor import model_pool
+        from extractor.local_identity_engine import LocalIdentityEngine
+
+        encoder = _BatchModel()
+        encoder.config = SimpleNamespace(use_weighted_layer_sum=False)
+        encoder.projector, encoder.tdnn = lambda x: x, []
+        calls = []
+
+        def processor(waves, **kwargs):
+            return SimpleNamespace(input_values=np.stack(waves).view(_BatchTensor))
+
+        def wavlm(values, **kwargs):
+            self.assertEqual(str(values.device), str(encoder.device))
+            calls.append((str(values.device), *values.shape))
+            if values.device.type == "cuda" and values.size > 16:
+                raise RuntimeError("CUDA out of memory")
+            row = values[:, :1]
+            frames = SimpleNamespace(mean=lambda dim: row, max=lambda dim: SimpleNamespace(values=row),
+                                     std=lambda dim: row * 0)
+            return SimpleNamespace(last_hidden_state=frames)
+
+        encoder.wavlm = wavlm
+        owner = SimpleNamespace(model=encoder, device=encoder.device, feature_extractor=processor)
+        pool = model_pool.ModelPool()
+        local = LocalIdentityEngine.__new__(LocalIdentityEngine)
+        local._shared_verifier = pool.get("wavlm", lambda: owner, device="cuda")
+        classifier = Mock(side_effect=lambda pooled: pooled[:, :1])
+        lengths = [4, 8, 8, 24, 4, 8, 8, 4, 4, 4]
+        waves = [_wave(i, n) for i, n in enumerate(lengths)]
+        with patch.object(model_pool, "MODEL_POOL", pool):
+            self.assertEqual(local.score_batch(classifier, waves), list(range(10)))
+            self.assertEqual(calls, [("cuda:1", 1, 24), ("cpu", 1, 24), ("cuda:1", 4, 8),
+                                     ("cuda:1", 2, 8), ("cuda:1", 2, 8), ("cuda:1", 4, 4), ("cuda:1", 1, 4)])
+            self.assertEqual(encoder.moves, [("cpu", np.float32), ("cuda:1", np.float16)])
+            self.assertEqual(str(classifier.to.call_args.args[0]), "cuda:1")
+            self.assertEqual(str(owner.device), "cuda:1")
+            self.assertNotIn("wavlm", pool._cpu_pinned)
+            self.assertEqual(encoder._oom_sample_budget, 16)
+            calls.clear()
+            local.score_batch(classifier, [_wave(i, 8) for i in range(3)])
+            self.assertEqual(calls, [("cuda:1", 2, 8), ("cuda:1", 1, 8)])
+            pool.clear_task_state()
+            self.assertIsNone(encoder._oom_sample_budget)
+            encoder.fail_restore = True
+            self.assertEqual(local.score_batch(classifier, [waves[3], waves[0]]), [3, 0])
+            self.assertEqual(str(owner.device), "cpu")
+            self.assertIn("wavlm", pool._cpu_pinned)
+            self.assertFalse(getattr(encoder, "_local_force_cpu_fallback", False))
 
 
 class Workspace(unittest.TestCase):
@@ -308,7 +1330,7 @@ class MediaTests(Workspace):
 
         pipeline = Pipeline()
         pipeline.options = common.PipelineOptions(cluster_cross_episode_pool=False, cluster_wavlm_channel=False,
-                                                  cluster_wespeaker_arbitration=False, branch_validation=False, **options)
+                                                  cluster_wespeaker_arbitration=False, **options)
         pipeline.device, pipeline._stage_audit, pipeline._pitch_guard = "cpu", None, None
         pipeline._reference_sha256 = pipeline._speaker_change_points = pipeline._raw_blocked_spans = ()
         pipeline._trace_spans = Mock()
@@ -355,8 +1377,7 @@ class MediaTests(Workspace):
             (AssignResult((), None, (), (), reason), {}) for reason in ("acoustic", "subtitle", "single")
         ]
         with patch.object(s05_identity, "resource_key", return_value=()), \
-                patch.object(cluster_runtime, "ClusterAnalyzer", return_value=analyzer), \
-                patch.object(dual_track, "_finalize_direct_selection", return_value=([], [])):
+                patch.object(cluster_runtime, "ClusterAnalyzer", return_value=analyzer):
             dual_track.run_tracks(value, guide, [], precomputed_cue_spans=[TimeSpan(.2, .9)])
             dual_audit = pipeline._stage_audit
             pipeline._stage_audit = {}
@@ -564,6 +1585,136 @@ class TranscriptionTests(unittest.TestCase):
         self.assertEqual(left.diagnostics["word_timestamps"], words[:1])
         self.assertEqual(right.diagnostics["word_timestamps"], words[1:])
 
+    def test_overlong_split_inherits_scores_only_when_requested(self):
+        wave = np.full(32000, .2, dtype=np.float32)
+        wave[9900:10100] = 0
+        scores = dict(speaker_score=.91, window_min_score=.77, window_p20_score=.83,
+                      speaker_vote_ratio=.96, window_vote_ratio=.93, speaker_threshold=.68)
+        long = CandidateSentence(0, 20, "先走。再见。", accepted=True, **scores)
+        normal = CandidateSentence(20, 32, "原句。", accepted=True, diagnostics={"cluster_id": 7}, **scores)
+        original = normal.to_dict()
+        parts = {(0, 20): [CandidateSentence(0, 9.9, "先走。"), CandidateSentence(10.1, 20, "再见。")]}
+        for preserve in (True, False):
+            with self.subTest(preserve=preserve):
+                left, right, unchanged = acoustic_qc.split_overlong_sentences(
+                    [long, normal], wave, parts, sample_rate=1000, max_seconds=12, preserve_scores=preserve)
+                self.assertIs(unchanged, normal)
+                self.assertEqual(normal.to_dict(), original)
+                self.assertEqual((left.text, right.text), ("先走。", "再见。"))
+                self.assertEqual(left.end, right.start)
+                self.assertTrue(9.9 <= left.end <= 10.1)
+                for child in (left, right):
+                    for name, value in scores.items():
+                        expected = value if preserve or name == "speaker_threshold" else 0.
+                        self.assertEqual(getattr(child, name), expected, name)
+                    self.assertIs(child.diagnostics.get("scores_inherited_from_overlong_split", False), preserve)
+                    self.assertIs(child.diagnostics["exact_audio_verified"], False)
+
+    @staticmethod
+    def _direct_transcription_audio():
+        pipeline = s07_export.S07ExportMethods()
+        pipeline.options = common.PipelineOptions(max_sentence_seconds=12, stt_language="zh")
+        rate = 16000
+        wave = np.random.default_rng(17).normal(0, .1, 22 * rate).astype(np.float32).view(Samples)
+        wave[:rate] = wave[2 * rate:3 * rate]
+        wave[round(11.9 * rate):round(12.1 * rate)] = 0
+        return pipeline, wave
+
+    def test_direct_transcripts_keep_original_asr_indexes_after_removing_an_early_copy(self):
+        from extractor.stages.export_timeline import attach_transcripts
+        from extractor.stages.runner import finalize_direct_transcripts
+
+        pipeline, wave = self._direct_transcription_audio()
+        copy = CandidateSentence(0, 1, "", accepted=True)
+        long = CandidateSentence(2, 22, "", accepted=True, speaker_score=.89)
+        accepted, rejected = [copy, long], []
+        fragments = [
+            CandidateSentence(12.1, 22, "明天回来。", diagnostics={"transcription_span_index": 1}),
+            CandidateSentence(0, 1, "重复片段。", diagnostics={"transcription_span_index": 0}),
+            CandidateSentence(2, 11.9, "我们先走。", diagnostics={"transcription_span_index": 1}),
+        ]
+        attach_transcripts(accepted, fragments, forced_language=pipeline.options.stt_language)
+        finalize_direct_transcripts(pipeline, [(accepted, rejected)], fragments, wave, progress=common._noop_progress)
+        self.assertEqual(rejected, [copy])
+        self.assertFalse(copy.accepted)
+        self.assertEqual(copy.diagnostics["content_duplicate_of"], [2, 22])
+        left, right = accepted
+        self.assertEqual((left.text, right.text), ("我们先走。", "明天回来。"))
+        self.assertEqual((left.start, left.end, right.end), (2, right.start, 22))
+        self.assertTrue(11.9 <= left.end <= 12.1)
+        self.assertEqual([c.speaker_score for c in accepted], [.89, .89])
+
+    def test_direct_transcripts_punctuate_each_part_after_splitting_at_silence(self):
+        from extractor.stages.export_timeline import attach_transcripts
+        from extractor.stages.runner import finalize_direct_transcripts
+
+        pipeline, wave = self._direct_transcription_audio()
+        accepted = [CandidateSentence(2, 22, "", accepted=True)]
+        fragments = [
+            CandidateSentence(2, 11.9, "我们先走", diagnostics={"transcription_span_index": 0}),
+            CandidateSentence(12.1, 22, "明天回来吗", diagnostics={"transcription_span_index": 0}),
+        ]
+        attach_transcripts(accepted, fragments, forced_language=pipeline.options.stt_language,
+                           normalize_punctuation=False)
+        self.assertEqual(accepted[0].text, "我们先走明天回来吗")
+        finalize_direct_transcripts(pipeline, [(accepted, [])], fragments, wave, progress=common._noop_progress)
+        left, right = accepted
+        self.assertEqual(left.end, right.start)
+        self.assertTrue(11.9 <= left.end <= 12.1)
+        self.assertEqual([(c.text, c.whisper_text) for c in accepted],
+                         [("我们先走。", "我们先走。"), ("明天回来吗？", "明天回来吗？")])
+
+    def test_direct_speaker_bundles_keep_separate_audio_and_original_discovery_evidence(self):
+        from extractor.stages.export_timeline import attach_transcripts
+
+        pipeline, wave = self._direct_transcription_audio()
+        named = [CandidateSentence(2, 22, "", accepted=True)]
+        named_outputs = {"Alice": (named, [], None, None)}
+        bundles = [dict(kind="target", accepted=named, rejected=named_outputs["Alice"][1])]
+        vector = np.array([1., 0.], dtype=np.float32)
+        spans = [TimeSpan(0, 1), TimeSpan(2, 22)]
+        clusters = multi._review_discovery([
+            multi._export_cluster(i, spans, [(vector, vector, None, None)] * 2, minor=(i == 2))
+            for i in (1, 2)
+        ], 1, wave, None, .22, [])
+        for cluster, kind, label in zip(clusters, ("discovered", "minor"), ("speaker_01", "_minor_speakers")):
+            for c in cluster.candidates:
+                c.diagnostics.update(speaker_label=label, speaker_kind=kind)
+            bundles.append(dict(kind=kind, accepted=list(cluster.candidates), rejected=[]))
+
+        turns = [c for b in bundles for c in b["accepted"]]
+        fragments = []
+        for i, c in enumerate(turns):
+            if c.start == 2:
+                fragments.extend([
+                    CandidateSentence(2, 11.9, f"第{i}句。", diagnostics={"transcription_span_index": i}),
+                    CandidateSentence(12.1, 22, "后半句。", diagnostics={"transcription_span_index": i}),
+                ])
+        attach_transcripts(turns, fragments, forced_language=pipeline.options.stt_language)
+        final = multi._finalize_speaker_transcripts(
+            pipeline, bundles, fragments, wave, progress=common._noop_progress)
+        self.assertEqual([c.text for c in final[::2]], ["第0句。", "第2句。", "第4句。"])
+        self.assertEqual([len(b["rejected"]) for b in bundles], [0, 1, 1])
+        limits = multi._role_padding_limits(named_outputs, {"Alice": [(0, 1), (23, 24)]})
+        self.assertEqual(len(limits), 2)
+        for i, (c, _, _) in enumerate(limits):
+            self.assertIs(c, final[i])
+
+        rows = []
+        for cluster, bundle in zip(clusters, bundles[1:]):
+            for c in bundle["accepted"] + bundle["rejected"]:
+                self.assertEqual(c.diagnostics["cluster_id"], cluster.cluster_id)
+                rows.append(dict(c.to_dict(), target_index=1, speaker_kind=bundle["kind"],
+                                 speaker_label=c.diagnostics["speaker_label"]))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            multi._save_discovery_state(root, 1, clusters)
+            local, minor = multi._load_discovery_state(root, 1)
+            multi._validate_discovery_exports(rows, local, minor, 1)
+            gallery, next_id = multi._rebuild_gallery(root, 1, rows)
+        self.assertEqual((len(local[0].member_keys), len(minor)), (2, 2))
+        self.assertEqual((gallery[0]["speaker_label"], gallery[0]["total_seconds"], next_id), ("speaker_01", 21, 2))
+
     def test_nested_turn_does_not_truncate_its_parent(self):
         from extractor.stages.sentence_assembly import SentenceAssemblyMethods
 
@@ -654,9 +1805,10 @@ class TranscriptionTests(unittest.TestCase):
         self.assertEqual((excluded.start, excluded.end, excluded.accepted), (1.05, 1.55, False))
         self.assertIn("排除角色", excluded.reject_reason)
 
-    def test_named_overlaps_trim_and_recertify_the_longest_side_unless_mostly_covered(self):
+    def test_named_overlaps_keep_the_longest_side_and_invalidate_parent_evidence_unless_mostly_covered(self):
         def candidate(start, end, score):
-            return CandidateSentence(start, end, "", speaker_score=score, accepted=True)
+            return CandidateSentence(start, end, "", speaker_score=score, accepted=True,
+                                     diagnostics={"exact_audio_verified": True, "ledger_candidate_key": "parent"})
 
         for a, b, kept, removed in (
             (candidate(10, 17.5, .74), candidate(17, 17.9, .82), (10, 17), (17, 17.5)),
@@ -665,23 +1817,18 @@ class TranscriptionTests(unittest.TestCase):
         ):
             with self.subTest(winner=(b.start, b.end)):
                 outputs = {"A": ([a], []), "B": ([b], [])}
-                verified = []
-
-                def recertify(name, part):
-                    verified.append((name, part.start, part.end))
-                    return True
-
-                lost = multi._resolve_named_overlaps(outputs, minimum=.85, recertify=recertify)
+                lost = multi._resolve_named_overlaps(outputs, minimum=.85)
                 self.assertEqual(lost["A"], [removed])
                 self.assertEqual(outputs["B"], ([b], []))
+                self.assertTrue(b.diagnostics["exact_audio_verified"])
                 if kept is None:
                     self.assertEqual(outputs["A"], ([], [a]))
                     self.assertIn("归属更高分目标角色", a.reject_reason)
-                    self.assertEqual(verified, [])
                 else:
                     self.assertEqual(outputs["A"], ([a], []))
                     self.assertEqual((a.start, a.end), kept)
-                    self.assertEqual(verified, [("A", *kept)])
+                    self.assertFalse(a.diagnostics["exact_audio_verified"])
+                    self.assertNotIn("ledger_candidate_key", a.diagnostics)
 
     def test_short_remainders_claim_no_samples_but_speaker_changes_still_cut(self):
         from extractor.stages.remainder_export import remaining_spans
@@ -703,27 +1850,13 @@ class TranscriptionTests(unittest.TestCase):
                 self.assertEqual(remaining_spans(spans, [], minimum_seconds=.85, **fences),
                                  [TimeSpan(9.90, 11.25)])
 
-    def test_overlong_track_union_certifies_only_the_shorter_tracks_remainder(self):
-        from extractor.stages.dual_track import merge_tracks
+    def test_overlong_track_union_keeps_both_ends_until_transcription(self):
+        from extractor.stages.export_timeline import union_selected
 
-        longer = CandidateSentence(9.95, 21, "", accepted=True)
-        for approve in (True, False):
-            def certify(part):
-                part.accepted = approve
-                return part if approve else None
-
-            verify = Mock(side_effect=certify)
-            rejected = []
-            with self.subTest(approve=approve):
-                kept, _ = merge_tracks(
-                    [CandidateSentence(0, 10, "", accepted=True)], [longer], maximum_gap=.5, maximum_seconds=20,
-                    blocked=(), rows=(), changes=(), verify_union=verify, gap_verified=None, rejected=rejected)
-                verify.assert_called_once()
-                part, = verify.call_args.args
-                self.assertEqual((part.start, part.end), (0, 9.95))
-                expected = [(0, 9.95), (9.95, 21)] if approve else [(9.95, 21)]
-                self.assertEqual([(c.start, c.end) for c in kept], expected)
-                self.assertEqual(rejected, [] if approve else [part])
+        acoustic = CandidateSentence(0, 25, "", accepted=True)
+        subtitle = CandidateSentence(24.95, 48, "", accepted=True)
+        selected, _ = union_selected([acoustic], [subtitle])
+        self.assertEqual([(c.start, c.end) for c in selected], [(0, 48)])
 
     def test_direct_union_partitions_the_entire_selection_at_speaker_changes(self):
         from extractor.stages.export_timeline import union_selected
@@ -735,25 +1868,56 @@ class TranscriptionTests(unittest.TestCase):
                                              change_points=[change])
                 self.assertEqual([(c.start, c.end) for c in selected], [(0, change), (change, end)])
 
-    def test_subtitle_track_physical_veto_trims_acoustic_track_even_without_cluster_enforcement(self):
+    def _run_subtitle_veto(self, mode, acoustic, cues=(), *, singing=(), overlap=()):
         from extractor.stages import dual_track, s03_guards
 
         guide = SimpleNamespace(aligned=True, overlapping_speech_spans=lambda: [])
-        for mode in ("off", "audit"):
-            pipeline = s03_guards.S03GuardsMethods()
-            pipeline.options = common.PipelineOptions(cluster_identity_mode=mode, branch_validation=True)
-            pipeline._stage_audit, pipeline._cluster_report = {}, None
-            pipeline._speaker_change_points = pipeline._candidate_cut_anchors = pipeline._raw_blocked_spans = ()
-            pipeline._trace_spans = Mock()
-            pipeline._merge_short_silence_same_speaker = pipeline._split_micro_window_changes = Mock(return_value=[])
-            first = dual_track.IdentityOutput([CandidateSentence(0, 4, "", accepted=True)], None)
-            value = IdentityInput(pipeline, np.zeros(64000).view(Samples), [], [], None, None, [], [],
-                                  Path("stem.wav"), [], [], Path("raw.wav"), "a" * 64, "job", common._noop_progress)
-            with self.subTest(mode=mode), patch.object(dual_track.ContinuousIdentityStage, "run", return_value=first), \
-                    patch.object(dual_track, "certify_exact", side_effect=lambda p, parts, *a, **kw: parts):
-                output = dual_track.run_tracks(value, guide, [], precomputed_cue_spans=[],
-                                               track2_extra_overlap=[TimeSpan(1, 2)])
-                self.assertEqual([(c.start, c.end) for c in output.accepted], [(0, 1), (2, 4)])
+        pipeline = s03_guards.S03GuardsMethods()
+        pipeline.options = common.PipelineOptions(cluster_identity_mode=mode, min_output_seconds=.85)
+        pipeline._direct_identity_blocks = set()
+        pipeline._stage_audit, pipeline._cluster_report = {}, None
+        pipeline._speaker_change_points = pipeline._candidate_cut_anchors = pipeline._raw_blocked_spans = ()
+        pipeline._trace_spans = Mock()
+        pipeline._merge_short_silence_same_speaker = pipeline._split_micro_window_changes = lambda spans, *a, **kw: spans
+        value = IdentityInput(pipeline, np.zeros(64000).view(Samples), [acoustic], [acoustic], None, None, [], [],
+                              Path("stem.wav"), [], [], Path("raw.wav"), "a" * 64, "job", common._noop_progress)
+
+        def accept_clean(track):
+            return dual_track.IdentityOutput([CandidateSentence(s.start, s.end, "", accepted=True)
+                                              for s in track.spans], None)
+
+        with patch.object(dual_track.ContinuousIdentityStage, "run", side_effect=accept_clean):
+            output = dual_track.run_tracks(value, guide, [], precomputed_cue_spans=cues,
+                                           track2_extra_singing=singing, track2_extra_overlap=overlap)
+        accepted = [(c.start, c.end) for c in output.accepted]
+        self.assertEqual(pipeline._cluster_accepted_spans, accepted)
+        return accepted, [(c.start, c.end, c.accepted, c.reject_reason) for c in value.rejected]
+
+    def test_subtitle_track_physical_veto_trims_acoustic_track_even_without_cluster_enforcement(self):
+        for mode, detector in (("off", "overlap"), ("audit", "overlap"), ("enforce", "singing")):
+            with self.subTest(mode=mode):
+                accepted, _ = self._run_subtitle_veto(mode, TimeSpan(0, 4), **{detector: [TimeSpan(1, 2)]})
+                self.assertEqual(accepted, [(0, 1), (2, 4)])
+
+    def test_subtitle_veto_applies_minimum_to_clean_remainders_after_union(self):
+        for mode in ("off", "audit", "enforce"):
+            with self.subTest(mode=mode, adjacent=True):
+                accepted, rejected = self._run_subtitle_veto(
+                    mode, TimeSpan(1, 3), [TimeSpan(0, 1.25)], singing=[TimeSpan(1.75, 3.25)])
+                self.assertEqual(accepted, [(0, 1.75)])
+                self.assertEqual(rejected, [])
+            with self.subTest(mode=mode, adjacent=False):
+                accepted, rejected = self._run_subtitle_veto(mode, TimeSpan(1, 3), singing=[TimeSpan(1.5, 3.25)])
+                self.assertEqual(accepted, [])
+                self.assertEqual(rejected, [(1, 1.5, False, "封锁后剩余片段过短")])
+
+    def test_subtitle_singing_veto_records_exact_rejection_only_once(self):
+        span = TimeSpan(1, 3)
+        for mode in ("off", "audit", "enforce"):
+            with self.subTest(mode=mode):
+                accepted, rejected = self._run_subtitle_veto(mode, span, [span], singing=[span])
+                self.assertEqual(accepted, [])
+                self.assertEqual(rejected, [(1, 3, False, "检测到有人唱歌")])
 
     def test_asr_api_key_in_public_fields_is_rejected_from_eight_characters(self):
         url = "http://127.0.0.1:8888/v1"
@@ -1107,6 +2271,7 @@ class CheckpointTests(Workspace):
                     with self.assertRaisesRegex(ValueError, "过滤器不一致"):
                         pipeline.run_multi_many([], self.targets, resume_batch_dir=directory)
                     del state["effective_filters"]
+                    state["options"]["branch_validation"] = True
                     write_json(path, state)
                     with self.assertRaises(BeforeMedia):
                         pipeline.run_multi_many([], self.targets, resume_batch_dir=directory)
@@ -1590,6 +2755,40 @@ class CheckpointTests(Workspace):
         (staging / "speaker_01" / "new.wav").touch()
         return clip
 
+    def test_regroup_keeps_rejected_duplicate_audio_out_of_the_transcript(self):
+        episode = s07_export.episode_directory(1, self.targets)
+        original = Path("speaker_01") / episode
+        source = self.root / original
+        for folder in ("audio", "text", "rejected_audio"):
+            (source / folder).mkdir(parents=True)
+        write_json(source / "manifest.json", {})
+        for folder in ("audio", "rejected_audio"):
+            (source / folder / "take.wav").write_bytes(self.targets[0].read_bytes())
+        (source / "text" / "take.txt").write_text("保留。", encoding="utf-8")
+        keep = CandidateSentence(0, 1, "保留。", accepted=True, audio_file=(original / "audio/take.wav").as_posix(),
+                                 text_file=(original / "text/take.txt").as_posix(),
+                                 diagnostics={"discovery_turn_key": "001:0:1"})
+        copy = CandidateSentence(2, 3, "重复。", reject_reason="重复音频",
+                                 audio_file=(original / "rejected_audio/take.wav").as_posix(),
+                                 diagnostics={"discovery_turn_key": "001:2:3", "content_duplicate_of": [0, 1]})
+        rows = [dict(c.to_dict(), speaker_kind="discovered", speaker_label="speaker_01",
+                     target_index=1, target=self.targets[0].name) for c in (keep, copy)]
+        write_json(self.root / "batch_state.json", {"targets": [str(t) for t in self.targets]})
+        write_json(self.root / "batch_manifest.json", {"sentences": rows})
+        multi._check_discovery_replacements(self.root, [source.parent])
+        assignment = multi._Assignment("speaker_02", "discovered", .9)
+        results = []
+        multi._stage_discovery_exports(self.root, Path("."), rows, {"001:0:1": assignment, "001:2:3": assignment},
+                                       {}, results, self.targets)
+        staged = self.root / "_reorg_staging"
+        destination = staged / "speaker_02" / episode
+        manifest = read_json(destination / "manifest.json")
+        self.assertEqual((manifest["accepted_count"], manifest["rejected_count"]), (1, 1))
+        self.assertEqual(manifest["reject_summary"], {"重复音频": 1})
+        self.assertNotIn("重复。", (destination / "transcript.srt").read_text(encoding="utf-8"))
+        rejected, = results[0].rejected
+        self.assertEqual((staged / rejected.audio_file).read_bytes(), self.targets[0].read_bytes())
+
     def test_regroup_refuses_to_replace_speaker_with_unmanaged_subtree(self):
         for relative, unexpected in (("002_人工备份/keep.txt", "002_人工备份"), ("001_first/stage_audit.json", "stage_audit.json")):
             with self.subTest(path=relative):
@@ -1660,7 +2859,7 @@ class CheckpointTests(Workspace):
         # run.py uses absolute imports. Give it its own extractor package so
         # the desktop module cache cannot conceal a Cloud-only regression.
         with patch.dict(sys.modules), patch.dict(os.environ), patch.object(sys, "path", sys.path[:]), \
-                patch.object(sys, "argv", ["run.py", "--resume", str(root)]):
+                patch.object(sys, "argv", ["run.py", "--resume", str(root), "--branch-validation"]):
             for name in list(sys.modules):
                 if name.partition(".")[0] in {"extractor", "launcher"} and name not in {"extractor.filters", "extractor.speaker"}:
                     del sys.modules[name]
@@ -1672,6 +2871,7 @@ class CheckpointTests(Workspace):
             self.assertEqual(inputs.targets, self.targets)
             self.assertFalse(inputs.single)
             self.assertEqual(options["use_diarization"], True)
+            self.assertNotIn("branch_validation", options)
             self.assertEqual(clip.read_bytes(), self.targets[0].read_bytes())
             self.assertTrue((staging / "speaker_01" / "new.wav").is_file())
             self.assertTrue((staging / "_publish.json").is_file())

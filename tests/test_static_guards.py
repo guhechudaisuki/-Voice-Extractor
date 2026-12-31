@@ -12,6 +12,12 @@ ROOT = Path(__file__).resolve().parents[1]
 CLOUD = ROOT.parent / "VoiceExtractor-Cloud"
 OBSOLETE = ("check_global_workbench.py", "check_peripheral_workbench.py", "check_peripheral_webui.cjs")
 BUILD_SCRIPTS = {ROOT / "scripts" / name for name in ("build_launcher.ps1", "package_release.ps1", "package_hotfix.ps1")}
+PY310_KEYWORDS = {
+    "builtins.zip": {"strict"},
+    "dataclasses.dataclass": {"slots", "kw_only", "match_args"},
+    "dataclasses.field": {"kw_only"},
+    "dataclasses.make_dataclass": {"slots", "kw_only", "match_args"},
+}
 
 # Only these specific lazy dependencies belong to portable workers. Never
 # exempt an entire module, or a new import in an existing worker function.
@@ -39,6 +45,7 @@ WORKER_IMPORTS = {
     "extractor.recall.stem_has_valid_speech": {"numpy"},
     "extractor.word_boundaries.snap_boundaries": {"numpy"},
     "extractor.model_pool.cuda_with_fp32_retry": {"torch"},
+    "extractor.model_pool.run_single_torch_cpu": {"torch"},
     "extractor.model_pool.ModelPool._move": {"torch"},
     "extractor.model_pool.ModelPool._release_cuda_cache": {"torch"},
     "extractor.model_store.read_checkpoint_metadata": {"torch", "safetensors"},
@@ -127,11 +134,158 @@ def sources(root):
     if root == ROOT:
         yield root / "desktop_worker.py"
         yield root / "extract_cli.py"
+        yield from root.glob("*.sh")
     else:
         yield from root.glob("*.*")
 
 
+class _Python39Keywords(ast.NodeVisitor):
+    """Resolve calls in their own namespace. Methods do not close over class attributes."""
+
+    def __init__(self, enclosing=None, *, class_body=False):
+        self.names = {"zip": "builtins.zip"} if enclosing is None else enclosing.copy()
+        self.enclosing = enclosing if class_body else self.names
+        self.errors = []
+
+    def visit_Import(self, node):
+        for alias in node.names:
+            root = alias.name.partition(".")[0]
+            self.names[alias.asname or root] = alias.name if alias.asname else root
+
+    def visit_ImportFrom(self, node):
+        module = "." * node.level + (node.module or "")
+        for alias in node.names:
+            if alias.name == "*":
+                for name in PY310_KEYWORDS:
+                    if name.startswith(module + "."):
+                        self.names[name.rpartition(".")[2]] = name
+            else:
+                self.names[alias.asname or alias.name] = f"{module}.{alias.name}"
+
+    def _resolve(self, func):
+        if isinstance(func, ast.Name):
+            return self.names.get(func.id)
+        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+            module = self.names.get(func.value.id)
+            if module in ("builtins", "dataclasses"):
+                return f"{module}.{func.attr}"
+        return None
+
+    def visit_Name(self, node):
+        if isinstance(node.ctx, (ast.Store, ast.Del)):
+            self.names.pop(node.id, None)
+
+    def visit_Assign(self, node):
+        if isinstance(node, ast.AnnAssign):
+            self.visit(node.annotation)
+        if node.value is not None:
+            self.visit(node.value)
+        name = self._resolve(node.value)
+        for target in node.targets if isinstance(node, ast.Assign) else (node.target,):
+            self.visit(target)
+            if name and isinstance(target, ast.Name):
+                self.names[target.id] = name
+
+    visit_AnnAssign = visit_NamedExpr = visit_Assign
+
+    def visit_For(self, node):
+        self.visit(node.iter)
+        self.visit(node.target)
+        for statement in (*node.body, *node.orelse):
+            self.visit(statement)
+
+    visit_AsyncFor = visit_For
+
+    def _function_body(self, args, body):
+        scope = _Python39Keywords(self.enclosing)
+        for arg in ast.iter_child_nodes(args):
+            if isinstance(arg, ast.arg):
+                scope.names.pop(arg.arg, None)
+        for statement in body:
+            scope.visit(statement)
+        self.errors.extend(scope.errors)
+
+    def visit_FunctionDef(self, node):
+        # Decorators, defaults and annotations are evaluated in the defining scope.
+        for child in ast.iter_child_nodes(node):
+            if not isinstance(child, ast.stmt):
+                self.visit(child)
+        self.names.pop(node.name, None)
+        self._function_body(node.args, node.body)
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_Lambda(self, node):
+        self.visit(node.args)
+        self._function_body(node.args, (node.body,))
+
+    def visit_ClassDef(self, node):
+        for expr in (*node.decorator_list, *node.bases, *node.keywords):
+            self.visit(expr)
+        scope = _Python39Keywords(self.enclosing, class_body=True)
+        for statement in node.body:
+            scope.visit(statement)
+        self.errors.extend(scope.errors)
+        self.names.pop(node.name, None)
+
+    def visit_ListComp(self, node):
+        scope = _Python39Keywords(self.enclosing)
+        for i, generator in enumerate(node.generators):
+            (scope if i else self).visit(generator.iter)
+            scope.visit(generator.target)
+            for condition in generator.ifs:
+                scope.visit(condition)
+        for expr in (node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,):
+            scope.visit(expr)
+        self.errors.extend(scope.errors)
+
+    visit_SetComp = visit_DictComp = visit_GeneratorExp = visit_ListComp
+
+    def visit_Call(self, node):
+        name = self._resolve(node.func)
+        for keyword in node.keywords:
+            if keyword.arg in PY310_KEYWORDS.get(name, ()):
+                self.errors.append(f"line {keyword.lineno}: {name}(..., {keyword.arg}=...) requires Python 3.10")
+        self.generic_visit(node)
+
+
+def python39_keyword_errors(tree):
+    visitor = _Python39Keywords()
+    visitor.visit(tree)
+    yield from visitor.errors
+
+
 class StaticGuards(unittest.TestCase):
+    def test_python39_keywords_follow_bindings_in_each_scope(self):
+        tree = ast.parse("""
+import dataclasses as dc
+from builtins import zip as pairs
+from dataclasses import field as column
+def custom(zip, column):
+    dc = factory()
+    zip(strict=True)
+    column(kw_only=True)
+    dc.dataclass(slots=True)
+class Example:
+    pairs = factory()
+    pairs(strict=True)
+    def method(self):
+        return pairs(strict=True)
+def build():
+    from dataclasses import make_dataclass as record
+    return record("Row", [], slots=True, kw_only=True, match_args=False)
+def independent(record):
+    return record(slots=True)
+column(kw_only=True)
+""")
+        errors = list(python39_keyword_errors(tree))
+        self.assertEqual([error.partition(": ")[2] for error in errors], [
+            f"{name}(..., {keyword}=...) requires Python 3.10"
+            for name, keyword in (("builtins.zip", "strict"), ("dataclasses.make_dataclass", "slots"),
+                                  ("dataclasses.make_dataclass", "kw_only"), ("dataclasses.make_dataclass", "match_args"),
+                                  ("dataclasses.field", "kw_only"))
+        ])
+
     def test_frozen_import_closure(self):
         spec = ROOT / "VoiceExtractor.spec"
         tree = ast.parse(spec.read_text(encoding="utf-8"), str(spec))
@@ -193,15 +347,16 @@ class StaticGuards(unittest.TestCase):
         shared = repo.keys() & cloud.keys()
         self.assertEqual(sorted(cloud.keys() - repo.keys()), [])
         self.assertEqual(sorted(repo.keys() - cloud.keys()), ["whisper_vulkan.py"])
-        self.assertEqual({name for name in shared if repo[name] != cloud[name]}, {"asr_backend.py", "config.py"})
-        self.assertGreaterEqual(len(shared) - 2, 94, "Shared source files were lost in both checkouts")
+        different = {name for name in shared if repo[name] != cloud[name]}
+        self.assertEqual(different, {"config.py"})
+        self.assertGreaterEqual(len(shared - different), 96, "Shared source files were lost in both checkouts")
 
     def test_source_format_and_python39(self):
         for root in (ROOT, CLOUD):
             if not root.is_dir():
                 continue
             for path in sources(root):
-                if path not in BUILD_SCRIPTS and path.suffix not in (".py", ".js", ".mjs"):
+                if path not in BUILD_SCRIPTS and path.suffix not in (".py", ".js", ".mjs", ".sh"):
                     continue
                 if not path.is_file():
                     continue
@@ -211,7 +366,9 @@ class StaticGuards(unittest.TestCase):
                     self.assertFalse(b"\r" in data, "Expected LF line endings")
                     source = data.decode("utf-8")
                     if path.suffix == ".py":
-                        ast.parse(source, str(path), feature_version=(3, 9))
+                        tree = ast.parse(source, str(path), feature_version=(3, 9))
+                        errors = list(python39_keyword_errors(tree))
+                        self.assertFalse(errors, "\n".join(errors))
 
     def test_retired_checks_stay_removed(self):
         for name in OBSOLETE:

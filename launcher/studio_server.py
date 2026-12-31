@@ -17,7 +17,6 @@ import sys
 import threading
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from launcher.app_updater import load_update_state
 from launcher.studio_backend import (
     AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, MEDIA_EXTENSIONS, SUBTITLE_SUFFIXES, BusyError, StudioBackend,
     ResourceNotFoundError, ReviewConflictError, _relative, media_path, pick_files, pick_folder, pick_save_file,
@@ -69,15 +68,26 @@ class _RequestError(Exception):
 
 
 def default_web_root() -> Path:
-    if getattr(sys, "frozen", False):
-        root = Path(sys.executable).resolve().parent
-        resource_web = root / "resource" / "launcher" / "web"
-        if load_update_state(root).get("launcher_hashes") and (resource_web / "index.html").is_file():
-            return resource_web
-        # A hot-updated copy of this module can live outside the onefile bundle.
-        if hasattr(sys, "_MEIPASS"):
-            return Path(sys._MEIPASS) / "launcher" / "web"
-    return Path(__file__).resolve().parent / "web"
+    module_dir = Path(__file__).resolve().parent
+    if not getattr(sys, "frozen", False):
+        return module_dir / "web"
+
+    manifest = sys.modules.get("launcher.release_manifest")
+    if manifest is not None and not hasattr(manifest, "HOT_LAUNCHER_ACTIVE"):
+        # The 1.4.0 shell only records activation in its verified import finder.
+        for finder in sys.meta_path:
+            if (getattr(finder, "launcher_dir", None) == module_dir
+                    and "launcher/studio_server.py" in (getattr(finder, "verified_rels", None) or ())):
+                manifest.HOT_LAUNCHER_ACTIVE = True
+                manifest.HOT_WEB_ROOT = str(module_dir / "web")
+                break
+    if getattr(manifest, "HOT_LAUNCHER_ACTIVE", False) is True:
+        hot_web = getattr(manifest, "HOT_WEB_ROOT", None)
+        if hot_web and (Path(hot_web) / "index.html").is_file():
+            return Path(hot_web)
+    if hasattr(sys, "_MEIPASS"):
+        return Path(sys._MEIPASS) / "launcher" / "web"
+    return module_dir / "web"
 
 
 class StudioServer(ThreadingHTTPServer):
@@ -95,6 +105,11 @@ class StudioServer(ThreadingHTTPServer):
     @property
     def origin(self):
         return f"http://127.0.0.1:{self.server_port}"
+
+    @property
+    def cookie_name(self):
+        # Browsers share cookies across all ports on the same host.
+        return f"ve_token_{self.server_port}"
 
     @property
     def url(self):
@@ -143,7 +158,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         if size is not None:
             self.send_header("Content-Length", str(size))
         if self._set_cookie:
-            self.send_header("Set-Cookie", f"ve_token={self.server.token}; Path=/; HttpOnly; SameSite=Strict")
+            session = f"{self.server.cookie_name}={self.server.token}"
+            self.send_header("Set-Cookie", f"{session}; Path=/; HttpOnly; SameSite=Strict")
         self.end_headers()
 
     def _json(self, status, value, **headers):
@@ -167,7 +183,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             cookies.load(self.headers.get("Cookie", ""))
         except CookieError:
             pass
-        session = cookies.get("ve_token")
+        session = cookies.get(server.cookie_name)
         if not (query_ok or matches(self.headers.get("X-VE-Token")) or (session and matches(session.value))):
             raise _RequestError(403, "会话令牌无效")
         self._set_cookie = path == "/" and query_ok and self.command == "GET"
@@ -255,7 +271,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/themes":
             return backend.list_theme_presets()
         if path == "/api/updates/check":
-            return backend.check_updates()
+            repair = query.get("repair", ["0"])[0].strip().lower() in ("1", "true", "yes")
+            return backend.check_updates(allow_repair=repair)
         if path == "/api/batches":
             return backend.batches()
         if path == "/api/waveform":

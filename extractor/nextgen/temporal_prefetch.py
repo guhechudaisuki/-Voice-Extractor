@@ -40,65 +40,14 @@ def prefetch_temporal_windows(miner):
                 key = (start, end)
                 if key not in miner.quality_cache:
                     miner.quality_cache[key] = measure_quality(
-                        analyzer.waveform, start, end, analyzer.raw_waveform, len(miner.competitors))
+                        analyzer.waveform, start, end, analyzer.raw_waveform, len(miner.competitors),
+                        noise_floor=getattr(miner, 'noise_floor', None))
                 if miner.quality_cache[key].get('high_band_loss', 0.) > .15:
                     raw_list.append(key)
         return raw_list
 
-    # Simple test fixtures without competitors/profile keep single-pass behavior.
-    profile = getattr(miner, 'profile', None)
-    if not getattr(miner, 'competitors', None) or profile is None:
-        spans = []
-        for turn in eligible_turns:
-            spans.append((turn.start, turn.end))
-            spans.extend(span for _, level in pyramid_spans(turn.start, turn.end) for span in level)
-        if not spans:
-            return
-        analyzer.prefetch(spans, raw_spans=_raw_spans_for(spans), tertiary_filter=tertiary_needed)
-        return
-
-    # Two-stage hierarchical prefetch: Stage 1 computes whole + meso (1.8s),
-    # then Stage 2 prunes 0.5s micro-pyramid work on clearly non-target turns.
-    stage1_spans = []
-    turn_levels = {}
+    spans = []
     for turn in eligible_turns:
-        levels = dict(pyramid_spans(turn.start, turn.end))
-        turn_levels[turn.index] = levels
-        stage1_spans.append((turn.start, turn.end))
-        stage1_spans.extend(levels.get('meso', ()))
-    analyzer.prefetch(stage1_spans, raw_spans=_raw_spans_for(stage1_spans), tertiary_filter=tertiary_needed)
-
-    change_points = getattr(analyzer, 'confirmed_change_points', ()) or ()
-    membership = getattr(getattr(miner, 'candidates', None), 'membership', ())
-    borderline = getattr(miner, 'borderline', ())
-    raw_rescued = getattr(miner, 'raw_rescued', ()) or ()
-    p_cut = profile.primary_reference_floor - 0.14
-    s_cut = profile.secondary_reference_floor - 0.14
-    ac_cut = (profile.anime_char_reference_floor - 0.10) if profile.anime_char_centroid is not None else None
-    av_cut = (profile.anime_va_reference_floor - 0.10) if profile.anime_va_centroid is not None else None
-
-    stage2_spans = []
-    for turn in eligible_turns:
-        keep_micro = (
-            (turn.index < len(membership) and bool(membership[turn.index]))
-            or (turn.index < len(borderline) and bool(borderline[turn.index]))
-            or turn.index in raw_rescued
-            or (turn.end - turn.start) <= 1.85
-            or any(turn.start < cp < turn.end for cp in change_points)
-        )
-        if not keep_micro:
-            probe_spans = [(turn.start, turn.end), *turn_levels[turn.index].get('meso', ())]
-            for sa, sb in probe_spans:
-                sc, _ = analyzer.scores(*analyzer.embed(sa, sb), profile)
-                if sc[0] >= p_cut or sc[1] >= s_cut:
-                    keep_micro = True
-                    break
-                if ac_cut is not None and av_cut is not None:
-                    an = analyzer.anime_scores(sa, sb)
-                    if an is not None and (an[0] >= ac_cut or an[1] >= av_cut):
-                        keep_micro = True
-                        break
-        if keep_micro:
-            stage2_spans.extend(turn_levels[turn.index].get('micro', ()))
-    if stage2_spans:
-        analyzer.prefetch(stage2_spans, raw_spans=_raw_spans_for(stage2_spans), tertiary_filter=tertiary_needed)
+        spans.append((turn.start, turn.end))
+        spans.extend(span for _, level in pyramid_spans(turn.start, turn.end) for span in level)
+    analyzer.prefetch(spans, raw_spans=_raw_spans_for(spans), tertiary_filter=tertiary_needed)

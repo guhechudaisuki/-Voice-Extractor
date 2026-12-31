@@ -22,9 +22,18 @@ def waveform_key(version, waveform):
     return hashlib.sha256(version.encode() + samples.tobytes()).hexdigest()
 
 
+def equal_length_groups(items):
+    """Preserve scalar padding and process the longest waveforms first."""
+    by_length = {}
+    for key, wave in items:
+        by_length.setdefault(max(8000, wave.numel()), []).append((key, wave))
+    for length in sorted(by_length, reverse=True):
+        yield by_length[length]
+
+
 def cached_batch(method):
     @wraps(method)
-    def wrapper(self, waveforms, batch_size=48, progress=None):
+    def wrapper(self, waveforms, batch_size=None, progress=None):
         import torch
         cache = getattr(self, "feature_cache", None)
         if cache is None or not waveforms:
@@ -39,11 +48,7 @@ def cached_batch(method):
         if variable_batch:
             groups = [missing.items()] if missing else []
         else:
-            # Equal lengths prevent WavLM's padded batch from changing a cached vector.
-            by_length = {}
-            for key, wave in missing.items():
-                by_length.setdefault(max(8000, wave.numel()), []).append((key, wave))
-            groups = by_length.values()
+            groups = equal_length_groups(missing.items())
         fresh = []
         total_missing = len(missing)
         completed = len(waveforms) - total_missing

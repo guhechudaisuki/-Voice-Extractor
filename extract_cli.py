@@ -52,11 +52,7 @@ def main() -> int:
         action="store_true",
         help="追加导出最终目标结果之外的全部干净单人单句，单独保存供复核",
     )
-    parser.add_argument(
-        "--branch-validation",
-        action="store_true",
-        help="合流时追加声纹与边界检验；默认直接合并已选时间轴导出",
-    )
+    parser.add_argument("--branch-validation", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--video-segments", action="store_true", help="目标包含视频时，同时导出对应的视频片段")
     parser.add_argument("--no-overlap", action="store_true", help="关闭多人重叠检测")
     parser.add_argument(
@@ -81,6 +77,8 @@ def main() -> int:
     parser.add_argument("--llm-api-key", default=os.environ.pop("VOICE_EXTRACT_LLM_API_KEY", ""),
                         help="推荐改用 VOICE_EXTRACT_LLM_API_KEY，避免密钥进入命令历史")
     args = parser.parse_args()
+    if args.branch_validation:
+        print("--branch-validation 已废弃，已忽略该参数。", file=sys.stderr)
     if args.asr_engine != "openai_api" and (args.asr_api_base_url or args.asr_api_model):
         parser.error("使用 ASR 接口请指定 --asr-engine openai_api")
     if not 0.50 <= args.threshold <= 0.90:
@@ -109,7 +107,6 @@ def main() -> int:
             use_overlap_detector=not args.no_overlap,
             use_singing_detector=not args.no_singing,
             export_all_sentences=args.all_sentences,
-            branch_validation=args.branch_validation,
             export_video_clips=args.video_segments,
             export_sample_rate=args.export_sample_rate,
         )

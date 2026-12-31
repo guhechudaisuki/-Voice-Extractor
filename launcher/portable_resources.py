@@ -492,7 +492,8 @@ def _install_program_from_packs(root: Path, manifest: dict, reporter) -> Path:
             'schema': 1, 'version': manifest['version'], 'build': int(manifest['build']),
             'commit': str(manifest.get('commit') or ''), 'updated_at': now, 'last_checked_at': now,
             'tracked_files': files, 'stat_cache': stat_cache, 'models_managed_separately': True,
-            'launcher_hashes': {rel: digest for rel, digest in hashes.items() if app_updater._is_launcher_module(rel)},
+            'launcher_hashes': {rel: digest for rel, digest in hashes.items()
+                                if app_updater._is_launcher_hash_target(rel)},
             'resource_archive_sha256': archive_sha, 'resource_archive_url': archive.get('url') or RESOURCE_URL,
         }
         previous = app_updater._read_json_dict(app_updater.update_state_path(root))

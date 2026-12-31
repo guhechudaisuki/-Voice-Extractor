@@ -22,6 +22,8 @@ import { createReviewActions } from "./review/review_actions.js";
 
 const ROW_HEIGHT = 56;
 const MAX_UNDO = 60;
+const MAX_PREFETCHED_URLS = 6;
+const MAX_PREFETCH_SLICE_SEC = 120.0;
 
 const DECISIONS = [
   { key: "1", label: "correct", text: "目标", short: "目标" },
@@ -70,6 +72,170 @@ export function initReviewView(container, ctx) {
 
   let activateSyncRaf = 0;
   let activateSyncTimer = null;
+  let prefetchController = null;
+  let prefetchInFlightUrl = "";
+  let prefetchBatchName = "";
+  const prefetchedUrls = new Set();
+
+  function cancelAudioPrefetch({ clearCache = false } = {}) {
+    if (prefetchController) {
+      try {
+        prefetchController.abort();
+      } catch {
+        // ignore abort error
+      }
+      prefetchController = null;
+    }
+    prefetchInFlightUrl = "";
+    if (clearCache) {
+      prefetchedUrls.clear();
+      prefetchBatchName = "";
+      ctx.clearPrefetchedMediaCache?.();
+    }
+  }
+
+  function resolveSegmentAudioUrl(targetSeg) {
+    if (!targetSeg) return "";
+    const targetRev = rev(targetSeg) || {};
+    const adj =
+      targetRev.boundary_adjust && typeof targetRev.boundary_adjust === "object"
+        ? targetRev.boundary_adjust
+        : {};
+    const lDel = Number(adj.left_delta || 0);
+    const rDel = Number(adj.right_delta || 0);
+    const ctxInfo = targetSeg.context && typeof targetSeg.context === "object" ? targetSeg.context : null;
+    const requestedPad = deckView.resolvePadForSegment(targetSeg, lDel, rDel);
+    if (
+      ctxInfo &&
+      ctxInfo.available &&
+      ctxInfo.stem_path &&
+      requestedPad > 1e-4 &&
+      typeof mediaSliceUrl === "function"
+    ) {
+      const cStart = Math.max(0, Number(ctxInfo.core_start) || 0);
+      const hintDur = Math.max(0, Number(targetSeg.duration) || 0);
+      const rawEnd = Number(ctxInfo.core_end);
+      const cEnd = Number.isFinite(rawEnd) && rawEnd > cStart ? rawEnd : cStart + hintDur;
+      const stemDur = Math.max(cEnd, Number(ctxInfo.stem_duration) || cEnd);
+      const coreDur = Math.max(0, Number((cEnd - cStart).toFixed(4)));
+      const maxPadBudget = MAX_PREFETCH_SLICE_SEC - coreDur;
+
+      let padLeft = Math.min(requestedPad, cStart);
+      let padRight = Math.min(requestedPad, Math.max(0, stemDur - cEnd));
+      if (maxPadBudget <= 1e-4) {
+        padLeft = 0;
+        padRight = 0;
+      } else if (padLeft + padRight > maxPadBudget) {
+        const half = maxPadBudget / 2;
+        if (padLeft <= half) padRight = Math.max(0, maxPadBudget - padLeft);
+        else if (padRight <= half) padLeft = Math.max(0, maxPadBudget - padRight);
+        else {
+          padLeft = half;
+          padRight = maxPadBudget - half;
+        }
+      }
+      padLeft = Math.floor(Math.max(0, padLeft) * 10000) / 10000;
+      padRight = Math.floor(Math.max(0, padRight) * 10000) / 10000;
+
+      const winStart = Number(Math.max(0, cStart - padLeft).toFixed(4));
+      let winEnd = Number(Math.min(stemDur, cEnd + padRight).toFixed(4));
+      if (winEnd - winStart > MAX_PREFETCH_SLICE_SEC) {
+        winEnd = Number((winStart + MAX_PREFETCH_SLICE_SEC).toFixed(4));
+        padLeft = Math.max(0, Number((cStart - winStart).toFixed(4)));
+        padRight = Math.max(0, Number((winEnd - cEnd).toFixed(4)));
+      }
+      if (
+        winEnd > winStart &&
+        winEnd - winStart <= MAX_PREFETCH_SLICE_SEC &&
+        (padLeft > 1e-4 || padRight > 1e-4)
+      ) {
+        return mediaSliceUrl(ctxInfo.stem_path, winStart, winEnd);
+      }
+    }
+    const segPath = targetSeg.path || targetSeg.file || targetSeg.audio_file || "";
+    if (!segPath) return "";
+    const base = mediaUrl(segPath);
+    const ver = state.mediaVersions.get(segPath);
+    return ver ? `${base}&v=${ver}` : base;
+  }
+
+  function prefetchNextSegmentAudio(segIdx = state.currentSegIndex) {
+    const batchName = state.currentBatch || "";
+    if (!batchName || store.activeView !== "review") {
+      cancelAudioPrefetch({ clearCache: !batchName });
+      return;
+    }
+    if (prefetchBatchName && prefetchBatchName !== batchName) {
+      cancelAudioPrefetch({ clearCache: true });
+    }
+    prefetchBatchName = batchName;
+
+    const pos = state.filteredIndices.indexOf(segIdx);
+    if (pos < 0 || pos + 1 >= state.filteredIndices.length) {
+      cancelAudioPrefetch();
+      return;
+    }
+    const nextSegIdx = state.filteredIndices[pos + 1];
+    const nextSeg = seg(nextSegIdx);
+    if (!nextSeg) {
+      cancelAudioPrefetch();
+      return;
+    }
+
+    const nextUrl = resolveSegmentAudioUrl(nextSeg);
+    const curSeg = seg(segIdx);
+    const currentUrl = curSeg ? resolveSegmentAudioUrl(curSeg) : "";
+    if (!nextUrl || nextUrl === currentUrl) {
+      cancelAudioPrefetch();
+      return;
+    }
+    if (prefetchedUrls.has(nextUrl)) {
+      if (prefetchInFlightUrl && prefetchInFlightUrl !== nextUrl) {
+        cancelAudioPrefetch();
+      }
+      return;
+    }
+    if (prefetchController && prefetchInFlightUrl === nextUrl) {
+      return;
+    }
+
+    cancelAudioPrefetch();
+    if (typeof ctx.prefetchMedia !== "function") return;
+
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    prefetchController = controller;
+    prefetchInFlightUrl = nextUrl;
+
+    let req;
+    try {
+      req = Promise.resolve(ctx.prefetchMedia(nextUrl, { signal: controller?.signal }));
+    } catch {
+      req = Promise.resolve(false);
+    }
+
+    req
+      .then((ok) => {
+        if (prefetchController === controller) {
+          prefetchController = null;
+          prefetchInFlightUrl = "";
+        }
+        if (ok && !controller?.signal?.aborted && state.currentBatch === batchName) {
+          prefetchedUrls.delete(nextUrl);
+          prefetchedUrls.add(nextUrl);
+          while (prefetchedUrls.size > MAX_PREFETCHED_URLS) {
+            const oldest = prefetchedUrls.keys().next().value;
+            if (oldest === undefined) break;
+            prefetchedUrls.delete(oldest);
+          }
+        }
+      })
+      .catch(() => {
+        if (prefetchController === controller) {
+          prefetchController = null;
+          prefetchInFlightUrl = "";
+        }
+      });
+  }
 
   function clearActivateSync() {
     if (activateSyncRaf) {
@@ -441,6 +607,9 @@ export function initReviewView(container, ctx) {
   }
 
   function syncSegmentOpButtons() {
+    if (state.batchSwitching || state.segmentOpBusy) {
+      cancelAudioPrefetch({ clearCache: true });
+    }
     const locked = svc.cmd.isInteractionLocked();
     const regroupPending = isRegroupPending();
     const structEditable = isBatchStructureEditable();
@@ -619,6 +788,10 @@ export function initReviewView(container, ctx) {
       },
       getMediaSliceUrl: (p, start, end) =>
         typeof mediaSliceUrl === "function" ? mediaSliceUrl(p, start, end) : mediaUrl(p),
+      resolvePrefetchedMediaUrl: (url) =>
+        typeof ctx.resolvePrefetchedMediaUrl === "function" ? ctx.resolvePrefetchedMediaUrl(url) : url,
+      retainPrefetchedMediaUrl: (objectUrl) => ctx.retainPrefetchedMediaUrl?.(objectUrl),
+      releasePrefetchedMediaUrl: (objectUrl) => ctx.releasePrefetchedMediaUrl?.(objectUrl),
       fetchPeaks: (p, bins, start, end) => api.get(waveformUrl(p, bins, start, end)),
       onTimeUpdate: (cur, activeDur, meta) => {
         const curEl = container.querySelector("#wave-tc-cur");
@@ -715,6 +888,8 @@ export function initReviewView(container, ctx) {
     clearMultiSelection,
     renderMultiSelectBar,
     computeDeckNeighbors,
+    cancelAudioPrefetch,
+    prefetchNextSegmentAudio,
     reloadAndMergeCurrentBatch,
   };
 
@@ -731,7 +906,13 @@ export function initReviewView(container, ctx) {
   svc.partial = createPartialModalController(svc);
   const llm = (svc.llm = createLlmCorrectionController(svc));
   const merge = (svc.merge = createCorpusMergeController(svc));
-  const loader = (svc.loader = createBatchLoader(svc));
+  const rawLoader = createBatchLoader(svc);
+  const rawApplyBatchDetail = rawLoader.applyBatchDetail;
+  rawLoader.applyBatchDetail = function applyBatchDetailWithPrefetchReset(detail, options) {
+    cancelAudioPrefetch({ clearCache: true });
+    return rawApplyBatchDetail.call(this, detail, options);
+  };
+  const loader = (svc.loader = rawLoader);
   const actions = (svc.actions = createReviewActions(svc));
 
   const { loadBatches, pickAndImportFolder, handleNativeDrop, loadBatchDetail, applyBatchDetail: _applyBatchDetail } = loader;
@@ -1198,6 +1379,7 @@ export function initReviewView(container, ctx) {
           (["1", "2", "3", "4", "5", "6", "0", "w", "s", "r", " ", "arrowup", "arrowdown", "backspace"].includes(
             key
           ) ||
+            (!ev.shiftKey && key === "f2") ||
             ev.code === "Space"));
       if (isReviewShortcut && !isTextEditing && tag !== "SELECT") ev.preventDefault();
       return;
@@ -1273,6 +1455,12 @@ export function initReviewView(container, ctx) {
     } else if (key === "r") {
       ev.preventDefault();
       deck.replay();
+    } else if (key === "f2" && !ev.shiftKey) {
+      ev.preventDefault();
+      if (!ev.repeat && state.currentSegIndex >= 0 && seg()) {
+        ops.closeWaveCtxMenu();
+        list.startInlineEdit(state.currentSegIndex);
+      }
     } else if (key === "b") {
       ev.preventDefault();
       const nextBlind = !store.settings.blind_mode;
@@ -1462,6 +1650,7 @@ export function initReviewView(container, ctx) {
         list.commitInlineEdit({ scheduleSave: false });
       }
       clearActivateSync();
+      cancelAudioPrefetch({ clearCache: true });
       deckView.clearAllSpkSelectBlur();
       ops.closeWaveCtxMenu();
       deck.cancelDrag?.();

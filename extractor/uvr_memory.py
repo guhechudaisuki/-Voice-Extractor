@@ -4,9 +4,68 @@ import logging
 import numpy as np
 import torch
 
-from .model_pool import ModelPool, cuda_with_fp32_retry, is_memory_error
+from .model_pool import ModelPool, adaptive_batch_size, cuda_with_fp32_retry, is_memory_error
 
 LOGGER = logging.getLogger(__name__)
+_HANN_WINDOWS = {}
+
+
+def _uvr_inference(X_spec, device, model, aggressiveness, data, *, batch_size=1, on_oom_batch=None):
+    """Run HP2 on independent, overlapping windows and join their cropped centers."""
+    magnitude = np.abs(X_spec)
+    phase = np.angle(X_spec)
+    coef = magnitude.max() if magnitude.size else 0.0
+    n_frame = magnitude.shape[2]
+    window_size = data['window_size']
+    # Match UVR5 make_padding, including the extra right ROI for exact multiples.
+    pad_left = model.offset
+    roi_size = window_size - 2 * pad_left or window_size
+    pad_right = roi_size - n_frame % roi_size + pad_left
+    n_window = int(np.ceil(n_frame / roi_size))
+    if coef == 0.0 or n_window == 0:
+        return np.zeros_like(magnitude), magnitude, np.exp(1.0j * phase)
+
+    normalized = magnitude / coef
+    model.eval()
+    parameter = next(model.parameters(), None)
+    is_half = parameter is not None and parameter.dtype == torch.float16
+    step = max(1, int(batch_size)) if device.type == 'cuda' else 1
+
+    def execute(left, right, count):
+        nonlocal step
+        padded = np.pad(normalized, ((0, 0), (0, 0), (left, right)), mode='constant')
+        preds = []
+        offset = 0
+        while offset < count:
+            windows = [padded[:, :, i * roi_size:i * roi_size + window_size]
+                       for i in range(offset, min(offset + step, count))]
+            X_mag_batch = torch.from_numpy(np.stack(windows, axis=0))
+            if is_half:
+                X_mag_batch = X_mag_batch.half()
+            try:
+                X_mag_batch = X_mag_batch.to(device)
+                pred_np = model.predict(X_mag_batch, aggressiveness).detach().cpu().numpy()
+            except Exception as err:
+                if device.type != 'cuda' or len(windows) == 1 or not is_memory_error(err):
+                    raise
+            else:
+                preds.extend(pred_np)
+                offset += len(windows)
+                continue
+            finally:
+                del X_mag_batch
+            step = ModelPool._halve_cuda_batch(len(windows), 'UVR5 HP2')
+            if on_oom_batch is not None:
+                on_oom_batch(step)
+        return np.concatenate(preds, axis=2)
+
+    with torch.no_grad():
+        pred = execute(pad_left, pad_right, n_window)[:, :, :n_frame]
+        if data['tta']:
+            shift = roi_size // 2
+            shifted = execute(pad_left + shift, pad_right + shift, n_window + 1)
+            pred = (pred + shifted[:, :, shift:shift + n_frame]) * 0.5
+    return pred * coef, magnitude, np.exp(1.0j * phase)
 
 
 def _fft_lp_filter(spec, bin_start, bin_stop):
@@ -27,11 +86,21 @@ def _fft_hp_filter(spec, bin_start, bin_stop):
     return spec
 
 
-def _cmb_spectrogram_to_wave(spec_m, mp, extra_bins_h, extra_bins, spec_utils):
-    import librosa
+def _torch_spectrogram_to_wave(spec_s, hop_length, n_fft):
+    """Reconstruct both channels together with librosa's centered, periodic Hann window."""
+    window = _HANN_WINDOWS.get(n_fft)
+    if window is None:
+        window = torch.hann_window(n_fft, dtype=torch.float64, device='cpu')
+        _HANN_WINDOWS[n_fft] = window
+    spectrum = torch.from_numpy(np.ascontiguousarray(spec_s, dtype=np.complex128))
+    return torch.istft(spectrum, n_fft=n_fft, hop_length=hop_length, window=window).numpy()
 
+
+def _cmb_spectrogram_to_wave(spec_m, mp, extra_bins_h, extra_bins, spec_utils):
     bands = mp.param['band']
     bands_n = len(bands)
+    modes = (mp.param['mid_side'], mp.param['mid_side_b2'], mp.param['reverse'])
+    use_torch = not any(modes) and hasattr(torch, 'istft') and hasattr(torch, 'hann_window')
     offset = 0
     for band in range(1, bands_n + 1):
         bp = bands[band]
@@ -51,10 +120,17 @@ def _cmb_spectrogram_to_wave(spec_m, mp, extra_bins_h, extra_bins, spec_utils):
                 _fft_hp_filter(spec_s, bp['hpf_start'], bp['hpf_stop'] - 1)
             _fft_lp_filter(spec_s, bp['lpf_start'], bp['lpf_stop'])
 
-        band_wave = spec_utils.spectrogram_to_wave(
-            spec_s, bp['hl'], mp.param['mid_side'], mp.param['mid_side_b2'], mp.param['reverse'])
+        band_wave = None
+        if use_torch:
+            try:
+                band_wave = _torch_spectrogram_to_wave(spec_s, bp['hl'], bp['n_fft'])
+            except Exception as exc:
+                LOGGER.warning('UVR5 第 %d 频带 torch.istft 重建失败，改用 librosa：%s', band, exc)
+        if not isinstance(band_wave, np.ndarray):
+            band_wave = spec_utils.spectrogram_to_wave(spec_s, bp['hl'], *modes)
         wave = band_wave if band == 1 else np.add(wave, band_wave)
-        if band < bands_n:
+        if band < bands_n and bp['sr'] != bands[band + 1]['sr']:
+            import librosa
             wave = librosa.resample(
                 wave, orig_sr=bp['sr'], target_sr=bands[band + 1]['sr'],
                 res_type='sinc_fastest' if band == 1 else 'scipy')
@@ -69,12 +145,14 @@ class MemoryUVR:
         self.model, self.mp, self.data = pre.model, pre.mp, pre.data
         self.device = torch.device('cpu')
         self._pool_gpu_dtype = torch.float16
+        self._uvr_batch_size = None
         self._disable_cudnn = False
         self._force_cpu_fallback = False
 
     def cpu_fallback(self):
         self.model.cpu().float()
         self.device = torch.device('cpu')
+        self._uvr_batch_size = None
         ModelPool._release_cuda_cache()
 
     def separate(self, samples, sample_rate):
@@ -90,7 +168,6 @@ class MemoryUVR:
 
         import torchaudio
         from lib.lib_v5 import spec_utils
-        from lib.utils import inference
 
         waves, spectra = {}, {}
         bands = self.mp.param['band']
@@ -128,13 +205,23 @@ class MemoryUVR:
         if spectrum.size == 0 or float(np.max(np.abs(spectrum))) == 0.0:
             return np.zeros((expected_frames, 2), dtype=np.float32), target_sr
 
+        def remember_batch(step):
+            self._uvr_batch_size = step
+
         def infer_gpu(fp32):
             if fp32 and self.device.type == 'cuda' and self._pool_gpu_dtype != torch.float32:
                 self.model.float()
                 self._pool_gpu_dtype = torch.float32
+            batch_size = 1
+            if self.device.type == 'cuda':
+                batch_size = adaptive_batch_size(self.device, 1, tier_8gb=4, tier_16gb=8, tier_24gb=12)
+                if self._uvr_batch_size is not None:
+                    batch_size = min(batch_size, self._uvr_batch_size)
             with torch.inference_mode():
-                prediction, magnitude, phase = inference(spectrum, self.device, self.model,
-                    {'value': self.data['agg'] / 100., 'split_bin': bands[1]['crop_stop']}, self.data)
+                prediction, magnitude, phase = _uvr_inference(
+                    spectrum, self.device, self.model,
+                    {'value': self.data['agg'] / 100., 'split_bin': bands[1]['crop_stop']}, self.data,
+                    batch_size=batch_size, on_oom_batch=remember_batch)
             if not np.isfinite(prediction).all():
                 raise RuntimeError('UVR5 prediction/spectrum contains NaN/Inf')
             if self.data['postprocess']:

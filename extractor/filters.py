@@ -22,8 +22,9 @@ from .audio import load_mono
 from .config import OVERLAP_MODEL, PANNS_LABELS, PANNS_MODEL
 from .subtitles import SubtitleGuide
 from .types import TimeSpan
-from .model_pool import (ModelPool, cuda_with_fp32_retry, is_cuda_runtime_error,
-                         is_memory_error, is_ort_fallback_error)
+from .model_pool import (ModelPool, adaptive_batch_size, batch_size_for_length, cuda_with_fp32_retry,
+                         is_cuda_runtime_error, is_memory_error, is_ort_fallback_error, reduced_batch_budget,
+                         run_single_onnx_cpu)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -88,10 +89,9 @@ class OverlapDetector:
     SAMPLE_RATE = 16000
     WINDOW_SAMPLES = 160000
 
-    def __init__(self, device: str = 'cuda', batch_size: int = 16) -> None:
-        self.device = device
+    def __init__(self, device: str = 'cuda', batch_size: int | None = None) -> None:
         self._force_cpu_fallback = False
-        self.batch_size = max(1, int(batch_size))
+        self._oom_batch_cap: int | None = None
         options = ort.SessionOptions()
         options.intra_op_num_threads = max(1, min(4, (torch.get_num_threads() or 1)))
         options.log_severity_level = 3
@@ -116,6 +116,10 @@ class OverlapDetector:
         if cuda_requested and self.device != 'cuda' and not self._force_cpu_fallback:
             self._force_cpu_fallback = True
             LOGGER.warning('OverlapDetector 初始化时 ORT 未启用 CUDA，永久切换至 CPU')
+        if batch_size is None:
+            self.batch_size = adaptive_batch_size(self.device, 16, tier_8gb=32, tier_16gb=48, tier_24gb=64)
+        else:
+            self.batch_size = max(1, int(batch_size))
         # Some distributed pyannote graphs have a fixed batch dimension.
         shape = self.session.get_inputs()[0].shape
         if isinstance(shape[0], int):
@@ -136,7 +140,8 @@ class OverlapDetector:
     def _infer_windows(self, waveform, plans):
         offset = 0
         while offset < len(plans):
-            batch = plans[offset:offset + self.batch_size]
+            limit = self.batch_size if self._oom_batch_cap is None else min(self.batch_size, self._oom_batch_cap)
+            batch = plans[offset:offset + limit]
             waves, ratios = [], []
             for start, end in batch:
                 part = waveform[round(start * self.SAMPLE_RATE):round(end * self.SAMPLE_RATE)]
@@ -150,23 +155,28 @@ class OverlapDetector:
                 if self.device != 'cuda':
                     raise
                 if is_memory_error(error):
-                    if self.batch_size > 1:
-                        self.batch_size = max(1, self.batch_size // 2)
+                    if len(batch) > 1:
+                        new_step = ModelPool._halve_cuda_batch(len(batch), 'OverlapDetector')
+                        self._oom_batch_cap = (new_step if self._oom_batch_cap is None
+                                               else min(self._oom_batch_cap, new_step))
                         continue
-                    self._cpu_session()
+                    values = None
                 elif is_ort_fallback_error(error):
                     LOGGER.warning('OverlapDetector CUDA/cuDNN 推理异常，永久切换至 CPU：%s', error)
                     self._cpu_session()
                     self._force_cpu_fallback = True
+                    values = self.session.run(None, inputs)[0]
                 else:
                     raise
-                values = self.session.run(None, inputs)[0]
+            temporary_cpu = values is None
+            if temporary_cpu:
+                values = run_single_onnx_cpu(self, lambda: self.session.run(None, inputs)[0])
             if self.device == 'cuda' and self._primary_provider() != 'CUDAExecutionProvider':
                 self.device = 'cpu'
                 self._force_cpu_fallback = True
                 LOGGER.warning('OverlapDetector 推理时 ORT 已自动回退，永久切换至 CPU')
             if not np.isfinite(values).all():
-                if self.device == 'cuda':
+                if self.device == 'cuda' and not temporary_cpu:
                     LOGGER.warning('OverlapDetector CUDA 输出含 NaN/Inf，永久切换至 CPU')
                     self._cpu_session()
                     self._force_cpu_fallback = True
@@ -627,6 +637,7 @@ class SingingDetector:
         self.device = torch.device("cuda" if device == "cuda" and torch.cuda.is_available() else "cpu")
         self._disable_cudnn = False
         self._force_cpu_fallback = False
+        self._oom_budget_samples: int | None = None
         state = _load_safetensors_state_dict(PANNS_MODEL)
         with PANNS_LABELS.open("r", encoding="utf-8-sig") as handle:
             rows = sorted(csv.DictReader(handle), key=lambda row: int(row["index"]))
@@ -663,12 +674,13 @@ class SingingDetector:
     def cpu_fallback(self) -> None:
         self.model.cpu().float()
         self.device = torch.device('cpu')
+        self._oom_budget_samples = None
         ModelPool._release_cuda_cache()
 
     @torch.inference_mode()
     def _scores(self, batch):
         def infer(fp32):
-            inputs = batch.to(self.device, dtype=torch.float32)
+            inputs = chunk.to(self.device, dtype=torch.float32)
             if not fp32:
                 with torch.autocast('cuda', enabled=True):
                     scores = self.model(inputs).float().cpu()
@@ -682,23 +694,36 @@ class SingingDetector:
                 raise RuntimeError('SingingDetector GPU FP32 推理输出含 NaN/Inf')
             return scores
 
-        if self.device.type != 'cuda':
+        chunk = batch
+        if self.device.type != 'cuda' or not len(batch):
             return infer(True)
-        try:
-            scores, self._disable_cudnn = cuda_with_fp32_retry(
-                infer, disable_cudnn=self._disable_cudnn, label='SingingDetector', logger=LOGGER)
-            return scores
-        except RuntimeError as error:
-            permanent = not is_memory_error(error)
-            if permanent:
-                LOGGER.warning('SingingDetector 禁用 cuDNN 后仍推理异常，永久切换至 FP32 CPU：%s', error)
-        if not permanent and len(batch) > 1:
-            middle = len(batch) // 2
-            return torch.cat((self._scores(batch[:middle]), self._scores(batch[middle:])))
-        self.cpu_fallback()
-        if permanent:
-            self._force_cpu_fallback = True
-        return infer(True)
+        samples = int(batch.shape[-1])
+        offset, parts = 0, []
+        while offset < len(batch):
+            step = batch_size_for_length(len(batch) - offset, samples, self._oom_budget_samples)
+            chunk = batch[offset:offset + step]
+            if self.device.type == 'cuda':
+                try:
+                    scores, self._disable_cudnn = cuda_with_fp32_retry(
+                        infer, disable_cudnn=self._disable_cudnn, label='SingingDetector', logger=LOGGER)
+                except RuntimeError as error:
+                    permanent = not is_memory_error(error)
+                    if permanent:
+                        LOGGER.warning('SingingDetector 禁用 cuDNN 后仍推理异常，永久切换至 FP32 CPU：%s', error)
+                    scores = None
+                if scores is None:
+                    if not permanent and len(chunk) > 1:
+                        step = ModelPool._halve_cuda_batch(len(chunk), 'SingingDetector')
+                        self._oom_budget_samples = reduced_batch_budget(self._oom_budget_samples, step, samples)
+                        continue
+                    self.cpu_fallback()
+                    if permanent:
+                        self._force_cpu_fallback = True
+            if self.device.type == 'cpu':
+                scores = infer(True)
+            parts.append(scores)
+            offset += len(chunk)
+        return parts[0] if len(parts) == 1 else torch.cat(parts)
 
     def close(self) -> None:
         if hasattr(self, "model"):
@@ -768,9 +793,13 @@ class SingingDetector:
 
         total = sum(len(items) for items in buckets.values())
         completed = 0
-        for samples, items in buckets.items():
-            batch_size = min(16, 48 * self.SAMPLE_RATE // samples)
-            for offset in range(0, len(items), batch_size):
+        max_batch = adaptive_batch_size(self.device, 16, tier_8gb=48, tier_16gb=96, tier_24gb=128)
+        budget_seconds = adaptive_batch_size(self.device, 48, tier_8gb=192, tier_16gb=384, tier_24gb=640)
+        for samples, items in sorted(buckets.items(), reverse=True):
+            batch_size = batch_size_for_length(max_batch, samples, budget_seconds * self.SAMPLE_RATE)
+            offset = 0
+            while offset < len(items):
+                batch_size = batch_size_for_length(batch_size, samples, self._oom_budget_samples)
                 batch = items[offset:offset + batch_size]
                 parts = [
                     part if part.numel() == samples else F.pad(part, (0, samples - part.numel()))
@@ -780,6 +809,7 @@ class SingingDetector:
                 for (view, index, _), score in zip(batch, scores):
                     previous = results[view][index]
                     results[view][index] = AcousticScores(*map(max, previous, score))
+                offset += len(batch)
                 completed += len(batch)
                 if progress:
                     progress(completed / total, f"歌声扫描 {completed}/{total}")

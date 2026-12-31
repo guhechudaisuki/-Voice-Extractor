@@ -6,6 +6,7 @@ import gc
 from .. import pipeline_common as common
 from ..filters import protect_pre_uvr_dialogue
 from ..media_cache import media_cache_dependencies
+from .export_timeline import attach_transcripts, normalize_candidate_punctuation
 from .identity_support import CrossEpisodeBank, guard_merged_selection
 from .s01_media import cleanup_work
 from .s07_export import auto_select_audio_stream
@@ -15,7 +16,6 @@ def remaining_sentences(pipeline, speech, selected, blocked, stem, waveform, gui
     """Partition once on the dry master's sample grid, independently of role scores."""
     import soundfile as sf
     from .remainder_export import remaining_spans
-    from .export_timeline import attach_transcripts
 
     options = pipeline.options
     extra_spans = remaining_spans(
@@ -31,13 +31,12 @@ def remaining_sentences(pipeline, speech, selected, blocked, stem, waveform, gui
     remaining = [common.CandidateSentence(
         s.start, s.end, "", accepted=False, reject_reason="剩余单句（待人工复核）",
         diagnostics={"all_sentence_export": True, "remaining_sentence_export": True,
-                     "review_only": True, "export_group": "remaining", "speaker_gate_bypassed": True,
-                     "branch_validation": options.branch_validation},
+                     "review_only": True, "export_group": "remaining", "speaker_gate_bypassed": True},
     ) for s in extra_spans]
     if remaining and options.use_stt:
         progress(0.0, f"导出全部：转写目标结果之外的 {len(remaining)} 个单句")
         fragments = pipeline._transcribe_spans(stem, extra_spans, progress=progress, waveform=waveform)
-        attach_transcripts(remaining, fragments, forced_language=options.stt_language)
+        attach_transcripts(remaining, fragments, forced_language=options.stt_language, normalize_punctuation=False)
         by_span = {i: [] for i in range(len(remaining))}
         for fragment in fragments:
             index = int(fragment.diagnostics.get("transcription_span_index", -1))
@@ -46,10 +45,53 @@ def remaining_sentences(pipeline, speech, selected, blocked, stem, waveform, gui
         remaining = common.split_overlong_sentences(
             remaining, waveform.cpu().numpy(), {(c.start, c.end): by_span[i] for i, c in enumerate(remaining)},
             max_seconds=options.max_sentence_seconds)
+        normalize_candidate_punctuation(remaining)
     if remaining and guide is not None:
         from ..llm_correction import attach_subtitle_context
         attach_subtitle_context(remaining, guide)
     return remaining
+
+
+def finalize_direct_transcripts(pipeline, groups, fragments, waveform, *, progress):
+    """Deduplicate each speaker independently, preserving the original ASR indexes."""
+    original = [c for accepted, _ in groups for c in accepted]
+    max_seconds = pipeline.options.max_sentence_seconds
+    split_groups = []
+    for accepted, rejected in groups:
+        if not accepted:
+            continue
+        pipeline._deduplicate_content_clips(accepted, waveform, progress=progress, rejected=rejected)
+        # Both children need at least one sample on the 16 kHz timeline.
+        if max_seconds >= 2 / 16000 and any(c.end - c.start > max_seconds + 1e-9 for c in accepted):
+            split_groups.append(accepted)
+    if split_groups:
+        _split_direct_transcripts(split_groups, original, fragments, waveform, max_seconds)
+    # Automatic punctuation would break the exact match against timed ASR text.
+    for accepted, _ in groups:
+        normalize_candidate_punctuation(accepted)
+
+
+def _split_direct_transcripts(split_groups, original, fragments, waveform, max_seconds):
+    from .s06_transcription import S06TranscriptionMethods
+
+    by_candidate = {}
+    for fragment in fragments:
+        index = int(fragment.diagnostics.get("transcription_span_index", -1))
+        if 0 <= index < len(original):
+            turn = original[index]
+            if turn.end - turn.start <= max_seconds + 1e-9:
+                continue
+            text = (fragment.whisper_text or fragment.text or "").strip()
+            if text and S06TranscriptionMethods._is_hallucinated_text(text):
+                continue
+            by_candidate.setdefault(id(turn), []).append(fragment)
+
+    wave = waveform.detach().float().cpu().numpy()
+    for accepted in split_groups:
+        by_turn_fragments = {(c.start, c.end): by_candidate.get(id(c), []) for c in accepted}
+        # Named role padding and export both hold this exact list.
+        accepted[:] = common.split_overlong_sentences(
+            accepted, wave, by_turn_fragments, max_seconds=max_seconds, preserve_scores=True)
 
 
 class RunnerMethods:
@@ -676,78 +718,32 @@ class RunnerMethods:
                 # Release frame feature caches before Whisper STT to keep peak RAM bounded.
                 feature_context.close()
 
-            if not self.options.branch_validation or not self.options.use_stt:
-                from .export_timeline import attach_transcripts
-                accepted = list(accepted_turns)
-                if self.options.user_excluded_spans:
-                    excluded_spans = [common.TimeSpan(*s) for s in self.options.user_excluded_spans]
-                    kept_direct = []
-                    for candidate in accepted:
-                        if any(min(candidate.end, b.end) > max(candidate.start, b.start) for b in excluded_spans):
-                            candidate.accepted = False
-                            candidate.reject_reason = "用户标记为非目标区间"
-                            rejected.append(candidate)
-                        else:
-                            kept_direct.append(candidate)
-                    accepted = kept_direct
-                if not self.options.use_stt:
-                    for candidate in accepted:
-                        candidate.text = candidate.whisper_text = ""
-                elif accepted:
-                    progress(.80, f"直接合流：对 {len(accepted)} 个通过区间转写并保留完整音频")
-                    fragments = self._transcribe_spans(
-                        stem, [common.TimeSpan(c.start,c.end) for c in accepted],
-                        progress=lambda value,message: progress(.80+.13*value,message),
-                        waveform=target_waveform)
-                    attach_transcripts(accepted, fragments, forced_language=self.options.stt_language)
-            else:
-                accepted: list[common.CandidateSentence] = []
-                by_turn_fragments: dict[tuple[float, float], list[common.CandidateSentence]] = {}
-                if accepted_turns:
-                    accepted_turns.sort(key=lambda item: (item.start, item.end))
-                    progress(0.80, f"筛选完成：仅对 {len(accepted_turns)} 个目标人物回合执行 STT")
-                    transcribed = self._transcribe_spans(
-                        stem,
-                        [common.TimeSpan(candidate.start, candidate.end) for candidate in accepted_turns],
-                        progress=lambda value, message: progress(0.80 + 0.13 * value, message),
-                        waveform=target_waveform,
-                    )
-                    accepted, by_turn_fragments = self._finalize_target_transcripts(
-                        accepted_turns, transcribed, rejected, raw_original)
-                    fallback_deduped = self._dedup_verified_fallback_exports(
-                        accepted,
-                        rejected,
-                    )
-                    if fallback_deduped:
-                        progress(
-                            0.92,
-                            f"后备子回合去重：{fallback_deduped} 段由完整父回合覆盖，"
-                            "不重复导出",
-                        )
-                    self._deduplicate_content_clips(
-                        accepted, target_waveform,
-                        progress=lambda _value, message: progress(0.92, message),
-                        rejected=rejected,
-                    )
-                    from ..transcript_finalization import finalize_transcripts
-                    accepted = finalize_transcripts(
-                        accepted, target_waveform, by_turn_fragments, stem=stem,
-                        clips_dir=paths["candidate_clips"], vad_tools=vad_tools,
-                        refine_crops=self._refine_cropped_sentences, max_seconds=self.options.max_sentence_seconds,
-                        blocked=[*blocked_join_spans, *pre_singing_spans, *residual_singing,
-                                 *overlap_evidence, *(common.TimeSpan(*s) for s in self.options.user_excluded_spans)],
-                        progress=lambda value, message: progress(0.92 + 0.02 * value, message))
-                else:
-                    progress(0.92, "筛选完成：没有目标人物回合，跳过 STT")
-                self._refine_cropped_sentences(
-                    accepted, target_waveform,
-                    [*blocked_join_spans, *pre_singing_spans, *residual_singing, *overlap_evidence])
-                from ..stages.s05_identity import certify_exact
-                accepted = certify_exact(self, accepted, rejected, verifier, profile,
-                    target_waveform, exclusion_profiles, ledger=identity_result.ledger,
-                    origin='post_stt_exact_audio')
-                self._stage_audit['candidate_ledger'] = identity_result.ledger.to_dict()
-                self._filter_pitch_register(accepted, rejected, target_waveform)
+            accepted = list(accepted_turns)
+            if self.options.user_excluded_spans:
+                excluded_spans = [common.TimeSpan(*s) for s in self.options.user_excluded_spans]
+                kept_direct = []
+                for candidate in accepted:
+                    if any(min(candidate.end, b.end) > max(candidate.start, b.start) for b in excluded_spans):
+                        candidate.accepted = False
+                        candidate.reject_reason = "用户标记为非目标区间"
+                        rejected.append(candidate)
+                    else:
+                        kept_direct.append(candidate)
+                accepted = kept_direct
+            if not self.options.use_stt:
+                for candidate in accepted:
+                    candidate.text = candidate.whisper_text = ""
+            elif accepted:
+                progress(.80, f"直接合流：对 {len(accepted)} 个通过区间转写并保留完整音频")
+                fragments = self._transcribe_spans(
+                    stem, [common.TimeSpan(c.start,c.end) for c in accepted],
+                    progress=lambda value,message: progress(.80+.13*value,message),
+                    waveform=target_waveform)
+                attach_transcripts(accepted, fragments, forced_language=self.options.stt_language,
+                                   normalize_punctuation=False)
+                finalize_direct_transcripts(
+                    self, [(accepted, rejected)], fragments, target_waveform,
+                    progress=lambda _value, message: progress(0.92, message))
 
             from ..acoustic_qc import apply_safe_export_padding
             export_blocks = [*self._raw_blocked_spans,

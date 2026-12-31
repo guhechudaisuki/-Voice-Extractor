@@ -3,15 +3,27 @@ import logging
 
 import numpy as np
 
+from ..model_pool import (ModelPool, _PooledEngine, adaptive_batch_size, batch_size_for_length,
+                          effective_device, is_memory_error, reduced_batch_budget)
+
 LOGGER = logging.getLogger(__name__)
 
 
-def anime_batch(encoders, waveforms, batch_size=32):
+def _on_cuda(encoder):
+    # An evicted encoder may still be on CPU until its next lease starts.
+    return "cuda" in str(effective_device(encoder)).lower()
+
+
+def anime_batch(encoders, waveforms, batch_size=None):
     from .anime_embedding import speechbrain_compatible_fbank, InsufficientSpeech
     from ..embedding_reuse import waveform_key
-    from ..model_pool import is_memory_error
     features, output = {}, []
     for encoder in encoders:
+        base_step = (adaptive_batch_size(effective_device(encoder), 32,
+                                         tier_8gb=64, tier_16gb=128, tier_24gb=192)
+                     if batch_size is None else max(1, int(batch_size)))
+        call_options = {"_defer_oom": True} if isinstance(encoder, _PooledEngine) else {}
+        run_cpu = getattr(encoder, "run_features_cpu", None)
         cache = encoder.feature_cache
         keys = [waveform_key(encoder.feature_version,wave) for wave in waveforms]
         found = cache.get_many(keys)
@@ -28,16 +40,33 @@ def anime_batch(encoders, waveforms, batch_size=32):
             if feature is not None:
                 groups.setdefault(feature.shape, []).append(index)
         fresh = []
-        for _shape, indexes in sorted(groups.items(), key=lambda item: item[0][0], reverse=True):
-            for start in range(0,len(indexes),batch_size):
-                batch = indexes[start:start+batch_size]
+        for shape, indexes in sorted(groups.items(), key=lambda item: item[0][0], reverse=True):
+            frame_count = shape[0]
+            step = base_step
+            if batch_size is None and _on_cuda(encoder):
+                step = batch_size_for_length(step, frame_count, getattr(encoder, "_oom_frame_budget", None))
+            offset = 0
+            while offset < len(indexes):
+                batch = indexes[offset:offset + step]
                 feat_stack = np.stack([features[i] for i in batch])
                 try:
-                    vectors = np.asarray(encoder.run_features(feat_stack), dtype=np.float32)
+                    result = encoder.run_features(feat_stack, **call_options)
+                    vectors = np.asarray(result, dtype=np.float32)
                 except Exception as err:
                     if is_memory_error(err):
-                        raise
+                        if not _on_cuda(encoder):
+                            raise
+                        if len(batch) > 1:
+                            step = ModelPool._halve_cuda_batch(len(batch), "AnimeSpeakerOnnx")
+                            encoder._oom_frame_budget = reduced_batch_budget(
+                                getattr(encoder, "_oom_frame_budget", None), step, frame_count)
+                            continue
+                        if run_cpu is None:
+                            raise
+                        ModelPool._release_cuda_cache()
+                        LOGGER.warning("AnimeSpeakerOnnx 单条输入超出显存，仅此条改用 CPU")
                     vectors = None
+                offset += len(batch)
                 if vectors is not None and vectors.ndim == 3 and vectors.shape[1] == 1:
                     vectors = vectors[:, 0, :]
                 if vectors is not None and vectors.shape == (len(batch), 192) and np.isfinite(vectors).all():
@@ -48,14 +77,13 @@ def anime_batch(encoders, waveforms, batch_size=32):
                             fresh.append((keys[index], (vector, vector)))
                         continue
 
-                on_cuda = (vectors is not None and not getattr(encoder, "_force_cpu_fallback", False)
-                           and "cuda" in str(getattr(encoder, "device", "")).lower())
-                run_cpu = getattr(encoder, "run_features_cpu", encoder.run_features)
+                invalid_cuda_output = vectors is not None and _on_cuda(encoder)
                 recovered_any = False
                 cpu_errors = []
                 for index in batch:
                     try:
-                        vector = np.asarray(run_cpu(features[index][None]), dtype=np.float32).reshape(-1)
+                        result = (run_cpu or encoder.run_features)(features[index][None], **call_options)
+                        vector = np.asarray(result, dtype=np.float32).reshape(-1)
                     except Exception as err:
                         if is_memory_error(err):
                             raise
@@ -71,7 +99,7 @@ def anime_batch(encoders, waveforms, batch_size=32):
                         recovered_any = True
                 if not recovered_any and len(cpu_errors) == len(batch):
                     raise cpu_errors[0]
-                if on_cuda and recovered_any:
+                if invalid_cuda_output and recovered_any:
                     LOGGER.warning("AnimeSpeakerOnnx CUDA 批量声纹无效，CPU 逐条恢复成功，永久切换至 CPU")
                     encoder._force_cpu_fallback = True
                     fallback = getattr(encoder, "cpu_fallback", None)

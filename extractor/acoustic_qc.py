@@ -680,12 +680,14 @@ def _text_cuts(text, fragments):
 def split_overlong_sentences(
     accepted: list, stem_waveform: np.ndarray, by_turn_fragments: dict,
     sample_rate: int = 16000, max_seconds: float = 12., min_part_seconds: float | None = None,
+    *, preserve_scores: bool = False,
 ) -> list:
     """Recursively split only at timestamped, text-aligned acoustic boundaries.
 
     No inferred character-time proportions are accepted. Corrected text which
     cannot be mapped exactly to the original fragments is retained for review.
-    Children carry their own timing metadata and require new identity scoring.
+    By default children require new identity scoring. Direct exports can keep
+    the parent's scores as provenance, without claiming exact verification.
     """
     if min_part_seconds is None:
         min_part_seconds = min(2.2, max_seconds / 2)
@@ -771,9 +773,12 @@ def split_overlong_sentences(
                     whisper = candidate.whisper_text or text
                     child.whisper_text = whisper[whisper_offsets[a]:whisper_offsets[b]]
                     child.audio_file = child.text_file = child.video_file = ""
-                    for field in ('speaker_score', 'window_min_score', 'window_p20_score',
-                                  'speaker_vote_ratio', 'window_vote_ratio'):
-                        setattr(child, field, 0.)
+                    if preserve_scores:
+                        child.diagnostics["scores_inherited_from_overlong_split"] = True
+                    else:
+                        for field in ('speaker_score', 'window_min_score', 'window_p20_score',
+                                      'speaker_vote_ratio', 'window_vote_ratio'):
+                            setattr(child, field, 0.)
                     for key in ('acoustic_identity_audit', 'ledger_candidate_key', 'review_navigation'):
                         child.diagnostics.pop(key, None)
                     child.diagnostics['exact_audio_verified'] = False
@@ -807,6 +812,9 @@ def split_overlong_sentences(
         return [candidate]
 
     for candidate in accepted:
+        if candidate.end - candidate.start <= max_seconds + 1e-9:
+            output.append(candidate)
+            continue
         key = (candidate.start, candidate.end)
         fragments = by_turn_fragments.get(key)
         if fragments is None:

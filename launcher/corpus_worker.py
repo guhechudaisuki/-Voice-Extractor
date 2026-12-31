@@ -3,11 +3,14 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 import json
+import logging
 import math
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import wave
 
@@ -15,8 +18,62 @@ from launcher.media_probe import resolve_ffprobe, win_cli_path
 from launcher.training_material import LABELS, reviewable
 
 
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+
+    class _JobLimits(ctypes.Structure):
+        _fields_ = [
+            ("process_time", ctypes.c_int64), ("job_time", ctypes.c_int64),
+            ("flags", wintypes.DWORD), ("min_working_set", ctypes.c_size_t),
+            ("max_working_set", ctypes.c_size_t), ("active_processes", wintypes.DWORD),
+            ("affinity", ctypes.c_size_t), ("priority", wintypes.DWORD), ("scheduling", wintypes.DWORD),
+        ]
+
+    class _ExtendedLimits(ctypes.Structure):
+        _fields_ = [("basic", _JobLimits), ("io", ctypes.c_uint64 * 6), ("memory", ctypes.c_size_t * 4)]
+
+
+class _WorkerJob:
+    """Keep the portable worker and its ffmpeg descendants in one private Windows job."""
+
+    def __init__(self, process):
+        self.handle = None
+        if os.name != "nt":
+            return
+        try:
+            self._attach(int(process._handle))
+        except OSError as exc:
+            # A restrictive parent job can disallow nesting.
+            self.close()
+            logging.getLogger(__name__).warning("无法将批次进程绑定到 Windows Job，继续运行：%s", exc)
+
+    def _attach(self, process_handle):
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+        kernel.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+        kernel.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        self.kernel = kernel
+        self.handle = kernel.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        limits = _ExtendedLimits()
+        limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not (kernel.SetInformationJobObject(self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+                and kernel.AssignProcessToJobObject(self.handle, process_handle)):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def close(self):
+        if self.handle is not None:
+            if not self.kernel.CloseHandle(self.handle):
+                logging.getLogger(__name__).warning("关闭批次进程 Job 失败：%s", ctypes.WinError(ctypes.get_last_error()))
+            self.handle = None
+
+
 _EXPORTABLE_LABELS = {"correct", "partial"}
-_active_workers: set[subprocess.Popen] = set()
+_active_workers: dict[subprocess.Popen, _WorkerJob] = {}
 _workers_lock = threading.Lock()
 
 
@@ -270,6 +327,14 @@ def resolve_batch_merge_reviews(batch: Path, manifest: dict, raw_reviews: dict,
     return effective, resolved, trusted
 
 
+def _release_worker(process):
+    # Cancellation and communicate() can race. Neither may return before the job is closed.
+    with _workers_lock:
+        job = _active_workers.pop(process, None)
+        if job is not None:
+            job.close()
+
+
 def terminate_active_workers() -> None:
     with _workers_lock:
         workers = tuple(_active_workers)
@@ -279,6 +344,8 @@ def terminate_active_workers() -> None:
                 process.terminate()
         except ProcessLookupError:
             continue  # The worker exited between poll() and terminate().
+        finally:
+            _release_worker(process)
     for process in workers:
         try:
             process.wait(timeout=3)
@@ -291,34 +358,57 @@ def invoke(operation: str, payload: dict, *, install_root=None, cancel_event=Non
     from launcher.portable_resources import resolve_frozen_python
 
     python_exe, resource, environment, preamble = resolve_frozen_python(install_root)
+    # Redirect before importing any worker code, including native libraries writing to fd 1.
     script = (
-        preamble
-        + "import json,sys; from launcher.corpus_worker import execute; "
-        + "print(json.dumps(execute(sys.argv[1],json.loads(sys.stdin.read())),ensure_ascii=False))"
+        "import os, sys\n"
+        "proto_fd = os.dup(1)\n"
+        "os.dup2(2, 1)\n"
+        "sys.stdout = sys.stderr\n"
+        + preamble + "\n"
+        "import json\n"
+        "from launcher.corpus_worker import execute\n"
+        "with os.fdopen(proto_fd, 'w', encoding='utf-8', newline='\\n') as output:\n"
+        "    result = execute(sys.argv[1], json.load(sys.stdin))\n"
+        "    print(json.dumps(result, ensure_ascii=False), file=output)\n"
     )
     request = json.dumps(payload, ensure_ascii=False)
-    with _workers_lock:
-        if cancel_event is not None and cancel_event.is_set():
-            raise RuntimeError("工作室正在关闭")
-        process = subprocess.Popen(
-            [str(python_exe), "-B", "-X", "utf8", "-c", script, operation],
-            cwd=resource, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        _active_workers.add(process)
+    process = None
+    scratch = None
     try:
+        if operation in ("merge", "export_review"):
+            # A terminated worker cannot clean up its own temporary WAVs.
+            scratch = tempfile.TemporaryDirectory(prefix="voice_corpus_worker_", dir=environment.get("TEMP"))
+            environment = dict(environment, TMPDIR=scratch.name, TEMP=scratch.name, TMP=scratch.name)
+        with _workers_lock:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("工作室正在关闭")
+            process = subprocess.Popen(
+                [str(python_exe), "-B", "-X", "utf8", "-c", script, operation],
+                cwd=resource, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            # execute() cannot start until communicate() sends the request.
+            _active_workers[process] = _WorkerJob(process)
         try:
             stdout, stderr = process.communicate(request, timeout=7200)
-        except BaseException:
+        finally:
+            _release_worker(process)
+    except BaseException:
+        if process is not None:
             process.kill()
             process.communicate()
-            raise
+        raise
     finally:
-        with _workers_lock:
-            _active_workers.discard(process)
+        if scratch is not None:
+            try:
+                scratch.cleanup()
+            except OSError as exc:
+                shutil.rmtree(scratch.name, ignore_errors=True)
+                if Path(scratch.name).exists():
+                    logging.getLogger(__name__).warning("无法清理批次临时目录 %s：%s", scratch.name, exc)
     if process.returncode:
         raise RuntimeError("批次处理失败：" + (stderr or stdout or "操作已终止")[-1500:])
-    return json.loads(stdout.strip().splitlines()[-1])
+    return json.loads(stdout)
 
 
 def execute(operation: str, payload: dict) -> dict:

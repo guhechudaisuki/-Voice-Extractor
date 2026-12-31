@@ -4,58 +4,50 @@ from ..types import CandidateSentence, TimeSpan
 
 def recover_sentences(value, accepted, scored, ledger):
     from .s05_identity import certify_exact
-    from ..nextgen.cluster_gate import HARD_VETOES
-    from ..subtitle_assistance import restore_subtitle_sentences
-    p, verifier, profile = value.pipeline, value.verifier, value.profile
-    threshold = max(p.options.speaker_threshold, profile.primary.suggested_threshold)
-    progress = lambda _v,m: value.progress(.76,m)
-    blocks = list(p._raw_blocked_spans)
+
+    p = value.pipeline
+    direct_selection = p.options.cluster_identity_mode == 'enforce'
     analysis_spans = list(value.spans)
-
-    if (
-        not getattr(p.options, 'branch_validation', True)
-        and getattr(p.options, 'cluster_identity_mode', '') == 'enforce'
-    ):
-        for parent in list(scored):
-            span, candidate, _match = parent
-            points = [t for t in p._speaker_change_points if span.start < t < span.end]
-            if not points:
-                continue
-            cuts = [span.start, *points, span.end]
-            children = [TimeSpan(a, b) for a, b in zip(cuts, cuts[1:]) if b - a >= .35]
-            accepted[:] = [c for c in accepted if c is not candidate]
-            value.rejected[:] = [c for c in value.rejected if c is not candidate]
-            candidate.accepted = False
-            candidate.reject_reason = '已在确诊换人点拆分，父句不导出'
-            candidate.diagnostics = {'surgical_parent': True, 'span': [span.start, span.end],
-                                     'initial_evidence': dict(candidate.diagnostics)}
-            value.rejected.append(candidate)
-            analysis_spans = [s for s in analysis_spans if s != span]
-            analysis_spans.extend(children)
-        return sorted(analysis_spans, key=lambda s: (s.start, s.end))
-
-    # Surgery follows a confirmed dual-encoder change, never a subtitle or shot
-    # alone. The entire parent was scored first; every child is scored afresh.
-    for parent in list(scored):
-        span, candidate, _match = parent
+    # Only confirmed speaker changes can split a parent. The decoder scores
+    # these intervals itself, while off/audit need independent child scores.
+    for span, candidate, _match in list(scored):
         points = [t for t in p._speaker_change_points if span.start < t < span.end]
         if not points:
             continue
         cuts = [span.start, *points, span.end]
-        children = [CandidateSentence(a,b,'',diagnostics={
-            'surgical_parent_span':[span.start,span.end], 'target_locator_recovery':True})
-            for a,b in zip(cuts,cuts[1:]) if b-a >= .35]
+        children = [TimeSpan(a, b) for a, b in zip(cuts, cuts[1:]) if b - a >= .35]
         accepted[:] = [c for c in accepted if c is not candidate]
         value.rejected[:] = [c for c in value.rejected if c is not candidate]
         candidate.accepted = False
         candidate.reject_reason = '已在确诊换人点拆分，父句不导出'
-        candidate.diagnostics = {'surgical_parent': True, 'span':[span.start,span.end],
-            'initial_evidence':dict(candidate.diagnostics)}
+        candidate.diagnostics = {'surgical_parent': True, 'span': [span.start, span.end],
+                                 'initial_evidence': dict(candidate.diagnostics)}
         value.rejected.append(candidate)
-        accepted.extend(certify_exact(p,children,value.rejected,verifier,profile,
-            value.waveform,value.exclusions,ledger=ledger,origin='surgical_exact_audio',scored=scored))
         analysis_spans = [s for s in analysis_spans if s != span]
-        analysis_spans.extend(TimeSpan(c.start,c.end) for c in children)
+        analysis_spans.extend(children)
+        if not direct_selection:
+            proposals = [CandidateSentence(child.start, child.end, '', diagnostics={
+                'surgical_parent_span': [span.start, span.end], 'target_locator_recovery': True})
+                for child in children]
+            accepted.extend(certify_exact(
+                p, proposals, value.rejected, value.verifier, value.profile, value.waveform,
+                value.exclusions, ledger=ledger, origin='surgical_exact_audio', scored=scored))
+
+    if not direct_selection:
+        _recover_independent_sentences(value, accepted, scored, ledger, analysis_spans)
+    return sorted(analysis_spans, key=lambda s: (s.start, s.end))
+
+
+def _recover_independent_sentences(value, accepted, scored, ledger, analysis_spans):
+    """Off and audit derive accepted sentences independently of cluster membership."""
+    from .s05_identity import certify_exact
+    from ..nextgen.cluster_gate import HARD_VETOES
+    from ..subtitle_assistance import restore_subtitle_sentences
+
+    p, verifier, profile = value.pipeline, value.verifier, value.profile
+    threshold = max(p.options.speaker_threshold, profile.primary.suggested_threshold)
+    progress = lambda _v,m: value.progress(.76,m)
+    blocks = list(p._raw_blocked_spans)
 
     # Locator windows only select which complete units to re-evaluate. They
     # cannot lend identity to a child or impose their own incomplete edges.
@@ -101,6 +93,5 @@ def recover_sentences(value, accepted, scored, ledger):
         contained = [s for s in analysis_spans if c.start <= s.start and s.end <= c.end]
         if contained and not any(min(c.end,s.end)>max(c.start,s.start)
                                  for s in analysis_spans if s not in contained):
-            analysis_spans = [s for s in analysis_spans if s not in contained]
+            analysis_spans[:] = [s for s in analysis_spans if s not in contained]
             analysis_spans.append(TimeSpan(c.start,c.end))
-    return sorted(analysis_spans,key=lambda s:(s.start,s.end))

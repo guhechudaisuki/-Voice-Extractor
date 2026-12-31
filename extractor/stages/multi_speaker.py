@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import os
 from bisect import bisect_left, bisect_right
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Iterable, Sequence
@@ -19,7 +19,7 @@ from . import discovery_clustering as discovery
 from .discovery_clustering import _DiscoveryGroup
 from .dual_track import _trim_cue_dead_silence_edges
 from .identity_support import CrossEpisodeBank, guard_merged_selection, invalidate_exact_audio
-from .runner import remaining_sentences
+from .runner import finalize_direct_transcripts, remaining_sentences
 from .s01_media import cleanup_work, work_directory
 from .s07_export import (
     BatchCheckpoint, _atomic_write_text, _check_directory, _sync_archive_transcripts, episode_directory,
@@ -103,7 +103,7 @@ def _unique_role_specs(
     return specs
 
 
-def _resolve_named_overlaps(named_outputs, minimum, *, recertify=None):
+def _resolve_named_overlaps(named_outputs, minimum):
     """Only surviving higher-scored roles may claim samples from a lower-scored one."""
     ranked = sorted(
         ((name, c) for name, (accepted, *_) in named_outputs.items() for c in accepted),
@@ -158,10 +158,6 @@ def _resolve_named_overlaps(named_outputs, minimum, *, recertify=None):
                 start, end = kept
                 candidate.start, candidate.end = start, end
                 invalidate_exact_audio(candidate)
-                if recertify is not None and not recertify(name, candidate):
-                    dropped.add(i)
-                    lost[name].append(original)
-                    continue
                 if original[0] < start:
                     lost[name].append((original[0], start))
                 if end < original[1]:
@@ -191,6 +187,53 @@ def _role_padding_limits(named_outputs, role_vetoes):
             limits.append((c, ends[left - 1] if left else 0.,
                            starts[right] if right < len(starts) else float("inf")))
     return limits
+
+
+def _finalize_speaker_transcripts(pipeline, bundles, fragments, waveform, *, progress):
+    groups = [(bundle["accepted"], bundle["rejected"]) for bundle in bundles]
+    finalize_direct_transcripts(pipeline, groups, fragments, waveform, progress=progress)
+    # Each part needs a unique export key, but all parts share one pre-STT embedding.
+    for bundle in bundles:
+        if bundle["kind"] not in ("discovered", "minor"):
+            continue
+        parts = defaultdict(int)
+        for candidate in bundle["accepted"]:
+            diagnostics = candidate.diagnostics
+            if diagnostics.get("scores_inherited_from_overlong_split"):
+                key = diagnostics["discovery_turn_key"]
+                parts[key] += 1
+                diagnostics["discovery_parent_turn_key"] = key
+                diagnostics["discovery_turn_key"] = f"{key}:part:{parts[key]}"
+    return [c for accepted, _ in groups for c in accepted]
+
+
+def _discovery_export_rows(records):
+    """Match split clips and rejected copies to their original discovery evidence."""
+    for row in records:
+        if row.get("speaker_kind") not in ("discovered", "minor"):
+            continue
+        diagnostics = row["diagnostics"]
+        if row.get("accepted") or "content_duplicate_of" in diagnostics:
+            yield diagnostics.get("discovery_parent_turn_key", diagnostics["discovery_turn_key"]), row
+
+
+def _validate_discovery_exports(records, clusters, minor_turns, target_count):
+    if any(not 1 <= row["target_index"] <= target_count for row in records):
+        raise ValueError("批次清单中集号无效")
+    exported, sources = set(), set()
+    for source, row in _discovery_export_rows(records):
+        key = row["diagnostics"]["discovery_turn_key"]
+        prefix = f"{row['target_index']:03d}:"
+        if not source.startswith(prefix) or not key.startswith(prefix):
+            raise ValueError("发现句柄与集号不匹配")
+        if key in exported:
+            raise ValueError("发现句柄重复")
+        exported.add(key)
+        sources.add(source)
+    evidence = [key for cluster in clusters for key in cluster.member_keys]
+    evidence.extend(key for key, _, _, _ in minor_turns)
+    if len(evidence) != len(sources) or set(evidence) != sources:
+        raise ValueError("局部证据与导出句柄不一致")
 
 
 @dataclass
@@ -453,8 +496,8 @@ def _update_gallery_entry(entry, centers, seconds):
 def _rebuild_gallery(root, completed_count, records):
     # Keep the already published speaker labels, including several local clusters
     # assigned to one speaker in the same episode. Never read pending episodes.
-    labels = {row["diagnostics"]["discovery_turn_key"]: row["speaker_label"] for row in records
-              if row.get("accepted") and row.get("speaker_kind") == "discovered"}
+    labels = {key: row["speaker_label"] for key, row in _discovery_export_rows(records)
+              if row["speaker_kind"] == "discovered"}
     if not labels:
         return [], 1
     next_id = 1 + max(int(label.split("_")[-1]) for label in labels.values())
@@ -566,15 +609,18 @@ def _link_or_copy(source: Path, destination: Path) -> None:
 def _write_regrouped_episode(output, original, records):
     """Retain the source episode's media, subtitle report, options and audit metadata."""
     manifest = json.loads((original / "manifest.json").read_text(encoding="utf-8"))
-    manifest.update(accepted_count=len(records), remaining_count=0, rejected_count=0,
-                    reject_summary={}, sentences=records)
+    accepted = [r for r in records if r["accepted"]]
+    reasons = Counter(r.get("reject_reason") or "未知原因" for r in records if not r["accepted"])
+    manifest.update(accepted_count=len(accepted), remaining_count=0, rejected_count=len(records) - len(accepted),
+                    reject_summary=dict(reasons), sentences=records)
+    output.mkdir(parents=True, exist_ok=True)
     if manifest.get("stage_audit_file"):
         _link_or_copy(original / "stage_audit.json", output / "stage_audit.json")
     (output / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     _write_manifest_csv(output / "manifest.csv", records)
     parts = [
         f"{i}\n{common._srt_time(r['start'])} --> {common._srt_time(r['end'])}\n{r['text'] or r['whisper_text']}\n"
-        for i, r in enumerate(records, 1)
+        for i, r in enumerate(accepted, 1)
     ]
     (output / "transcript.srt").write_text("\n".join(parts), encoding="utf-8")
 
@@ -622,7 +668,8 @@ def _check_discovery_replacements(batch_dir: Path, originals: Iterable[Path]) ->
                 value = row.get(f"{folder}_file")
                 if value:
                     relative = Path(value)
-                    if relative.parent != episode / folder or relative.name == "..":
+                    expected = "rejected_audio" if folder == "audio" and not row.get("accepted") else folder
+                    if relative.parent != episode / expected or relative.name == "..":
                         raise ValueError(f"切片路径不属于旧人物分集：{relative}")
                     add_file(root / relative)
         for episode in episodes:
@@ -755,10 +802,8 @@ def _stage_discovery_exports(batch_dir, prefix, records, assignments, speaker_st
     root = batch_dir / prefix
     groups = defaultdict(list)
     old_labels, new_labels = set(), set()
-    for row in records:
-        if row.get("speaker_kind") not in ("discovered", "minor") or not row.get("accepted"):
-            continue
-        assignment = assignments[row["diagnostics"]["discovery_turn_key"]]
+    for key, row in _discovery_export_rows(records):
+        assignment = assignments[key]
         old_labels.add(row["speaker_label"])
         new_labels.add(assignment.label)
         groups[row["target_index"], assignment.label].append((row, assignment))
@@ -772,7 +817,7 @@ def _stage_discovery_exports(batch_dir, prefix, records, assignments, speaker_st
     candidate_fields = [f.name for f in fields(common.CandidateSentence)]
     pending_results = [r for r in results if r.output_dir.parent in protected]
     for (episode, label), items in sorted(groups.items()):
-        items.sort(key=lambda item: (item[0]["start"], item[0]["end"]))
+        items.sort(key=lambda item: (not item[0]["accepted"], item[0]["start"], item[0]["end"]))
         kind = items[0][1].kind
         ep_name = episode_directory(episode, targets).name
         output = staging / label / ep_name
@@ -781,23 +826,29 @@ def _stage_discovery_exports(batch_dir, prefix, records, assignments, speaker_st
             "speaker_label": label, "kind": kind, "rel_dir": (prefix / label).as_posix(),
             "accepted_count": 0, "total_duration": 0.0, "top_seeds": [],
         })
-        local_records, accepted = [], []
+        local_records, accepted, rejected = [], [], []
         original = root / items[0][0]["speaker_label"] / ep_name
         for index, (row, assignment) in enumerate(items, 1):
             source_dir = root / row["speaker_label"] / ep_name
             if source_dir.resolve() != root.resolve() / row["speaker_label"] / ep_name:
                 raise ValueError(f"发现人物分集目录不能是链接：{source_dir}")
-            stem_name = f"{index:04d}_{common._safe_name(row['text'] or row['whisper_text'])}"
+            if row["accepted"]:
+                stem_name = f"{index:04d}_{common._safe_name(row['text'] or row['whisper_text'])}"
+                media = (("audio", ".wav"), ("text", ".txt"), ("video", ".mp4"))
+            else:
+                stem_name = f"{len(rejected) + 1:04d}_{common._safe_name(row['reject_reason'], 'rejected')}"
+                media = (("audio", ".wav"),) if row.get("audio_file") else ()
             local_paths = {}
-            for name, extension in (("audio", ".wav"), ("text", ".txt"), ("video", ".mp4")):
+            for name, extension in media:
                 field_name = name + "_file"
                 if name == "video" and not row.get(field_name):
                     continue
+                folder = name if row["accepted"] else "rejected_audio"
                 source = batch_dir / row[field_name]
-                if (source.resolve().parent != source_dir.resolve() / name or source.is_symlink()
+                if (source.resolve().parent != source_dir.resolve() / folder or source.is_symlink()
                         or source.suffix.lower() != extension):
                     raise ValueError(f"发现人物文件路径不符：{source}")
-                relative = Path(name) / (stem_name + extension)
+                relative = Path(folder) / (stem_name + extension)
                 _link_or_copy(source, output / relative)
                 local_paths[field_name] = str(relative)
                 row[field_name] = (dest_rel / relative).as_posix()
@@ -805,12 +856,15 @@ def _stage_discovery_exports(batch_dir, prefix, records, assignments, speaker_st
                        window_min_score=assignment.score, window_p20_score=assignment.score)
             row["diagnostics"].update(speaker_label=label, speaker_kind=kind)
             candidate = common.CandidateSentence(**{k: row[k] for k in candidate_fields if k in row})
-            accepted.append(candidate)
             # Keep the acoustic measurements from the original export. Local manifests
             # use paths relative to the episode, batch rows relative to the batch.
             local = {k: row[k] for k in candidate_fields if k in row}
             local.update(local_paths, quality_grade=row.get("quality_grade", ""), snr_db=row.get("snr_db", ""))
             local_records.append(local)
+            if not candidate.accepted:
+                rejected.append(candidate)
+                continue
+            accepted.append(candidate)
             stat["accepted_count"] += 1
             stat["total_duration"] += candidate.duration
             if assignment.is_seed:
@@ -824,7 +878,7 @@ def _stage_discovery_exports(batch_dir, prefix, records, assignments, speaker_st
         job_id = f"{batch_dir.name}_{episode:03d}"
         dest = (batch_dir / dest_rel).resolve()
         pending_results.append(common.PipelineResult(
-            job_id, dest, batch_dir / f"{job_id}.zip", accepted, [],
+            job_id, dest, batch_dir / f"{job_id}.zip", accepted, rejected,
             dest / "manifest.json", dest / "transcript.srt",
         ))
 
@@ -2074,9 +2128,8 @@ class MultiSpeakerMethods:
                         # ── Pass 1: Named Target Characters (1 or N) ──
                         if role_specs:
                             from .dual_track import run_tracks
-                            from .s05_identity import IdentityInput, certify_exact
+                            from .s05_identity import IdentityInput
 
-                            role_checks = {}
                             for role_idx, role in enumerate(role_specs):
                                 report_ep(0.56 + 0.16 * role_idx / len(role_specs), f"识别角色 [{role.name}]")
                                 r_clips, r_raw_clips = role_clips[role.name]
@@ -2151,9 +2204,6 @@ class MultiSpeakerMethods:
                                     preserve_shared_caches=True,
                                 )
                                 role_accepted = guard_merged_selection(self, list(id_res.accepted), role_rejected)
-                                if self.options.branch_validation and len(role_specs) > 1:
-                                    role_checks[role.name] = (r_profile, r_exclusions, self._pitch_guard,
-                                                              self._raw_blocked_spans)
                                 review_cuts.update(self._speaker_change_points)
                                 role_vetoes[role.name] = self._direct_identity_blocks
                                 # The next role resets the physical masks to the acoustic track.
@@ -2178,19 +2228,7 @@ class MultiSpeakerMethods:
                                     )
 
                             if len(role_specs) >= 2:
-                                def recertify(name, candidate):
-                                    profile, exclusions, self._pitch_guard, self._raw_blocked_spans = role_checks[name]
-                                    self._pitch_span_cache = {}
-                                    return certify_exact(
-                                        self, [candidate], named_outputs[name][1], verifier, profile,
-                                        target_waveform, exclusions, origin="cross_role_trim_exact_audio",
-                                    )
-
-                                role_losses = _resolve_named_overlaps(
-                                    named_outputs, self.options.min_output_seconds,
-                                    recertify=recertify if self.options.branch_validation else None,
-                                )
-                                role_checks.clear()
+                                role_losses = _resolve_named_overlaps(named_outputs, self.options.min_output_seconds)
 
                             for role in role_specs:
                                 for cand in named_outputs[role.name][0]:
@@ -2292,7 +2330,9 @@ class MultiSpeakerMethods:
                         )
 
                     for clust in discovered_clusters:
-                        c_acc = clust.candidates
+                        # Export may remove or split turns. Keep the evidence aligned with member_vectors.
+                        c_acc = list(clust.candidates)
+                        seeds = _seed_affinities(clust)
                         for cand, sc in _strict_zip(c_acc, clust.member_scores):
                             cand.speaker_score = cand.window_min_score = cand.window_p20_score = float(sc)
                             cand.diagnostics.update(speaker_label=clust.speaker_label,
@@ -2307,7 +2347,8 @@ class MultiSpeakerMethods:
                                 "cluster_report": None,
                                 "stage_audit": None,
                                 "role_refs": (),
-                                "seed_affinities": _seed_affinities(clust),
+                                "seed_affinities": {c.diagnostics["discovery_turn_key"]: seeds[id(c)]
+                                                    for c in c_acc if id(c) in seeds},
                             }
                         )
 
@@ -2323,7 +2364,12 @@ class MultiSpeakerMethods:
                             progress=lambda value, message: report_ep(0.78 + 0.12 * value, message),
                             waveform=target_waveform,
                         )
-                        attach_transcripts(all_stt_candidates, fragments, forced_language=self.options.stt_language)
+                        attach_transcripts(all_stt_candidates, fragments, forced_language=self.options.stt_language,
+                                           normalize_punctuation=not diarize)
+                        if diarize:
+                            all_stt_candidates = _finalize_speaker_transcripts(
+                                self, speaker_bundles, fragments, target_waveform,
+                                progress=lambda _value, message: report_ep(.90, message))
                     self._finish_transcripts(all_stt_candidates, guide_for_tracks,
                                              lambda value, message: report_ep(.90 + .02 * value, message))
 
@@ -2451,7 +2497,9 @@ class MultiSpeakerMethods:
                             if stat is not None:
                                 stat["accepted_count"] += 1
                                 stat["total_duration"] = round(float(stat["total_duration"]) + sent.duration, 3)
-                            if id(sent) in bundle["seed_affinities"]:
+                            seed_key = sent.diagnostics.get("discovery_parent_turn_key",
+                                                            sent.diagnostics.get("discovery_turn_key"))
+                            if seed_key in bundle["seed_affinities"]:
                                 stat["top_seeds"].append(
                                     {
                                         "episode": target.name,
@@ -2460,7 +2508,7 @@ class MultiSpeakerMethods:
                                         "start": round(sent.start, 3),
                                         "end": round(sent.end, 3),
                                         "duration": round(sent.duration, 3),
-                                        "affinity": round(bundle["seed_affinities"][id(sent)], 6),
+                                        "affinity": round(bundle["seed_affinities"][seed_key], 6),
                                     }
                                 )
                             ep_rows_for_ui.append(
@@ -2509,7 +2557,7 @@ class MultiSpeakerMethods:
                     report_ep(1.0, f"文件完成，共保留 {ep_accepted_total} 句")
                 finally:
                     s_wave = preloaded_stem = target_waveform = raw_target_waveform = None
-                    named_outputs = speaker_bundles = role_checks = None
+                    named_outputs = speaker_bundles = None
                     self._release_episode_state()
                     if verifier is not None:
                         verifier.close()
@@ -2535,20 +2583,7 @@ class MultiSpeakerMethods:
                 progress(0.99, "全集归并人物并回捞零散句子")
                 try:
                     local_clusters, minor_turns = _load_discovery_state(discovery_root, target_count)
-                    keys = []
-                    for row in all_manifest_records:
-                        if not 1 <= row["target_index"] <= target_count:
-                            raise ValueError("批次清单中集号无效")
-                        if row.get("accepted") and row.get("speaker_kind") in ("discovered", "minor"):
-                            key = row["diagnostics"]["discovery_turn_key"]
-                            if not key.startswith(f"{row['target_index']:03d}:"):
-                                raise ValueError("发现句柄与集号不匹配")
-                            keys.append(key)
-                    evidence_keys = [key for cluster in local_clusters for key in cluster.member_keys]
-                    evidence_keys.extend(key for key, _, _, _ in minor_turns)
-                    if (len(set(keys)) != len(keys) or len(evidence_keys) != len(keys)
-                            or set(evidence_keys) != set(keys)):
-                        raise ValueError("局部证据与导出句柄不一致")
+                    _validate_discovery_exports(all_manifest_records, local_clusters, minor_turns, target_count)
                 except (OSError, ValueError, TypeError, KeyError, IndexError, EOFError, common.zipfile.BadZipFile) as exc:
                     common.LOGGER.warning("跳过全集人物重整，保留逐集导出，发现证据缺失或无效：%s", exc)
                     progress(0.99, "历史发现证据缺失或无效，已保留逐集人物目录")

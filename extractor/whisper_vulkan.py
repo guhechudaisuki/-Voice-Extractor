@@ -3,10 +3,8 @@ from __future__ import annotations
 
 import atexit
 import http.client
-import io
 import json
 import logging
-import math
 import os
 from pathlib import Path
 import socket
@@ -15,9 +13,10 @@ import threading
 import time
 from typing import Callable
 from urllib import error, request
-import uuid
-import wave
 
+from .asr_transport import (
+    _NoRedirect, _multipart, _timed_words, _wav, parse_verbose_json, reported_language, samples_to_wav16k_bytes,
+)
 from .languages import normalize_stt_language, resolve_detected_language, whisper_punctuation_prompt
 
 
@@ -61,19 +60,6 @@ def resolve_ggml_model(model_spec: str = "whisper_turbo_vulkan", model_path: str
     raise FileNotFoundError(f"未找到 Whisper GGML 模型（.bin 或 .gguf）：{path}")
 
 
-def _wav(pcm):
-    stream = io.BytesIO()
-    with wave.open(stream, "wb") as output:
-        output.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
-        output.writeframes(pcm)
-    return stream.getvalue()
-
-
-def samples_to_wav16k_bytes(samples) -> bytes:
-    pcm = (samples.clip(-1, 1) * 32768).round().clip(-32768, 32767).astype("<i2")
-    return _wav(pcm.tobytes())
-
-
 def audio_file_to_wav16k_bytes(audio_path: Path, ffmpeg_path: Path) -> bytes:
     command = [str(ffmpeg_path), "-nostdin", "-v", "error", "-i", str(audio_path), "-map", "0:a:0",
                "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1"]
@@ -82,80 +68,6 @@ def audio_file_to_wav16k_bytes(audio_path: Path, ffmpeg_path: Path) -> bytes:
         detail = result.stderr.decode("utf-8", errors="replace").strip()[-500:] or "没有可用音频"
         raise RuntimeError(f"FFmpeg 解码失败：{detail}")
     return _wav(result.stdout)
-
-
-class _NoRedirect(request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-def _multipart(audio, fields):
-    boundary = uuid.uuid4().hex
-    body = io.BytesIO()
-    for name, value in fields.items():
-        body.write(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode())
-    body.write(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="clip.wav"\r\n'
-               'Content-Type: audio/wav\r\n\r\n'.encode())
-    body.write(audio)
-    body.write(f"\r\n--{boundary}--\r\n".encode())
-    return body.getvalue(), f"multipart/form-data; boundary={boundary}"
-
-
-def reported_language(result: dict) -> str:
-    for key in ("detected_language", "language"):
-        try:
-            code = normalize_stt_language(result.get(key))
-        except ValueError:
-            continue
-        if code != "auto":
-            return code
-    return "auto"
-
-
-def _timed_words(items):
-    if not isinstance(items, list):
-        return []
-    words = []
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        text = item.get("word") or item.get("text")
-        if not isinstance(text, str) or not text.strip():
-            continue
-        try:
-            start, end = float(item["start"]), float(item["end"])
-        except (KeyError, TypeError, ValueError, OverflowError):
-            continue
-        if math.isfinite(start) and math.isfinite(end) and end > max(start, 0):
-            words.append(dict(text=text, start=max(start, 0.0), end=end, timing_estimated=False))
-    return words
-
-
-def parse_verbose_json(result: dict) -> tuple[str, str, list[dict]]:
-    if not isinstance(result, dict):
-        raise ValueError("ASR 返回的不是 JSON 对象")
-    raw_segments = result.get("segments")
-    raw_text = result.get("text")
-    segments = [item for item in raw_segments if isinstance(item, dict)] if isinstance(raw_segments, list) else []
-    if isinstance(raw_text, str):
-        text = raw_text if raw_text.strip() else "".join(
-            item["text"] for item in segments if isinstance(item.get("text"), str)
-        )
-    elif isinstance(raw_segments, list) and all(
-        isinstance(item, dict) and isinstance(item.get("text"), str) for item in raw_segments
-    ):
-        text = "".join(item["text"] for item in raw_segments)
-    else:
-        raise ValueError("ASR 响应缺少文本字段")
-    words = _timed_words(result.get("words"))
-    if not words:
-        for segment in segments:
-            timed = _timed_words(segment.get("words"))
-            if timed:
-                words.extend(timed)
-            else:
-                words.extend(dict(item, timing_estimated=True) for item in _timed_words([segment]))
-    return text.strip(), reported_language(result), words
 
 
 class _ServerFailure(RuntimeError):
@@ -281,7 +193,7 @@ class WhisperVulkanServer:
 
     def _stop_process(self):
         with self._process_lock:
-            proc, self._process = self._process, None
+            proc = self._process
             if proc is not None and proc.poll() is None:
                 proc.terminate()
                 try:
@@ -289,6 +201,16 @@ class WhisperVulkanServer:
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
+            # Keep the handle for a later eviction if termination fails.
+            self._process = None
+
+    def release_vram(self) -> bool:
+        """Stop the child between episodes, leaving the server reusable."""
+        with self._request_lock, self._process_lock:
+            if self._process is None or self._process.poll() is not None:
+                return False
+            self._stop_process()
+            return True
 
     def close(self):
         self._closed.set()

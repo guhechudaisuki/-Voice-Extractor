@@ -47,7 +47,8 @@ def collect_vectors(analyzer, turns, result, blocked_spans=(), *, local=None):
             continue  # Original-audio evidence cannot certify a damaged stem vector.
         supports = result.diagnostics.get("bootstrap_supports", {}).get(str(turn.index), ())
         rows.append(BootstrapVector(analyzer.source_hash, turn.start, turn.end,
-                    turn.speech_seconds, turn.primary, turn.secondary, min(scores), tuple(supports)))
+                    turn.speech_seconds, turn.primary, turn.secondary, min(scores), tuple(supports),
+                    anime_char=getattr(turn, "anime_char", None)))
     return rows, details
 
 

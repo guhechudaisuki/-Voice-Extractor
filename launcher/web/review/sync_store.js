@@ -4,6 +4,9 @@
 
 import { createSerialQueue } from "./command_queue.js";
 
+export const MAX_REVIEW_CONFLICT_ATTEMPTS = 5;
+export const DEFAULT_CONFLICT_RETRY_DELAYS = Object.freeze([60, 120, 220, 350]);
+
 function cloneJson(val) {
   return JSON.parse(JSON.stringify(val));
 }
@@ -830,6 +833,26 @@ export function createSyncStore(svc) {
     }
   }
 
+  function resolveConflictRetryDelay(attempt) {
+    const configured = Array.isArray(ctx?.conflictRetryDelays)
+      ? ctx.conflictRetryDelays
+      : DEFAULT_CONFLICT_RETRY_DELAYS;
+    if (!configured.length) return 0;
+    const idx = Math.min(attempt, configured.length - 1);
+    const val = Number(configured[idx]);
+    return Number.isFinite(val) && val > 0 ? val : 0;
+  }
+
+  function waitConflictRetryDelay(delayMs) {
+    if (typeof ctx?.sleep === "function") {
+      return Promise.resolve(ctx.sleep(delayMs));
+    }
+    if (!(delayMs > 0)) return Promise.resolve();
+    return new Promise((resolve) => {
+      globalThis.setTimeout(resolve, delayMs);
+    });
+  }
+
   async function saveNow(silent = false, { commitInline = false } = {}) {
     if (commitInline && state.inlineEditOrd !== null) {
       svc.list.commitInlineEdit({ scheduleSave: false });
@@ -861,7 +884,7 @@ export function createSyncStore(svc) {
           return true;
         }
 
-        for (let attempt = 0; attempt < 2; attempt++) {
+        for (let attempt = 0; attempt < MAX_REVIEW_CONFLICT_ATTEMPTS; attempt++) {
           if (state.currentBatch !== batchName) return false;
           const payloadReviews = cloneJson(state.reviews || {});
           const snapshotDirtySeq = dirtySeq;
@@ -913,7 +936,11 @@ export function createSyncStore(svc) {
             return true;
           } catch (err) {
             if (isReviewConflictError(err)) {
-              if (attempt === 0 && state.currentBatch === batchName) {
+              if (state.currentBatch !== batchName) return false;
+              if (attempt < MAX_REVIEW_CONFLICT_ATTEMPTS - 1) {
+                const delayMs = resolveConflictRetryDelay(attempt);
+                await waitConflictRetryDelay(delayMs);
+                if (state.currentBatch !== batchName) return false;
                 const { termSeq: reqStartTermSeq, tokenSeq: reqStartTokenSeq } = svc.stt.snapshotRequestCursor();
                 const latestDetail = await api.get(`/api/batches/${encodeURIComponent(batchName)}`);
                 if (state.currentBatch !== batchName) return false;
@@ -938,9 +965,7 @@ export function createSyncStore(svc) {
                 }
                 continue;
               }
-              if (state.currentBatch === batchName) {
-                svc.setSaveIndicator("error", "保存冲突");
-              }
+              svc.setSaveIndicator("error", "保存冲突");
               toast.error("标注保存冲突：后台仍在修改该批次，已保留本地未保存修改，请稍后重试保存", 6000);
               return false;
             }

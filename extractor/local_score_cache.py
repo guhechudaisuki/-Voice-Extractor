@@ -35,7 +35,7 @@ class LocalScoreCache:
                 self.values.popitem(last=False)
         return value
 
-    def score_many(self, waves, batch_size=32):
+    def score_many(self, waves, batch_size=None):
         if not waves:
             return []
         from .local_identity_classifier import score_windows

@@ -125,6 +125,8 @@ export class WaveformDeck {
     this._loadSeq = 0;
     this._loading = false;
     this._pendingMetaPlay = null;
+    this._logicalAudioUrl = "";
+    this._activePrefetchedObjectUrl = "";
 
     // Pointer interaction state
     this._dragKind = null; // 'left' | 'right' | 'select' | 'pending' | 'rpending' | 'lpending_span' | 'span_select'
@@ -261,6 +263,7 @@ export class WaveformDeck {
 
     this.audio.addEventListener("error", () => {
       if (!this.path && !this.contextActive) return;
+      this._logicalAudioUrl = "";
       this._playing = false;
       this._previewContext = false;
       this._rangeStopSec = null;
@@ -1008,15 +1011,26 @@ export class WaveformDeck {
     }
   }
 
+  _releaseActivePrefetchedObjectUrl() {
+    const prev = this._activePrefetchedObjectUrl;
+    if (!prev) return;
+    this._activePrefetchedObjectUrl = "";
+    this.callbacks.releasePrefetchedMediaUrl?.(prev);
+  }
+
   invalidateCache(filePath = "") {
     if (!filePath) {
       _PEAKS_CACHE.clear();
+      this._logicalAudioUrl = "";
       return;
     }
     for (const key of [..._PEAKS_CACHE.keys()]) {
       if (key.includes(filePath)) {
         _PEAKS_CACHE.delete(key);
       }
+    }
+    if (filePath === this.path || (this.context?.stem_path && filePath === this.context.stem_path)) {
+      this._logicalAudioUrl = "";
     }
   }
 
@@ -1161,8 +1175,10 @@ export class WaveformDeck {
     this.peaks = [];
 
     if (!this.path && !this.contextActive) {
+      this._logicalAudioUrl = "";
       this.audio.removeAttribute("src");
       this.audio.load();
+      this._releaseActivePrefetchedObjectUrl();
       this._setLoading(false);
       this._emitTimeUpdate();
       this.callbacks.onMetaLoaded?.({ duration: 0, sampleRate: 0, channels: 0 });
@@ -1171,12 +1187,33 @@ export class WaveformDeck {
     }
 
     // Bind audio source immediately so playback can start cleanly without waiting for peaks
-    const srcUrl = this.contextActive
+    const logicalUrl = this.contextActive
       ? this.callbacks.getMediaSliceUrl(this.context.stem_path, winStart, winEnd)
       : this.callbacks.getMediaUrl(this.path);
-    this.audio.src = srcUrl;
-    this.audio.playbackRate = this.speed;
-    this.audio.load();
+    const sameLogicalAudio = Boolean(
+      logicalUrl && this._logicalAudioUrl === logicalUrl && this.audio.src && !this.audio.error
+    );
+    if (!sameLogicalAudio) {
+      const resolvedUrl =
+        typeof this.callbacks.resolvePrefetchedMediaUrl === "function"
+          ? this.callbacks.resolvePrefetchedMediaUrl(logicalUrl) || logicalUrl
+          : logicalUrl;
+      const nextPrefetchedObjectUrl = resolvedUrl !== logicalUrl ? resolvedUrl : "";
+      if (nextPrefetchedObjectUrl) {
+        this.callbacks.retainPrefetchedMediaUrl?.(nextPrefetchedObjectUrl);
+      }
+      const prevPrefetchedObjectUrl = this._activePrefetchedObjectUrl;
+      this._logicalAudioUrl = logicalUrl || "";
+      this._activePrefetchedObjectUrl = nextPrefetchedObjectUrl;
+      this.audio.src = resolvedUrl;
+      this.audio.playbackRate = this.speed;
+      this.audio.load();
+      if (prevPrefetchedObjectUrl) {
+        this.callbacks.releasePrefetchedMediaUrl?.(prevPrefetchedObjectUrl);
+      }
+    } else {
+      this.audio.playbackRate = this.speed;
+    }
     this._emitTimeUpdate();
 
     const cacheKey = this.contextActive
@@ -2005,6 +2042,14 @@ export class WaveformDeck {
     this._loadSeq += 1;
     this.cancelDrag({ restoreBoundary: false });
     this.stop();
+    this._logicalAudioUrl = "";
+    this.audio.removeAttribute("src");
+    try {
+      this.audio.load();
+    } catch {
+      // Ignore audio reset errors during teardown
+    }
+    this._releaseActivePrefetchedObjectUrl();
     if (this._resizeRafId) {
       window.cancelAnimationFrame(this._resizeRafId);
       this._resizeRafId = 0;

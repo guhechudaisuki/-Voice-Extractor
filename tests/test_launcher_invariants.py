@@ -4,6 +4,7 @@ import base64
 from contextlib import ExitStack
 import errno
 import hashlib
+from http.client import HTTPConnection
 import importlib.util
 import io
 import json
@@ -18,6 +19,7 @@ import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, patch
+from urllib.parse import urlencode
 import wave
 import zipfile
 
@@ -27,7 +29,7 @@ from launcher import audio_export
 from launcher import corpus_worker, dataset_merger, desktop_bootstrap, golden_prompts, portable_resources
 from launcher import review_export, review_store, runtime_profile, studio_backend as studio
 from launcher.audio_export import _effective_audio_source, _partial_keeps_orig
-from launcher.studio_server import StudioRequestHandler
+from launcher.studio_server import StudioRequestHandler, StudioServer
 from launcher.training_material import aligned_words
 
 
@@ -367,6 +369,14 @@ class StudioTests(Workspace):
                         self.backend.start_job({"resume_batch_dir": batch.name})
             runtime.assert_not_called()
             self.assertIsNone(self.backend.jobs_state()["activity"])
+
+    def test_legacy_branch_validation_is_ignored_when_loading_settings(self):
+        write_json(studio.settings_path(), {"branch_validation": True, "export_all_sentences": True})
+        stored = studio.load_settings()
+        self.assertTrue(stored["export_all_sentences"])
+        self.assertNotIn("branch_validation", stored)
+        self.assertNotIn("branch_validation", studio.DEFAULT_SETTINGS)
+        self.assertNotIn("branch_validation", self.backend.get_settings())
 
     def test_saved_api_keys_are_reused_only_for_equivalent_endpoints(self):
         saved = dict(llm_base_url="https://chat.invalid/v1", llm_model="chat", llm_api_key="old-chat-key",
@@ -1224,6 +1234,7 @@ class StudioTests(Workspace):
         def communicate(data, timeout):
             self.assertIn(process, corpus_worker._active_workers)
             corpus_worker.terminate_active_workers()
+            job.return_value.close.assert_called_once_with()
             return "", "stopped"
 
         process.communicate.side_effect = communicate
@@ -1231,15 +1242,110 @@ class StudioTests(Workspace):
         with patch.object(sys, "frozen", True, create=True), \
                 patch.object(studio, "resolve_frozen_python", wraps=resolve) as check, \
                 patch.object(portable_resources, "resolve_frozen_python", wraps=resolve) as resolve_worker, \
+                patch.object(corpus_worker, "_WorkerJob") as job, \
                 patch.object(corpus_worker.subprocess, "Popen", return_value=process):
             runner = self.backend._export_runner(needs_python=True)
             with self.assertRaisesRegex(RuntimeError, "stopped"):
                 runner("merge", {})
         check.assert_called_once_with(self.root)
         resolve_worker.assert_called_once_with(self.root)
+        job.assert_called_once_with(process)
+        job.return_value.close.assert_called_once_with()
         process.terminate.assert_called_once()
         process.wait.assert_called_once_with(timeout=3)
         self.assertNotIn(process, corpus_worker._active_workers)
+
+    def test_corpus_worker_isolates_stdout_and_releases_job(self):
+        preamble = (
+            "import atexit, os, sys\n"
+            f"sys.path.insert(0, {str(ROOT)!r})\n"
+            "from launcher import corpus_worker\n"
+            "def noisy(operation, payload):\n"
+            "    print('Python noise', end='', flush=True)\n"
+            "    os.write(1, b'native noise')\n"
+            "    atexit.register(os.write, 1, b'exit noise')\n"
+            "    return {'operation': operation, 'payload': payload}\n"
+            "corpus_worker.execute = noisy\n"
+        )
+        runtime = (sys.executable, ROOT, os.environ.copy(), preamble)
+        communicate = corpus_worker.subprocess.Popen.communicate
+        captured = []
+
+        def capture(process, *args, **kwargs):
+            job = corpus_worker._active_workers[process]
+            job.close = Mock(wraps=job.close)
+            stdout, stderr = communicate(process, *args, **kwargs)
+            captured.append((process, job, stdout, stderr))
+            return stdout, stderr
+
+        payload = {"text": "第一行\u2028第二行"}
+        expected = {"operation": "merge", "payload": payload}
+        with patch.object(portable_resources, "resolve_frozen_python", return_value=runtime), \
+                patch.object(corpus_worker.subprocess.Popen, "communicate", capture):
+            self.assertEqual(corpus_worker.invoke("merge", payload), expected)
+        (process, job, stdout, stderr), = captured
+        self.assertEqual(stdout, json.dumps(expected, ensure_ascii=False) + "\n")
+        for noise in ("Python noise", "native noise", "exit noise"):
+            self.assertIn(noise, stderr)
+        job.close.assert_called_once_with()
+        self.assertIsNone(job.handle)
+        self.assertNotIn(process, corpus_worker._active_workers)
+
+    def test_parent_cleans_merge_audio_after_abrupt_worker_exit(self):
+        marker = self.root / "scratch.txt"
+        preamble = (
+            f"sys.path.insert(0, {str(ROOT)!r})\n"
+            "from pathlib import Path\n"
+            "from launcher import dataset_merger\n"
+            "def abort(batch, manifest, reviews, destination, **options):\n"
+            "    destination.mkdir()\n"
+            "    (destination / 'clip.wav').write_bytes(b'unfinished')\n"
+            f"    Path({str(marker)!r}).write_text(str(destination.parent), encoding='utf-8')\n"
+            "    os._exit(7)\n"
+            "dataset_merger.export_review_zip = abort\n"
+        )
+        runtime = (sys.executable, ROOT, dict(os.environ, TEMP=str(self.root)), preamble)
+        payload = {"batches": [{"batch": str(self.batch), "speakers": ["Alice"]}],
+                   "destination": str(self.root / "dataset.zip")}
+        with patch.object(portable_resources, "resolve_frozen_python", return_value=runtime), \
+                self.assertRaisesRegex(RuntimeError, "批次处理失败"):
+            corpus_worker.invoke("merge", payload)
+        merge_dir = Path(marker.read_text(encoding="utf-8"))
+        worker_dir = merge_dir.parent
+        self.assertEqual(worker_dir.parent, self.root)
+        self.assertFalse(worker_dir.exists())
+        self.assertTrue(self.manifest.is_file())
+
+    def test_studio_cookies_authorize_audio_ranges_on_both_ports(self):
+        (self.root / "index.html").write_bytes(b"Studio")
+        sessions, cookies = [], []
+        for _ in range(2):
+            server = StudioServer(backend=studio.StudioBackend(self.root), web_root=self.root).start()
+            self.addCleanup(server.close)
+            client = HTTPConnection(*server.server_address, timeout=3)
+            self.addCleanup(client.close)
+            client.request("GET", f"/?token={server.token}")
+            with client.getresponse() as response:
+                self.assertEqual(response.status, 200)
+                cookie = response.getheader("Set-Cookie")
+                self.assertEqual(cookie, f"ve_token_{server.server_port}={server.token}; Path=/; HttpOnly; SameSite=Strict")
+                response.read()
+            sessions.append((server, client))
+            cookies.append(cookie.split(";", 1)[0])
+
+        media = "/api/media?" + urlencode({"path": str(self.batch / self.rows[0]["audio_file"])})
+        for server, client in sessions:
+            with self.subTest(port=server.server_port):
+                client.request("GET", media, headers={"Cookie": "; ".join(cookies), "Range": "bytes=0-3"})
+                with client.getresponse() as response:
+                    self.assertEqual(response.status, 206)
+                    self.assertEqual(response.read(), b"RIFF")
+
+        first, client = sessions[0]
+        other_port = sessions[1][0].server_port
+        client.request("GET", media, headers={"Cookie": f"ve_token_{other_port}={first.token}"})
+        with client.getresponse() as response:
+            self.assertEqual(response.status, 403)
 
     def post_request(self, path, body):
         request = object.__new__(StudioRequestHandler)
@@ -1656,11 +1762,13 @@ class StudioTests(Workspace):
         sink.writestr.assert_called_once_with(
             "cleaned_verified.srt", "1\n00:00:01,000 --> 00:00:05,000\n发言\n\n2\n00:00:02,000 --> 00:00:03,000\n插话\n")
 
-    def _merge_with_cpu_master(self, batches, archive, **options):
+    def _merge_with_cpu_master(self, batches, archive, *, after_master=None, **options):
         from launcher import corpus_curation
 
         def master(source, destination, **kwargs):
             shutil.copyfile(source, destination)
+            if after_master is not None:
+                after_master(source, destination)
             return {"output_lufs": kwargs["target_lufs"], "target_reached": True}
 
         with patch.object(dataset_merger, "master_loudness", side_effect=master), \
@@ -1707,7 +1815,9 @@ class StudioTests(Workspace):
                    (other, {"batch_id": other.name, "sentences": [gold]}, {"1": review(1)})]
         archive = self.root / "gold.zip"
 
-        result = self._merge_with_cpu_master(batches, archive, min_quality_grade="Gold")
+        with patch.object(dataset_merger, "ThreadPoolExecutor") as pool:
+            result = self._merge_with_cpu_master(batches, archive, min_quality_grade="Gold")
+        pool.assert_not_called()
         with zipfile.ZipFile(archive) as z:
             report = json.loads(z.read("dataset_report.json"))
             self.assertEqual([(b["batch_id"], b["selected"]) for b in report["batches"]], [("batch", 0), ("B", 1)])
@@ -1719,6 +1829,78 @@ class StudioTests(Workspace):
             clip, = report["clips"]
             self.assertEqual((clip["batch_id"], clip["text"], clip["quality_grade"]), ("B", "乙批台词", "Gold"))
             self.assertIn(clip["path"], z.namelist())
+
+    def test_parallel_merge_matches_serial_order_and_only_deduplicates_passing_clips(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import soundfile as sf
+
+        batches = []
+        for name, levels in (("A", (1000, 2000, 3000, 1000, 3000)), ("B", (3000, 4000, 1000))):
+            batch = self.batch.with_name(name)
+            rows, reviews = [], {}
+            for i, level in enumerate(levels, 1):
+                audio = pcm(batch / f"{i}.wav", seconds=1, level=level)
+                if i in (4, 5):
+                    # Distinct input PCM becomes identical only after the review export converts to PCM16.
+                    samples, rate = sf.read(str(audio))
+                    sf.write(str(audio), samples, rate, subtype="PCM_24")
+                rows.append(dict(audio_file=audio.name, accepted=True, start=0, end=1, text=f"{name}{i}",
+                                 language="zh", diagnostics={"acoustic_qc": {"quality_grade": "Gold"}}))
+                reviews[str(i)] = review(i)
+            batches.append((batch, {"sentences": rows}, reviews))
+
+        def quality(row, audio, **kwargs):
+            return {"quality_grade": "Review" if row["text"] == "A3" else "Gold"}
+
+        second_done = threading.Event()
+        mastered = []
+
+        def finish(source, destination):
+            if source.name == "1.wav":
+                self.assertTrue(second_done.wait(5), "第二句未能与第一句并发处理")
+            mastered.append((source.name, destination))
+            if source.name == "2.wav":
+                second_done.set()
+
+        folder, serial = self.root / "parallel", self.root / "serial.zip"
+        with patch.object(dataset_merger, "_quality", side_effect=quality), \
+                patch.object(dataset_merger, "export_review_zip", wraps=review_export.export_review_zip) as export:
+            result = self._merge_with_cpu_master(batches, folder, output_mode="folder", min_quality_grade="Gold",
+                                                 after_master=finish)
+            self.assertEqual([call.kwargs["output_mode"] for call in export.call_args_list], ["folder", "folder"])
+            with patch.object(dataset_merger, "ThreadPoolExecutor", lambda max_workers: ThreadPoolExecutor(1)):
+                baseline = self._merge_with_cpu_master(batches, serial, min_quality_grade="Gold")
+        self.assertEqual(result, baseline)
+        with zipfile.ZipFile(serial) as archive:
+            self.assertEqual(snapshot(folder), {name: archive.read(name) for name in archive.namelist()})
+        self.assertCountEqual([name for name, _ in mastered], ["1.wav", "2.wav", "3.wav", "5.wav", "2.wav"])
+        self.assertEqual(len({path for _, path in mastered}), len(mastered))
+        report = read_json(folder / "dataset_report.json")
+        self.assertEqual([(c["text"], c["path"]) for c in report["clips"]],
+                         [(text, f"audio/{i:06d}.wav") for i, text in enumerate(("A1", "A2", "A5", "B2"), 1)])
+        self.assertEqual(report["duplicate_clips"], [{"batch_id": name, "ordinal": i}
+                                                    for name, i in (("A", 4), ("B", 1), ("B", 3))])
+        self.assertEqual(report["skipped_quality"], [
+            dict(batch_id="A", ordinal=3, quality_grade="Review", reason="post_mastering_quality")])
+        self.assertEqual(report["batches"][0]["skipped_quality"], [3])
+
+    def test_parallel_merge_failure_preserves_destination_and_cleans_temporary_audio(self):
+        archive = self.root / "existing.zip"
+        archive.write_bytes(b"previous")
+        batches = [(self.batch, read_json(self.manifest), {"1": review(1), "2": review(2)})]
+        scratch = []
+
+        def fail_second(source, destination):
+            if source.name == "2.wav":
+                scratch.append(destination.parent)
+                raise RuntimeError("第二句响度标准化失败")
+
+        with self.assertRaisesRegex(RuntimeError, "第二句响度标准化失败"):
+            self._merge_with_cpu_master(batches, archive, after_master=fail_second, temp_root=self.root)
+        self.assertEqual(archive.read_bytes(), b"previous")
+        directory, = scratch
+        self.assertEqual(directory.parent, self.root)
+        self.assertFalse(directory.exists())
 
 
 class ExportTests(Workspace):

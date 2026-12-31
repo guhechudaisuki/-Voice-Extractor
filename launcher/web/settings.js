@@ -1409,12 +1409,6 @@ export function initSettingsView(container, ctx) {
           </div>
           <div class="settings-row">
             <div class="settings-row-info">
-              <span class="settings-row-label">默认启用双路合流追加校验</span>
-            </div>
-            <label class="check-label"><input type="checkbox" id="set-branch" /><span>启用</span></label>
-          </div>
-          <div class="settings-row">
-            <div class="settings-row-info">
               <span class="settings-row-label">完成后自动清理中间缓存</span>
             </div>
             <label class="check-label"><input type="checkbox" id="set-cleanup" /><span>启用</span></label>
@@ -1725,7 +1719,6 @@ export function initSettingsView(container, ctx) {
     container.querySelector("#set-sr-48k-hint")?.classList.toggle("is-hidden", srVal !== 48000);
     container.querySelector("#set-overlap").checked = Boolean(s.use_overlap_detector);
     container.querySelector("#set-singing").checked = Boolean(s.use_singing_detector);
-    container.querySelector("#set-branch").checked = Boolean(s.branch_validation);
     container.querySelector("#set-cleanup").checked = Boolean(s.cleanup_work);
     container.querySelector("#set-auto-update").checked = Boolean(s.check_updates_on_startup);
 
@@ -2475,7 +2468,6 @@ export function initSettingsView(container, ctx) {
   });
   bindCheck("#set-overlap", "use_overlap_detector");
   bindCheck("#set-singing", "use_singing_detector");
-  bindCheck("#set-branch", "branch_validation");
   bindCheck("#set-cleanup", "cleanup_work");
   bindCheck("#set-auto-update", "check_updates_on_startup");
 
@@ -3418,20 +3410,42 @@ export async function openUpdaterModal(ctx) {
     handle.footer.append(closeBtn, ...extraButtons);
   };
 
-  const runCheck = async () => {
+  const createRecheckButtons = () => {
+    const repairBtn = document.createElement("button");
+    repairBtn.type = "button";
+    repairBtn.id = "upd-repair-btn";
+    repairBtn.className = "btn btn-sm";
+    repairBtn.textContent = "校验并修复程序文件";
+    repairBtn.addEventListener("click", () => runCheck({ repair: true }));
+
+    const recheckBtn = document.createElement("button");
+    recheckBtn.type = "button";
+    recheckBtn.id = "upd-recheck-btn";
+    recheckBtn.className = "btn btn-sm";
+    recheckBtn.textContent = "重新检查";
+    recheckBtn.addEventListener("click", () => runCheck());
+
+    return [repairBtn, recheckBtn];
+  };
+
+  const runCheck = async ({ repair = false } = {}) => {
+    const isRepair = Boolean(repair);
     const seq = ++checkSeq;
     cleanupSub();
+    const loadingText = isRepair
+      ? "正在校验本地程序文件完整性…"
+      : "正在连接更新服务器检查最新版本…";
     handle.body.innerHTML = `
       <div class="updater-loading">
         <span class="studio-spinner" aria-hidden="true"></span>
-        <div class="updater-loading-text">正在连接更新服务器检查最新版本…</div>
+        <div class="updater-loading-text">${escapeHtml(loadingText)}</div>
       </div>
     `;
     setSimpleFooter();
 
     let info = null;
     try {
-      info = await api.get("/api/updates/check");
+      info = await api.get(isRepair ? "/api/updates/check?repair=1" : "/api/updates/check");
       if (closed || seq !== checkSeq) return;
     } catch (err) {
       if (closed || seq !== checkSeq) return;
@@ -3439,20 +3453,22 @@ export async function openUpdaterModal(ctx) {
       handle.body.innerHTML = `
         <div class="updater-error-box">
           <div class="updater-error-info">
-            <div class="updater-error-title">检查更新失败</div>
+            <div class="updater-error-title">${isRepair ? "校验程序文件失败" : "检查更新失败"}</div>
             <div class="updater-error-msg">${escapeHtml(errText)}</div>
             <div class="muted" style="font-size:11.5px;">请检查网络连接或稍后重试。</div>
           </div>
-          <button class="btn btn-primary" id="upd-retry-btn" type="button">重新检查</button>
+          <button class="btn btn-primary" id="upd-retry-btn" type="button">${isRepair ? "重新校验" : "重新检查"}</button>
         </div>
       `;
       handle.body.querySelector("#upd-retry-btn")?.addEventListener("click", () => {
-        runCheck();
+        runCheck({ repair: isRepair });
       });
       setSimpleFooter();
       return;
     }
 
+    const isRepairMode = Boolean(info?.repair_mode ?? isRepair);
+    const repairUnverified = isRepairMode && info?.repair_verified === false;
     const rtCompat = _getRuntimeCompat(info) || _getRuntimeCompat(store?.bootstrap);
     const rtMig =
       info && typeof info.runtime_migration === "object" && info.runtime_migration !== null
@@ -3480,39 +3496,48 @@ export async function openUpdaterModal(ctx) {
 
     // Case 1: Completely up to date (no code update & no runtime migration)
     if (!hasCodeUpdate && !rtMig) {
+      const titleText = repairUnverified
+        ? "未执行文件完整性校验（远端清单版本低于当前本地版本）"
+        : isRepairMode
+        ? "程序文件完整无损（所有受管文件校验通过）"
+        : "当前已是最新版本";
+      const statusBadge = repairUnverified ? "未校验" : isRepairMode ? "校验通过" : "最新";
+      const statusBadgeClass = repairUnverified ? "pill-amber" : "pill-success";
       handle.body.innerHTML = `
         <div class="updater-uptodate-card">
           <div class="updater-uptodate-main">
-            <div class="updater-uptodate-title">当前已是最新版本</div>
+            <div class="updater-uptodate-title">${escapeHtml(titleText)}</div>
             <div class="updater-sub-meta">
               <span class="mono muted">v${escapeHtml(info.current_version)} (Build ${escapeHtml(info.current_build)})</span>
               ${runtimePillHtml}
             </div>
           </div>
-          <span class="pill pill-success">最新</span>
+          <span class="pill ${statusBadgeClass}">${escapeHtml(statusBadge)}</span>
         </div>
       `;
-      const recheckBtn = document.createElement("button");
-      recheckBtn.type = "button";
-      recheckBtn.className = "btn btn-sm";
-      recheckBtn.textContent = "重新检查";
-      recheckBtn.addEventListener("click", () => runCheck());
-      setSimpleFooter([recheckBtn]);
+      setSimpleFooter(createRecheckButtons());
       return;
     }
 
     // Case 2: Code is up to date, runtime migration detected but blocked by driver warning
     if (!hasCodeUpdate && rtMig && hasDriverWarning) {
+      const titleText = repairUnverified
+        ? "未执行文件完整性校验（远端清单版本低于当前本地版本）"
+        : isRepairMode
+        ? "程序文件完整无损（所有受管文件校验通过）"
+        : "程序代码已是最新版本";
+      const statusBadge = repairUnverified ? "未校验" : isRepairMode ? "校验通过" : "代码最新";
+      const statusBadgeClass = repairUnverified ? "pill-amber" : "pill-success";
       handle.body.innerHTML = `
         <div class="updater-uptodate-card">
           <div class="updater-uptodate-main">
-            <div class="updater-uptodate-title">程序代码已是最新版本</div>
+            <div class="updater-uptodate-title">${escapeHtml(titleText)}</div>
             <div class="updater-sub-meta">
               <span class="mono muted">v${escapeHtml(info.current_version)} (Build ${escapeHtml(info.current_build)})</span>
               ${runtimePillHtml}
             </div>
           </div>
-          <span class="pill pill-success">代码最新</span>
+          <span class="pill ${statusBadgeClass}">${escapeHtml(statusBadge)}</span>
         </div>
         ${_renderRuntimeMigrationCardHtml({
           rtMig,
@@ -3522,12 +3547,7 @@ export async function openUpdaterModal(ctx) {
           escapeHtml,
         })}
       `;
-      const recheckBtn = document.createElement("button");
-      recheckBtn.type = "button";
-      recheckBtn.className = "btn btn-sm";
-      recheckBtn.textContent = "重新检查";
-      recheckBtn.addEventListener("click", () => runCheck());
-      setSimpleFooter([recheckBtn]);
+      setSimpleFooter(createRecheckButtons());
       return;
     }
 
@@ -3535,10 +3555,15 @@ export async function openUpdaterModal(ctx) {
     const isRuntimeOnly = !hasCodeUpdate && canMigrateRuntime;
 
     if (isRuntimeOnly) {
+      const runtimeOnlyTitle = repairUnverified
+        ? "未执行文件完整性校验（远端清单版本低于当前本地版本），检测到可为当前显卡升级专用运行库"
+        : isRepairMode
+        ? "程序文件完整无损（所有受管文件校验通过），检测到可为当前显卡升级专用运行库"
+        : "程序代码已是最新，检测到可为当前显卡升级专用运行库";
       handle.body.innerHTML = `
         <div class="updater-header-row">
           <div class="updater-header-main">
-            <div class="updater-header-title">程序代码已是最新，检测到可为当前显卡升级专用运行库</div>
+            <div class="updater-header-title">${escapeHtml(runtimeOnlyTitle)}</div>
             <div class="updater-sub-meta">
               <span class="mono muted">v${escapeHtml(info.current_version)} (Build ${escapeHtml(info.current_build)})</span>
               ${runtimePillHtml}
@@ -3564,17 +3589,22 @@ export async function openUpdaterModal(ctx) {
         </div>
       `;
     } else {
-      // Case 4: Has code update (optionally accompanied by runtime migration card)
+      // Case 4: Has code update or repair delta (optionally accompanied by runtime migration card)
       const codeSizeText = info.download_size || "0 B";
       const initialSizeBadge =
         rtMig && !hasDriverWarning
           ? `程序 ${codeSizeText} + 运行库 ${rtSizeText}`
           : `下载大小 ${codeSizeText}`;
+      const headerTitle = isRepairMode
+        ? info.is_newer_version
+          ? `检测到缺失或损坏的程序文件，可一键修复（含新版本 v${info.remote_version}）`
+          : "检测到缺失或损坏的程序文件，可一键修复"
+        : `发现可用更新：v${info.remote_version}`;
 
       handle.body.innerHTML = `
         <div class="updater-header-row">
           <div class="updater-header-main">
-            <div class="updater-header-title">发现可用更新：v${escapeHtml(info.remote_version)}</div>
+            <div class="updater-header-title">${escapeHtml(headerTitle)}</div>
             <div class="updater-sub-meta">
               <span class="mono muted">
                 当前 v${escapeHtml(info.current_version)} (${escapeHtml(info.current_build)}) / 最新 v${escapeHtml(info.remote_version)} (${escapeHtml(info.remote_build)})
@@ -3656,15 +3686,36 @@ export async function openUpdaterModal(ctx) {
       closeBtn.textContent = "稍后再说";
       closeBtn.addEventListener("click", handle.close);
 
+      let repairBtn = null;
+      if (isRuntimeOnly) {
+        repairBtn = document.createElement("button");
+        repairBtn.type = "button";
+        repairBtn.id = "upd-repair-btn";
+        repairBtn.className = "btn";
+        repairBtn.textContent = "校验并修复程序文件";
+        repairBtn.addEventListener("click", () => {
+          if (applying) return;
+          return runCheck({ repair: true });
+        });
+      }
+
       const applyNoRestart = document.createElement("button");
       applyNoRestart.type = "button";
       applyNoRestart.className = "btn";
-      applyNoRestart.textContent = isRuntimeOnly ? "仅升级运行库" : "仅下载并应用";
+      applyNoRestart.textContent = isRuntimeOnly
+        ? "仅升级运行库"
+        : isRepairMode && !info.is_newer_version
+        ? "仅下载并修复"
+        : "仅下载并应用";
 
       const applyRestart = document.createElement("button");
       applyRestart.type = "button";
       applyRestart.className = "btn btn-primary";
-      applyRestart.textContent = isRuntimeOnly ? "升级运行库并重启" : "下载更新并重启";
+      applyRestart.textContent = isRuntimeOnly
+        ? "升级运行库并重启"
+        : isRepairMode && !info.is_newer_version
+        ? "一键修复并重启"
+        : "下载更新并重启";
 
       const triggerApply = async (relaunch) => {
         if (applying) return;
@@ -3681,6 +3732,7 @@ export async function openUpdaterModal(ctx) {
         applyRestart.disabled = true;
         applyNoRestart.disabled = true;
         closeBtn.disabled = true;
+        if (repairBtn) repairBtn.disabled = true;
         if (rtChk) rtChk.disabled = true;
 
         const wrap = handle.body.querySelector("#upd-prog-wrap");
@@ -3698,6 +3750,7 @@ export async function openUpdaterModal(ctx) {
           applyRestart.disabled = false;
           applyNoRestart.disabled = false;
           closeBtn.disabled = false;
+          if (repairBtn) repairBtn.disabled = false;
           if (rtChk && !hasDriverWarning) rtChk.disabled = false;
         };
 
@@ -3810,6 +3863,7 @@ export async function openUpdaterModal(ctx) {
           await api.post("/api/updates/apply", {
             relaunch,
             apply_runtime_migration: applyRuntimeMigration,
+            allow_repair: isRepairMode,
           });
           if (closed || !applying) return;
           reconciler?.markStarted();
@@ -3826,7 +3880,11 @@ export async function openUpdaterModal(ctx) {
       applyNoRestart.addEventListener("click", () => triggerApply(false));
       applyRestart.addEventListener("click", () => triggerApply(true));
 
-      handle.footer.append(closeBtn, applyNoRestart, applyRestart);
+      if (repairBtn) {
+        handle.footer.append(closeBtn, repairBtn, applyNoRestart, applyRestart);
+      } else {
+        handle.footer.append(closeBtn, applyNoRestart, applyRestart);
+      }
     }
   };
 

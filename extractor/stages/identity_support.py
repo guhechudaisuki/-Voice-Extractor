@@ -89,6 +89,8 @@ def _direct_parts(spans, blocked, hard, minimum, rejected):
             continue
         parts = subtract_intervals([original], cuts)
         for a, b in parts or [original]:
+            if parts and minimum <= 0 and b - a <= 1e-9:
+                continue
             if parts and b - a >= minimum - 1e-9:
                 yield original, (a, b)
             elif (a, b) not in rejected_spans:
@@ -108,7 +110,7 @@ def invalidate_exact_audio(candidate):
         candidate.diagnostics.pop(key, None)
 
 
-def guard_merged_selection(pipeline, accepted, rejected):
+def guard_merged_selection(pipeline, accepted, rejected, *, min_output_seconds=None):
     """Physical contamination is shared, even when cluster decisions are advisory."""
     hard = {(s.start, s.end) for s in pipeline._raw_blocked_spans}
     hard.update(pipeline.options.user_excluded_spans)
@@ -116,9 +118,10 @@ def guard_merged_selection(pipeline, accepted, rejected):
         hard.update(pipeline._direct_identity_blocks)
     if not hard:
         return accepted
+    minimum = pipeline.options.min_output_seconds if min_output_seconds is None else min_output_seconds
     by_span = {(c.start, c.end): c for c in accepted}
     guarded = []
-    for original, part in _direct_parts(by_span, (), hard, pipeline.options.min_output_seconds, rejected):
+    for original, part in _direct_parts(by_span, (), hard, minimum, rejected):
         candidate = by_span[original]
         if part != original:
             candidate = replace(candidate, start=part[0], end=part[1],
@@ -343,7 +346,7 @@ class IdentitySupportMethods:
             cache = self._local_score_cache = LocalScoreCache(models)
         return cache(waveform)
 
-    def _score_local_windows(self, models, waveforms, batch_size: int = 32):
+    def _score_local_windows(self, models, waveforms, batch_size: int | None = None):
         from ..local_score_cache import LocalScoreCache
 
         cache = getattr(self, '_local_score_cache', None)
@@ -357,11 +360,12 @@ class IdentitySupportMethods:
         """Audit failures are recorded; enforce failures must stop export."""
         if self.options.cluster_identity_mode == "off":
             return
+        direct_selection = self.options.cluster_identity_mode == "enforce"
         meta = {"source_stem": str(stem), "source_name": source_name or target.name, "job_id": job_id}
         try:
             from ..nextgen.cluster_runtime import ClusterAnalyzer
             from ..nextgen.cluster_reporting import summarize
-            from ..nextgen.cluster_gate import apply_cluster_gate, HARD_VETOES
+            from ..nextgen.cluster_gate import HARD_VETOES
             verifier._ensure_secondary(profile)
             tertiary = None
             if self.options.cluster_wavlm_channel:
@@ -441,11 +445,7 @@ class IdentitySupportMethods:
                     (c.start, c.end) for c in accepted_turns
                     if c.diagnostics.get('exact_audio_verified')
                     and c.diagnostics.get('acoustic_identity_audit', {}).get('span') == [c.start, c.end]}
-                analyzer._auto_whole_dual_verified = bool(
-                    not accepted_turns
-                    and not getattr(self.options, 'branch_validation', True)
-                    and self.options.cluster_identity_mode == 'enforce'
-                )
+                analyzer._auto_whole_dual_verified = direct_selection and not accepted_turns
                 if self.options.cluster_cross_episode_pool:
                     bank = getattr(self, "_active_cross_bank", ())
                     analyzer.cross_bank = (bank.vectors_for(analyzer.bank_context())
@@ -467,14 +467,9 @@ class IdentitySupportMethods:
                 else:
                     cluster_turns, cluster_result, local = analyzer.analyze(spans, **settings)
                 cluster_result.diagnostics['confirmed_change_points'] = list(self._speaker_change_points)
-                direct_selection = (self.options.cluster_identity_mode == 'enforce'
-                    and not getattr(self.options, 'branch_validation', True))
                 if direct_selection:
-                    # The continuous decoder owns this track's selection. The
-                    # explicit direct-export mode does not certify new ranges
-                    # or inherit a parent candidate's identity/ASR diagnostics,
-                    # but preserves observed acoustic similarity scores so
-                    # downstream QC grading (Gold/Silver/Review) stays accurate.
+                    # Keep observed similarity scores for QC, without copying
+                    # identity certificates or transcripts across boundaries.
                     import math
                     from .direct_refinement import cropped_parent_bounds
 
@@ -514,7 +509,6 @@ class IdentitySupportMethods:
                         timeline_selection = {
                             'span': [a, b],
                             'method': 'continuous_decoder',
-                            'additional_validation': 'disabled',
                             'cropped_left': parent_start is not None,
                             'cropped_right': parent_end is not None,
                         }
@@ -584,7 +578,7 @@ class IdentitySupportMethods:
                             window_vote_ratio=round(win_vote, 5),
                             speaker_threshold=round(threshold, 5),
                             accepted=True,
-                            diagnostics={'branch_validation': False, 'timeline_selection': timeline_selection}))
+                            diagnostics={'timeline_selection': timeline_selection}))
                     accepted_turns[:] = materialized
                     selected_keys = set(selected)
                     rejected[:] = [c for c in rejected if (c.start,c.end) not in selected_keys]
@@ -592,57 +586,30 @@ class IdentitySupportMethods:
                         candidate.accepted = False
                     changes = {'removed':len(previous - selected_keys),
                         'added':len(selected_keys - previous), 'borderline':0,
-                        'selected':len(selected), 'branch_validation':False}
+                        'selected':len(selected)}
                 else:
+                    from ..nextgen.cluster_gate import apply_cluster_gate
+
                     changes = apply_cluster_gate(
                         accepted_turns, rejected, cluster_turns, cluster_result,
-                        mode=self.options.cluster_identity_mode,
+                        mode="audit",
                         min_seconds=self.options.min_output_seconds,
                         blocked_spans=blocked, local=local,
                         island_arbitration=analyzer.wespeaker_island_evidence,
                         keep_rejected=self.options.keep_rejected,
                     )
-                # STT 精裁阶段要用已验证干净区间判定每个文本分片的归属。
                 self._cluster_accepted_spans = list(
                     cluster_result.diagnostics.get("accepted_spans") or [])
-                if self.options.cluster_identity_mode == "enforce" and not direct_selection:
-                    # An exact multichannel decision has already consulted
-                    # target, rivals and exclusions on this range. Evaluate it
-                    # before optional single-encoder arbitration, which cannot
-                    # overturn that certificate merely for a weak target cosine.
-                    protected = []
-                    arbitration_candidates = []
-                    for candidate in accepted_turns:
-                        certificate = analyzer.certify_exact_interval(candidate.start, candidate.end)
-                        candidate.diagnostics['exact_multichannel_certificate'] = certificate
-                        exact_pass = (certificate.get('span') == [candidate.start, candidate.end]
-                            and certificate.get('passed') is True
-                            and not certificate.get('positive_conflict') and not certificate.get('blocked')
-                            and not any(candidate.diagnostics.get(key) for key in HARD_VETOES))
-                        if exact_pass:
-                            protected.append(candidate)
-                            candidate.diagnostics['whole_sentence_protection'] = {
-                                'span': [candidate.start, candidate.end], 'passed': True,
-                                'method': 'exact_multichannel_and_no_positive_impostor'}
-                        else:
-                            arbitration_candidates.append(candidate)
-                    arbitrated = analyzer.wespeaker_arbitrate(arbitration_candidates, rejected)
-                    survivor_ids = {id(c) for c in [*protected, *arbitration_candidates]}
-                    accepted_turns[:] = [c for c in accepted_turns if id(c) in survivor_ids]
-                    if arbitrated:
-                        changes = {**changes,
-                                   "wespeaker_demoted": arbitrated}
                 self._cluster_report = summarize(cluster_result, cluster_turns, [])
                 self._cluster_report.update(
                     mode=self.options.cluster_identity_mode, changes=changes,
-                    branch_validation=getattr(self.options, 'branch_validation', True),
                     local_windows=local, provenance=analyzer.provenance(),
                     meta=meta,
                 )
                 self._trace_spans("cluster_target_members", [
                     t for t in cluster_turns if cluster_result.membership[t.index]])
                 if direct_selection:
-                    progress(0.80, f'分流检验关闭：保留连续解码器选中的 {len(accepted_turns)} 个区间')
+                    progress(0.80, f'连续解码器选中 {len(accepted_turns)} 个区间')
                 else:
                     progress(0.80, f"簇级判决 {self.options.cluster_identity_mode}："
                              f"目标簇 {cluster_result.target_cluster_id}，"

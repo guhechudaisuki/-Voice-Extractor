@@ -13,6 +13,8 @@ from .embedding_cache import EmbeddingCache, cache_key, file_digest, canonical_i
 from .exclusion_reliability import audit_exclusion_views
 from .identity_cluster import (TargetProfile, TurnEvidence, cluster_turns,
                                assign_target, profile_score, eligible_competitor)
+from ..embedding_reuse import equal_length_groups
+from ..model_pool import adaptive_batch_size, effective_device
 from ..recall import MIN_TARGET_SECONDS, subtract_intervals
 
 
@@ -644,13 +646,16 @@ class ClusterAnalyzer:
             found = cache.get_many(keys)
             missing = [(key,waveform[round(a*16000):round(b*16000)])
                        for key,(a,b) in zip(keys,intervals) if key not in found]
-            pending.append((cache, missing, []))
+            if missing:
+                pending.append((cache, missing, []))
         # Finish one engine's dry AND raw requests before changing engines.
+        ran_torch = False
         for channel_index, encoder in enumerate(self.encoders):
             for cache, missing, channels in pending:
                 try:
                     channels.append(self._prefetch_vectors(encoder, missing,
                         progress=self._prefetch_progress(f'双通道 {channel_index+1}', len(missing))))
+                    ran_torch = True
                 except (OSError, RuntimeError, ValueError):
                     if cache is self.cache:
                         raise
@@ -660,22 +665,26 @@ class ClusterAnalyzer:
                 cache.put_many([(key,tuple(channel[key] for channel in channels))
                                 for key,_ in missing])
         if self.anime_encoders and self.anime_cache is not None:
-            import torch
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-            from .pyramid_batching import anime_batch
             anime_keys = [cache_key(self.source_hash,a,b,self.anime_hash) for a,b in spans]
             found = self.anime_cache.get_many(anime_keys)
             missing = [(key,a,b) for key,(a,b) in zip(anime_keys,spans) if key not in found]
-            missing.sort(key=lambda item: round((item[2]-item[1])*16000), reverse=True)
-            progress = self._prefetch_progress('动漫声纹', len(missing))
-            for first in range(0,len(missing),256):
-                batch = missing[first:first+256]
-                waves = [self.waveform[round(a*16000):round(b*16000)] for _,a,b in batch]
-                pairs = anime_batch(self.anime_encoders,waves)
-                self.anime_cache.put_many([(key,pair) for (key,_,_),pair in zip(batch,pairs) if pair is not None])
-                if progress is not None:
-                    progress(first+len(batch))
+            if missing:
+                import torch
+                from .pyramid_batching import anime_batch
+                if ran_torch and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                missing.sort(key=lambda item: round((item[2]-item[1])*16000), reverse=True)
+                progress = self._prefetch_progress('动漫声纹', len(missing))
+                anime_hint = adaptive_batch_size(effective_device(self.anime_encoders[0]), 32,
+                                                 tier_8gb=64, tier_16gb=128, tier_24gb=192)
+                chunk_size = max(256, anime_hint * 4)
+                for first in range(0, len(missing), chunk_size):
+                    batch = missing[first:first + chunk_size]
+                    waves = [self.waveform[round(a*16000):round(b*16000)] for _,a,b in batch]
+                    pairs = anime_batch(self.anime_encoders, waves)
+                    self.anime_cache.put_many([(key,pair) for (key,_,_),pair in zip(batch,pairs) if pair is not None])
+                    if progress is not None:
+                        progress(first+len(batch))
 
         if tertiary_filter is not None and self.tertiary is not None:
             intervals = [(a,b) for a,b in spans if tertiary_filter(a,b)]
@@ -683,29 +692,38 @@ class ClusterAnalyzer:
             found = self.tertiary_cache.get_many(keys)
             missing = [(key,self.waveform[round(a*16000):round(b*16000)])
                        for key,(a,b) in zip(keys,intervals) if key not in found]
-            vectors = self._prefetch_vectors(self.tertiary, missing, batch_size=16,
-                progress=self._prefetch_progress('WavLM', len(missing)))
-            self.tertiary_cache.put_many([(key,(vector,vector)) for key,vector in vectors.items()])
+            if missing:
+                vectors = self._prefetch_vectors(self.tertiary, missing, batch_size=None,
+                    progress=self._prefetch_progress('WavLM', len(missing)))
+                self.tertiary_cache.put_many([(key,(vector,vector)) for key,vector in vectors.items()])
 
     @staticmethod
-    def _prefetch_vectors(encoder, missing, batch_size=24, progress=None):
+    def _prefetch_vectors(encoder, missing, batch_size=None, progress=None):
         """Bound waveform allocations and preserve the scalar padding contract."""
-        if getattr(encoder, "_supports_variable_wave_batch", False):
-            groups = (missing,)
-            chunk_size = 256
+        if not missing:
+            return {}
+        has_default = hasattr(encoder, '_default_batch_size')
+        if batch_size is not None:
+            effective_batch = max(1, int(batch_size))
+        elif has_default:
+            effective_batch = max(1, int(encoder._default_batch_size()))
         else:
-            by_length = {}
-            for key, wave in missing:
-                by_length.setdefault(max(8000, wave.numel()), []).append((key, wave))
-            groups = by_length.values()
-            chunk_size = batch_size
+            effective_batch = adaptive_batch_size(effective_device(encoder), 24,
+                                                  tier_8gb=48, tier_16gb=72, tier_24gb=96)
+        encoder_batch = None if batch_size is None and has_default else effective_batch
+        if getattr(encoder, "_supports_variable_wave_batch", False):
+            groups = (sorted(missing, key=lambda item: item[1].numel(), reverse=True),)
+            chunk_size = max(256, effective_batch * 4)
+        else:
+            groups = equal_length_groups(missing)
+            chunk_size = effective_batch
         output = {}
         completed = 0
         for group in groups:
             for first in range(0, len(group), chunk_size):
                 batch = group[first:first + chunk_size]
                 vectors = encoder._embeddings_from_waveforms(
-                    [wave for _,wave in batch],batch_size=batch_size).detach().cpu().numpy()
+                    [wave for _, wave in batch], batch_size=encoder_batch).detach().cpu().numpy()
                 if len(vectors) != len(batch):
                     raise ValueError('Incomplete prefetched embedding batch')
                 output.update((key,vector) for (key,_),vector in zip(batch,vectors))

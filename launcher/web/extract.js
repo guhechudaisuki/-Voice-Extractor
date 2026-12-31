@@ -67,7 +67,6 @@ export function initExtractView(container, ctx) {
       export_sample_rate: store.settings.export_sample_rate ?? 16000,
       use_overlap_detector: store.settings.use_overlap_detector ?? true,
       use_singing_detector: store.settings.use_singing_detector ?? true,
-      branch_validation: store.settings.branch_validation ?? false,
       export_all_sentences: store.settings.export_all_sentences ?? false,
       export_video_clips: false,
       cleanup_work: store.settings.cleanup_work ?? false,
@@ -121,7 +120,6 @@ export function initExtractView(container, ctx) {
     export_sample_rate: _normNum(store.settings.export_sample_rate, 16000),
     use_overlap_detector: _normBool(store.settings.use_overlap_detector, true),
     use_singing_detector: _normBool(store.settings.use_singing_detector, true),
-    branch_validation: _normBool(store.settings.branch_validation, false),
     export_all_sentences: _normBool(store.settings.export_all_sentences, false),
     cleanup_work: _normBool(store.settings.cleanup_work, false),
   };
@@ -343,7 +341,6 @@ export function initExtractView(container, ctx) {
             <div class="param-grid" style="margin-bottom:12px;">
               <label class="check-label"><input type="checkbox" id="opt-overlap" /><span>过滤多人重叠</span></label>
               <label class="check-label"><input type="checkbox" id="opt-singing" /><span>过滤有人唱歌</span></label>
-              <label class="check-label"><input type="checkbox" id="opt-branch" /><span>双路合流追加校验</span></label>
               <label class="check-label"><input type="checkbox" id="opt-all-sent" /><span>输出全部单句</span></label>
               <label class="check-label"><input type="checkbox" id="opt-cleanup" /><span>完成后清理中间缓存</span></label>
             </div>
@@ -826,12 +823,7 @@ export function initExtractView(container, ctx) {
     container.querySelector("#opt-overlap").checked = Boolean(state.options.use_overlap_detector);
     container.querySelector("#opt-singing").checked = Boolean(state.options.use_singing_detector);
 
-    const branchEl = container.querySelector("#opt-branch");
     const allSentEl = container.querySelector("#opt-all-sent");
-    branchEl.checked = Boolean(state.options.branch_validation);
-    branchEl.disabled = !useTarget;
-    branchEl.closest(".check-label")?.classList.toggle("is-disabled", !useTarget);
-
     allSentEl.checked = Boolean(state.options.export_all_sentences);
     allSentEl.disabled = !useTarget;
     allSentEl.closest(".check-label")?.classList.toggle("is-disabled", !useTarget);
@@ -2381,7 +2373,6 @@ export function initExtractView(container, ctx) {
   };
   bindOptCheck("#opt-overlap", "use_overlap_detector");
   bindOptCheck("#opt-singing", "use_singing_detector");
-  bindOptCheck("#opt-branch", "branch_validation");
   bindOptCheck("#opt-all-sent", "export_all_sentences");
   bindOptCheck("#opt-cleanup", "cleanup_work");
 
@@ -2578,7 +2569,6 @@ export function initExtractView(container, ctx) {
     _syncPrefField(prefs, "export_sample_rate", (v) => _normNum(v, lastSyncedPrefs.export_sample_rate));
     _syncPrefField(prefs, "use_overlap_detector", (v) => _normBool(v, true));
     _syncPrefField(prefs, "use_singing_detector", (v) => _normBool(v, true));
-    _syncPrefField(prefs, "branch_validation", (v) => _normBool(v, false));
     _syncPrefField(prefs, "export_all_sentences", (v) => _normBool(v, false));
     _syncPrefField(prefs, "cleanup_work", (v) => _normBool(v, false));
   }

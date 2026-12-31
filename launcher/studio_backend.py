@@ -103,6 +103,8 @@ _APPEARANCE_RANGES = (("panel_opacity", 0.45, 0.96, 0.78), ("bg_blur", 0, 24, 2)
 _FILE_FIELDS = ("audio_file", "text_file", "video_file")
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _STT_LOG_MAX_BYTES = 8 * 1024 * 1024
+_STT_FLUSH_COUNT = 10
+_STT_FLUSH_INTERVAL = 2.0
 _DIRECT_STT_ENGINES = ("whisper_vulkan", "openai_api")
 _REASSIGN_LABELS = {"wrong", "wrong_speaker", "singing", "overlap", "rejected", "skip"}
 
@@ -586,6 +588,16 @@ def _manual_stt_text(review):
 @dataclass(frozen=True, eq=False)
 class _RawSTT:
     force: bool = False
+
+
+@dataclass
+class _STTBatchWrites:
+    deadline: float
+    manifest: dict | None = None
+    count: int = 0
+    manifest_dirty: bool = False
+    feedback_dirty: bool = False
+    timer: threading.Timer | None = None
 
 
 @dataclass(frozen=True)
@@ -1704,6 +1716,7 @@ class StudioBackend:
         self._stt_queue = queue.Queue()
         self._pending_stt: dict[tuple[Path, str], dict[int, _RawSTT]] = {}
         self._effective_stt_pending: dict[tuple[Path, str, int], _EffectiveSTT] = {}
+        self._stt_writes: dict[Path, _STTBatchWrites] = {}
         self._stt_ready = threading.Condition(self.lock)
         self._runtime_switching = False
         self._stt_proc = self._stt_job = self._stt_replies = self._stt_thread = None
@@ -1982,6 +1995,8 @@ class StudioBackend:
 
     def export_theme_preset(self, dest_path: str, data: dict) -> dict:
         dest = _plain_path(_path(dest_path))
+        if dest.suffix.lower() != ".json":
+            raise ValueError("外观预设导出路径必须为 .json 文件")
         with self.lock:
             include = bool(data.get("include_background", True))
             name = data.get("name")
@@ -2162,7 +2177,7 @@ class StudioBackend:
                 self.context, self.install_root, self.inspection = context, root, scan
                 self._verified_python = None
                 if action == "install":
-                    self._plans.pop(root, None)
+                    self._discard_update_plans(root)
             result = {"status": "ready" if context else "needs_setup"}
             if zero_entry:
                 result["zero_model_entry"] = True
@@ -2607,6 +2622,7 @@ class StudioBackend:
             batch = self._batch_dir(resume, output)
             with self.batch_lock:
                 self._ensure_batch_editable(batch)
+                self._flush_stt_batch(batch)
             data = _read_dict(_relative(batch, "batch_state.json"))
             if data.get("status") == "completed":
                 raise ValueError("批次已经完成")
@@ -2817,8 +2833,7 @@ class StudioBackend:
                 request = self._job_request(data, output)
                 if request.get('resume_batch_dir'):
                     batch = Path(request['resume_batch_dir'])
-                    if (any(key[0] == batch for key in self._pending_stt)
-                            or any(key[0] == batch for key in self._effective_stt_pending)):
+                    if self._has_pending_stt(batch):
                         raise BusyError("该批次仍有语音识别任务正在进行，请等待识别完成后再继续未完成批次")
                 else:
                     request['reserved_batch_id'] = new_batch_id()
@@ -3037,6 +3052,7 @@ class StudioBackend:
 
     def batches(self):
         with self.batch_lock:
+            self._flush_all_stt_batches()
             root = self.output_root
             if self._batch_cache_root != root:
                 if self._batch_changes is not None:
@@ -3079,6 +3095,7 @@ class StudioBackend:
             raise ValueError("请选择一个批次或音频目录")
         root.mkdir(parents=True, exist_ok=True)
         with self.batch_lock:
+            self._flush_stt_batch(src)
             in_place = src.parent == root
             if in_place:
                 self._ensure_batch_editable(src)
@@ -3259,11 +3276,93 @@ class StudioBackend:
         return result
 
     def _manifest(self, batch):
-        _relative(batch, manifest_path(batch).name)
+        with self.batch_lock:
+            self._flush_stt_batch(batch)
+            _relative(batch, manifest_path(batch).name)
+            try:
+                return load_batch_manifest(batch)
+            except FileNotFoundError as exc:
+                raise ResourceNotFoundError(str(exc)) from exc
+
+    def _has_pending_stt(self, batch):
+        return (any(key[0] == batch for key in self._pending_stt)
+                or any(key[0] == batch for key in self._effective_stt_pending))
+
+    def _stt_manifest(self, batch):
+        # Only the worker may reuse a mutable manifest, always under batch_lock.
+        writes = self._stt_writes.get(batch)
+        if writes is None:
+            self._stt_writes[batch] = _STTBatchWrites(time.monotonic() + _STT_FLUSH_INTERVAL)
+        elif writes.manifest is not None:
+            return writes.manifest
+        return self._manifest(batch)
+
+    def _stage_stt_change(self, batch, manifest, *, raw):
+        writes = self._stt_writes[batch]
+        writes.manifest = manifest
+        writes.count += 1
+        if raw:
+            writes.manifest_dirty = True
+        else:
+            writes.feedback_dirty = True
+        return writes
+
+    def _timed_stt_flush(self, batch):
+        with self.batch_lock:
+            writes = self._stt_writes.get(batch)
+            if writes is None or writes.timer is not threading.current_thread():
+                return
+            try:
+                self._flush_stt_batch(batch)
+            except Exception:
+                # Keep the pending writes for the next result, external read or shutdown.
+                logging.getLogger(__name__).exception("批次 %s 的转写结果定时保存失败", batch)
+
+    def _flush_stt_batch(self, batch, *, force=True, manifest_only=False):
+        """Called under batch_lock. External readers always force a fresh disk snapshot."""
+        writes = self._stt_writes.get(batch)
+        if writes is None:
+            return
+        pending = self._has_pending_stt(batch)
+        if not writes.count:
+            if not pending:
+                del self._stt_writes[batch]
+            return
+        delay = writes.deadline - time.monotonic()
+        if not force and pending and writes.count < _STT_FLUSH_COUNT and delay > 0:
+            if writes.timer is None:
+                # Recognition of the next sentence may block well past the deadline.
+                writes.timer = threading.Timer(delay, self._timed_stt_flush, args=(batch,))
+                writes.timer.daemon = True
+                writes.timer.start()
+            return
+        if writes.manifest_dirty:
+            _atomic_json(_manifest_output_path(batch), writes.manifest)
+            writes.manifest_dirty = False
+        if manifest_only:
+            return
+        if writes.feedback_dirty:
+            # Review revisions are committed per event. Rebuild feedback from the latest saved reviews.
+            sync_reviews(self.install_root / "logs", batch, writes.manifest)
+        if writes.timer is not None:
+            writes.timer.cancel()
+        if pending:
+            self._stt_writes[batch] = _STTBatchWrites(time.monotonic() + _STT_FLUSH_INTERVAL)
+        else:
+            del self._stt_writes[batch]
+
+    def _flush_all_stt_batches(self):
+        # A failed write in one batch must not skip the others during shutdown.
+        with ExitStack() as flushes:
+            for batch in self._stt_writes:
+                flushes.callback(self._flush_stt_batch, batch)
+
+    def _finish_stt_event(self, batch, event, status, **result):
         try:
-            return load_batch_manifest(batch)
-        except FileNotFoundError as exc:
-            raise ResourceNotFoundError(str(exc)) from exc
+            self._flush_stt_batch(batch, force=False)
+        except Exception as exc:
+            status, result = "error", {"error": str(exc)}
+        self.events.publish("segment_stt", {**event, "status": status, **result})
 
     def _stt_selection(self):
         settings = load_settings()
@@ -3528,7 +3627,7 @@ class StudioBackend:
             return None
 
         with self.batch_lock:
-            manifest = self._manifest(batch)
+            manifest = self._stt_manifest(batch)
             row = locate(manifest)
             if row is None:
                 return
@@ -3548,7 +3647,7 @@ class StudioBackend:
             result = {"error": str(exc)}
         with self.batch_lock:
             self._wait_for_batch_write(batch)
-            manifest = self._manifest(batch)
+            manifest = self._stt_manifest(batch)
             row = locate(manifest)
             if row is None:
                 return
@@ -3556,9 +3655,11 @@ class StudioBackend:
                 row.update(**result, whisper_text=result["text"])
                 (row.get("diagnostics") or {}).pop("llm_correction", None)
             row.pop("stt_pending", None)
-            _atomic_json(_manifest_output_path(batch), manifest)
+            writes = self._stage_stt_change(batch, manifest, raw=True)
             forced_override = force and has_plain_revised
             if (empty_override or auto_override or forced_override) and "error" not in result:
+                # Commit the replacement before clearing the review. Keep feedback on the batch timer.
+                self._flush_stt_batch(batch, manifest_only=True)
                 with review_store.write_lock:
                     annotation = read_review(batch, preserve_fields=True, manifest=manifest)
                     review = annotation.get("reviews", {}).get(str(ordinal), {})
@@ -3576,13 +3677,13 @@ class StudioBackend:
                             del annotation["reviews"][str(ordinal)]
                         annotation["updated_at"] = time.time()
                         write_review(batch, annotation, preserve_fields=True)
+                        writes.feedback_dirty = True
                         event["review_revision"] = annotation["revision"]
             pending = self._pending_stt[batch, relative]
             del pending[ordinal]
             if not pending:
                 del self._pending_stt[batch, relative]
-            self.events.publish("segment_stt", {**event, **result,
-                                                "status": "error" if "error" in result else "done"})
+            self._finish_stt_event(batch, event, "error" if "error" in result else "done", **result)
 
     def _transcribe_effective_audio(self, batch, relative, row, review, queued, ordinal):
         from launcher.audio_export import native_clip
@@ -3644,13 +3745,13 @@ class StudioBackend:
             if self._effective_stt_pending.get(key) is not queued:
                 return
             self._effective_stt_pending.pop(key, None)
-            self.events.publish("segment_stt", {**event, "status": status, **result})
+            self._finish_stt_event(batch, event, status, **result)
 
         def current():
             # Structural edits remap queued ordinals under the same lock.
             if self._effective_stt_pending.get(key) is not queued:
                 return None
-            manifest = self._manifest(batch)
+            manifest = self._stt_manifest(batch)
             rows = manifest["sentences"]
             annotation = read_review(batch, manifest=manifest)
             if 1 <= ordinal <= len(rows) and _row_audio(rows[ordinal - 1]) == relative:
@@ -3676,22 +3777,23 @@ class StudioBackend:
                 return
             with self.batch_lock:
                 self._wait_for_batch_write(batch)
-                latest = current()
-                if latest is None:
-                    return
-                if "error" in result:
-                    finish("error", **result)
-                    return
-                manifest, annotation, _, review = latest
-                review[target] = result["text"]
-                review.update(language=result.get("language"), language_sig=queued.edit_sig, stt_edit_sig=queued.edit_sig)
-                if target == "partial_text":
-                    review.update(partial_texts=result["partial_texts"], partial_stt_auto=True)
-                else:
-                    review["boundary_stt_auto"] = True
-                annotation["updated_at"] = time.time()
-                write_review(batch, annotation)
-                sync_reviews(self.install_root / "logs", batch, manifest, annotation["reviews"])
+                with review_store.write_lock:
+                    latest = current()
+                    if latest is None:
+                        return
+                    if "error" in result:
+                        finish("error", **result)
+                        return
+                    manifest, annotation, _, review = latest
+                    review[target] = result["text"]
+                    review.update(language=result.get("language"), language_sig=queued.edit_sig, stt_edit_sig=queued.edit_sig)
+                    if target == "partial_text":
+                        review.update(partial_texts=result["partial_texts"], partial_stt_auto=True)
+                    else:
+                        review["boundary_stt_auto"] = True
+                    annotation["updated_at"] = time.time()
+                    write_review(batch, annotation)
+                    self._stage_stt_change(batch, manifest, raw=False)
                 finish("done", review_revision=annotation["revision"], language_sig=queued.edit_sig,
                        stt_edit_sig=queued.edit_sig, **result)
         except Exception as exc:
@@ -3722,6 +3824,7 @@ class StudioBackend:
                                 pending.pop(ordinal)
                                 if not pending:
                                     del self._pending_stt[key]
+                                self._flush_stt_batch(batch, force=False)
                 else:
                     self._stt_effective_segment(batch, relative, **task[2])
             except Exception as exc:
@@ -3828,6 +3931,7 @@ class StudioBackend:
                 self._queue_raw_stt(batch, audio, index, force=queued.force)
             else:
                 self._schedule_effective_stt(batch, audio, index, queued)
+        self._flush_stt_batch(batch, force=False)
 
     def _ensure_batch_transcribable(self, batch):
         with self.lock:
@@ -4238,6 +4342,7 @@ class StudioBackend:
         with self.batch_lock, review_store.write_lock:
             batch = self._batch_dir(identifier)
             self._ensure_batch_editable(batch, ordinal_write=True)
+            manifest = self._manifest(batch)
             existing_annotation = read_review(batch)
             if "base_revision" in data:
                 base_revision = data["base_revision"]
@@ -4248,7 +4353,6 @@ class StudioBackend:
                     raise ReviewConflictError(current_revision)
             raw = _object(data.get("reviews"), "reviews")
             reviews = _desktop_annotation({"reviews": raw})["reviews"]
-            manifest = self._manifest(batch)
             if manifest is not None:
                 validate_annotation_audio(manifest, existing_annotation)
             if raw:
@@ -4524,6 +4628,7 @@ class StudioBackend:
         with self.batch_lock:
             batch = self._batch_dir(identifier)
             self._ensure_batch_editable(batch, structural=True)
+            self._flush_stt_batch(batch)
             stack = self._batch_undo_stacks.get(str(batch.resolve()))
             if op_id is not _UNSET_OP_ID and (not stack or op_id != stack[-1].op_id):
                 raise ReviewConflictError(read_review(batch).get("revision", 0), "撤销记录已变化，请刷新后再试")
@@ -5599,7 +5704,12 @@ class StudioBackend:
             with self.lock:
                 self._activity = None
 
-    def check_updates(self):
+    def _discard_update_plans(self, root):
+        for repair in (False, True):
+            self._plans.pop((root, repair), None)
+
+    def check_updates(self, *, allow_repair: bool = False):
+        allow_repair = bool(allow_repair)
         manifest = fetch_remote_manifest()
         with self.lock:
             if self._checking_updates or self._activity in ("update", "runtime_switch", "install"):
@@ -5607,13 +5717,16 @@ class StudioBackend:
             root = self.install_root
             self._checking_updates = True
         try:
-            plan = compute_update_plan(root, manifest)
+            plan = compute_update_plan(root, manifest, allow_repair=allow_repair)
             with self.lock:
-                self._plans[root] = plan
+                self._plans[root, allow_repair] = plan
         finally:
             with self.lock:
                 self._checking_updates = False
-        return {"has_update": plan.has_update, "is_newer_version": plan.is_newer_version,
+        repair_verified = allow_repair and int(plan.remote_build or 0) >= int(plan.current_build or 0)
+        return {"repair_mode": allow_repair, "repair_verified": repair_verified,
+                "repair_skip_reason": "远端清单版本低于本地，未执行完整性校验" if allow_repair and not repair_verified else "",
+                "has_update": plan.has_update, "is_newer_version": plan.is_newer_version,
                 "has_code_update": plan.has_code_update, "runtime_compat": plan.runtime_compat,
                 "runtime_migration": asdict(plan.runtime_migration) if plan.runtime_migration else None,
                 "runtime_download_bytes": plan.runtime_download_bytes,
@@ -5637,7 +5750,7 @@ class StudioBackend:
     def _refresh_runtime(self, root):
         with self.lock:
             self._verified_python = None
-            self._plans.pop(root, None)
+            self._discard_update_plans(root)
             self.inspection = {}
             previous = self.context
         python = InstallLayout(root).python
@@ -5654,14 +5767,16 @@ class StudioBackend:
             self.context, self.inspection = context, scan
 
     def apply_updates(self, data):
+        data = data or {}
+        allow_repair = bool(data.get("allow_repair", False))
         apply_runtime_migration = bool(data.get("apply_runtime_migration", False))
 
         def run(report):
             with self.lock:
                 root = self.install_root
-                plan = self._plans.pop(root, None)
-            if plan is None:
-                plan = compute_update_plan(root, fetch_remote_manifest())
+                plan = self._plans.pop((root, allow_repair), None)
+            if plan is None or plan.current_build != local_version_info(root)["build"]:
+                plan = compute_update_plan(root, fetch_remote_manifest(), allow_repair=allow_repair)
             migrate = apply_runtime_migration and plan.runtime_migration is not None
             if not plan.has_code_update and not migrate:
                 return {"updated_files": 0, "version": plan.current_version}
@@ -5669,6 +5784,8 @@ class StudioBackend:
                 if plan.runtime_migration.driver_warning:
                     raise RuntimeError(plan.runtime_migration.driver_warning)
                 self._pause_runtime_worker()
+            with self.lock:
+                self._discard_update_plans(root)
             result = apply_update_plan(root, plan, reporter=report, apply_runtime_migration=apply_runtime_migration)
             if result.get("runtime_migrated"):
                 self._refresh_runtime(root)
@@ -5689,7 +5806,7 @@ class StudioBackend:
 
             with self.lock:
                 root = self.install_root
-                plan = self._plans.get(root)
+                plan = self._plans.get((root, False)) or self._plans.get((root, True))
             compat = inspect_installed_runtime(root)
             resolved = compat["recommended_profile"] if target == "auto" else target
             warning = compat.get("driver_warning") if resolved == compat["recommended_profile"] else ""
@@ -5727,8 +5844,14 @@ class StudioBackend:
                 self._stt_queue.put(None)
             if self._batch_changes is not None:
                 self._batch_changes.close()
+            try:
+                self._flush_all_stt_batches()
+            except OSError:
+                logging.getLogger(__name__).exception("保存转写结果失败，等待后台任务退出后重试")
         with self.lock:
             threads = {self._reader, self._background, self._corpus_thread, self._stt_thread}
         for thread in threads:
             if thread and thread.is_alive() and thread != threading.current_thread():
                 thread.join()
+        with self.batch_lock:
+            self._flush_all_stt_batches()

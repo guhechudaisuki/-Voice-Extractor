@@ -11,17 +11,18 @@ from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 
-from extractor.nextgen.bootstrap_bank import BootstrapVector, independent_vectors
+from extractor.nextgen.bootstrap_bank import BootstrapVector, independent_vectors, load, merge_profile, save
 from extractor.nextgen.bootstrap_training import collect_vectors
 from extractor.nextgen.candidate_topology import CandidateTopology
 from extractor.nextgen.cluster_gate import apply_cluster_gate
 from extractor.nextgen.cluster_reporting import summarize
 from extractor.nextgen.cluster_runtime import ClusterAnalyzer
-from extractor.nextgen.embedding_cache import EmbeddingCache
+from extractor.nextgen.embedding_cache import EmbeddingCache, cache_key
 from extractor.nextgen.episode_manifold import Anchor, EpisodeManifold
 from extractor.nextgen.feature_pyramid import pyramid_spans
 from extractor.nextgen.identity_cluster import AssignResult, Cluster, TargetProfile, TurnEvidence, assign_target
 from extractor.nextgen.identity_trajectory import IdentityTrajectory
+from extractor.nextgen.quality_fusion import estimate_noise_floor, measure_quality, quality_weights
 from extractor.nextgen.scene_dialogue import SceneDialogue
 from extractor.nextgen.speaker_discovery import discover_episode_speakers, select_pure_seeds
 from extractor.nextgen.temporal_mining import TemporalMiner
@@ -72,11 +73,80 @@ def _four_view_case(require_dominant):
 def _stage_backends():
     return patch.dict(sys.modules, {
         "torch": SimpleNamespace(Tensor=np.ndarray), "torchaudio": SimpleNamespace(),
-        "soundfile": SimpleNamespace(), "extractor.filters": Mock(), "extractor.speaker": Mock(),
+        "soundfile": SimpleNamespace(), "extractor.filters": Mock(),
+        "extractor.speaker": Mock(DualSpeakerVerifier=Mock, SpeakerMatchProfile=Mock),
     })
 
 
 class NextGenInvariants(unittest.TestCase):
+    def test_continuous_shout_uses_episode_silence_even_between_loud_neighbors(self):
+        wave = np.zeros(2 * 16000, dtype=np.float32)
+        wave[6400:19200] = 1.  # Loud speech immediately before and after the shout.
+        wave[8000:17600] = np.sin(2 * np.pi * 200 * np.arange(9600) / 16000)
+        local = measure_quality(wave, .5, 1.1)
+        corrected = measure_quality(wave, .5, 1.1, noise_floor=estimate_noise_floor(wave))
+        self.assertLess(local["snr_db"], 1.)
+        self.assertGreater(corrected["snr_db"], 30.)
+        self.assertEqual(corrected["voiced_fraction"], local["voiced_fraction"])
+        self.assertGreater(quality_weights(corrected)["primary"], quality_weights(local)["primary"])
+        self.assertEqual(measure_quality(wave, 0., 2., noise_floor=.1), measure_quality(wave, 0., 2.))
+
+    def test_bootstrap_bank_round_trips_mixed_character_vectors_and_legacy_files(self):
+        legacy = BootstrapVector("a" * 64, 0., 1., 1., TARGET, TARGET, .9, (("c" * 64, 1., 2.),))
+        recent = BootstrapVector("b" * 64, 0., 1., 1., OTHER, THIRD, .8, anime_char=3. * TARGET)
+        profile = replace(PROFILE, anime_char_centroid=TARGET)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "bank.npz"
+            save(path, [legacy], source_ids=[legacy.source_sha256], context={"role": "target"})
+            with np.load(path, allow_pickle=False) as payload:
+                self.assertNotIn("anime_char", payload.files)
+                self.assertNotIn("has_anime_char", payload.files)
+            meta, (old,) = load(path, profile=profile)
+            self.assertEqual(meta["context"], {"role": "target"})
+            self.assertIsNone(old.anime_char)
+            self.assertEqual(old.supports, legacy.supports)
+
+            save(path, [recent, old], source_ids=[legacy.source_sha256, recent.source_sha256])
+            _, (missing, present) = load(path, profile=profile)
+            self.assertIsNone(missing.anime_char)
+            np.testing.assert_allclose(present.anime_char, TARGET)
+            with self.assertLogs("extractor.nextgen.bootstrap_bank", level="WARNING"):
+                self.assertEqual(load(path, profile=replace(profile, anime_char_centroid=TARGET[:2])), ({}, []))
+            with np.load(path, allow_pickle=False) as payload:
+                arrays = dict(payload)
+            arrays["anime_char"][0, 0] = np.nan
+            np.savez(path, **arrays)
+            with self.assertLogs("extractor.nextgen.bootstrap_bank", level="WARNING"):
+                self.assertEqual(load(path), ({}, []))
+
+    def test_bank_merge_keeps_user_anchor_and_filters_character_drift_from_all_views(self):
+        profile = replace(PROFILE, anime_char_centroid=TARGET, anime_char_reference_floor=.65)
+        first = BootstrapVector("a" * 64, 0., 2., 2., OTHER, THIRD, anime_char=_voice(.6))
+        second = BootstrapVector("b" * 64, 0., 1., 1., THIRD, OTHER, anime_char=TARGET)
+        legacy = BootstrapVector("c" * 64, 0., 1., 1., OTHER, OTHER)
+        drift = BootstrapVector("d" * 64, 0., 12., 12., -TARGET, -TARGET, anime_char=_voice(.4))
+        merged = merge_profile(profile, [first, second, legacy, drift])
+        for center, bank in ((merged.primary_centroid, 3 * OTHER + THIRD),
+                             (merged.secondary_centroid, 2 * THIRD + 2 * OTHER),
+                             (merged.anime_char_centroid, 2 * _voice(.6) + TARGET)):
+            expected = .7 * TARGET + .3 * bank / np.linalg.norm(bank)
+            np.testing.assert_allclose(center, expected / np.linalg.norm(expected), atol=1e-7)
+        self.assertIs(merge_profile(profile, [drift]), profile)
+        self.assertIs(merge_profile(profile, [legacy]).anime_char_centroid, TARGET)
+        with self.assertRaises(ValueError):
+            merge_profile(profile, [first], bank_weight=.51)
+
+    def test_collected_character_drift_cannot_expand_the_target_profile(self):
+        profile = replace(PROFILE, anime_char_centroid=TARGET, anime_char_reference_floor=.65)
+        turn = _turn(0, _voice(.9), anime_char=_voice(.4))
+        target = _cluster(7, (0,), turn.primary, is_target=True)
+        result = AssignResult((target,), 7, (True,), (7,), "target_cluster_found")
+        vectors, audit = collect_vectors(_analyzer(profile), [turn], result)
+        self.assertTrue(audit["qualified"])
+        vector, = vectors
+        np.testing.assert_array_equal(vector.anime_char, turn.anime_char)
+        self.assertIs(merge_profile(profile, vectors), profile)
+
     def test_discovery_carves_track2_masks_in_order(self):
         # Import the stage without its model backends. The actual crop and audit run on NumPy PCM.
         with _stage_backends():
@@ -104,13 +174,12 @@ class NextGenInvariants(unittest.TestCase):
             clean,  # Edge contact and a different episode's support are both safe.
         )
         with _stage_backends():
-            from importlib import import_module
             from extractor import pipeline_common as common
             from extractor.stages import dual_track, s03_guards
             from extractor.stages.s05_identity import IdentityInput
 
             pipeline = s03_guards.S03GuardsMethods()
-            pipeline.options = common.PipelineOptions(branch_validation=True, user_excluded_spans=((4.5, 5.),))
+            pipeline.options = common.PipelineOptions(user_excluded_spans=((4.5, 5.),))
             pipeline._last_episode_cross_vectors = pending
             pipeline._direct_identity_blocks = ((6.5, 7.),)
             pipeline._stage_audit, pipeline._cluster_report = {}, None
@@ -120,13 +189,9 @@ class NextGenInvariants(unittest.TestCase):
             value = IdentityInput(pipeline, np.zeros(7 * 16000), [], [], None, None, [], [], Path("stem.wav"),
                                   [], [], Path("raw.wav"), source, "job", common._noop_progress)
             guide = SimpleNamespace(aligned=True, overlapping_speech_spans=lambda: [])
-            # A previous sys.modules patch can leave a stale module on the parent package.
-            assembly = import_module("extractor.utterance_assembly")
             # Track two supplies a physical veto even when no cue survives for a second analyzer.
-            with patch.object(dual_track.ContinuousIdentityStage, "run", return_value=dual_track.IdentityOutput([], None)), \
-                    patch.object(assembly, "gap_verifier") as gap_verifier:
+            with patch.object(dual_track.ContinuousIdentityStage, "run", return_value=dual_track.IdentityOutput([], None)):
                 dual_track.run_tracks(value, guide, [], precomputed_cue_spans=[], track2_extra_overlap=[TimeSpan(1., 2.)])
-                gap_verifier.assert_called_once()
         self.assertEqual(pipeline._last_episode_cross_vectors, (clean,))
 
     def test_anime_profile_skips_short_references_without_reindexing_other_views(self):
@@ -209,8 +274,13 @@ class NextGenInvariants(unittest.TestCase):
                               .06, (), None)
         miner.clean["0"] = [[0., 3.]]
         miner.local["0"] = [*rows, dict(whole, scale="meso", span=[2., 3.])]
-        miner._collect_prototypes()
+        analyzer.anime_cache = EmbeddingCache(Path("."), enabled=False)
+        key = cache_key(analyzer.source_hash, 2., 3., analyzer.anime_hash)
+        analyzer.anime_cache.put_many([(key, (OTHER, THIRD))])
+        with patch.object(analyzer, "embed_anime", side_effect=AssertionError("Unexpected anime inference")):
+            miner._collect_prototypes()
         self.assertEqual([(v.start, v.end) for v in miner.prototypes], [(2., 3.)])
+        np.testing.assert_array_equal(miner.prototypes[0].anime_char, OTHER)
 
         excluded = dict(whole, span=[1., 1.5], scale="micro", accepted=False, micro_state="uncertain",
                         identity_evidence={"exclusion_evidence": {"conflict": True}})
@@ -277,6 +347,10 @@ class NextGenInvariants(unittest.TestCase):
         self.assertTrue(miner.manifold.same_va_evidence(views)["conflict"])
         with patch.object(analyzer, "embed_anime", return_value=(OTHER, TARGET)):
             own, = miner._check([(0., 3.)], analyzer.profile, scene=True)
+            bank = [BootstrapVector("b" * 64, 0., 3., 3., TARGET, TARGET, anime_char=_voice(.8))]
+            expanded, = miner._check([(0., 3.)], merge_profile(analyzer.profile, bank), strict=True)
+            self.assertGreater(expanded["anime_char_score"], own["anime_char_score"])
+            self.assertEqual(miner._anime_scores(0., 3.)[0], own["anime_char_score"])
         self.assertFalse(own["identity_evidence"]["same_va"]["active"])
         legacy = replace(result, diagnostics={"qualified_cluster_ids": [7, 9]})
         fallback = TemporalMiner(analyzer, turns, legacy, .06, (), None)

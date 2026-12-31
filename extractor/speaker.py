@@ -18,7 +18,9 @@ import torchaudio
 
 from .config import CAMPLUS_MODEL, SV_CODE, SV_MODEL, WAVLM_SV_MODEL, WESPEAKER_MODEL
 from .audio import load_mono
-from .model_pool import is_memory_error, is_ort_fallback_error, pooled_encoder
+from .model_pool import (ModelPool, adaptive_batch_size, batch_size_for_length, is_memory_error,
+                         is_ort_fallback_error, onnx_primary_provider, pooled_encoder, reduced_batch_budget,
+                         run_single_onnx_cpu, run_single_torch_cpu)
 from .feature_bus import shared_fbank, shared_fbank_centered
 from .types import TimeSpan
 
@@ -383,6 +385,21 @@ def _checked_torch_batch(model, owner, device, label, inputs, *, forward, single
     return embeddings, device
 
 
+def _torch_embedding_batch(model, owner, device, label, inputs, *, forward, single_input):
+    def checked(target):
+        return _checked_torch_batch(model, owner, target, label, inputs,
+                                    forward=forward, single_input=single_input)
+
+    try:
+        return checked(device)
+    except Exception as error:
+        if device.type != "cuda" or getattr(owner, "_force_cpu_fallback", False) or not is_memory_error(error):
+            raise
+        if len(inputs[0]) > 1:
+            return None, device
+    return run_single_torch_cpu(model, device, label, lambda cpu: checked(cpu)[0], owner=owner)
+
+
 def _embed_fbank_batches(model, device, waveforms, fbank, batch_size, progress, *,
                          owner=None, model_name: str = ""):
     """Batch identical fbank shapes and return vectors in waveform order."""
@@ -410,20 +427,32 @@ def _embed_fbank_batches(model, device, waveforms, fbank, batch_size, progress, 
         groups.setdefault(feature.shape[0], []).append((index, feature))
 
     output = [None] * len(waveforms)
-    batch_size = max(1, batch_size)
+    base_step = owner._default_batch_size() if batch_size is None else max(1, int(batch_size))
     completed = 0
     with torch.inference_mode():
-        for frames in sorted(groups):
+        for frames in sorted(groups, reverse=True):
+            step = base_step
+            if batch_size is None and run_device.type == "cuda":
+                step = batch_size_for_length(step, frames, getattr(owner, "_oom_frame_budget", None))
             group = groups[frames]
-            for offset in range(0, len(group), batch_size):
-                batch = group[offset:offset + batch_size]
+            offset = 0
+            while offset < len(group):
+                batch = group[offset:offset + step]
                 features_cpu = torch.stack([feature for _, feature in batch]).float().contiguous()
-                embeddings, run_device = _checked_torch_batch(
+                embeddings, run_device = _torch_embedding_batch(
                     model, owner, run_device, label, (features_cpu,), forward=model,
                     single_input=lambda i: (features_cpu[i:i + 1].contiguous(),),
                 )
+                del features_cpu
+                if embeddings is None:
+                    step = ModelPool._halve_cuda_batch(len(batch), label)
+                    if batch_size is None:
+                        owner._oom_frame_budget = reduced_batch_budget(
+                            getattr(owner, "_oom_frame_budget", None), step, frames)
+                    continue
                 for (index, _), embedding in zip(batch, embeddings):
                     output[index] = embedding
+                offset += len(batch)
                 completed += len(batch)
                 if progress is not None:
                     progress(completed, len(waveforms))
@@ -448,6 +477,9 @@ class SpeakerVerifier:
         self.model = model.float().eval().to(self.device)
         configure_cache(self, SV_MODEL)
 
+    def _default_batch_size(self) -> int:
+        return adaptive_batch_size(self.device, 48, tier_8gb=96, tier_16gb=160, tier_24gb=256)
+
     def close(self) -> None:
         if hasattr(self, "model"):
             del self.model
@@ -459,7 +491,7 @@ class SpeakerVerifier:
     def _embeddings_from_waveforms(
         self,
         waveforms: Sequence[torch.Tensor],
-        batch_size: int = 48,
+        batch_size: int | None = None,
         progress: Callable[[int, int], None] | None = None,
     ) -> torch.Tensor:
         def feature(waveform):
@@ -638,6 +670,9 @@ class CAMPlusVerifier:
         self.model = model.float().eval().to(self.device)
         configure_cache(self, CAMPLUS_MODEL)
 
+    def _default_batch_size(self) -> int:
+        return adaptive_batch_size(self.device, 64, tier_8gb=128, tier_16gb=192, tier_24gb=256)
+
     def close(self) -> None:
         if hasattr(self, "model"):
             del self.model
@@ -649,7 +684,7 @@ class CAMPlusVerifier:
     def _embeddings_from_waveforms(
         self,
         waveforms: Sequence[torch.Tensor],
-        batch_size: int = 64,
+        batch_size: int | None = None,
         progress: Callable[[int, int], None] | None = None,
     ) -> torch.Tensor:
         def feature(waveform):
@@ -788,6 +823,9 @@ class WavLMSpeakerVerifier:
         ).float().eval().to(self.device)
         configure_cache(self, active_speaker_path(WAVLM_SV_MODEL))
 
+    def _default_batch_size(self) -> int:
+        return adaptive_batch_size(self.device, 16, tier_8gb=32, tier_16gb=48, tier_24gb=64)
+
     def close(self) -> None:
         if hasattr(self, "model"):
             del self.model
@@ -799,17 +837,18 @@ class WavLMSpeakerVerifier:
     def _embeddings_from_waveforms(
         self,
         waveforms: Sequence[torch.Tensor],
-        batch_size: int = 16,
+        batch_size: int | None = None,
         progress: Callable[[int, int], None] | None = None,
     ) -> torch.Tensor:
         if not waveforms:
             return torch.empty((0, 0))
-        prepared: list[torch.Tensor] = []
-        for waveform in waveforms:
+        # Cache-free callers must also keep the scalar padding contract.
+        by_length: dict[int, list[tuple[int, torch.Tensor]]] = {}
+        for index, waveform in enumerate(waveforms):
             value = _sanitize_waveform_for_embedding(waveform)
             if value.numel() < 8000:
                 value = F.pad(value, (0, 8000 - value.numel()))
-            prepared.append(value)
+            by_length.setdefault(value.numel(), []).append((index, value))
 
         def extract(batch):
             inputs = self.feature_extractor(
@@ -826,18 +865,39 @@ class WavLMSpeakerVerifier:
             return self.model(input_values=input_values, attention_mask=attention_mask).embeddings
 
         run_device = _torch_embedding_device(self, self.model, self.device)
-        output: list[torch.Tensor] = []
+        if batch_size is None:
+            resolved = self._default_batch_size()
+            budget_seconds = adaptive_batch_size(run_device, 48, tier_8gb=96, tier_16gb=144, tier_24gb=192)
+        else:
+            resolved = max(1, int(batch_size))
+        output = [None] * len(waveforms)
         completed = 0
-        for offset in range(0, len(prepared), max(1, batch_size)):
-            batch = prepared[offset : offset + max(1, batch_size)]
-            embeddings, run_device = _checked_torch_batch(
-                self.model, self, run_device, type(self).__name__, extract(batch),
-                forward=forward, single_input=lambda i: extract([batch[i]]),
-            )
-            output.extend(embeddings)
-            completed += len(batch)
-            if progress is not None:
-                progress(completed, len(prepared))
+        for length, prepared in sorted(by_length.items(), reverse=True):
+            step = resolved
+            if batch_size is None:
+                step = batch_size_for_length(step, length, budget_seconds * 16000)
+                if run_device.type == "cuda":
+                    step = batch_size_for_length(step, length, getattr(self, "_oom_sample_budget", None))
+            offset = 0
+            while offset < len(prepared):
+                rows = prepared[offset:offset + step]
+                batch = [wave for _, wave in rows]
+                embeddings, run_device = _torch_embedding_batch(
+                    self.model, self, run_device, type(self).__name__, extract(batch),
+                    forward=forward, single_input=lambda i: extract([batch[i]]),
+                )
+                if embeddings is None:
+                    step = ModelPool._halve_cuda_batch(len(batch), type(self).__name__)
+                    if batch_size is None:
+                        self._oom_sample_budget = reduced_batch_budget(
+                            getattr(self, "_oom_sample_budget", None), step, length)
+                    continue
+                for (index, _), embedding in zip(rows, embeddings):
+                    output[index] = embedding
+                offset += len(batch)
+                completed += len(batch)
+                if progress is not None:
+                    progress(completed, len(waveforms))
         return torch.stack(output)
 
     def _embedding_from_waveform(self, waveform: torch.Tensor) -> torch.Tensor:
@@ -934,7 +994,8 @@ class WeSpeakerVerifier:
         options.intra_op_num_threads = max(1, min(4, (torch.get_num_threads() or 1)))
         options.log_severity_level = 3
         options.enable_mem_pattern = False
-        self._options = options
+        self._model_path = WESPEAKER_MODEL
+        self._sess_options = options
         self._cpu_session = None
         self._force_cpu_fallback = False
         self._cuda_provider_options = {
@@ -947,40 +1008,56 @@ class WeSpeakerVerifier:
             providers.insert(0, ("CUDAExecutionProvider", self._cuda_provider_options))
         try:
             self.session = onnxruntime.InferenceSession(
-                str(WESPEAKER_MODEL), sess_options=options, providers=providers)
+                str(self._model_path), sess_options=self._sess_options, providers=providers)
         except Exception as exc:
             if len(providers) == 1 or is_memory_error(exc):
                 raise
-            self.session = onnxruntime.InferenceSession(
-                str(WESPEAKER_MODEL), sess_options=options, providers=["CPUExecutionProvider"])
+            self.session = self._new_cpu_session()
             self._force_cpu_fallback = True
             LOGGER.warning("WeSpeaker CUDA 会话初始化异常，永久切换至 CPU：%s", exc)
-        self.device = self._primary_provider()
+        self.device = self._ensure_provider()
         if cuda_requested and self.device != "CUDAExecutionProvider" and not self._force_cpu_fallback:
             self._force_cpu_fallback = True
             LOGGER.warning("WeSpeaker 初始化时 ORT 未启用 CUDA，永久切换至 CPU")
-        configure_cache(self, WESPEAKER_MODEL)
+        configure_cache(self, self._model_path)
         self.input_name = self.session.get_inputs()[0].name
         self.output_name = self.session.get_outputs()[0].name
 
+    def _default_batch_size(self) -> int:
+        return adaptive_batch_size(self.device, 64, tier_8gb=128, tier_16gb=192, tier_24gb=256)
+
     def _primary_provider(self) -> str:
-        provider = self.session.get_providers()[0]
-        return provider[0] if isinstance(provider, tuple) else provider
+        return onnx_primary_provider(self.session)
+
+    def _ensure_provider(self) -> str:
+        provider = self._primary_provider()
+        if provider:
+            return provider
+        LOGGER.warning("WeSpeaker 的 ORT 会话已失效，重新创建 CPU 会话")
+        self.cpu_fallback()
+        return self.device
+
+    def _new_cpu_session(self):
+        import onnxruntime
+        session = onnxruntime.InferenceSession(
+            str(self._model_path), sess_options=self._sess_options, providers=["CPUExecutionProvider"])
+        if onnx_primary_provider(session) != "CPUExecutionProvider":
+            raise RuntimeError(f"WeSpeaker 无法创建 CPU 会话：{self._model_path}")
+        return session
 
     def _get_cpu_session(self):
         if self._primary_provider() == "CPUExecutionProvider":
             return self.session
         if self._cpu_session is None:
-            import onnxruntime
-            self._cpu_session = onnxruntime.InferenceSession(
-                str(WESPEAKER_MODEL), sess_options=self._options, providers=["CPUExecutionProvider"])
+            self._cpu_session = self._new_cpu_session()
         return self._cpu_session
 
     def cpu_fallback(self) -> None:
-        self.session = self._get_cpu_session()
-        # The pool may later migrate this primary session after a transient OOM.
+        # set_providers can destroy the primary session before raising. Only the
+        # separate CPU retry session, if any, is safe to promote here.
+        self.session = self._cpu_session if self._cpu_session is not None else self._new_cpu_session()
         self._cpu_session = None
-        self.device = self._primary_provider()
+        self.device = "CPUExecutionProvider"
 
     def run_features_cpu(self, batch: np.ndarray) -> np.ndarray:
         return self._get_cpu_session().run([self.output_name], {self.input_name: batch})[0]
@@ -1021,7 +1098,7 @@ class WeSpeakerVerifier:
         )
         return features - features.mean(dim=0, keepdim=True)
 
-    def _window_embeddings(self, waveforms, batch_size=64, progress=None):
+    def _window_embeddings(self, waveforms, batch_size: int | None = None, progress=None):
         windows, ranges = [], []
         for waveform in waveforms:
             start = len(windows)
@@ -1030,7 +1107,7 @@ class WeSpeakerVerifier:
         return self._encode_windows(windows, batch_size=batch_size, progress=progress), ranges
 
     @cached_batch
-    def _encode_windows(self, waveforms, batch_size=64, progress=None):
+    def _encode_windows(self, waveforms, batch_size: int | None = None, progress=None):
         return self._window_embeddings_uncached(waveforms, batch_size=batch_size, progress=progress)[0]
 
     def _checked_window_batch(self, batch: np.ndarray) -> torch.Tensor:
@@ -1042,11 +1119,11 @@ class WeSpeakerVerifier:
                                                input_shape=batch.shape)
             raise _InvalidEmbeddingError(f"WeSpeaker 声纹无效：{detail}")
 
-        provider = self._primary_provider()
+        provider = self._ensure_provider()
         if provider != "CPUExecutionProvider" and not getattr(self, "_force_cpu_fallback", False):
             try:
                 embeddings = self.session.run([self.output_name], {self.input_name: batch})[0]
-                actual_provider = self._primary_provider()
+                actual_provider = self._ensure_provider()
                 if actual_provider != "CUDAExecutionProvider":
                     self.device = actual_provider
                     self._force_cpu_fallback = True
@@ -1068,7 +1145,7 @@ class WeSpeakerVerifier:
     def _window_embeddings_uncached(
         self,
         waveforms: Sequence[torch.Tensor],
-        batch_size: int = 64,
+        batch_size: int | None = None,
         progress: Callable[[int, int], None] | None = None,
     ) -> tuple[torch.Tensor, list[tuple[int, int]]]:
         features: list[torch.Tensor] = []
@@ -1084,15 +1161,34 @@ class WeSpeakerVerifier:
         groups: dict[int, list[int]] = {}
         for index, feature in enumerate(features):
             groups.setdefault(feature.shape[0], []).append(index)
+        base_step = self._default_batch_size() if batch_size is None else max(1, int(batch_size))
         completed = 0
-        for frame_count in sorted(groups):
+        for frame_count in sorted(groups, reverse=True):
+            step = base_step
+            if batch_size is None and self._primary_provider() == "CUDAExecutionProvider":
+                step = batch_size_for_length(step, frame_count, getattr(self, "_oom_frame_budget", None))
             indexes = groups[frame_count]
-            for offset in range(0, len(indexes), max(1, batch_size)):
-                batch_indexes = indexes[offset : offset + max(1, batch_size)]
+            offset = 0
+            while offset < len(indexes):
+                batch_indexes = indexes[offset:offset + step]
                 batch = torch.stack([features[index] for index in batch_indexes]).numpy()
-                values = self._checked_window_batch(batch)
+                try:
+                    values = self._checked_window_batch(batch)
+                except Exception as exc:
+                    if not is_memory_error(exc) or self._primary_provider() != "CUDAExecutionProvider":
+                        raise
+                    values = None
+                if values is None and len(batch_indexes) > 1:
+                    step = ModelPool._halve_cuda_batch(len(batch_indexes), "WeSpeaker")
+                    if batch_size is None:
+                        self._oom_frame_budget = reduced_batch_budget(
+                            getattr(self, "_oom_frame_budget", None), step, frame_count)
+                    continue
+                if values is None:
+                    values = run_single_onnx_cpu(self, lambda: self._checked_window_batch(batch))
                 for index, value in zip(batch_indexes, values):
                     output[index] = value
+                offset += len(batch_indexes)
                 completed += len(values)
                 if progress is not None:
                     progress(completed, len(features))
@@ -1103,7 +1199,7 @@ class WeSpeakerVerifier:
     def embeddings_from_waveforms(
         self,
         waveforms: Sequence[torch.Tensor],
-        batch_size: int = 64,
+        batch_size: int | None = None,
         progress: Callable[[int, int], None] | None = None,
     ) -> torch.Tensor:
         window_embeddings, ranges = self._window_embeddings(

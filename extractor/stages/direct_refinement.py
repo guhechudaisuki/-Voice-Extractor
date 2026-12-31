@@ -503,8 +503,8 @@ def refine_direct_selections(
         if len(pending) < 2:
             return
         waves = [item[2] for item in pending]
-        p_embs = verifier.primary._embeddings_from_waveforms(waves, batch_size=24)
-        s_embs = verifier.secondary._embeddings_from_waveforms(waves, batch_size=24)
+        p_embs = verifier.primary._embeddings_from_waveforms(waves)
+        s_embs = verifier.secondary._embeddings_from_waveforms(waves)
         for (key, rms, _), p_emb, s_emb in zip(pending, p_embs, s_embs):
             span_cache[key] = _build_span_result(rms, p_emb, s_emb)
 
@@ -1715,7 +1715,7 @@ def refine_direct_selections(
             hydrate_plan.append((cand, whole_idx, win_indices))
         if hydrate_plan:
             embs = torch.as_tensor(
-                verifier.primary._embeddings_from_waveforms(wave_batch, batch_size=24),
+                verifier.primary._embeddings_from_waveforms(wave_batch),
                 dtype=torch.float32,
             )
             centroid_t = torch.as_tensor(profile.primary.centroid, dtype=torch.float32)

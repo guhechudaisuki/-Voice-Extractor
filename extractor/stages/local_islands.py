@@ -79,7 +79,7 @@ class LocalIslandsMethods:
                 for _cand, _span, wave, starts in eligible_items
                 for pos in starts
             ]
-            batched_scores = self._score_local_windows(loaded, flat_waves, batch_size=32)
+            batched_scores = self._score_local_windows(loaded, flat_waves, batch_size=None)
 
         accepted_count = 0
         cursor = 0
