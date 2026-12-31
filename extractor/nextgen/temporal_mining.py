@@ -14,7 +14,7 @@ from .episode_manifold import Anchor, EpisodeManifold
 from .identity_cluster import UNION_STRONG_PRIMARY, UNION_STRONG_SECONDARY, Cluster, cohort_as_norm_z, profile_score
 from .scene_dialogue import SceneDialogue
 from .feature_pyramid import MIN_MICRO_SECONDS, pyramid_spans
-from .temporal_prefetch import window_quality
+from .temporal_prefetch import has_target_support, prefetch_missing_turn, window_quality
 from ..recall import subtract_intervals
 from ..sentence_policy import positive_conflict
 
@@ -119,6 +119,8 @@ class TemporalMiner:
         self._turn_by_canonical = {canonical_interval(t.start, t.end): t for t in turns if t.usable}
         self.turn_vectors = {key: (t.primary, t.secondary) for key, t in self._turn_by_canonical.items()}
         self.embeddings = getattr(analyzer, "_temporal_embeddings", {})
+        self._anchor_anime_chars = getattr(analyzer, "_temporal_anchor_anime_chars", {})
+        analyzer._temporal_anchor_anime_chars = self._anchor_anime_chars
         self.anime = (getattr(analyzer, "_temporal_anime", {})
                       if getattr(analyzer, "_temporal_anime_profile", None) is self.profile else {})
         analyzer._temporal_embeddings, analyzer._temporal_anime = self.embeddings, self.anime
@@ -277,8 +279,10 @@ class TemporalMiner:
                     & (np.einsum("ij,j->i", self.target_secondary, self.unit(s)) >= s_floor - .02))
                 profile_ok = coherent and p_score >= p_floor - .10 and s_score >= s_floor - .10
             anime = self._anime_scores(start, end)
-            exact_turn = self._turn_by_canonical.get(canonical_interval(start, end))
+            interval = canonical_interval(start, end)
+            exact_turn = self._turn_by_canonical.get(interval)
             char_score, va_score = anime if anime is not None else (None, None)
+            pair = None
             if anime is not None and hasattr(self.analyzer, "embed_anime"):
                 pair = self.analyzer.embed_anime(start, end)
                 if pair is not None:
@@ -289,12 +293,10 @@ class TemporalMiner:
                                                    profile.anime_char_references)
             tertiary = self.analyzer.tertiary_score(exact_turn) if exact_turn is not None else None
             tertiary_vector = exact_turn.tertiary if tertiary is not None else None
-            has_target_support = (p_score >= p_floor - .06 or s_score >= s_floor - .06
-                or (char_score is not None and char_score >= profile.anime_char_reference_floor)
-                or (va_score is not None and va_score >= profile.anime_va_reference_floor))
             if (tertiary is None and end-start >= MIN_MICRO_SECONDS - 1e-9
-                    and (not self.competitors or has_target_support or exact_turn is not None)
-                    and getattr(self.analyzer,'tertiary',None) is not None):
+                    and getattr(self.analyzer,'tertiary',None) is not None
+                    and (not self.competitors or exact_turn is not None
+                         or has_target_support(profile, scores, (char_score, va_score)))):
                 # Short phonetic probes need their own independent encoder vote.
                 tertiary_vector = self.analyzer.embed3(start,end)
                 if tertiary_vector is not None:
@@ -360,6 +362,8 @@ class TemporalMiner:
             base_accepted = (base_accepted and not evidence.get('same_va', {}).get('conflict', False)
                              and not evidence.get('vocal_geometry', {}).get('extreme_conflict', False))
             fused = evidence["accepted"]
+            if pair is not None and not micro and (base_accepted or fused):
+                self._anchor_anime_chars[interval] = pair[0]
             anime_shift = bool(fused and evidence["invariant_evidence"] is not None
                                and evidence["invariant_evidence"] > 0.)
             scene_match = bool(fused and geometry is not None and geometry["margin"] is not None
@@ -480,6 +484,8 @@ class TemporalMiner:
 
     def _scan(self, turn):
         # Cache state affects cost only, never which acoustic windows are examined.
+        levels = pyramid_spans(turn.start, turn.end)
+        prefetch_missing_turn(self, turn, levels)
         rows = [dict(row, scale='whole') for row in
                 self._check([(turn.start, turn.end)], self.profile)]
         if (turn.start, turn.end) in getattr(self.analyzer, 'whole_dual_verified_spans', ()):
@@ -530,10 +536,6 @@ class TemporalMiner:
                         'method': 'exact_aligned_raw_dual',
                         'exclusion_checked': True, 'competitors_checked': True}
                     row['accepted'] = bool(row['accepted'] or passed)
-        levels = pyramid_spans(turn.start, turn.end)
-        prefetch = getattr(self.analyzer, 'prefetch', None)
-        if prefetch is not None and turn.index not in getattr(self, "_prefetched_turn_indexes", ()):
-            prefetch([span for _,spans in levels for span in spans])
         for scale, spans in levels:
             rows.extend(dict(row, scale=scale) for row in self._check(spans, self.profile))
         return rows
@@ -748,6 +750,8 @@ class TemporalMiner:
             span = (anchor.start, anchor.end)
             interval = canonical_interval(*span)
             character = getattr(self._turn_by_canonical.get(interval), "anime_char", None)
+            if character is None:
+                character = self._anchor_anime_chars.get(interval)
             if character is not None:
                 characters[span] = character
             elif cache is not None:
@@ -835,8 +839,7 @@ class TemporalMiner:
             prefetch_temporal_windows(self, turns=batch)
             with single_thread_blas():
                 self._verify_turn_batch(batch)
-        with single_thread_blas():
-            return self._finalize_verification()
+        return self._finalize_verification()
 
     def _verify_prefetched(self):
         self._verify_turn_batch(self.turns)
@@ -868,15 +871,23 @@ class TemporalMiner:
                 self.analyzer.progress(f"全集局部核验 {turn.index + 1}/{len(self.turns)}")
 
     def _finalize_verification(self):
-        self._collect_prototypes()
+        from .blas_guard import single_thread_blas
+        from .temporal_prefetch import scene_prefetch_batches
+
+        with single_thread_blas():
+            self._collect_prototypes()
+        scene_turns = [turn for turn in self.turns
+                       if any(not row["accepted"] for row in self.local.get(str(turn.index), ()))]
         rescued = []
-        for turn in self.turns:
+        for batch in scene_prefetch_batches(self, scene_turns):
+            with single_thread_blas():
+                self._verify_scene_batch(batch, rescued)
+        return self._result(rescued)
+
+    def _verify_scene_batch(self, turns, rescued):
+        for turn in turns:
             key = str(turn.index)
-            if key not in self.local:
-                continue
             rows = self.local[key]
-            if not rows or all(r["accepted"] for r in rows):
-                continue
             self.scene_exclusion = (turn.start, turn.end)
             contextual = self._check([r["span"] for r in rows], self.profile, scene=True)
             combined = []
@@ -912,7 +923,6 @@ class TemporalMiner:
                 self.demoted.discard(turn.index)
                 self.clean[key], self.local[key] = clean, rows
                 self.membership[turn.index], self.borderline[turn.index] = True, False
-        return self._result(rescued)
 
     def _result(self, rescued):
         accepted = sorted(span for key, spans in self.clean.items()

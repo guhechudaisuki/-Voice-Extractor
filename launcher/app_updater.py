@@ -33,7 +33,7 @@ except ImportError:  # The portable worker may predate the generated release man
     RESOURCE_SHA256 = RESOURCE_URL = ""
 
 APP_VERSION = "1.4.2"
-APP_BUILD = 2026123102
+APP_BUILD = 2026123103
 PACK_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 GITHUB_REPO = "guhechudaisuki/-Voice-Extractor"
 DEFAULT_MANIFEST_URLS: tuple[str, ...] = (

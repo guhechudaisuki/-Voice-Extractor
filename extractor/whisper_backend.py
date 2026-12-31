@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import contextmanager
 import gc
 import hashlib
 import inspect
@@ -194,6 +195,74 @@ def _cuda_device_available():
         return False
 
 
+def _chunk_origin(seek, by_seek, fps):
+    # A decoder seek may differ from the packed start by one frame.
+    matched = seek if seek in by_seek else min(by_seek, key=lambda key: abs(key - seek))
+    owner, begin, duration, local = by_seek[matched]
+    origin = seek / fps if abs(seek - matched) <= 1 else begin
+    return owner, origin, duration, local
+
+
+@contextmanager
+def _isolate_word_timestamps(model, by_seek):
+    """Align on the GPU once per batch, then apply Whisper's pause rules per input."""
+    orig_add = getattr(model, 'add_word_timestamps', None)
+    orig_find = getattr(model, 'find_alignment', None)
+    if not callable(orig_add) or not callable(orig_find):
+        yield
+        return
+
+    fps = getattr(model, 'frames_per_second', 100)
+    owner_last_speech = {}
+
+    def add_word_timestamps(segments, tokenizer, encoder_output, num_frames, *rest, **kw):
+        if not segments:
+            return rest[2] if len(rest) >= 3 else kw.get('last_speech_timestamp', 0.0)
+        text_tokens = [[token for sub in segment for token in sub['tokens'] if token < tokenizer.eot]
+                       for segment in segments]
+        alignments = orig_find(tokenizer, text_tokens, encoder_output, num_frames)
+        args = list(rest)
+        last = 0.0
+        for idx, (segment, alignment) in enumerate(zip(segments, alignments)):
+            if not segment:
+                continue
+            orig_seek = segment[0]['seek']
+            owner, origin, _, local = _chunk_origin(orig_seek, by_seek, fps)
+            shift = origin - local
+            # Whisper also uses absolute word times in its long-word correction.
+            for sub in segment:
+                sub['seek'] = round(local * fps)
+                sub['start'] = round(sub['start'] - shift, 6)
+                sub['end'] = round(sub['end'] - shift, 6)
+            try:
+                model.find_alignment = lambda *a, current=alignment, **kwargs: [current]
+                seg_frames = num_frames[idx:idx + 1] if isinstance(num_frames, list) else num_frames
+                previous = owner_last_speech.get(owner, 0.0)
+                if len(args) >= 3:  # Positional after the two punctuation arguments.
+                    args[2] = previous
+                else:
+                    kw['last_speech_timestamp'] = previous
+                last = orig_add([segment], tokenizer, encoder_output, seg_frames, *args, **kw)
+                owner_last_speech[owner] = last
+            finally:
+                model.find_alignment = orig_find
+                for sub in segment:
+                    sub['seek'] = orig_seek
+                    sub['start'] += shift
+                    sub['end'] += shift
+                    for word in sub.get('words') or ():
+                        word['start'] += shift
+                        word['end'] += shift
+        return last
+
+    try:
+        model.add_word_timestamps = add_word_timestamps
+        yield
+    finally:
+        model.add_word_timestamps = orig_add
+        model.find_alignment = orig_find
+
+
 class FasterWhisperBackend:
     _batched_pipeline = None
 
@@ -265,8 +334,13 @@ class FasterWhisperBackend:
                 self.device = 'unloaded'
                 return False
             unload = getattr(self.model.model, 'unload_model', None)
-            if unload is None:
-                return False  # Whisper CT2 builds may not expose offloading.
+            if not callable(unload):
+                self._batched_pipeline = None
+                self.model = None
+                self.device = 'unloaded'
+                gc.collect()
+                MODEL_POOL._release_cuda_cache()
+                return True
             try:
                 unload(to_cpu=True)
             except (RuntimeError, ValueError, MemoryError) as error:
@@ -533,45 +607,42 @@ class FasterWhisperBackend:
         comp_thr = opts.pop('compression_ratio_threshold', 2.4)
         if hasattr(self._batched_pipeline, 'last_speech_timestamp'):
             self._batched_pipeline.last_speech_timestamp = 0.0
+        fps = getattr(self.model, 'frames_per_second', 100)
         try:
-            segments, _ = self._batched_pipeline.transcribe(
-                np.concatenate(packed), language=language, task='transcribe',
-                word_timestamps=True, vad_filter=False, clip_timestamps=clips,
-                batch_size=batch_size or self.batch_size, condition_on_previous_text=False,
-                **opts)
-            for segment in segments:
-                ns_prob = float(getattr(segment, 'no_speech_prob', 0.0) or 0.0)
-                avg_lp = float(getattr(segment, 'avg_logprob', 0.0) or 0.0)
-                comp_ratio = float(getattr(segment, 'compression_ratio', 1.0) or 1.0)
-                if (no_speech_thr is not None and log_prob_thr is not None
-                        and ns_prob > float(no_speech_thr) and avg_lp < float(log_prob_thr)):
-                    continue
-                if comp_thr is not None and comp_ratio > float(comp_thr):
-                    continue
-                # Match the chunk seek, not a potentially hallucinated word onset.
-                matched_seek = segment.seek
-                if matched_seek not in by_seek:
-                    matched_seek = min(by_seek, key=lambda key: abs(key - segment.seek))
-                owner, begin, duration, local = by_seek[matched_seek]
-                # Word alignment uses the decoder's frame offset even when it rounded by one frame.
-                origin = segment.seek / 100.0 if abs(segment.seek - matched_seek) <= 1 else begin
-                result = results[owner]
-                result['text'] += segment.text
-                for word in segment.words or ():
-                    w_start, w_end = word.start - origin, word.end - origin
-                    valid = -1e-6 <= w_start < w_end <= duration + 1e-6
-                    clamped_start = max(0.0, min(duration, w_start))
-                    clamped_end = max(0.0, min(duration, w_end))
-                    result['chunks'].append({
-                        'text': word.word,
-                        'timestamp': (clamped_start + local, clamped_end + local)
-                                     if clamped_end > clamped_start else None,
-                        'timing_estimated': not valid,
-                    })
-                if not segment.words and segment.text:
-                    # Segment timing is not a word alignment. Keep text, explicitly
-                    # estimated, so partial training exports cannot use it.
-                    result['chunks'].append({'text': segment.text, 'timestamp': None})
+            # The pipeline decodes lazily as its segments are consumed.
+            with _isolate_word_timestamps(self.model, by_seek):
+                segments, _ = self._batched_pipeline.transcribe(
+                    np.concatenate(packed), language=language, task='transcribe',
+                    word_timestamps=True, vad_filter=False, clip_timestamps=clips,
+                    batch_size=batch_size or self.batch_size, condition_on_previous_text=False,
+                    **opts)
+                for segment in segments:
+                    ns_prob = float(getattr(segment, 'no_speech_prob', 0.0) or 0.0)
+                    avg_lp = float(getattr(segment, 'avg_logprob', 0.0) or 0.0)
+                    comp_ratio = float(getattr(segment, 'compression_ratio', 1.0) or 1.0)
+                    if (no_speech_thr is not None and log_prob_thr is not None
+                            and ns_prob > float(no_speech_thr) and avg_lp < float(log_prob_thr)):
+                        continue
+                    if comp_thr is not None and comp_ratio > float(comp_thr):
+                        continue
+                    owner, origin, duration, local = _chunk_origin(segment.seek, by_seek, fps)
+                    result = results[owner]
+                    result['text'] += segment.text
+                    for word in segment.words or ():
+                        w_start = round(word.start - origin, 6)
+                        w_end = round(word.end - origin, 6)
+                        valid = -1e-6 <= w_start < w_end <= duration + 1e-6
+                        ts_start = round(max(0.0, min(duration, w_start)) + local, 6)
+                        ts_end = round(max(0.0, min(duration, w_end)) + local, 6)
+                        result['chunks'].append({
+                            'text': word.word,
+                            'timestamp': (ts_start, ts_end) if ts_end > ts_start else None,
+                            'timing_estimated': not valid,
+                        })
+                    if not segment.words and segment.text:
+                        # Segment timing is not a word alignment. Keep text, explicitly
+                        # estimated, so partial training exports cannot use it.
+                        result['chunks'].append({'text': segment.text, 'timestamp': None})
         finally:
             if self._batched_pipeline is not None and hasattr(self._batched_pipeline, 'last_speech_timestamp'):
                 self._batched_pipeline.last_speech_timestamp = 0.0

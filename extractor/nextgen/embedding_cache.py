@@ -133,8 +133,12 @@ class EmbeddingCache:
 
     def get_many(self, keys):
         keys = list(dict.fromkeys(keys))
-        result = {key: self.memory[key] for key in keys
-                  if key in self.memory and self._matches_layout(self.memory[key])}
+        result = {}
+        for key in keys:
+            vectors = self.memory.get(key)
+            if vectors is not None and self._matches_layout(vectors):
+                self.memory.move_to_end(key)
+                result[key] = vectors
         missing = [key for key in keys if key not in result]
         blobs = {}
         if self.enabled and self.persist and missing:

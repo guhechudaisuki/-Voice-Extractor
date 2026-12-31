@@ -259,14 +259,15 @@ class ClusterAnalyzer:
                 cobj = getattr(self, cache_attr, None)
                 if cobj is not None and hasattr(cobj, "memory"):
                     cobj.memory.clear()
-            for dict_attr in ("_temporal_embeddings", "_geometry_cache"):
+            for dict_attr in ("_temporal_embeddings", "_temporal_anchor_anime_chars", "_geometry_cache"):
                 dobj = getattr(self, dict_attr, None)
                 if isinstance(dobj, dict):
                     dobj.clear()
         else:
-            dobj = getattr(self, "_temporal_embeddings", None)
-            if isinstance(dobj, dict):
-                dobj.clear()
+            for dict_attr in ("_temporal_embeddings", "_temporal_anchor_anime_chars"):
+                dobj = getattr(self, dict_attr, None)
+                if isinstance(dobj, dict):
+                    dobj.clear()
         if self.owns_encoders:
             for encoder in self.encoders:
                 encoder.close()
@@ -631,7 +632,7 @@ class ClusterAnalyzer:
                 if (value := prosody_signature(load_mono(p,16000))) is not None]
         return self._reference_prosody
 
-    def prefetch(self, spans, *, raw_spans=(), tertiary_filter=None):
+    def prefetch(self, spans, *, raw_spans=(), tertiary_filter=None, dry_dual: bool = True):
         """Batch new pyramid windows without changing the per-window cache keys."""
         if not getattr(self, 'encoders', None) or not hasattr(getattr(self, 'cache', None), 'get_many'):
             return
@@ -639,7 +640,7 @@ class ClusterAnalyzer:
         spans = list(dict.fromkeys(canonical_interval(a,b) for a,b in spans))
         if spans and self.waveform is None:
             self.waveform = load_mono(self.stem, 16000)
-        requests = [(self.cache, self.source_hash, self.waveform, spans)] if spans else []
+        requests = [(self.cache, self.source_hash, self.waveform, spans)] if spans and dry_dual else []
         if self.raw_cache is not None and self.raw_waveform is not None and raw_spans:
             raw_spans = list(dict.fromkeys(canonical_interval(a,b) for a,b in raw_spans))
             # Invalid raw intervals retain the scalar path's existing disable/fallback.

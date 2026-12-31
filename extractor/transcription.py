@@ -354,7 +354,7 @@ class WhisperSegmenter:
 
         for part in timed_parts:
             text, start, end, language = part
-            if previous_end is not None and start - previous_end > max_gap:
+            if previous_end is not None and start - previous_end > max_gap + 1e-6:
                 # A gap is a sentence/turn boundary even when Whisper omitted
                 # punctuation.  Flush rather than discarding the preceding
                 # text, then start a fresh buffer inside this same span.

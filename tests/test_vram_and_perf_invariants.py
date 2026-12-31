@@ -25,15 +25,16 @@ from extractor.nextgen.identity_cluster import AssignResult, Cluster, TargetProf
 from extractor.nextgen.scene_dialogue import SceneDialogue
 from extractor.nextgen.score_calibration import AdaptiveLLR
 from extractor.nextgen.temporal_mining import TemporalMiner
-from extractor.nextgen.temporal_prefetch import prefetch_temporal_windows, window_quality
+from extractor.nextgen.temporal_prefetch import prefetch_temporal_windows, scene_prefetch_batches, window_quality
 from extractor.types import TimeSpan
 
 
 def setUpModule():
     # Other suites install their own torch doubles after discovery. Bind the real CPU
     # frontend and stage modules only when this suite starts.
-    global torch, anime, common, runner, dual_track, s02_separation
+    global torch, anime, common, runner, dual_track, s02_separation, WhisperModel
     import torch
+    from faster_whisper import WhisperModel
 
     unittest.addModuleCleanup(torch.set_num_threads, torch.get_num_threads())
     torch.set_num_threads(1)
@@ -201,6 +202,92 @@ class WhisperBudgetTests(unittest.TestCase):
             self.assertFalse(valid["timing_estimated"])
             self.assertEqual(late["timestamp"], (.75, 1.))
             self.assertTrue(late["timing_estimated"])
+
+    def test_word_alignment_isolates_inputs_preserves_continuations_and_exact_gap(self):
+        from extractor import transcription
+
+        model = WhisperModel.__new__(WhisperModel)
+        model.frames_per_second = 100
+        original_add = model.add_word_timestamps
+        tokenizer = SimpleNamespace(eot=100)
+        # The 600 ms opening word exceeds twice the median but follows no pause.
+        points = [(0., .6), (.6, .8), (.8, 1.), (1., 1.2), (2.4, 2.6)]
+
+        def find_alignment(tokenizer, text_tokens, encoder_output, frames):
+            aligned = []
+            for tokens, size in zip(text_tokens, frames):
+                self.assertEqual(tokens, list(range(5)))
+                times = points if size < 3000 else [*points[:-1], (29.8, 30.)]
+                aligned.append([dict(word=f" w{i}", tokens=[i], start=a, end=b, probability=1.)
+                                for i, (a, b) in enumerate(times)])
+            return aligned
+
+        model.find_alignment = align = Mock(side_effect=find_alignment)
+        pipeline = SimpleNamespace(last_speech_timestamp=0.)
+
+        def decode(clips, batch_size):
+            for first in range(0, len(clips), batch_size):
+                segments, frames = [], []
+                for clip in clips[first:first + batch_size]:
+                    start, end = clip["start"] / 16000., clip["end"] / 16000.
+                    frames.append(round((end - start) * 100))
+                    segments.append([dict(seek=int(start * 100), start=start, end=end,
+                                          tokens=[*range(5), tokenizer.eot])])
+                pipeline.last_speech_timestamp = model.add_word_timestamps(
+                    segments, tokenizer, None, frames, "", "", pipeline.last_speech_timestamp)
+                for (sub,) in segments:
+                    words = [SimpleNamespace(**word) for word in sub["words"]]
+                    yield SimpleNamespace(seek=sub["seek"], words=words, text="".join(w.word for w in words))
+
+        pipeline.transcribe = lambda audio, **kw: (decode(kw["clip_timestamps"], kw["batch_size"]), None)
+        module = sys.modules["faster_whisper"]
+        module.__version__ = "1.1.1"
+        module.BatchedInferencePipeline = lambda _: pipeline
+        self.backend.model = model
+        wave = np.ones(196800, dtype=np.float32)  # 12.30 seconds
+        solo = self.backend.recognize_many([wave, wave], language="en", batch_size=1)[1]
+        paired = self.backend.recognize_many([wave, wave], language="en", batch_size=2)[1]
+        self.assertEqual([len(call.args[1]) for call in align.call_args_list], [1, 1, 2])
+        self.assertEqual(solo["chunks"][0]["timestamp"], (0., .6))
+        self.assertEqual(paired, solo)
+        long_wave = np.ones(480000 + len(wave), dtype=np.float32)
+        for size in (1, 2):
+            chunks = self.backend._batch([long_wave], "en", batch_size=size)[0]["chunks"]
+            self.assertEqual([word["timestamp"] for word in chunks[4:6]], [(29.8, 30.), (30., 30.6)])
+
+        spans = [TimeSpan(i * 13., i * 13. + 12.3) for i in range(17)]
+        audio = torch.ones(round(spans[-1].end * 16000))
+
+        def sentences(free_gib, batches):
+            align.reset_mock()
+            with patch.object(whisper_backend, "cuda_free_vram_gb", return_value=free_gib), \
+                    patch.object(whisper_backend, "whisper_backend", return_value=self.engine), \
+                    patch.object(transcription, "whisper_snapshot", return_value=Path("local-ct2")):
+                rows = transcription.WhisperSegmenter().transcribe_spans(
+                    Path("offline.wav"), spans, waveform=audio, max_gap=1.2, language="en")
+            self.assertEqual([len(call.args[1]) for call in align.call_args_list], batches)
+            self.assertEqual([(r.start, r.end) for r in rows], [(s.start, s.start + 2.6) for s in spans])
+            return [r.diagnostics["word_timestamps"] for r in rows]
+
+        self.assertEqual(sentences(4.5, [16, 1]), sentences(9.5, [17]))
+        align.side_effect = None
+        align.return_value = [[{}]]
+        with self.assertRaises(KeyError):
+            self.backend._batch([wave], "en")
+        self.assertEqual(model.add_word_timestamps, original_add)
+        self.assertIs(model.find_alignment, align)
+
+    def test_ct2_without_unload_drops_both_references_and_reloads_on_cuda(self):
+        self.backend.model.model = object()
+        self.backend._batched_pipeline = SimpleNamespace(model=self.backend.model)
+        self.pool.evict_all_gpu()
+        self.assertEqual(self.backend.device, "unloaded")
+        self.assertFalse(self.pool._on_gpu(self.backend))
+        self.assertIsNone(self.backend.model)
+        self.assertIsNone(self.backend._batched_pipeline)
+        self.assertTrue(self.backend.to_device("cuda"))
+        self.assertEqual((self.backend.device, self.backend.model.device), ("cuda", "cuda"))
+        self.assertEqual(self.trace, [("evict", None), ("load", "cuda", "float16")])
 
     def test_oom_halves_after_eviction_and_recovers_once_on_cuda(self):
         self.recognize(self.OOM, self.INVALID_DEVICE)
@@ -635,6 +722,133 @@ def _analyzer(shared=None):
 
 
 class TemporalCacheTests(unittest.TestCase):
+    def _multichannel_miner(self, *, match, turn_count=4):
+        analyzer = _analyzer()
+        target, rival = np.eye(2, dtype=np.float32)
+        character, drift = np.eye(2, 192, dtype=np.float32)
+        vector = target if match else rival
+        analyzer.profile = TargetProfile(target, target, .55, .55, tertiary_centroid=target,
+                                         anime_char_centroid=character, anime_va_centroid=character)
+        analyzer.raw_waveform = analyzer.raw_waveform.repeat(8)
+        analyzer.waveform = analyzer.raw_waveform * .5
+        analyzer.anime_hash, analyzer.tertiary_hash = "anime", "wavlm"
+        for name in ("cache", "anime_cache", "raw_cache", "tertiary_cache"):
+            setattr(analyzer, name, EmbeddingCache(Path("."), enabled=False, max_memory_entries=64))
+        scalar = Mock(side_effect=AssertionError("unexpected single-window inference"))
+
+        def batch_embed(parts, *, batch_size):
+            return torch.from_numpy(vector).expand(len(parts), -1)
+
+        def encoder():
+            return SimpleNamespace(device="cpu", _embedding_from_waveform=scalar, encode=scalar,
+                                   _embeddings_from_waveforms=batch_embed)
+
+        analyzer.encoders = (encoder(), encoder())
+        analyzer.tertiary = encoder()
+        analyzer.anime_encoders = (encoder(), encoder())
+        anime_pair = (drift, character if match else drift)
+        batches = patch.object(pyramid_batching, "anime_batch",
+                               side_effect=lambda encoders, waves: [anime_pair if w.any() else None for w in waves])
+        batches.start()
+        self.addCleanup(batches.stop)
+        turns = [TurnEvidence(i, 3. * i, 3. * i + 2.5, 2.5, vector, vector) for i in range(turn_count)]
+        candidates = AssignResult((), None, (False,) * len(turns), (-1,) * len(turns), "no_target")
+        miner = TemporalMiner(analyzer, turns, candidates, .06, (), None)
+        return miner, scalar, drift
+
+    @patch.dict(os.environ, VOICE_EXTRACT_PERSIST_CACHE="0")
+    def test_evicted_anchor_character_survives_bank_roundtrip_and_rejects_drift(self):
+        from extractor.nextgen.bootstrap_bank import evidence_spans, merge_profile
+        from extractor.stages.identity_support import CrossEpisodeBank
+
+        miner, scalar, drift = self._multichannel_miner(match=True)
+        analyzer = miner.analyzer
+        miner._cohort = lambda *args: (.5, .5)
+        analyzer.prefetch = Mock(wraps=analyzer.prefetch)
+        collect = miner._collect_prototypes
+
+        def collect_without_inference():
+            key = cache_key(analyzer.source_hash, 0., 1.8, analyzer.anime_hash)
+            self.assertNotIn(key, analyzer.anime_cache.memory)
+            with patch.object(analyzer, "embed_anime", side_effect=AssertionError("re-encoded anchor")):
+                collect()
+
+        with patch.object(miner, "_collect_prototypes", side_effect=collect_without_inference):
+            miner.run()
+        self.assertEqual(analyzer.prefetch.call_count, 2)
+        scalar.assert_not_called()
+        first = next(v for v in miner.prototypes if (v.start, v.end) == (0., 1.8))
+        np.testing.assert_array_equal(first.anime_char, drift)
+        context = {"references": ["target"]}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "bank.npz"
+            CrossEpisodeBank(path, (), ()).update([first], context=context)
+            loaded = CrossEpisodeBank(path, (), ()).vectors_for(context)
+        self.assertEqual(len(loaded), 1)
+        np.testing.assert_array_equal(loaded[0].anime_char, drift)
+        self.assertIs(merge_profile(miner.profile, loaded), miner.profile)
+        self.assertEqual(evidence_spans(loaded, profile=miner.profile), ())
+
+    @patch.dict(os.environ, VOICE_EXTRACT_PERSIST_CACHE="0")
+    def test_silent_micro_window_does_not_trigger_scene_prefetch(self):
+        miner, scalar, _ = self._multichannel_miner(match=False, turn_count=2)
+        analyzer = miner.analyzer
+        analyzer.waveform[:8000].zero_()
+        analyzer.anime_encoders[0].encode = Mock(side_effect=anime.InsufficientSpeech)
+        with patch.object(analyzer, "prefetch", wraps=analyzer.prefetch) as request:
+            _, rows = miner.run()
+        self.assertIsNone(miner.anime[(0., .5)])
+        self.assertTrue(any("scene_probe" in row for row in rows["0"]))
+        request.assert_called_once()
+        scalar.assert_not_called()
+
+    @patch.dict(os.environ, VOICE_EXTRACT_PERSIST_CACHE="0")
+    def test_lru_refresh_and_batched_scene_refill_across_all_encoders(self):
+        cache = EmbeddingCache(Path("."), enabled=False, max_memory_entries=16)
+        pair = tuple(np.eye(2, dtype=np.float32))
+        cache.put_many((i, pair) for i in range(16))
+        cache.get_many(range(4))
+        cache.put_many((i, pair) for i in range(16, 28))
+        self.assertEqual(list(cache.memory), [*range(4), *range(16, 28)])
+
+        miner, scalar, _ = self._multichannel_miner(match=False)
+        analyzer = miner.analyzer
+        prefetch = analyzer.prefetch
+        batches = {False: [], True: []}
+
+        def record(spans, *, raw_spans, tertiary_filter, dry_dual=True):
+            self.assertEqual(blas_guard._users, 0)
+            self.assertCountEqual(spans, raw_spans)
+            scene = miner.dialogue is not None
+            batches[scene].append(len(set(spans)))
+            self.assertEqual(dry_dual, not scene)
+            prefetch(spans, raw_spans=raw_spans, tertiary_filter=tertiary_filter, dry_dual=dry_dual)
+
+        analyzer.prefetch = record
+        _, rows = miner.run()
+        self.assertTrue(all(any("scene_probe" in row for row in local) for local in rows.values()))
+        self.assertEqual(batches, {False: [48, 48], True: [48, 48]})
+        # With persistence disabled, each cache miss requires a fresh encoding.
+        self.assertEqual(analyzer.cache.misses, sum(batches[False]))
+        for auxiliary in (analyzer.anime_cache, analyzer.raw_cache, analyzer.tertiary_cache):
+            self.assertGreater(auxiliary.misses, analyzer.cache.misses)
+        scalar.assert_not_called()
+        # A warm scene probe must not reorder the LRU or issue another prefetch.
+        warm = miner.turns[-2:]
+        order = list(analyzer.anime_cache.memory)
+        with patch.object(analyzer, "prefetch") as request:
+            self.assertEqual(list(scene_prefetch_batches(miner, warm)), [warm])
+            self.assertEqual(list(analyzer.anime_cache.memory), order)
+            request.assert_not_called()
+            # Simulate two independent evictions while the primary cache still hits.
+            for turn, cache, source, digest in (
+                    (warm[0], analyzer.anime_cache, analyzer.source_hash, analyzer.anime_hash),
+                    (warm[1], analyzer.raw_cache, analyzer.raw_hash, analyzer.model_hash)):
+                key = cache_key(source, turn.start, turn.start + .5, digest)
+                cache.memory["other"] = cache.memory.pop(key)
+            prefetch_temporal_windows(miner, warm)
+            self.assertTrue(miner._prefetched_turn_indexes.isdisjoint(t.index for t in warm))
+
     @patch.dict(os.environ, VOICE_EXTRACT_PERSIST_CACHE="0")
     def test_long_episode_batches_before_eviction_and_reprefetches_missing_turns(self):
         from extractor.nextgen.feature_pyramid import pyramid_spans
@@ -664,7 +878,10 @@ class TemporalCacheTests(unittest.TestCase):
         expected = {(turn.start, turn.end) for turn in turns}
         expected.update(span for turn in turns for span in windows(turn))
         miner = make_miner()
-        _, rows = miner.run()
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, VOICE_EXTRACT_PERSIST_CACHE="1"):
+            miner.analyzer.cache = EmbeddingCache(Path(directory), max_memory_entries=64)
+            _, rows = miner.run()
+            self.assertTrue(miner.analyzer.cache.persist)
         self.assertEqual(list(rows), [str(turn.index) for turn in turns])
         batches = [call.args[0] for call in miner.analyzer.prefetch.call_args_list]
         self.assertGreater(len(batches), 1)
