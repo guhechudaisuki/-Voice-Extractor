@@ -16,8 +16,8 @@ import numpy as np
 
 from .config import CACHE_ROOT
 from .languages import WHISPER_LANGUAGE_CODES, normalize_stt_language, whisper_punctuation_prompt
-from .model_pool import (MODEL_POOL, adaptive_batch_size, cuda_vram_gb, is_cuda_runtime_error,
-                         is_memory_error, resource_key)
+from .model_pool import (MODEL_POOL, adaptive_batch_size, cuda_free_vram_gb, cuda_vram_gb,
+                         is_cuda_runtime_error, is_memory_error, resource_key)
 from .model_store import file_sha256
 
 LOGGER = logging.getLogger(__name__)
@@ -155,6 +155,8 @@ def _is_whisper_cuda_error(error):
     message = str(error).lower()
     if isinstance(error, FileNotFoundError):
         return False
+    if isinstance(error, RuntimeError) and 'invalid device ordinal' in message:
+        return True
     if isinstance(error, (RuntimeError, OSError)) and re.search(
             r'\b(?:lib)?(?:cuda|cublas|cudnn|cudart|nvrtc)\w*\b', message):
         return True
@@ -181,6 +183,17 @@ def _compute_type(device):
     return 'float16' if device == 'cuda' else 'int8'
 
 
+def _cuda_device_available():
+    try:
+        import torch
+        return torch.cuda.is_available() and torch.cuda.device_count() > 0
+    except ImportError:
+        return False
+    except Exception as error:
+        LOGGER.warning('Whisper 显存不足后无法确认 CUDA 设备状态：%s', error)
+        return False
+
+
 class FasterWhisperBackend:
     _batched_pipeline = None
 
@@ -192,6 +205,7 @@ class FasterWhisperBackend:
         conversion_progress = None if progress is None else lambda value, message: progress(0.8 * value, message)
         self.path = converted_model(snapshot, progress=conversion_progress)
         self.device = device
+        self._pool_key = None
         self._oom_batch_reduced = False
         self.model = None
         self._batched_pipeline = None
@@ -233,11 +247,13 @@ class FasterWhisperBackend:
                 if _convert_locked(snapshot, self.path, conversion_progress, repair=True) is None:
                     raise
                 return self._load_model(device)
-        MODEL_POOL.evict_all_gpu()
+        MODEL_POOL.evict_all_gpu(exclude=self._pool_key)
         return self._load_model(device)
 
     def _load_model(self, device):
         from faster_whisper import WhisperModel
+        if device == 'cuda':
+            MODEL_POOL._release_cuda_cache()
         return WhisperModel(str(self.path), device=device, compute_type=_compute_type(device),
                             local_files_only=True)
 
@@ -268,6 +284,7 @@ class FasterWhisperBackend:
                 and not self._force_cpu_fallback):
             try:
                 if self.device == 'parked' and self.model is not None:
+                    MODEL_POOL._release_cuda_cache()
                     self.model.model.load_model()
                 else:
                     self.model = self._load_model('cuda')
@@ -326,6 +343,33 @@ class FasterWhisperBackend:
             permanent, reason = not is_memory_error(error), f'语种探测：{error}'
         self.cpu_fallback(permanent=permanent, reason=reason, report=report)
         return self.model.detect_language(audio=wave)
+
+    def _cuda_batch_limit(self, batch_limit, groups):
+        MODEL_POOL._release_cuda_cache()
+        free_gb = cuda_free_vram_gb('cuda')
+        target_batch = min(batch_limit, max((len(g) for g in groups.values()), default=1))
+        # CT2 needs workspace for 3000-frame attention, beam search and word alignment.
+        need_gb = 1.6 + 0.18 * target_batch
+        if free_gb is not None and free_gb < need_gb:
+            MODEL_POOL.evict_all_gpu(exclude=self._pool_key)
+            MODEL_POOL._release_cuda_cache()
+            free_gb = cuda_free_vram_gb('cuda')
+            if free_gb is not None and free_gb < need_gb:
+                limit = max(1, min(batch_limit, int((free_gb - 1.6) / 0.18)))
+                LOGGER.info('Whisper 实际空闲显存 %.2f GiB，预计需要 %.2f GiB，本次批大小限制为 %d',
+                            free_gb, need_gb, limit)
+                return limit
+        return batch_limit
+
+    def _rebuild_cuda_after_oom(self):
+        self.device = 'unloaded'
+        self._batched_pipeline = None
+        self.model = None
+        gc.collect()
+        MODEL_POOL.evict_all_gpu(exclude=self._pool_key)
+        MODEL_POOL._release_cuda_cache()
+        self.model = self._load_model('cuda')
+        self.device = 'cuda'
 
     def recognize_many(self, waves, language=None, progress=None, **kwargs):
         """Bucket by language/length; no chunk contains two caller intervals."""
@@ -391,6 +435,16 @@ class FasterWhisperBackend:
             detected = language or detected_cache[index]
             groups[detected].append((index, wave))
 
+        def halve_batch(size):
+            nonlocal batch_limit
+            batch_limit = max(1, size // 2)
+            if not requested_batch:
+                self.batch_size = batch_limit
+                self._oom_batch_reduced = True
+
+        if self.device == 'cuda':
+            batch_limit = self._cuda_batch_limit(batch_limit, groups)
+        saw_oom = rebuilt_after_oom = False
         done = 0
         fraction = detection_share
         for detected, group in groups.items():
@@ -402,19 +456,10 @@ class FasterWhisperBackend:
                 try:
                     results = self._batch([wave for _, wave in batch], detected,
                                           batch_size=len(batch), **kwargs)
-                except (RuntimeError, ValueError, MemoryError) as error:
+                except (RuntimeError, ValueError, MemoryError, OSError) as error:
                     if self.device != 'cuda' or not _is_whisper_cuda_error(error):
                         raise
                     permanent = not is_memory_error(error)
-                    if not permanent and len(batch) > 1:
-                        batch_limit = len(batch) // 2
-                        if not requested_batch:
-                            self.batch_size = batch_limit
-                            self._oom_batch_reduced = True
-                        message = f'Whisper：显存不足，批大小降至 {batch_limit} 重试（{error}）'
-                        LOGGER.warning('%s', message)
-                        report(message)
-                        continue
                     reason = f'转写：{error}'
                 else:
                     for (index, _), result in zip(batch, results):
@@ -424,13 +469,37 @@ class FasterWhisperBackend:
                     fraction = detection_share + (1.0 - detection_share) * (done / total)
                     report(f'Whisper：已完成转写和词对齐 {done}/{total} 窗')
                     continue
+                # Leave the exception handler before collecting CT2 buffers held by the traceback.
+                if not permanent:
+                    MODEL_POOL.evict_all_gpu(exclude=self._pool_key)
+                    gc.collect()
+                    MODEL_POOL._release_cuda_cache()
+                    saw_oom = True
+                    if len(batch) > 1:
+                        halve_batch(len(batch))
+                        message = f'Whisper：显存不足，批大小降至 {batch_limit} 重试（{reason}）'
+                        LOGGER.warning('%s', message)
+                        report(message)
+                        continue
+                elif saw_oom and not rebuilt_after_oom and _cuda_device_available():
+                    LOGGER.warning('Whisper 显存不足后出现 CUDA 异常，重建模型重试一次：%s', reason)
+                    try:
+                        self._rebuild_cuda_after_oom()
+                    except Exception as error:
+                        permanent = not is_memory_error(error)
+                        reason = f'{reason}，重建 CUDA 模型失败：{error}'
+                    else:
+                        if batch_limit > 1:
+                            halve_batch(batch_limit)
+                        rebuilt_after_oom = True
+                        continue
                 self.cpu_fallback(permanent=permanent, reason=reason, report=report)
         return output
 
     def _batch(self, waves, language, *, batch_size=None, **kwargs):
         from faster_whisper import BatchedInferencePipeline
         in_seconds = _clip_timestamps_in_seconds()
-        packed, clips, owners = [], [], []
+        packed, clips, by_seek = [], [], {}
         offset = 0
         results = [dict(text='', chunks=[], language=language) for _ in waves]
         # 30 seconds is the model's acoustic context. Metadata retains the
@@ -439,21 +508,18 @@ class FasterWhisperBackend:
             for start in range(0, len(wave), 480000):
                 part = wave[start:start + 480000]
                 packed.append(part)
+                begin = offset / 16000.0
                 if in_seconds:
-                    clips.append({'start': offset / 16000.0, 'end': (offset + len(part)) / 16000.0})
+                    clips.append({'start': begin, 'end': (offset + len(part)) / 16000.0})
                 else:
                     clips.append({'start': offset, 'end': offset + len(part)})
-                # Use exact integer 10 ms frame index (offset // 160) to avoid
-                # IEEE-754 float truncation mismatches against segment.seek.
-                owners.append((offset // 160, owner, offset / 16000., (offset + len(part)) / 16000., start / 16000.))
+                by_seek[offset // 160] = (owner, begin, len(part) / 16000.0, start / 16000.0)
                 offset += len(part)
-                # CT2 exposes a floored 10 ms seek. Align starts to that grid
-                # so a fractional boundary cannot map to the previous clip.
-                pad = (-offset) % 160
+                # Quarter seconds stay exact when Whisper truncates int(start_time * 100).
+                pad = (-offset) % 4000
                 if pad:
                     packed.append(np.zeros(pad, dtype=np.float32))
                     offset += pad
-        by_seek = {seek: (owner, begin, end, local) for seek, owner, begin, end, local in owners}
         if self._batched_pipeline is None:
             self._batched_pipeline = BatchedInferencePipeline(self.model)
         opts = dict(kwargs)
@@ -483,22 +549,25 @@ class FasterWhisperBackend:
                 if comp_thr is not None and comp_ratio > float(comp_thr):
                     continue
                 # Match the chunk seek, not a potentially hallucinated word onset.
-                row = by_seek.get(segment.seek)
-                if row is None:
-                    # Fallback to nearest seek if a decoder backend uses rounded frames.
-                    nearest = min(by_seek, key=lambda key: abs(key - segment.seek))
-                    row = by_seek[nearest]
-                owner, begin, end, local = row
+                matched_seek = segment.seek
+                if matched_seek not in by_seek:
+                    matched_seek = min(by_seek, key=lambda key: abs(key - segment.seek))
+                owner, begin, duration, local = by_seek[matched_seek]
+                # Word alignment uses the decoder's frame offset even when it rounded by one frame.
+                origin = segment.seek / 100.0 if abs(segment.seek - matched_seek) <= 1 else begin
                 result = results[owner]
                 result['text'] += segment.text
                 for word in segment.words or ():
-                    valid = begin <= word.start < word.end <= end
-                    start = max(begin, min(end, word.start))
-                    finish = max(begin, min(end, word.end))
-                    result['chunks'].append({'text': word.word,
-                        'timestamp': (start - begin + local, finish - begin + local)
-                                     if finish > start else None,
-                        'timing_estimated': not valid})
+                    w_start, w_end = word.start - origin, word.end - origin
+                    valid = -1e-6 <= w_start < w_end <= duration + 1e-6
+                    clamped_start = max(0.0, min(duration, w_start))
+                    clamped_end = max(0.0, min(duration, w_end))
+                    result['chunks'].append({
+                        'text': word.word,
+                        'timestamp': (clamped_start + local, clamped_end + local)
+                                     if clamped_end > clamped_start else None,
+                        'timing_estimated': not valid,
+                    })
                 if not segment.words and segment.text:
                     # Segment timing is not a word alignment. Keep text, explicitly
                     # estimated, so partial training exports cannot use it.

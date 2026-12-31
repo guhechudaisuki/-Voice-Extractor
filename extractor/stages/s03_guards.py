@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from .. import pipeline_common as common
-from ..acoustic_qc import speaker_change_windows
+from ..acoustic_qc import speaker_change_window_bounds, speaker_change_windows
 
 
 class S03GuardsMethods:
@@ -50,17 +50,22 @@ class S03GuardsMethods:
             verifier.primary, secondary=verifier.secondary,
             secondary_factory=verifier._boundary_secondary_factory)
 
-        def embed_windows(windows):
-            return verifier.primary._embeddings_from_waveforms([
-                common.torch.as_tensor(window, dtype=common.torch.float32) for window in windows])
-
+        # EpisodeFeatureBus identifies a slice by the storage of its parent PCM.
+        use_views = (isinstance(waveform, common.torch.Tensor) and waveform.ndim == 1
+                     and waveform.dtype == common.torch.float32 and waveform.is_contiguous())
         all_windows = []
         offsets = [0]
         for span in spans:
             if span.end - span.start >= 2.2:
-                all_windows.extend(speaker_change_windows(waveform, span.start, span.end))
+                if use_views:
+                    bounds = speaker_change_window_bounds(waveform.numel(), span.start, span.end)
+                    all_windows.extend(waveform[a:b] for a, b in bounds)
+                else:
+                    windows = speaker_change_windows(waveform, span.start, span.end)
+                    all_windows.extend(common.torch.as_tensor(window, dtype=common.torch.float32)
+                                       for window in windows)
             offsets.append(len(all_windows))
-        embeddings = embed_windows(all_windows) if all_windows else None
+        embeddings = verifier.primary._embeddings_from_waveforms(all_windows) if all_windows else None
         anchors = getattr(self, '_candidate_cut_anchors', ())
         centroid = profile.primary.centroid if profile is not None else None
         span_proposals = []

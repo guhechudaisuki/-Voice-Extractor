@@ -241,6 +241,12 @@ class ClusterAnalyzer:
         self._temporal_miner = None
         borrowed = getattr(self, '_shared_caches_borrowed', False)
         shared = getattr(self, '_shared_caches', None)
+        probe = self._physiology_probe
+        if probe is not None:
+            if shared is None or shared.get("physiology_probe", {}).get(
+                    (self.source_hash, self.raw_hash)) is not probe:
+                probe.close()
+            self._physiology_probe = None
         vt_grid = getattr(self, '_vt_grid', None)
         if vt_grid is not None:
             if borrowed and isinstance(shared, dict):
@@ -627,13 +633,13 @@ class ClusterAnalyzer:
 
     def prefetch(self, spans, *, raw_spans=(), tertiary_filter=None):
         """Batch new pyramid windows without changing the per-window cache keys."""
-        if not getattr(self, 'encoders', None) or not hasattr(self.cache, 'get_many'):
+        if not getattr(self, 'encoders', None) or not hasattr(getattr(self, 'cache', None), 'get_many'):
             return
         from ..audio import load_mono
-        if self.waveform is None:
-            self.waveform = load_mono(self.stem, 16000)
         spans = list(dict.fromkeys(canonical_interval(a,b) for a,b in spans))
-        requests = [(self.cache, self.source_hash, self.waveform, spans)]
+        if spans and self.waveform is None:
+            self.waveform = load_mono(self.stem, 16000)
+        requests = [(self.cache, self.source_hash, self.waveform, spans)] if spans else []
         if self.raw_cache is not None and self.raw_waveform is not None and raw_spans:
             raw_spans = list(dict.fromkeys(canonical_interval(a,b) for a,b in raw_spans))
             # Invalid raw intervals retain the scalar path's existing disable/fallback.
@@ -648,23 +654,8 @@ class ClusterAnalyzer:
                        for key,(a,b) in zip(keys,intervals) if key not in found]
             if missing:
                 pending.append((cache, missing, []))
-        # Finish one engine's dry AND raw requests before changing engines.
-        ran_torch = False
-        for channel_index, encoder in enumerate(self.encoders):
-            for cache, missing, channels in pending:
-                try:
-                    channels.append(self._prefetch_vectors(encoder, missing,
-                        progress=self._prefetch_progress(f'双通道 {channel_index+1}', len(missing))))
-                    ran_torch = True
-                except (OSError, RuntimeError, ValueError):
-                    if cache is self.cache:
-                        raise
-                    channels.append(None)  # Scalar raw inference remains authoritative.
-        for cache, missing, channels in pending:
-            if all(channel is not None for channel in channels):
-                cache.put_many([(key,tuple(channel[key] for channel in channels))
-                                for key,_ in missing])
-        if self.anime_encoders and self.anime_cache is not None:
+        ran_torch = self._prefetch_dual(pending)
+        if spans and self.anime_encoders and self.anime_cache is not None:
             anime_keys = [cache_key(self.source_hash,a,b,self.anime_hash) for a,b in spans]
             found = self.anime_cache.get_many(anime_keys)
             missing = [(key,a,b) for key,(a,b) in zip(anime_keys,spans) if key not in found]
@@ -696,6 +687,26 @@ class ClusterAnalyzer:
                 vectors = self._prefetch_vectors(self.tertiary, missing, batch_size=None,
                     progress=self._prefetch_progress('WavLM', len(missing)))
                 self.tertiary_cache.put_many([(key,(vector,vector)) for key,vector in vectors.items()])
+
+    def _prefetch_dual(self, pending):
+        # Finish one engine's dry AND raw requests before changing engines.
+        ran_torch = False
+        for channel_index, encoder in enumerate(self.encoders):
+            for cache, missing, channels in pending:
+                try:
+                    channels.append(self._prefetch_vectors(encoder, missing,
+                        progress=self._prefetch_progress(f'双通道 {channel_index+1}', len(missing))))
+                    ran_torch = True
+                except (OSError, RuntimeError, ValueError) as exc:
+                    if cache is not self.raw_cache:
+                        raise
+                    logging.getLogger(__name__).warning("原轨声纹批量计算失败，改为逐句核验：%s", exc)
+                    channels.append(None)
+        for cache, missing, channels in pending:
+            if all(channel is not None for channel in channels):
+                cache.put_many([(key, tuple(channel[key] for channel in channels))
+                                for key, _ in missing])
+        return ran_torch
 
     @staticmethod
     def _prefetch_vectors(encoder, missing, batch_size=None, progress=None):
@@ -825,18 +836,30 @@ class ClusterAnalyzer:
         if self.raw_stem is None:
             return None
         if self._physiology_probe is None:
-            from .physiology_runtime import PhysiologyProbe
-            try:
-                root = self.cache.root.parent / "physiology"
-                self._physiology_probe = PhysiologyProbe(
-                    self.stem, self.raw_stem, self.source_hash, root,
-                    enabled=getattr(self.cache, "enabled", True),
-                    stem_waveform=self.waveform, raw_waveform=self.raw_waveform,
-                    raw_hash=self.raw_hash or None)
-            except (OSError, ValueError):
-                return {"available": False, "reason": "paired_audio_unavailable",
-                        "reliability": 0., "artifact_confidence": 0.}
+            shared = getattr(self, "_shared_caches", None)
+            probes = shared.setdefault("physiology_probe", {}) if shared is not None and self.raw_hash else None
+            key = (self.source_hash, self.raw_hash)
+            if probes is not None and key in probes:
+                self._physiology_probe = probes[key]
+                self._physiology_probe.begin_track()
+            else:
+                try:
+                    self._physiology_probe = self._open_physiology_probe()
+                except (OSError, ValueError):
+                    return {"available": False, "reason": "paired_audio_unavailable",
+                            "reliability": 0., "artifact_confidence": 0.}
+                if probes is not None:
+                    probes[key] = self._physiology_probe
         return self._physiology_probe.measure(start, end)
+
+    def _open_physiology_probe(self):
+        from .physiology_runtime import PhysiologyProbe
+        root = self.cache.root.parent / "physiology"
+        return PhysiologyProbe(
+            self.stem, self.raw_stem, self.source_hash, root,
+            enabled=getattr(self.cache, "enabled", True),
+            stem_waveform=self.waveform, raw_waveform=self.raw_waveform,
+            raw_hash=self.raw_hash or None)
 
     def vocal_geometry_evidence(self, start, end):
         from ..extraction_guards import VocalTractGeometryGuard
@@ -1107,6 +1130,40 @@ class ClusterAnalyzer:
         return replace(result, membership=tuple(membership),
                        borderline_membership=tuple(borderline), diagnostics=diagnostics)
 
+    def _prefetch_raw_turns(self, turns):
+        """Delay exposing a lazily decoded track until the original first cache miss."""
+        intervals = []
+        for turn in turns:
+            first, last = sample_bounds(turn.start, turn.end)
+            if last - first >= 5600:
+                intervals.append((turn.index, first, last))
+        if not intervals:
+            return None, None
+        if self.raw_waveform is not None:
+            spans = [(first / 16000, last / 16000) for _, first, last in intervals
+                     if min(last, len(self.raw_waveform)) - first >= 5600]
+            if spans and self.prefetch is not None:
+                self.prefetch([], raw_spans=spans)
+            return None, None
+        if not (self.raw_stem and getattr(self, "encoders", None) and hasattr(self.raw_cache, "get_many")):
+            return None, None
+
+        keys = {}
+        for index, first, last in intervals:
+            key = cache_key(self.raw_hash, first / 16000, last / 16000, self.model_hash)
+            keys.setdefault(key, (index, first, last))
+        found = self.raw_cache.get_many(keys)
+        misses = [(key, *interval) for key, interval in keys.items() if key not in found]
+        if not misses:
+            return None, None
+        from ..audio import load_mono
+        wave = load_mono(self.raw_stem, 16000)
+        missing = [(key, wave[first:last]) for key, _, first, last in misses
+                   if min(last, len(wave)) - first >= 5600]
+        if missing:
+            self._prefetch_dual([(self.raw_cache, missing, [])])
+        return misses[0][1], wave
+
     def _apply_raw_crosscheck(self, turns, result):
         """Recover all usable separated turns using aligned raw-audio support."""
         if self.raw_cache is None:
@@ -1117,9 +1174,16 @@ class ClusterAnalyzer:
         rescued = []
         rescue_scores = {}
         physiology = {}
-        for turn in turns:
-            if membership[turn.index] or not self._rescue_eligible(turn):
-                continue
+        eligible = [t for t in turns if not membership[t.index] and self._rescue_eligible(t)]
+        try:
+            first_miss, decoded = self._prefetch_raw_turns(eligible)
+        except (OSError, RuntimeError, ValueError) as exc:
+            # Cached turns before a failed read must still get their original chance.
+            logging.getLogger(__name__).warning("原轨预取失败，改为逐句核验：%s", exc)
+            first_miss, decoded = None, None
+        for turn in eligible:
+            if turn.index == first_miss:
+                self.raw_waveform = decoded
             raw = self.embed_raw(turn.start, turn.end)
             if raw is None:
                 continue

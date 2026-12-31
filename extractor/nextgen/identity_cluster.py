@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from typing import Literal, Sequence
 
 import numpy as np
@@ -253,12 +254,25 @@ def _unit_rows(matrix: np.ndarray | None) -> np.ndarray | None:
     return rows / norms
 
 
+@lru_cache(maxsize=32)
+def _normalized_snapshot(normalize, shape, dtype, data):
+    return normalize(np.frombuffer(data, dtype=dtype).reshape(shape))
+
+
+def _profile_units(values, normalize):
+    # Frozen profiles can still contain writable views. Key by exact contents,
+    # and preserve the original reduction layout for strided inputs.
+    if not isinstance(values, np.ndarray) or values.dtype.kind != "f" or not values.flags.c_contiguous:
+        return normalize(values)
+    return _normalized_snapshot(normalize, values.shape, values.dtype, values.tobytes())
+
+
 def profile_score(vector: np.ndarray, centroid: np.ndarray,
                   references: np.ndarray | None = None) -> float:
     """Use the stronger of centroid similarity and the discounted top-two reference mean."""
     u = _unit(vector)
-    c_score = float(u @ _unit(centroid))
-    rows = _unit_rows(references)
+    c_score = float(u @ _profile_units(centroid, _unit))
+    rows = _profile_units(references, _unit_rows)
     if rows is None:
         return c_score
     dots = np.sort(rows @ u)

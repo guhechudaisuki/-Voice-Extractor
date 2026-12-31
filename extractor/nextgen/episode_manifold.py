@@ -60,7 +60,9 @@ class RegisterSubspace:
         self.chance_energy = len(self.basis) / matrix.shape[1]
 
     def residual(self, vector):
-        probe = _unit(vector)
+        return self.residual_unit(_unit(vector))
+
+    def residual_unit(self, probe):
         energy = min(1., float(np.sum((self.basis @ probe) ** 2)))
         explained = max(0., (energy - self.chance_energy) / max(1. - self.chance_energy, _EPS))
         # A linear span contains antipodes; a speaker's spherical patch does not.
@@ -375,27 +377,26 @@ class EpisodeManifold:
                 return [spaces[i] for i in keep]
             return spaces
 
-        primary = self._geometry_vector('primary',primary)
-        secondary = self._geometry_vector('secondary',secondary)
+        probes = {channel: _unit(self._geometry_vector(channel, vector))
+                  for channel, vector in (("primary", primary), ("secondary", secondary))}
         domain = 'episode_whitened' if self.whiteners else 'original'
         left, right = sample_bounds(*(exclude_span or (start, end)))
         indexes = [i for i, a in enumerate(self.anchors)
                    if round(a.end * 16000) <= left or round(a.start * 16000) >= right]
         if not indexes:
             margins = {}
-            for channel, vector in (("primary", primary), ("secondary", secondary)):
-                target = self._target_subspace(channel, ()).residual(vector)
+            for channel, probe in probes.items():
+                target = self._target_subspace(channel, ()).residual_unit(probe)
                 rivals = rival_spaces(channel)
                 if rivals:
-                    rival = min(space.residual(vector) for space in rivals)
+                    rival = min(space.residual_unit(probe) for space in rivals)
                     margins[channel] = (rival-target) / max(rival+target, _EPS)
             return {"margin": float(np.mean(list(margins.values()))) if margins else None,
                     "channel_margins": margins, "context_affinity": 0., "supports": [],
                     "reference_prior": True, "geometry_domain":domain}
         distances, rival_distances = {}, {}
         weights = {}
-        for channel, vector in (("primary", primary), ("secondary", secondary)):
-            probe = _unit(vector)
+        for channel, probe in probes.items():
             radius = self._geometry_radius[channel]
             distances[channel] = np.maximum(0., 1. - self._geometry_anchors[channel][indexes] @ probe) / radius
             rivals = self._geometry_competitors[channel]
@@ -430,10 +431,10 @@ class EpisodeManifold:
                 continue
             target = float(affinity @ distances[channel][selected])
             graph_margin = (rival - target) / max(rival + target, _EPS)
-            probe = primary if channel == "primary" else secondary
+            probe = probes[channel]
             target_space = self._target_subspace(channel, indexes)
-            target_residual = target_space.residual(probe)
-            rival_residual = min(space.residual(probe) for space in spaces)
+            target_residual = target_space.residual_unit(probe)
+            rival_residual = min(space.residual_unit(probe) for space in spaces)
             projection_margin = (rival_residual - target_residual) / max(rival_residual + target_residual, _EPS)
             margins[channel] = (graph_margin + projection_margin) / 2.
             projection[channel] = {"target_residual": target_residual, "rival_residual": rival_residual,

@@ -14,8 +14,26 @@ def _on_cuda(encoder):
     return "cuda" in str(effective_device(encoder)).lower()
 
 
+def _anime_features(waves):
+    from .anime_embedding import InsufficientSpeech, speechbrain_compatible_fbank
+    try:
+        from .anime_embedding import speechbrain_compatible_fbank_batch
+    except ImportError:
+        # Older, scalar-only frontends still support per-window abstention.
+        for wave in waves:
+            try:
+                yield speechbrain_compatible_fbank(wave)
+            except InsufficientSpeech:
+                yield None
+    else:
+        for wave, row in zip(waves, speechbrain_compatible_fbank_batch(waves)):
+            # The encoder API has always distinguished corrupt PCM from silence.
+            if row is None and not np.isfinite(wave.detach().cpu().float().numpy()).all():
+                raise ValueError("Expected finite mono audio at 16 kHz")
+            yield row
+
+
 def anime_batch(encoders, waveforms, batch_size=None):
-    from .anime_embedding import speechbrain_compatible_fbank, InsufficientSpeech
     from ..embedding_reuse import waveform_key
     features, output = {}, []
     for encoder in encoders:
@@ -27,15 +45,15 @@ def anime_batch(encoders, waveforms, batch_size=None):
         cache = encoder.feature_cache
         keys = [waveform_key(encoder.feature_version,wave) for wave in waveforms]
         found = cache.get_many(keys)
+        missing = [i for i, key in enumerate(keys) if key not in found and i not in features]
+        if missing:
+            rows = _anime_features([waveforms[i] for i in missing])
+            for index, row in zip(missing, rows):
+                features[index] = row.numpy() if row is not None else None
         groups = {}
         for index,key in enumerate(keys):
             if key in found:
                 continue
-            if index not in features:
-                try:
-                    features[index] = speechbrain_compatible_fbank(waveforms[index]).numpy()
-                except InsufficientSpeech:
-                    features[index] = None
             feature = features[index]
             if feature is not None:
                 groups.setdefault(feature.shape, []).append(index)

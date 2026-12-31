@@ -2,14 +2,88 @@
 from __future__ import annotations
 
 import gc
+import sys
 
 from .. import pipeline_common as common
 from ..filters import protect_pre_uvr_dialogue
-from ..media_cache import media_cache_dependencies
+from ..media_cache import _atomic_copy, media_cache_dependencies
+from ..model_pool import cuda_vram_gb
+from ..model_store import file_sha256
 from .export_timeline import attach_transcripts, normalize_candidate_punctuation
 from .identity_support import CrossEpisodeBank, guard_merged_selection
 from .s01_media import cleanup_work
 from .s07_export import auto_select_audio_stream
+
+
+def prepare_identity_models():
+    if cuda_vram_gb('cuda') >= 14.0:
+        from ..speaker import CAMPlusVerifier, SpeakerVerifier
+        common.MODEL_POOL.evict_idle_except(keep_types=(SpeakerVerifier, CAMPlusVerifier))
+    else:
+        common.MODEL_POOL.evict_all_gpu()
+
+
+def finish_episode(pipeline, verifier, feature_context, singing_detector, *, has_next, root, output):
+    """Called in the episode's finally, including early returns and interrupted exports."""
+    failed = sys.exc_info()[0] is not None
+    keep_gpu = False
+    try:
+        with common.ExitStack() as cleanup:
+            cleanup.callback(common.MODEL_POOL.clear_task_state)
+            if singing_detector is not None:
+                cleanup.callback(singing_detector.close)
+            if pipeline._subtitle_join_guard is not None:
+                cleanup.callback(pipeline._subtitle_join_guard.close)
+                pipeline._subtitle_join_guard = None
+            cleanup.callback(feature_context.close)
+            if verifier is not None:
+                cleanup.callback(verifier.close)
+            pipeline._episode_waveform = pipeline._raw_target_waveform = None
+            pipeline._pitch_guard = pipeline._subtitle_guide = None
+            pipeline._pitch_span_cache.clear()
+        keep_gpu = not failed and has_next and cuda_vram_gb('cuda') >= 14.0
+    finally:
+        try:
+            if not keep_gpu:
+                common.MODEL_POOL.evict_all_gpu()
+        finally:
+            gc.collect()
+            common.MODEL_POOL._release_cuda_cache()
+            if pipeline.options.cleanup_work:
+                cleanup_work(root, output)
+
+
+def _separate_stems(pipeline, reference_items, target_item, model_sha256, progress):
+    from .s02_separation import SeparationInput, SeparationStage
+
+    cache = getattr(pipeline, '_batch_ref_stem_cache', None)
+    pending = {}
+    items = []
+    for source, destination in reference_items:
+        if cache is None:
+            items.append((source, destination))
+            continue
+        key = (file_sha256(source), model_sha256)
+        cached = cache.get(key)
+        if cached is not None and cached.is_file():
+            common.shutil.copyfile(cached, destination)
+        else:
+            if key not in pending:
+                items.append((source, destination))
+                pending[key] = []
+            pending[key].append(destination)
+    if target_item is not None:
+        items.append(target_item)
+    if items:
+        SeparationStage().run(SeparationInput(items, pipeline.device, progress))
+    # Publish the untrimmed UVR bytes only after the entire separation stage succeeded.
+    for key, destinations in pending.items():
+        original = destinations[0]
+        cached = pipeline._batch_ref_stem_dir / (common.uuid.uuid4().hex + '.wav')
+        _atomic_copy(original, cached)
+        cache[key] = cached
+        for duplicate in destinations[1:]:
+            common.shutil.copyfile(original, duplicate)
 
 
 def remaining_sentences(pipeline, speech, selected, blocked, stem, waveform, guide, progress, *, change_points=None):
@@ -110,6 +184,7 @@ class RunnerMethods:
         subtitle_stream_index: int | None = None,
         disable_subtitle: bool = False,
         _source_sha256: str | None = None,
+        _has_next_episode: bool = False,
     ) -> common.PipelineResult:
         progress = progress or common._noop_progress
         self._active_cross_bank = cross_bank if isinstance(cross_bank, CrossEpisodeBank) else tuple(cross_bank or ())
@@ -251,47 +326,38 @@ class RunnerMethods:
                 common.pad_for_separator(target_for_separator)
             self._stage_audit["source_duration_seconds"] = round(target_duration, 5)
             self._trace_spans('pre_uvr_singing_mask', pre_singing_spans)
-            reference_precleaned_stems: dict[int, common.Path] = {}
-            separation_items = []
+            reference_stems = []
+            reference_items = []
             paths["reference_stems"].mkdir(parents=True, exist_ok=True)
             for index, path in enumerate(normalized_refs, start=1):
                 stem_path = paths["reference_stems"] / f"reference_{index:03d}_vocals.wav"
+                reference_stems.append(stem_path)
                 if reference_precleaned[index - 1]:
                     # Reuse the clean mono reference without another separation.
                     common.shutil.copyfile(path, stem_path)
-                    reference_precleaned_stems[index - 1] = stem_path
-                    continue
-                separation_items.append((path, stem_path))
-            negative_item_count = 0
-            negative_precleaned_stems: dict[int, common.Path] = {}
-            negative_total = 0
+                else:
+                    reference_items.append((path, stem_path))
+            negative_stem_groups = []
             for group_index, group in enumerate(normalized_negative_groups, start=1):
                 group_dir = paths["negative_stems"] / f"role_{group_index:03d}"
+                group_dir.mkdir(parents=True, exist_ok=True)
+                group_stems = []
                 for reference_index, path in enumerate(group, start=1):
                     destination = group_dir / f"reference_{reference_index:03d}_vocals.wav"
+                    group_stems.append(destination)
                     if (group_index, reference_index) in getattr(self, "_negative_reference_precleaned", ()):
-                        group_dir.mkdir(parents=True, exist_ok=True)
                         common.shutil.copyfile(path, destination)
-                        negative_precleaned_stems[negative_total] = destination
-                        negative_total += 1
-                        continue
-                    separation_items.append(
-                        (
-                            path,
-                            destination,
-                        )
-                    )
-                    negative_item_count += 1
-                    negative_total += 1
+                    else:
+                        reference_items.append((path, destination))
+                negative_stem_groups.append(group_stems)
+            target_item = None
             if not cache_data:
-                separation_items.append((target_for_separator, paths["stems"] / "target_vocals.wav"))
+                stem = paths["stems"] / "target_vocals.wav"
+                target_item = (target_for_separator, stem)
             try:
-                separated = []
-                if separation_items:
-                    from .s02_separation import SeparationStage, SeparationInput
-                    separated = SeparationStage().run(SeparationInput(
-                        separation_items, self.device,
-                        lambda value, message: progress(0.16 + 0.24 * value, message)))
+                _separate_stems(
+                    self, reference_items, target_item, cache_settings["uvr_model_sha256"],
+                    lambda value, message: progress(0.16 + 0.24 * value, message))
             except ValueError as exc:
                 if (target_for_separator is None or "有效信号" not in str(exc)
                         or not is_effectively_silent(target_for_separator)):
@@ -311,35 +377,11 @@ class RunnerMethods:
                 )
                 progress(1.0, "完成：目标音频没有人声")
                 return common.PipelineResult(job_id, output_dir, archive, [], [], manifest, transcript)
-            reference_stems: list[common.Path] = []
-            separated_cursor = 0
-            for index in range(len(normalized_refs)):
-                if index in reference_precleaned_stems:
-                    reference_stems.append(reference_precleaned_stems[index])
-                else:
-                    reference_stems.append(separated[separated_cursor])
-                    separated_cursor += 1
-            negative_separated = iter(separated[
-                separated_cursor : separated_cursor + negative_item_count
-            ])
-            negative_flat_stems = [
-                negative_precleaned_stems[index] if index in negative_precleaned_stems
-                else next(negative_separated) for index in range(negative_total)]
-            if not cache_data:
-                stem = separated[-1]
             for reference_stem, original_duration in zip(reference_stems, reference_durations):
                 common.trim_audio_in_place(reference_stem, original_duration)
-            negative_stem_groups: list[list[common.Path]] = []
-            negative_cursor = 0
-            for durations in negative_duration_groups:
-                count = len(durations)
-                group_stems = negative_flat_stems[
-                    negative_cursor : negative_cursor + count
-                ]
-                negative_cursor += count
+            for group_stems, durations in zip(negative_stem_groups, negative_duration_groups):
                 for reference_stem, original_duration in zip(group_stems, durations):
                     common.trim_audio_in_place(reference_stem, original_duration)
-                negative_stem_groups.append(group_stems)
             if not cache_data:
                 common.trim_audio_in_place(stem, target_duration)
 
@@ -691,9 +733,7 @@ class RunnerMethods:
                         track2_extra_singing = [] if self.options.use_singing_detector else None
                         track2_extra_overlap = [] if self.options.use_overlap_detector else None
 
-                # Offload front-stage singing/overlap detectors before multi-encoder
-                # speaker & WavLM stages so 4 GB GPUs keep all speaker models resident.
-                common.MODEL_POOL.evict_all_gpu()
+                prepare_identity_models()
                 from ..stages.s05_identity import IdentityInput
                 from .dual_track import run_tracks
                 identity_result = run_tracks(IdentityInput(
@@ -786,33 +826,17 @@ class RunnerMethods:
             progress(1.0, f"完成：保留 {len(accepted)} 句，舍弃 {len(rejected)} 句")
             return common.PipelineResult(job_id, paths["output"], archive, accepted, rejected, manifest, transcript)
         finally:
-            if verifier is not None:
-                verifier.close()
-            feature_context.close()
-            self._episode_waveform = None
-            common.MODEL_POOL.clear_task_state()
-            common.MODEL_POOL.evict_all_gpu()
-            gc.collect()
             self._tail_scorer_cache = None
             self._reference_sha256 = []
             self._reference_audio_paths = []
             self._cluster_accepted_spans = None
             self._verified_fallback_registry = {}
             self._verified_fallback_anchors = []
-            self._raw_target_waveform = None
             self._local_score_cache = None
             self._raw_blocked_spans = ()
-            self._subtitle_guide = None
-            self._pitch_guard = None
-            self._pitch_span_cache.clear()
             self._speaker_change_points = ()
             self._candidate_cut_anchors = ()
-            if self._subtitle_join_guard is not None:
-                self._subtitle_join_guard.close()
-                self._subtitle_join_guard = None
             self._stage_audit = None
             self._cluster_report = None
-            if singing_detector is not None:
-                singing_detector.close()
-            if self.options.cleanup_work:
-                cleanup_work(paths["root"], paths["output"])
+            finish_episode(self, verifier, feature_context, singing_detector,
+                           has_next=_has_next_episode, root=paths["root"], output=paths["output"])

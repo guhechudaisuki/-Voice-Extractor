@@ -50,6 +50,27 @@ def cuda_vram_gb(device='cuda') -> float:
         return 0.0
 
 
+def cuda_free_vram_gb(device='cuda') -> float | None:
+    """Free device memory across runtimes, unavailable for simulated VRAM tiers."""
+    if os.environ.get('VOICE_EXTRACT_VRAM_GB') is not None:
+        return None
+    match = re.fullmatch(r'cuda(?::(\d+)|executionprovider)?', str(device).strip().lower())
+    if match is None:
+        return None
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            return None
+        index = int(match[1]) if match[1] is not None else torch.cuda.current_device()
+        free, _ = torch.cuda.mem_get_info(index)
+        return float(free) / (1024.0 ** 3)
+    except ImportError:
+        return None
+    except Exception as error:
+        LOGGER.debug('无法读取 %s 空闲显存：%s', device, error)
+        return None
+
+
 def adaptive_batch_size(device, base, *, tier_8gb=None, tier_16gb=None, tier_24gb=None) -> int:
     """Select a batch limit with headroom for cards reporting slightly less VRAM."""
     base = max(1, int(base))
@@ -222,6 +243,9 @@ class ModelPool:
                 if device == 'cuda':
                     self._make_room()
                 value = factory()
+                # Engines that evict peers on OOM must also exclude themselves outside a lease.
+                if hasattr(value, '_pool_key'):
+                    value._pool_key = key
                 self._models[key] = value
                 if getattr(value, '_initialized_after_oom', False):
                     self._cpu_pinned.add(key)
@@ -316,10 +340,17 @@ class ModelPool:
 
     def evict_all_gpu(self, exclude=None):
         """Offload idle models, release external GPU memory and clear the CUDA cache."""
+        self._evict_idle_models(exclude, keep_types=(), release_external=True)
+
+    def evict_idle_except(self, *, exclude=None, keep_types=()) -> bool:
+        """Offload only idle CUDA engines other than the requested model types."""
+        return self._evict_idle_models(exclude, keep_types=keep_types, release_external=False)
+
+    def _evict_idle_models(self, exclude, *, keep_types, release_external):
         with self._lock:
             moved_any = False
             for key, value in list(self._models.items()):
-                if key == exclude or key in self._active:
+                if key == exclude or key in self._active or isinstance(value, keep_types):
                     continue
                 if self._on_gpu(value):
                     try:
@@ -332,6 +363,8 @@ class ModelPool:
                             if hasattr(value, 'cpu_fallback'):
                                 value.cpu_fallback()
                                 moved_any = True
+                if not release_external:
+                    continue
                 try:
                     release_vram = getattr(value, 'release_vram', None)
                     if callable(release_vram) and release_vram():
@@ -341,7 +374,9 @@ class ModelPool:
             if moved_any:
                 import gc
                 gc.collect()
-            self._release_cuda_cache()
+            if moved_any or release_external:
+                self._release_cuda_cache()
+            return moved_any
 
     def _fallback_to_cpu(self, key, value, *, permanent, reason):
         if hasattr(value, 'cpu_fallback'):

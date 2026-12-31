@@ -4,6 +4,25 @@ from __future__ import annotations
 from .. import pipeline_common as common
 
 
+def _pair_indexes(pairs):
+    return sorted({index for right in pairs for index in (right - 1, right)})
+
+
+def _adjacent_similarities(encoder, parts, pairs, indexes, progress, label, offset):
+    progress(offset, f"短静音声纹核验：{label} 0/{len(indexes)}")
+    if not indexes:
+        return {}
+    embeddings = encoder._embeddings_from_waveforms(
+        [parts[i] for i in indexes],
+        progress=lambda completed, total: progress(
+            offset + 0.50 * completed / max(1, total),
+            f"短静音声纹核验：{label} {completed}/{total}",
+        ),
+    )
+    by_index = dict(zip(indexes, embeddings))
+    return {right: float(by_index[right - 1] @ by_index[right]) for right in pairs}
+
+
 class SentenceAssemblyMethods:
     @classmethod
     def _coalesce_short_sentences(
@@ -122,63 +141,59 @@ class SentenceAssemblyMethods:
         if len(spans) < 2:
             return spans
         forbidden_joins = tuple(forbidden_joins)
-        parts = [self._waveform_span(waveform, span) for span in spans]
-        progress(0.0, f"短静音声纹核验：ERes2Net 0/{len(parts)}")
-        primary_embeddings = verifier.primary._embeddings_from_waveforms(
-            parts,
-            progress=lambda completed, total: progress(
-                0.50 * completed / max(1, total),
-                f"短静音声纹核验：ERes2Net {completed}/{total}",
-            ),
-        )
-        if profile is not None:
-            verifier._ensure_secondary(profile)
-        elif verifier.secondary is None:
-            verifier.secondary = verifier._boundary_secondary_factory()
-        assert verifier.secondary is not None
-        progress(0.50, f"短静音声纹核验：CAM++ 0/{len(parts)}")
-        secondary_embeddings = verifier.secondary._embeddings_from_waveforms(
-            parts,
-            progress=lambda completed, total: progress(
-                0.50 + 0.50 * completed / max(1, total),
-                f"短静音声纹核验：CAM++ {completed}/{total}",
-            ),
-        )
+        limit = min(20., self.options.max_sentence_seconds)
 
-        output: list[common.TimeSpan] = [spans[0]]
-        for index in range(1, len(spans)):
-            previous_source = spans[index - 1]
-            current = spans[index]
-            gap = max(0.0, current.start - output[-1].end)
-            primary_similarity = float(primary_embeddings[index - 1] @ primary_embeddings[index])
-            secondary_similarity = float(
-                secondary_embeddings[index - 1] @ secondary_embeddings[index]
-            )
-            blocked_join = gap > 0.0 and any(
-                min(current.start, blocked.end) - max(output[-1].end, blocked.start)
-                > 0.01
+        def both_strict(index):
+            return strict_flags is not None and bool(strict_flags[index - 1]) and bool(strict_flags[index])
+
+        def gap_allowed(index, left_end):
+            previous_source, current = spans[index - 1], spans[index]
+            gap = max(0.0, current.start - left_end)
+            return gap <= maximum_silence_seconds and not (gap > 0.0 and any(
+                min(current.start, blocked.end) - max(left_end, blocked.start) > 0.01
                 and not (
                     blocked.start <= previous_source.start + 0.02
                     and blocked.end >= current.end - 0.02
                 )
                 for blocked in forbidden_joins
-            )
-            both_strict = (
-                strict_flags is not None
-                and bool(strict_flags[index - 1])
-                and bool(strict_flags[index])
-            )
+            ))
+
+        # A nested span may end before an earlier, potentially joined span.
+        # Keep the largest possible left end until a join is impossible.
+        candidate_pairs = []
+        possible_end = spans[0].end
+        for index in range(1, len(spans)):
+            previous_source, current = spans[index - 1], spans[index]
+            if current.end - previous_source.start <= limit and gap_allowed(index, possible_end):
+                if not both_strict(index):
+                    candidate_pairs.append(index)
+                possible_end = max(possible_end, current.end)
+            else:
+                possible_end = current.end
+
+        primary_indexes = _pair_indexes(candidate_pairs)
+        parts = {i: self._waveform_span(waveform, spans[i]) for i in primary_indexes}
+        primary = _adjacent_similarities(
+            verifier.primary if candidate_pairs else None, parts, candidate_pairs, primary_indexes,
+            progress, "ERes2Net", 0.0)
+        secondary_pairs = [i for i in candidate_pairs if primary[i] >= primary_same_floor]
+        if secondary_pairs:
+            if profile is not None:
+                verifier._ensure_secondary(profile)
+            elif verifier.secondary is None:
+                verifier.secondary = verifier._boundary_secondary_factory()
+            assert verifier.secondary is not None
+        secondary = _adjacent_similarities(
+            verifier.secondary if secondary_pairs else None, parts, secondary_pairs, _pair_indexes(secondary_pairs),
+            progress, "CAM++", 0.50)
+
+        output: list[common.TimeSpan] = [spans[0]]
+        for index in range(1, len(spans)):
+            previous_source, current = spans[index - 1], spans[index]
             same_speaker = (
-                gap <= maximum_silence_seconds
-                and max(output[-1].end, current.end) - output[-1].start <= min(20., self.options.max_sentence_seconds)
-                and not blocked_join
-                and (
-                    both_strict
-                    or (
-                        primary_similarity >= primary_same_floor
-                        and secondary_similarity >= secondary_same_floor
-                    )
-                )
+                gap_allowed(index, output[-1].end)
+                and max(output[-1].end, current.end) - output[-1].start <= limit
+                and (both_strict(index) or (index in secondary and secondary[index] >= secondary_same_floor))
             )
             if same_speaker:
                 same_speaker = self._identity_join_allowed(

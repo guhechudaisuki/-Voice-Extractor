@@ -19,7 +19,7 @@ from . import discovery_clustering as discovery
 from .discovery_clustering import _DiscoveryGroup
 from .dual_track import _trim_cue_dead_silence_edges
 from .identity_support import CrossEpisodeBank, guard_merged_selection, invalidate_exact_audio
-from .runner import finalize_direct_transcripts, remaining_sentences
+from .runner import finalize_direct_transcripts, finish_episode, prepare_identity_models, remaining_sentences
 from .s01_media import cleanup_work, work_directory
 from .s07_export import (
     BatchCheckpoint, _atomic_write_text, _check_directory, _sync_archive_transcripts, episode_directory,
@@ -2084,7 +2084,7 @@ class MultiSpeakerMethods:
                             track2_extra_singing = [] if use_singing else None
                             track2_extra_overlap = [] if use_overlap else None
 
-                    common.MODEL_POOL.evict_all_gpu()
+                    prepare_identity_models()
                     if diarize:
                         shot_cuts: list[float] = []
                         if self.options.use_shot_boundaries:
@@ -2559,24 +2559,8 @@ class MultiSpeakerMethods:
                     s_wave = preloaded_stem = target_waveform = raw_target_waveform = None
                     named_outputs = speaker_bundles = None
                     self._release_episode_state()
-                    if verifier is not None:
-                        verifier.close()
-                    feature_context.close()
-                    self._episode_waveform = None
-                    self._raw_target_waveform = None
-                    if self._subtitle_join_guard is not None:
-                        self._subtitle_join_guard.close()
-                        self._subtitle_join_guard = None
-                    self._pitch_guard = None
-                    self._pitch_span_cache.clear()
-                    self._subtitle_guide = None
-                    if singing_detector is not None:
-                        singing_detector.close()
-                    common.MODEL_POOL.clear_task_state()
-                    common.MODEL_POOL.evict_all_gpu()
-                    gc.collect()
-                    if self.options.cleanup_work:
-                        cleanup_work(paths["root"], batch_dir)
+                    finish_episode(self, verifier, feature_context, singing_detector,
+                                   has_next=target_index < target_count, root=paths["root"], output=batch_dir)
 
             reorganize = not checkpoint.ready and effective_export_all and target_count >= 2
             if reorganize:

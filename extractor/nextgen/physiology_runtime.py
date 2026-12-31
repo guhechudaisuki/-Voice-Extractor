@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -47,6 +48,8 @@ class PhysiologyProbe:
         self.version = hashlib.sha256("".join(file_digest(p) for p in code).encode()).hexdigest()
         self.source_key = hashlib.sha256(json.dumps(self.inputs, sort_keys=True).encode()).hexdigest()
         self.memory = {}
+        self._observed = set()
+        self._failed = set()
         self.decoded = {}
         if stem_waveform is not None:
             self.decoded[self.stem] = (
@@ -67,6 +70,21 @@ class PhysiologyProbe:
             except (OSError, sqlite3.Error):
                 self.cache_write_errors += 1
 
+    def begin_track(self):
+        """Retry transient read/measurement errors when a new track borrows this probe."""
+        for key in self._failed:
+            self.memory.pop(key, None)
+        self._failed.clear()
+        self._observed.clear()
+        self.hits = self.computed = self.unavailable = self.cache_write_errors = 0
+
+    def close(self):
+        self.decoded.clear()
+        self.memory.clear()
+        self._observed.clear()
+        self._failed.clear()
+        self.store = None
+
     @staticmethod
     def _valid(value):
         return (isinstance(value, dict)
@@ -80,8 +98,18 @@ class PhysiologyProbe:
     def measure(self, start, end):
         a, b = canonical_interval(start, end)
         key = cache_key(self.source_key, a, b, self.version, self.sample_rate)
-        if key in self.memory:
-            return self.memory[key]
+        if key not in self.memory:
+            self._measure_uncached(key, a, b, start, end)
+        elif key not in self._observed:
+            self.hits += 1
+        self._observed.add(key)
+        # Measurements contain mutable formant lists. Neither track owns the cached values.
+        result = {k: list(v) if isinstance(v, list) else v for k, v in self.memory[key].items()}
+        if "span" in result:
+            result["span"] = [float(start), float(end)]
+        return result
+
+    def _measure_uncached(self, key, a, b, start, end):
         path = self.cache_root / key[:2] / (key + ".json") if self.cache_root else None
         try:
             blob = self.store.get_many([key]).get(key) if self.store else None
@@ -94,9 +122,9 @@ class PhysiologyProbe:
                 if self._valid(result):
                     self.hits += 1
                     self.memory[key] = result
-                    return result
-            except (OSError, ValueError):
-                pass
+                    return
+            except (OSError, ValueError) as exc:
+                logging.getLogger(__name__).debug("生理测量缓存读取失败，重新计算 %s：%s", key, exc)
         try:
             stem = self._read(self.stem, a, b)
             raw = self._read(self.raw, a, b)
@@ -110,8 +138,9 @@ class PhysiologyProbe:
             result = {"available": False, "reason": type(exc).__name__,
                       "reliability": 0., "artifact_confidence": 0.}
             self.unavailable += 1
+            self._failed.add(key)
             self.memory[key] = result
-            return result
+            return
         self.computed += 1
         result = {**result, "span": [float(start), float(end)], "version": self.version}
         self.memory[key] = result
@@ -121,7 +150,6 @@ class PhysiologyProbe:
                     separators=(",", ":")).encode("utf-8"))])
             except (OSError, sqlite3.Error):
                 self.cache_write_errors += 1
-        return result
 
     def _read(self, path, start, end):
         if path not in self.decoded:
@@ -140,6 +168,6 @@ class PhysiologyProbe:
         return {"enabled": True, "inputs": self.inputs, "version": self.version,
                 "cache_hits": self.hits, "computed": self.computed,
                 "unavailable": self.unavailable, "cache_write_errors": self.cache_write_errors,
-                "measured_spans": len(self.memory),
+                "measured_spans": len(self._observed),
                 "reliable_spans": sum(bool(row.get("available")) and row.get("reliability", 0.) > 0.
-                                      for row in self.memory.values())}
+                                      for row in (self.memory[key] for key in self._observed))}

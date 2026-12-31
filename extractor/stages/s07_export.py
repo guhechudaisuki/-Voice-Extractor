@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import shutil
+import tempfile
 import zipfile
 from urllib.parse import urlsplit
 
@@ -997,6 +998,26 @@ class S07ExportMethods:
     ) -> common.BatchPipelineResult:
         """Process target files sequentially with cross-episode memory and incremental checkpoints."""
         from .. import pipeline_common as common
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="voice-extractor-refs-") as directory:
+                self._batch_ref_stem_dir = Path(directory)
+                self._batch_ref_stem_cache = {}
+                return self._run_many(
+                    references, targets, negative_references, progress, subtitles,
+                    resume_batch_dir=resume_batch_dir, audio_tracks=audio_tracks,
+                    subtitle_tracks=subtitle_tracks, disabled_subtitles=disabled_subtitles,
+                    on_episode_complete=on_episode_complete, reserved_batch_id=reserved_batch_id,
+                )
+        finally:
+            self._batch_ref_stem_cache = None
+            self._batch_ref_stem_dir = None
+            common.MODEL_POOL.evict_all_gpu()
+
+    def _run_many(self, references, targets, negative_references, progress, subtitles, *,
+                  resume_batch_dir, audio_tracks, subtitle_tracks, disabled_subtitles,
+                  on_episode_complete, reserved_batch_id):
+        from .. import pipeline_common as common
         from .identity_support import CrossEpisodeBank
 
         progress = progress or common._noop_progress
@@ -1227,6 +1248,7 @@ class S07ExportMethods:
                     cross_bank=cross_bank or (),
                     audio_stream_index=audio_track_map.get(target),
                     _source_sha256=checkpoint.source_digest(target),
+                    _has_next_episode=target_index < target_count,
                 )
                 if destination.exists() or destination.is_symlink():
                     raise FileExistsError(f"拒绝覆盖未清理的分集目录：{destination}")

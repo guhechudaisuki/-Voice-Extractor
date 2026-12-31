@@ -540,18 +540,27 @@ def _speaker_change_starts(start, end):
     return starts
 
 
-def _speaker_window_slices(wave, starts, sample_rate):
+def _speaker_window_bounds(num_samples, starts, sample_rate):
     win_samples = round(_SPEAKER_CHANGE_WINDOW * sample_rate)
-    last = len(wave) - win_samples
+    last = num_samples - win_samples
     indices = (min(round(start * sample_rate), last) for start in starts)
-    return [wave[index:index + win_samples] for index in indices]
+    return [(index, index + win_samples) for index in indices]
+
+
+def _speaker_window_slices(wave, starts, sample_rate):
+    return [wave[a:b] for a, b in _speaker_window_bounds(len(wave), starts, sample_rate)]
+
+
+def speaker_change_window_bounds(num_samples, start, end, sample_rate=16000) -> list[tuple[int, int]]:
+    """Return the detector's half-open sample intervals on the original recording."""
+    starts = _speaker_change_starts(max(0., start), min(num_samples / sample_rate, end))
+    return _speaker_window_bounds(num_samples, starts, sample_rate)
 
 
 def speaker_change_windows(waveform, start, end, sample_rate=16000):
     """Collect the detector's fixed-length windows for batched embedding."""
     wave = _wave(waveform)
-    starts = _speaker_change_starts(max(0., start), min(len(wave) / sample_rate, end))
-    return _speaker_window_slices(wave, starts, sample_rate)
+    return [wave[a:b] for a, b in speaker_change_window_bounds(len(wave), start, end, sample_rate)]
 
 
 def detect_speaker_change_valleys(

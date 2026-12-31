@@ -20,6 +20,7 @@ class AdaptiveLLR:
         self.cohorts = _unit_rows(cohorts) if len(cohorts) else np.empty((0, self.references.shape[1]))
         self.floor, self.scale, self.top_k = float(floor), max(.04, float(scale)), top_k
         self.center = _unit_rows([self.references.mean(axis=0)])[0]
+        self._center_stats = None
         self.available = len(self.cohorts) >= 2
         self.positive = self.negative = self.variance = None
         if not self.available:
@@ -58,12 +59,18 @@ class AdaptiveLLR:
         return float(np.mean(scores)), max(float(np.std(scores)), self.scale)
 
     def normalize(self, score, vector, *, center=None, cohorts=None):
+        use_default = center is None and cohorts is None
         cohorts = self.cohorts if cohorts is None else cohorts
         center = self.center if center is None else center
         if not len(cohorts):
             return (score - self.floor) / self.scale
         vector = _unit_rows([vector])[0]
-        zm, zs = self._stats(cohorts @ center)
+        if use_default:
+            if self._center_stats is None:
+                self._center_stats = self._stats(cohorts @ center)
+            zm, zs = self._center_stats
+        else:
+            zm, zs = self._stats(cohorts @ center)
         tm, ts = self._stats(cohorts @ vector)
         return .5 * ((score-zm)/zs + (score-tm)/ts)
 

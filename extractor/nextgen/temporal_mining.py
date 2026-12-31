@@ -4,6 +4,7 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from dataclasses import replace
 from functools import cached_property
+from itertools import accumulate
 
 import numpy as np
 
@@ -13,6 +14,7 @@ from .episode_manifold import Anchor, EpisodeManifold
 from .identity_cluster import UNION_STRONG_PRIMARY, UNION_STRONG_SECONDARY, Cluster, cohort_as_norm_z, profile_score
 from .scene_dialogue import SceneDialogue
 from .feature_pyramid import MIN_MICRO_SECONDS, pyramid_spans
+from .temporal_prefetch import window_quality
 from ..recall import subtract_intervals
 from ..sentence_policy import positive_conflict
 
@@ -30,6 +32,20 @@ def unblocked_prototypes(vectors, blocked):
 
     return tuple(v for v in vectors if not overlaps(v.start, v.end) and not any(
         source == v.source_sha256 and overlaps(a, b) for source, a, b in v.supports))
+
+
+class _IntervalIndex:
+    """Use prefix end maxima so nested and overlapping turns stay searchable."""
+
+    def __init__(self, intervals):
+        self.rows = sorted(intervals, key=lambda row: row[0])
+        self.starts = [a for a, _, _ in self.rows]
+        self.max_ends = list(accumulate((b for _, b, _ in self.rows), max))
+
+    def candidates(self, latest_start, earliest_end):
+        stop = bisect_right(self.starts, latest_start)
+        first = bisect_left(self.max_ends, earliest_end, 0, stop)
+        return self.rows[first:stop]
 
 
 class TemporalMiner:
@@ -62,8 +78,10 @@ class TemporalMiner:
                               and c.secondary_target_score >= UNION_STRONG_SECONDARY)))
         self.blocked = tuple(getattr(analyzer, "temporal_blocked_spans", ()))
         bounds = {t.index: sample_bounds(t.start, t.end) for t in turns}
-        self._cluster_intervals = [(*bounds[i], c.cluster_id) for c in candidates.clusters
-                                   for i in c.members if i in bounds]
+        self._cluster_intervals = _IntervalIndex(
+            (*bounds[i], c.cluster_id) for c in candidates.clusters for i in c.members if i in bounds)
+        self._parent_intervals = _IntervalIndex((t.start, t.end, i) for i, t in enumerate(turns))
+        self._prefetched_turn_indexes = set()
         self._excluded_by_span = {}
         self._rival_masks = {}
         barriers = [sample_bounds(a, b) for a, b in self.blocked]
@@ -101,8 +119,10 @@ class TemporalMiner:
         self._turn_by_canonical = {canonical_interval(t.start, t.end): t for t in turns if t.usable}
         self.turn_vectors = {key: (t.primary, t.secondary) for key, t in self._turn_by_canonical.items()}
         self.embeddings = getattr(analyzer, "_temporal_embeddings", {})
-        self.anime = getattr(analyzer, "_temporal_anime", {})
+        self.anime = (getattr(analyzer, "_temporal_anime", {})
+                      if getattr(analyzer, "_temporal_anime_profile", None) is self.profile else {})
         analyzer._temporal_embeddings, analyzer._temporal_anime = self.embeddings, self.anime
+        analyzer._temporal_anime_profile = self.profile
         self.window_scores, self.cohort_scores = {}, {}
         self.quality_cache = {}
         self.scoring_profiles = {}
@@ -176,13 +196,20 @@ class TemporalMiner:
         return self.anime[key]
 
 
+    def _parent_turn(self, start, end):
+        # Match next(...) in input order, even for unsorted or overlapping turns.
+        candidates = self._parent_intervals.candidates(start + 1e-6, end - 1e-6)
+        position = min((i for _, b, i in candidates if b >= end - 1e-6), default=None)
+        return self.turns[position] if position is not None else None
+
     def _excluded_clusters(self, start, end):
         """Same-actor rivals can come from any cluster, including the target family."""
         key = sample_bounds(start, end)
         if key not in self._excluded_by_span:
             left, right = key
             self._excluded_by_span[key] = frozenset(
-                cid for a, b, cid in self._cluster_intervals if min(b, right) > max(a, left))
+                cid for a, b, cid in self._cluster_intervals.candidates(right, left)
+                if min(b, right) > max(a, left))
         return self._excluded_by_span[key]
 
     def _independent_rivals(self, start, end):
@@ -306,12 +333,7 @@ class TemporalMiner:
             physical = None
             wave = getattr(self.analyzer, 'waveform', None)
             if wave is not None:
-                from .quality_fusion import measure_quality
-                if (start,end) not in self.quality_cache:
-                    self.quality_cache[start,end] = measure_quality(
-                        wave, start, end, getattr(self.analyzer, 'raw_waveform', None),
-                        len(self.competitors), noise_floor=self.noise_floor)
-                physical = self.quality_cache[start,end]
+                physical = window_quality(self, start, end)
             raw_evidence = None
             if physical is not None and physical.get('high_band_loss',0.)>.15:
                 raw = self.analyzer.embed_raw(start,end)
@@ -417,7 +439,7 @@ class TemporalMiner:
                 negative = bool(rival_supported or excluded_supported
                                 or evidence.get('same_va', {}).get('conflict'))
                 energy_method = getattr(self.analyzer, 'relative_window_energy', None)
-                parent = next((t for t in self.turns if t.start <= start+1e-6 and t.end >= end-1e-6),None)
+                parent = self._parent_turn(start, end) if energy_method is not None else None
                 if energy_method is not None and parent is not None:
                     relative_energy = energy_method(start,end,parent.start,parent.end)
                     rows[-1]['relative_energy'] = relative_energy
@@ -510,7 +532,7 @@ class TemporalMiner:
                     row['accepted'] = bool(row['accepted'] or passed)
         levels = pyramid_spans(turn.start, turn.end)
         prefetch = getattr(self.analyzer, 'prefetch', None)
-        if prefetch is not None:
+        if prefetch is not None and turn.index not in getattr(self, "_prefetched_turn_indexes", ()):
             prefetch([span for _,spans in levels for span in spans])
         for scale, spans in levels:
             rows.extend(dict(row, scale=scale) for row in self._check(spans, self.profile))
@@ -807,9 +829,21 @@ class TemporalMiner:
                                       reason="dominance_conflict")
             return self._result([])
 
-        from .temporal_prefetch import prefetch_temporal_windows
-        prefetch_temporal_windows(self)
-        for turn in self.turns:
+        from .blas_guard import single_thread_blas
+        from .temporal_prefetch import prefetch_temporal_windows, turn_prefetch_batches
+        for batch in turn_prefetch_batches(self):
+            prefetch_temporal_windows(self, turns=batch)
+            with single_thread_blas():
+                self._verify_turn_batch(batch)
+        with single_thread_blas():
+            return self._finalize_verification()
+
+    def _verify_prefetched(self):
+        self._verify_turn_batch(self.turns)
+        return self._finalize_verification()
+
+    def _verify_turn_batch(self, turns):
+        for turn in turns:
             key = str(turn.index)
             if not self._eligible(turn):
                 self.membership[turn.index] = False
@@ -832,6 +866,8 @@ class TemporalMiner:
                 self.borderline[turn.index] = True
             if (turn.index + 1) % 25 == 0:
                 self.analyzer.progress(f"全集局部核验 {turn.index + 1}/{len(self.turns)}")
+
+    def _finalize_verification(self):
         self._collect_prototypes()
         rescued = []
         for turn in self.turns:

@@ -18,6 +18,7 @@ import numpy as np
 from .feature_store import FeatureStore
 
 
+MEMORY_CACHE_MAX_ENTRIES = 32768
 _DIGEST_CACHE: OrderedDict[tuple[str, int, int], str] = OrderedDict()
 _DIGEST_CACHE_MAX = 512
 _DIGEST_LOCK = threading.Lock()
@@ -67,10 +68,12 @@ def canonical_interval(start, end, sample_rate=16000):
 
 
 class EmbeddingCache:
-    def __init__(self, root: Path, enabled: bool = True, *, writable=True, expected_dims=None):
+    def __init__(self, root: Path, enabled: bool = True, *, writable=True, expected_dims=None,
+                 max_memory_entries: int = MEMORY_CACHE_MAX_ENTRIES):
         self.root, self.enabled = Path(root), enabled
         self.expected_dims = expected_dims
         self.hits = self.misses = 0
+        self.max_memory_entries = max(1, int(max_memory_entries))
         self.memory = OrderedDict()
         self.store = None
         self.writable = writable
@@ -120,7 +123,9 @@ class EmbeddingCache:
             details.append(detail)
         return "; ".join(details)
 
-    def _remember(self, key, vectors, *, max_entries: int = 32768):
+    def _remember(self, key, vectors, *, max_entries: int | None = None):
+        if max_entries is None:
+            max_entries = self.max_memory_entries
         self.memory[key] = vectors
         self.memory.move_to_end(key)
         while len(self.memory) > max_entries:

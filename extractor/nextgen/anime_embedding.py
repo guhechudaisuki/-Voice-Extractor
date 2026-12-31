@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import Sequence
 
 import numpy as np
 import torch
@@ -31,11 +32,12 @@ _MEL_SLOPE = (_MEL_FREQS - _MEL_CENTERS) / _MEL_LEFT_BANDS
 _MEL_FILTERS = torch.minimum(_MEL_SLOPE + 1.0, 1.0 - _MEL_SLOPE).clamp_min_(0.0).transpose(0, 1).contiguous()
 
 
-def speechbrain_compatible_fbank(waveform: torch.Tensor) -> torch.Tensor:
-    """Return 80-bin features using the checkpoint's 16 kHz SpeechBrain frontend."""
+def _prepare_samples(waveform, *, nonfinite_error=ValueError):
     samples = torch.as_tensor(waveform, dtype=torch.float32, device="cpu")
-    if samples.ndim != 1 or not torch.isfinite(samples).all():
+    if samples.ndim != 1:
         raise ValueError("Expected finite mono audio at 16 kHz")
+    if not torch.isfinite(samples).all():
+        raise nonfinite_error("Expected finite mono audio at 16 kHz")
     if samples.numel() < 3200:
         raise InsufficientSpeech("Expected at least 0.2 s of audio")
     if float(samples.square().mean().sqrt()) < 1e-5:
@@ -44,18 +46,45 @@ def speechbrain_compatible_fbank(waveform: torch.Tensor) -> torch.Tensor:
     if peak > 1.0:
         samples = samples / peak
     # The checkpoint frontend expects int16-scale amplitudes.
-    samples = samples * 32768.0
+    return samples * 32768.0
 
+
+def _equal_length_fbank(samples):
     spectrum = torch.stft(
-        samples.unsqueeze(0), n_fft=400, hop_length=160, win_length=400,
+        samples, n_fft=400, hop_length=160, win_length=400,
         window=_HAMMING_400, center=True, pad_mode="constant",
         normalized=False, onesided=True, return_complex=True,
     )
     power = (spectrum.real.square() + spectrum.imag.square()).transpose(1, 2)
 
     features = 10.0 * torch.log10((power @ _MEL_FILTERS).clamp_min_(1e-10))
-    features = torch.maximum(features, features.amax(dim=(-2, -1), keepdim=True) - 80.0)
-    return features[0].contiguous()
+    return torch.maximum(features, features.amax(dim=(-2, -1), keepdim=True) - 80.0)
+
+
+def speechbrain_compatible_fbank(waveform: torch.Tensor) -> torch.Tensor:
+    """Return 80-bin features using the checkpoint's 16 kHz SpeechBrain frontend."""
+    samples = _prepare_samples(waveform)
+    return _equal_length_fbank(samples.unsqueeze(0))[0].contiguous()
+
+
+def speechbrain_compatible_fbank_batch(
+    waveforms: Sequence[torch.Tensor],
+) -> list[torch.Tensor | None]:
+    """Batch exact sample lengths and keep abstentions in their input positions."""
+    output = [None] * len(waveforms)
+    groups = {}
+    for index, waveform in enumerate(waveforms):
+        try:
+            samples = _prepare_samples(waveform, nonfinite_error=InsufficientSpeech)
+        except InsufficientSpeech:
+            continue
+        groups.setdefault(samples.numel(), []).append((index, samples))
+    for group in groups.values():
+        samples = torch.stack([wave for _, wave in group])
+        features = _equal_length_fbank(samples)
+        for (index, _), feature in zip(group, features):
+            output[index] = feature.contiguous()
+    return output
 
 
 class AnimeSpeakerOnnx:

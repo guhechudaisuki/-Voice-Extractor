@@ -214,6 +214,9 @@ def run_tracks(value, guide, pre_singing, *, vad_tools=None,
     p = value.pipeline
     if not (preserve_shared_caches and isinstance(getattr(p, '_episode_shared_caches', None), dict)):
         p._episode_shared_caches = {}
+    shared = p._episode_shared_caches
+    shared.setdefault("quality_physical", {})
+    shared.setdefault("physiology_probe", {})
     p._last_anime_ref_centroids = None
     try:
         result = _run_tracks_inner(
@@ -236,13 +239,14 @@ def run_tracks(value, guide, pre_singing, *, vad_tools=None,
             ])
         return result
     finally:
+        for probe in shared.pop("physiology_probe", {}).values():
+            probe.close()
+        shared.pop("quality_physical", {}).clear()
         if not preserve_shared_caches:
-            shared = getattr(p, '_episode_shared_caches', None)
-            if isinstance(shared, dict):
-                vt_grid = shared.pop('vt_grid', None)
-                if vt_grid is not None and hasattr(vt_grid, 'clear'):
-                    vt_grid.clear()
-                shared.clear()
+            vt_grid = shared.pop('vt_grid', None)
+            if vt_grid is not None and hasattr(vt_grid, 'clear'):
+                vt_grid.clear()
+            shared.clear()
             p._episode_shared_caches = None
         p._last_anime_ref_centroids = None
 
