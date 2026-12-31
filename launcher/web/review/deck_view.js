@@ -3,6 +3,8 @@
  */
 
 import { hasValidKeepSegment } from "../waveform.js";
+import { segAudioIdentity } from "./undo_controller.js";
+import { resolveSegmentAudioRel } from "./sync_store.js";
 
 export function formatPadValue(val) {
   const n = Math.max(0, Number(val) || 0);
@@ -24,38 +26,11 @@ export function createDeckViewController(svc) {
   const { container, state, deck, ctx, DECISIONS, REGROUP_PENDING_HINT } = svc;
   const { store, toast, escapeHtml, basename, formatDuration } = ctx;
 
-  const defectDecisions = DECISIONS.filter((d) => d.label !== "correct" && d.label !== "wrong");
-
-  let allSpkBlurRaf = 0;
-  let allSpkBlurTimer = null;
-
-  function clearAllSpkSelectBlur() {
-    if (allSpkBlurRaf) {
-      window.cancelAnimationFrame(allSpkBlurRaf);
-      allSpkBlurRaf = 0;
-    }
-    if (allSpkBlurTimer !== null) {
-      window.clearTimeout(allSpkBlurTimer);
-      allSpkBlurTimer = null;
-    }
-  }
-
-  function releaseAllSpkSelectFocus(sel) {
-    clearAllSpkSelectBlur();
-    if (sel && document.activeElement === sel) sel.blur();
-  }
-
-  function scheduleAllSpkSelectBlur(sel) {
-    clearAllSpkSelectBlur();
-    allSpkBlurTimer = window.setTimeout(() => {
-      allSpkBlurTimer = null;
-      if (document.activeElement === sel) sel.blur();
-    }, 0);
-    allSpkBlurRaf = window.requestAnimationFrame(() => {
-      allSpkBlurRaf = 0;
-      if (document.activeElement === sel) sel.blur();
-    });
-  }
+  let spkPickerEl = null;
+  let spkPickerHeadEl = null;
+  let spkPickerSearchEl = null;
+  let spkPickerListEl = null;
+  let spkPickerState = null;
 
   function renderFilterChips() {
     const chipsEl = container.querySelector("#rev-filter-chips");
@@ -71,7 +46,7 @@ export function createDeckViewController(svc) {
         chip("all", "全部") +
         chip("unreviewed", "未标记") +
         chip("correct", "已确认人物") +
-        chip("rejected", "重叠/剔除") +
+        chip("rejected", "非目标/剔除") +
         chip("partial", "部分") +
         chip("borderline", "边界抽检");
     } else {
@@ -85,25 +60,475 @@ export function createDeckViewController(svc) {
     }
   }
 
-  function openAllSpkSelectPicker({ warnIfEmpty = true } = {}) {
-    if (!svc.seg()) return false;
+  function ensureSpeakerPicker() {
+    if (spkPickerEl && document.body.contains(spkPickerEl)) return spkPickerEl;
+    const el = document.createElement("div");
+    el.className = "spk-picker-popover is-hidden";
+    el.classList.add("spk-picker-popover", "is-hidden");
+    el.id = "rev-spk-picker";
+    el.setAttribute("role", "dialog");
+    el.setAttribute("aria-label", "选择目标人物");
+
+    const head = document.createElement("div");
+    head.className = "spk-picker-head";
+    el.appendChild(head);
+
+    const searchWrap = document.createElement("div");
+    searchWrap.className = "spk-picker-search-wrap";
+    const searchInput = document.createElement("input");
+    searchInput.className = "input input-sm spk-picker-search";
+    searchInput.id = "rev-spk-picker-search";
+    searchInput.type = "search";
+    searchInput.autocomplete = "off";
+    searchInput.spellcheck = false;
+    searchInput.placeholder = "搜索人物名称…";
+    searchInput.setAttribute("aria-label", "搜索目标人物");
+    searchWrap.appendChild(searchInput);
+    el.appendChild(searchWrap);
+
+    const list = document.createElement("div");
+    list.className = "spk-picker-list";
+    list.id = "rev-spk-picker-list";
+    list.setAttribute("role", "listbox");
+    el.appendChild(list);
+
+    const findPickerItemButton = (node) => {
+      if (!node) return null;
+      if (node.classList?.contains?.("spk-picker-item")) return node;
+      const viaClosest = node.closest?.(".spk-picker-item");
+      if (viaClosest) return viaClosest;
+      for (let cur = node.parentElement; cur && cur !== el; cur = cur.parentElement) {
+        if (cur.classList?.contains?.("spk-picker-item")) return cur;
+      }
+      return null;
+    };
+
+    const handlePickerKeyDown = (ev) => {
+      if (!isSpeakerPickerOpen()) return;
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        closeSpeakerPicker({ restoreFocus: true });
+        return;
+      }
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        moveSpeakerPickerHighlight(1);
+        return;
+      }
+      if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        moveSpeakerPickerHighlight(-1);
+        return;
+      }
+      if (ev.key === "Enter") {
+        if (ev.isComposing || ev.keyCode === 229) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        const focusedItemBtn = findPickerItemButton(ev.target);
+        if (focusedItemBtn) {
+          if (focusedItemBtn.disabled) return;
+          const targetSpeaker = String(focusedItemBtn.dataset?.targetSpeaker || "").trim();
+          if (targetSpeaker) confirmSpeakerPickerTarget(targetSpeaker);
+          return;
+        }
+        confirmHighlightedSpeakerPickerItem();
+      }
+    };
+
+    searchInput.addEventListener("input", () => {
+      if (!spkPickerState) return;
+      spkPickerState.query = String(searchInput.value || "");
+      spkPickerState.highlightedIdx = -1;
+      renderSpeakerPickerItems();
+    });
+    searchInput.addEventListener("keydown", handlePickerKeyDown);
+    el.addEventListener("keydown", (ev) => {
+      if (ev.target === searchInput) return;
+      handlePickerKeyDown(ev);
+    });
+
+    document.body.appendChild(el);
+    spkPickerEl = el;
+    spkPickerHeadEl = head;
+    spkPickerSearchEl = searchInput;
+    spkPickerListEl = list;
+    return el;
+  }
+
+  function isSpeakerPickerOpen() {
+    return Boolean(spkPickerEl && spkPickerState && !spkPickerEl.classList.contains("is-hidden"));
+  }
+
+  function clearElementChildren(el) {
+    if (!el) return;
+    if (typeof el.replaceChildren === "function") {
+      el.replaceChildren();
+      return;
+    }
+    el.innerHTML = "";
+    if (Array.isArray(el.children)) el.children.length = 0;
+  }
+
+  function closeSpeakerPicker({ restoreFocus = false } = {}) {
+    const prevAnchor = spkPickerState?.anchorEl || null;
+    spkPickerState = null;
+    const activeEl = document.activeElement;
+    if (activeEl) {
+      let inPicker = activeEl === spkPickerSearchEl || activeEl === spkPickerEl;
+      for (let node = activeEl; !inPicker && node; node = node.parentElement) {
+        if (node === spkPickerEl) inPicker = true;
+      }
+      if (inPicker) activeEl.blur?.();
+    }
+    if (spkPickerEl) {
+      spkPickerEl.classList.add("is-hidden");
+    }
+    clearElementChildren(spkPickerListEl);
+    const pill = container.querySelector("#deck-spk-pill");
+    if (pill) {
+      pill.classList.remove("is-open");
+      pill.setAttribute("aria-expanded", "false");
+    }
+    if (restoreFocus && prevAnchor && typeof prevAnchor.focus === "function" && !prevAnchor.disabled) {
+      prevAnchor.focus();
+    }
+  }
+
+  function isPickerTargetsStale() {
+    const snap = spkPickerState?.snapshot;
+    if (!snap || !Array.isArray(snap.targets) || !snap.targets.length) return false;
+    const segByOrd = new Map(
+      (state.detail?.segments || []).filter((s) => s && s.ordinal != null).map((s) => [Number(s.ordinal), s])
+    );
+    for (const t of snap.targets) {
+      const live = segByOrd.get(Number(t.ordinal));
+      if (!live) return true;
+      const liveRel = resolveSegmentAudioRel(live);
+      if (t.audioRel && liveRel !== t.audioRel) return true;
+    }
+    return false;
+  }
+
+  function closeSpeakerPickerIfStale({ batchChanged = false, structureChanged = false } = {}) {
+    if (!isSpeakerPickerOpen()) return false;
+    if (!batchChanged && !structureChanged && !isPickerTargetsStale()) return false;
+    closeSpeakerPicker();
+    toast.warn(
+      batchChanged
+        ? "当前批次已切换，已关闭人物改归菜单"
+        : "当前批次结构已在后台刷新，已关闭人物改归菜单，请确认片段后重新选择",
+      4200
+    );
+    return true;
+  }
+
+  function handleSpeakerPickerPointerDown(ev) {
+    if (!isSpeakerPickerOpen()) return;
+    for (let node = ev.target; node; node = node.parentElement) {
+      if (node === spkPickerEl) return;
+      if (spkPickerState?.anchorEl && node === spkPickerState.anchorEl) return;
+    }
+    if (spkPickerEl && (spkPickerEl.contains(ev.target) || ev.target?.closest?.("#rev-spk-picker") === spkPickerEl)) {
+      return;
+    }
+    closeSpeakerPicker();
+  }
+
+  function computeOrderedPickerItems(query, currentSpeaker) {
+    const concrete = svc.concreteSpeakers();
+    const q = String(query || "").trim().toLowerCase();
+    const filtered = q
+      ? concrete.filter((s) => String(s.speaker_label || "").toLowerCase().includes(q))
+      : concrete;
+    const byLabel = new Map(filtered.map((s) => [s.speaker_label, s]));
+    const recentOrder = Array.isArray(state.recentReassignSpeakers) ? state.recentReassignSpeakers : [];
+    const ordered = [];
+    const seen = new Set();
+    for (const name of recentOrder) {
+      const s = byLabel.get(name);
+      if (!s || seen.has(name)) continue;
+      seen.add(name);
+      ordered.push({
+        speaker: s,
+        label: s.speaker_label,
+        count: s.reviewable_count ?? s.accepted_count ?? 0,
+        isRecent: true,
+        isCurrent: Boolean(currentSpeaker && s.speaker_label === currentSpeaker),
+      });
+    }
+    for (const s of filtered) {
+      if (seen.has(s.speaker_label)) continue;
+      seen.add(s.speaker_label);
+      ordered.push({
+        speaker: s,
+        label: s.speaker_label,
+        count: s.reviewable_count ?? s.accepted_count ?? 0,
+        isRecent: false,
+        isCurrent: Boolean(currentSpeaker && s.speaker_label === currentSpeaker),
+      });
+    }
+    return ordered;
+  }
+
+  function syncSpeakerPickerHighlightDom() {
+    if (!spkPickerListEl || !spkPickerState) return;
+    const idx = spkPickerState.highlightedIdx;
+    for (const [i, btn] of (spkPickerState.itemButtons || []).entries()) {
+      const active = i === idx;
+      btn.classList.toggle("is-highlighted", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+      if (active) btn.scrollIntoView?.({ block: "nearest" });
+    }
+  }
+
+  function moveSpeakerPickerHighlight(delta) {
+    if (!spkPickerState || !spkPickerState.items.length) return;
+    const enabledIndices = [];
+    for (let i = 0; i < spkPickerState.items.length; i++) {
+      if (!spkPickerState.items[i].isCurrent) enabledIndices.push(i);
+    }
+    if (!enabledIndices.length) {
+      spkPickerState.highlightedIdx = -1;
+      syncSpeakerPickerHighlightDom();
+      return;
+    }
+    const curPos = enabledIndices.indexOf(spkPickerState.highlightedIdx);
+    const nextPos =
+      curPos < 0
+        ? delta >= 0
+          ? 0
+          : enabledIndices.length - 1
+        : (curPos + delta + enabledIndices.length) % enabledIndices.length;
+    spkPickerState.highlightedIdx = enabledIndices[nextPos];
+    syncSpeakerPickerHighlightDom();
+  }
+
+  function confirmSpeakerPickerTarget(targetLabel) {
+    if (!spkPickerState || !targetLabel) return;
+    const { ordinals, mode, snapshot } = spkPickerState;
+    closeSpeakerPicker();
+    svc.actions.reassignSegmentsToSpeaker(ordinals, targetLabel, {
+      clearSelection: mode === "batch",
+      pickerSnapshot: snapshot,
+    });
+  }
+
+  function confirmHighlightedSpeakerPickerItem() {
+    if (!spkPickerState) return;
+    const item = spkPickerState.items[spkPickerState.highlightedIdx];
+    if (!item || item.isCurrent) return;
+    confirmSpeakerPickerTarget(item.label);
+  }
+
+  function renderSpeakerPickerItems() {
+    if (!spkPickerListEl || !spkPickerState) return;
+    clearElementChildren(spkPickerListEl);
+
+    const items = computeOrderedPickerItems(spkPickerState.query, spkPickerState.currentSpeaker);
+    spkPickerState.items = items;
+    spkPickerState.itemButtons = [];
+
+    if (!items.length) {
+      const empty = document.createElement("div");
+      empty.className = "spk-picker-empty";
+      empty.textContent = spkPickerState.query.trim() ? "未找到匹配的人物" : "当前批次暂无可选具体人物";
+      spkPickerListEl.appendChild(empty);
+      spkPickerState.highlightedIdx = -1;
+      return;
+    }
+
+    if (
+      spkPickerState.highlightedIdx < 0 ||
+      spkPickerState.highlightedIdx >= items.length ||
+      items[spkPickerState.highlightedIdx]?.isCurrent
+    ) {
+      spkPickerState.highlightedIdx = items.findIndex((it) => !it.isCurrent);
+    }
+
+    items.forEach((item, idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const btnClasses = [
+        "spk-picker-item",
+        item.isCurrent ? "is-current" : "",
+        item.isRecent ? "is-recent" : "",
+        idx === spkPickerState.highlightedIdx ? "is-highlighted" : "",
+      ].filter(Boolean);
+      btn.className = btnClasses.join(" ");
+      btn.classList.add(...btnClasses);
+      btn.setAttribute("role", "option");
+      btn.setAttribute("aria-selected", idx === spkPickerState.highlightedIdx ? "true" : "false");
+      btn.dataset.targetSpeaker = item.label;
+      btn.disabled = item.isCurrent;
+      if (item.isCurrent) btn.title = "当前片段已属于此人物";
+
+      const left = document.createElement("span");
+      left.className = "spk-picker-item-main";
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "spk-picker-item-name truncate";
+      nameSpan.textContent = item.label;
+      left.appendChild(nameSpan);
+      if (item.isRecent && !item.isCurrent) {
+        const recentTag = document.createElement("span");
+        recentTag.className = "spk-picker-recent-tag";
+        recentTag.textContent = "最近";
+        left.appendChild(recentTag);
+      }
+      btn.appendChild(left);
+
+      const meta = document.createElement("span");
+      meta.className = `spk-picker-item-meta mono${item.isCurrent ? " is-current-badge" : ""}`;
+      meta.textContent = item.isCurrent ? "当前" : `${item.count}句`;
+      btn.appendChild(meta);
+
+      btn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (item.isCurrent) return;
+        confirmSpeakerPickerTarget(item.label);
+      });
+      btn.addEventListener("pointerenter", () => {
+        if (!spkPickerState || item.isCurrent) return;
+        spkPickerState.highlightedIdx = idx;
+        syncSpeakerPickerHighlightDom();
+      });
+      btn.addEventListener("focus", () => {
+        if (!spkPickerState || item.isCurrent || btn.disabled) return;
+        spkPickerState.highlightedIdx = idx;
+        syncSpeakerPickerHighlightDom();
+      });
+
+      spkPickerListEl.appendChild(btn);
+      spkPickerState.itemButtons.push(btn);
+    });
+  }
+
+  function openSpeakerPicker({ mode = "single", ordinals = null, anchorEl = null } = {}) {
+    if (!state.currentBatch || !state.detail || svc.cmd.isInteractionLocked()) return false;
     if (!svc.isBatchStructureEditable()) {
-      if (warnIfEmpty) toast.warn(svc.structEditLockHint());
+      toast.warn(svc.structEditLockHint());
       return false;
     }
-    const sel = container.querySelector("#rev-allspk-select");
-    if (!sel) return false;
-    if (sel.disabled || !svc.concreteSpeakers().length) {
-      if (warnIfEmpty) toast.info("当前批次暂无可选具体人物", 1800);
+    const concrete = svc.concreteSpeakers();
+    if (!concrete.length) {
+      toast.info("当前批次暂无可选具体人物", 1800);
       return false;
     }
-    clearAllSpkSelectBlur();
-    sel.focus();
-    try {
-      sel.showPicker?.();
-    } catch {
-      // ignore showPicker restriction
+
+    const segs = state.detail.segments || [];
+    let targetOrdinals = [];
+    if (Array.isArray(ordinals) && ordinals.length) {
+      targetOrdinals = Array.from(new Set(ordinals.map(Number).filter((n) => Number.isInteger(n) && n >= 1))).sort(
+        (a, b) => a - b
+      );
+    } else if (mode === "batch") {
+      for (const idx of state.selectedSegIndices) {
+        const s = segs[idx];
+        if (s && s.ordinal != null && Number.isFinite(Number(s.ordinal))) targetOrdinals.push(Number(s.ordinal));
+      }
+      targetOrdinals = Array.from(new Set(targetOrdinals)).sort((a, b) => a - b);
+    } else {
+      const curSeg = svc.seg();
+      if (curSeg && curSeg.ordinal != null) targetOrdinals = [Number(curSeg.ordinal)];
     }
+    if (!targetOrdinals.length) return false;
+
+    const segByOrd = new Map(segs.filter((s) => s && s.ordinal != null).map((s) => [Number(s.ordinal), s]));
+    const targetSnapshots = [];
+    const spkSet = new Set();
+    let hasUnattributed = false;
+    for (const ord of targetOrdinals) {
+      const s = segByOrd.get(ord);
+      if (!s) continue;
+      targetSnapshots.push({
+        ordinal: ord,
+        audioRel: resolveSegmentAudioRel(s),
+        identity: segAudioIdentity(s),
+      });
+      if (svc.isMinorSpeakerLabel(s.speaker_label, s.speaker_kind) || !String(s.speaker_label || "").trim()) {
+        hasUnattributed = true;
+      } else {
+        spkSet.add(String(s.speaker_label).trim());
+      }
+    }
+    if (!targetSnapshots.length) return false;
+    const resolvedOrdinals = targetSnapshots.map((t) => t.ordinal);
+    const currentSpeaker = !hasUnattributed && spkSet.size === 1 ? [...spkSet][0] : "";
+    const hasAnyEnabled = concrete.some((s) => s.speaker_label !== currentSpeaker);
+    if (!hasAnyEnabled) {
+      toast.info("当前批次暂无其他可选人物", 1800);
+      return false;
+    }
+
+    svc.ops.closeWaveCtxMenu();
+    const resolvedAnchor =
+      anchorEl ||
+      (mode === "batch"
+        ? container.querySelector("#rev-reassign-segs-btn")
+        : container.querySelector("#deck-spk-pill"));
+
+    const rawStructRev = state.detail?.structure_revision;
+    const el = ensureSpeakerPicker();
+    spkPickerState = {
+      mode,
+      ordinals: resolvedOrdinals,
+      snapshot: {
+        batchId: state.currentBatch,
+        structureRevision:
+          rawStructRev === undefined || rawStructRev === null || rawStructRev === "" ? null : rawStructRev,
+        targets: targetSnapshots,
+      },
+      currentSpeaker,
+      anchorEl: resolvedAnchor || null,
+      query: "",
+      highlightedIdx: -1,
+      items: [],
+      itemButtons: [],
+    };
+
+    if (spkPickerHeadEl) {
+      spkPickerHeadEl.textContent =
+        mode === "batch"
+          ? `批量改归已选 ${resolvedOrdinals.length} 段到…`
+          : `改归 #${svc.padOrd(resolvedOrdinals[0])} 到…`;
+    }
+    if (spkPickerSearchEl) {
+      spkPickerSearchEl.value = "";
+    }
+    renderSpeakerPickerItems();
+
+    el.style.visibility = "hidden";
+    el.style.left = "0px";
+    el.style.top = "0px";
+    el.classList.remove("is-hidden");
+
+    const rect = el.getBoundingClientRect?.() || { width: 256, height: 260 };
+    const anchorRect = resolvedAnchor?.getBoundingClientRect?.() || { left: 16, top: 80, bottom: 108, width: 120, height: 28 };
+    const margin = 8;
+    const vw = Number(window.innerWidth) || 1280;
+    const vh = Number(window.innerHeight) || 800;
+    let left = Number(anchorRect.left) || margin;
+    let top = (Number(anchorRect.bottom) || (Number(anchorRect.top) || 80) + (Number(anchorRect.height) || 28)) + 6;
+    if (left + rect.width > vw - margin) {
+      left = Math.max(margin, vw - rect.width - margin);
+    }
+    if (top + rect.height > vh - margin) {
+      const above = (Number(anchorRect.top) || top) - rect.height - 6;
+      top = above >= margin ? above : Math.max(margin, vh - rect.height - margin);
+    }
+    el.style.left = `${Math.round(left)}px`;
+    el.style.top = `${Math.round(top)}px`;
+    el.style.visibility = "";
+
+    const pill = container.querySelector("#deck-spk-pill");
+    if (pill && resolvedAnchor === pill) {
+      pill.classList.add("is-open");
+      pill.setAttribute("aria-expanded", "true");
+    }
+    spkPickerSearchEl?.focus?.();
     return true;
   }
 
@@ -114,8 +539,10 @@ export function createDeckViewController(svc) {
       toast.warn(REGROUP_PENDING_HINT);
       return;
     }
-    const rev = svc.rev(seg);
-    if (svc.hasConcreteSpeakerAttribution(seg, rev)) {
+    const hasConcreteSegSpeaker = Boolean(
+      !svc.isMinorSpeakerLabel(seg.speaker_label, seg.speaker_kind) && String(seg.speaker_label || "").trim()
+    );
+    if (hasConcreteSegSpeaker) {
       svc.actions.assignOrConfirmSpeakerInAllView(seg.speaker_label);
       return;
     }
@@ -123,11 +550,82 @@ export function createDeckViewController(svc) {
       toast.warn(svc.structEditLockHint());
       return;
     }
-    openAllSpkSelectPicker({ warnIfEmpty: false });
-    toast.info(svc.concreteSpeakers().length ? "请先在下拉框中选择归属人物" : "当前批次暂无可选具体人物", 1800);
+    if (!svc.concreteSpeakers().length) {
+      toast.info("当前批次暂无可选具体人物", 1800);
+      return;
+    }
+    openSpeakerPicker({
+      mode: "single",
+      ordinals: [seg.ordinal],
+      anchorEl: container.querySelector("#deck-spk-pill"),
+    });
+    toast.info("未归属片段，请选择目标人物", 2200);
   }
 
-  function syncDecisionGridState(seg = svc.seg(), { allowRender = true } = {}) {
+  function syncDeckSpeakerPill(seg = svc.seg()) {
+    const spkPill = container.querySelector("#deck-spk-pill");
+    if (!spkPill) return;
+    if (!seg) {
+      spkPill.classList.add("is-hidden");
+      spkPill.classList.remove("is-unattributed", "is-interactive", "is-open");
+      spkPill.disabled = true;
+      spkPill.setAttribute("aria-expanded", "false");
+      return;
+    }
+
+    const rev = svc.rev(seg) || {};
+    const hasMulti = svc.batchSpeakers().length > 0;
+    const concrete = svc.concreteSpeakers();
+    const hasConcreteSegSpk = Boolean(
+      !svc.isMinorSpeakerLabel(seg.speaker_label, seg.speaker_kind) && String(seg.speaker_label || "").trim()
+    );
+    const curConcreteSpk = hasConcreteSegSpk ? String(seg.speaker_label).trim() : "";
+
+    if (!hasMulti) {
+      if (seg.speaker_label) {
+        spkPill.textContent = seg.speaker_label;
+        spkPill.classList.remove("is-hidden", "is-unattributed", "is-interactive", "is-open");
+        spkPill.disabled = true;
+        spkPill.title = String(seg.speaker_label);
+      } else {
+        spkPill.classList.add("is-hidden");
+        spkPill.classList.remove("is-unattributed", "is-interactive", "is-open");
+        spkPill.disabled = true;
+        spkPill.title = "";
+      }
+      spkPill.setAttribute("aria-expanded", "false");
+      return;
+    }
+
+    const displayName = hasConcreteSegSpk ? curConcreteSpk : "未归属";
+    const locked = svc.cmd.isInteractionLocked();
+    const structEditable = svc.isBatchStructureEditable();
+    const hasTargetChoices = concrete.some((s) => s.speaker_label !== curConcreteSpk);
+    const canPick = !locked && structEditable && hasTargetChoices;
+
+    spkPill.classList.remove("is-hidden");
+    spkPill.classList.add("is-interactive");
+    spkPill.classList.toggle("is-unattributed", !hasConcreteSegSpk);
+    spkPill.classList.toggle("is-rejected", Boolean(svc.isSpeakerAttributionView() && rev.label === "wrong"));
+    spkPill.disabled = !canPick;
+    if (!structEditable && state.detail) {
+      spkPill.title = svc.structEditLockHint();
+    } else if (locked) {
+      spkPill.title = "正在处理片段操作，请稍候";
+    } else if (!concrete.length) {
+      spkPill.title = "当前批次暂无可选具体人物";
+    } else if (!hasTargetChoices) {
+      spkPill.title = "当前批次暂无其他可选人物";
+    } else {
+      spkPill.title = hasConcreteSegSpk
+        ? `当前人物：${curConcreteSpk} · 点击或按 M 改归其他人物`
+        : "未归属片段 · 点击或按 M 选择归属人物";
+    }
+    spkPill.innerHTML = `<span class="deck-spk-pill-name truncate">${escapeHtml(displayName)}</span><span class="deck-spk-pill-caret" aria-hidden="true">▾</span><span class="kbd deck-spk-pill-kbd" aria-hidden="true">M</span>`;
+    spkPill.setAttribute("aria-expanded", isSpeakerPickerOpen() && spkPickerState?.anchorEl === spkPill ? "true" : "false");
+  }
+
+  function syncDecisionGridState(seg = svc.seg()) {
     const rev = svc.rev(seg) || {};
     if (state.seedMode) {
       container.querySelectorAll("#rev-decision-grid [data-seed-action]").forEach((btn) => {
@@ -136,80 +634,29 @@ export function createDeckViewController(svc) {
       });
       return;
     }
-    if (svc.isSpeakerAttributionView()) {
-      let pad = container.querySelector("#rev-allspk-pad");
-      if (!pad && allowRender) {
-        renderDecisionGrid();
-        pad = container.querySelector("#rev-allspk-pad");
-      }
-      if (pad) {
-        const hasAttr = svc.hasConcreteSpeakerAttribution(seg, rev);
-        const activeSpk = svc.attributedActiveSpeakerInAllView(seg, rev);
-        const curSpk = hasAttr ? String(seg.speaker_label).trim() : "";
-        const isPartial = rev.label === "partial";
-        pad.classList.toggle("is-active", Boolean(activeSpk));
-        pad.classList.toggle("is-unattributed", !hasAttr);
+    const inAttrView = svc.isSpeakerAttributionView();
+    const hasConcreteSegSpk = Boolean(
+      seg && !svc.isMinorSpeakerLabel(seg.speaker_label, seg.speaker_kind) && String(seg.speaker_label || "").trim()
+    );
+    const curSpk = hasConcreteSegSpk ? String(seg.speaker_label).trim() : "";
 
-        const confirmBtn = pad.querySelector("[data-allspk-confirm]");
-        const statusEl = pad.querySelector(".allspk-status-text");
-        if (statusEl) statusEl.textContent = activeSpk ? "✓ 已归属" : hasAttr ? "确认归属" : "未归属";
-        if (confirmBtn) {
-          confirmBtn.title = activeSpk
-            ? isPartial
-              ? `当前已归属「${activeSpk}」并含部分混入（如需去掉混入请点「清除混入」）`
-              : `已确认为「${activeSpk}」（再次按 1 或点击可取消确认）`
-            : hasAttr
-            ? `确认归属为「${curSpk}」（快捷键 1）`
-            : "当前未归属具体人物，请按 1/2 或在下方下拉框选择人物";
-        }
-
-        const sel = pad.querySelector("#rev-allspk-select");
-        const pickBtn = pad.querySelector("[data-allspk-pick]");
-        const structEditable = svc.isBatchStructureEditable();
-        const structHint = svc.structEditLockHint();
-        const locked = svc.cmd.isInteractionLocked();
-        if (pickBtn) {
-          pickBtn.disabled = locked || !structEditable;
-          pickBtn.title = !structEditable && state.detail ? structHint : "按 2 或点击展开人物下拉框";
-        }
-        if (sel) {
-          const speakers = svc.concreteSpeakers();
-          const hasConcreteList = speakers.length > 0;
-          Array.from(sel.options).forEach((opt) => {
-            if (opt.dataset.fallbackSpk === "1" && (!hasAttr || opt.value !== curSpk)) opt.remove();
-          });
-          const placeholder = Array.from(sel.options).find((o) => o.value === "");
-          if (!hasAttr) {
-            const placeholderText = hasConcreteList ? "未归属 · 请选择人物" : "未归属 · 暂无可选人物";
-            if (!placeholder) {
-              const opt = document.createElement("option");
-              opt.value = "";
-              opt.disabled = true;
-              opt.textContent = placeholderText;
-              sel.insertBefore(opt, sel.firstChild);
-            } else if (placeholder.textContent !== placeholderText) {
-              placeholder.textContent = placeholderText;
-            }
-            sel.disabled = !hasConcreteList || locked || !structEditable;
-            sel.value = "";
-          } else {
-            if (placeholder) placeholder.remove();
-            if (!Array.from(sel.options).some((o) => o.value === curSpk)) {
-              const opt = document.createElement("option");
-              opt.value = curSpk;
-              opt.dataset.fallbackSpk = "1";
-              opt.textContent = curSpk;
-              sel.appendChild(opt);
-            }
-            sel.disabled = locked || !structEditable;
-            if (sel.value !== curSpk) sel.value = curSpk;
-          }
-          sel.title = !structEditable && state.detail ? structHint : "";
-        }
-      }
-    }
     container.querySelectorAll("#rev-decision-grid [data-label]").forEach((btn) => {
-      btn.classList.toggle("is-active", Boolean(rev.label) && btn.dataset.label === rev.label);
+      const lbl = btn.dataset.label;
+      btn.classList.toggle("is-active", Boolean(rev.label) && lbl === rev.label);
+      if (inAttrView && !svc.isRegroupPending()) {
+        if (lbl === "correct") {
+          btn.title = hasConcreteSegSpk
+            ? rev.label === "correct"
+              ? `已确认为「${curSpk}」（再次按 1 或点击可取消确认）`
+              : `确认归属为「${curSpk}」（快捷键 1）`
+            : "未归属片段，按 1 或点击将弹出人物选择菜单";
+        } else if (lbl === "wrong") {
+          btn.title =
+            rev.label === "wrong"
+              ? "已标为非目标/剔除（再次按 2 或点击可取消）"
+              : "标为非目标/剔除（快捷键 2）";
+        }
+      }
     });
   }
 
@@ -231,9 +678,7 @@ export function createDeckViewController(svc) {
   function renderDecisionGrid() {
     const grid = container.querySelector("#rev-decision-grid");
     if (!grid) return;
-    const allSpkMode = !state.seedMode && svc.isSpeakerAttributionView();
     grid.classList.toggle("is-seed-grid", state.seedMode);
-    grid.classList.toggle("is-all-speakers-grid", allSpkMode);
 
     const seg = svc.seg();
     const rev = svc.rev(seg) || {};
@@ -251,48 +696,41 @@ export function createDeckViewController(svc) {
       `;
       return;
     }
-    if (allSpkMode) {
-      const hasAttr = svc.hasConcreteSpeakerAttribution(seg, rev);
-      const activeSpk = svc.attributedActiveSpeakerInAllView(seg, rev);
-      const curSpk = hasAttr ? String(seg.speaker_label).trim() : "";
-      const speakers = svc.concreteSpeakers();
-      const placeholderOption = !hasAttr
-        ? `<option value="" disabled selected>${speakers.length ? "未归属 · 请选择人物" : "未归属 · 暂无可选人物"}</option>`
-        : "";
-      const speakerOptions = speakers
-        .map((s) => {
-          const cnt = s.reviewable_count ?? s.accepted_count ?? 0;
-          const isSel = hasAttr && s.speaker_label === curSpk;
-          return `<option value="${escapeHtml(s.speaker_label)}"${isSel ? " selected" : ""}>${escapeHtml(s.speaker_label)} (${cnt}句)</option>`;
-        })
-        .join("");
-      const fallbackOption =
-        hasAttr && !speakers.some((s) => s.speaker_label === curSpk)
-          ? `<option value="${escapeHtml(curSpk)}" data-fallback-spk="1" selected>${escapeHtml(curSpk)}</option>`
-          : "";
-      const statusText = activeSpk ? "✓ 已归属" : hasAttr ? "确认归属" : "未归属";
-      const speakerPadHtml = `
-        <div class="decision-pad allspk-speaker-pad${activeSpk ? " is-active" : ""}${!hasAttr ? " is-unattributed" : ""}" id="rev-allspk-pad">
-          <div class="allspk-pad-top">
-            <button class="allspk-confirm-trigger" data-allspk-confirm="1" type="button">
-              <span class="kbd">1</span>
-              <span class="allspk-status-text">${statusText}</span>
-            </button>
-            <button class="allspk-pick-trigger" data-allspk-pick="1" type="button" title="按 2 或点击展开人物下拉框">
-              <span class="kbd">2</span>
-              <span>选人物</span>
-            </button>
-          </div>
-          <select class="select allspk-speaker-select" id="rev-allspk-select" aria-label="选择归属人物"${!speakers.length && !hasAttr ? " disabled" : ""}>
-            ${placeholderOption}${speakerOptions}${fallbackOption}
-          </select>
-        </div>
-      `;
-      grid.innerHTML = speakerPadHtml + renderDecisionPadsHtml(defectDecisions, rev.label);
-      syncDecisionGridState(seg, { allowRender: false });
-      return;
-    }
     grid.innerHTML = renderDecisionPadsHtml(DECISIONS, rev.label);
+    syncDecisionGridState(seg);
+  }
+
+  function resolveValidDropTargetSpeaker(capEl, dragState = state.dragReassign) {
+    if (!capEl || !dragState || dragState.batchId !== state.currentBatch) return "";
+    if (svc.cmd.isInteractionLocked() || !svc.isBatchStructureEditable()) return "";
+    const spkMode = capEl.dataset?.spkMode || "";
+    const targetRole = String(capEl.dataset?.spk || "").trim();
+    if (spkMode !== "speaker" || !targetRole) return "";
+    if (svc.isMinorSpeakerLabel(targetRole) || capEl.classList?.contains("is-minor")) return "";
+    if (dragState.allSameSpeaker && dragState.allSameSpeaker === targetRole) return "";
+    return targetRole;
+  }
+
+  function markDragDropCandidates(active) {
+    const caps = container.querySelector("#rev-speaker-capsules");
+    if (!caps) return;
+    caps.classList.toggle("is-drag-active", Boolean(active));
+    caps.querySelectorAll(".speaker-capsule").forEach((cap) => {
+      const valid = Boolean(active && resolveValidDropTargetSpeaker(cap));
+      cap.classList.toggle("is-drop-candidate", valid);
+      if (!active) {
+        cap.classList.remove("is-drop-over");
+        if (cap.dataset) delete cap.dataset.dropHint;
+      }
+    });
+  }
+
+  function clearDragReassignState() {
+    state.dragReassign = null;
+    markDragDropCandidates(false);
+    container.querySelectorAll("#rev-vlist-spacer .vlist-row.is-dragging").forEach((row) => {
+      row.classList.remove("is-dragging");
+    });
   }
 
   function renderSpeakerStrip() {
@@ -583,27 +1021,44 @@ export function createDeckViewController(svc) {
 
     if (wasClamped && rev) {
       svc.undo.pushUndo([ordStr]);
+      const prevSnap = { ...rev };
       const prevSig = svc.stt.editSignature(rev);
       lDel = nextL;
       rDel = nextR;
-      if (lDel === 0 && rDel === 0) {
+      const isZero = lDel === 0 && rDel === 0;
+      if (isZero) {
         svc.stt.cancelAuto(seg);
         delete rev.boundary_adjust;
       } else {
         rev.boundary_adjust = { left_delta: lDel, right_delta: rDel };
       }
       const nextSig = svc.stt.editSignature(rev);
-      if (prevSig !== nextSig) svc.stt.invalidateEditTextForSigChange(rev, seg);
+      const { sttKnownUnavailable, keptManualOnUnavailable } = svc.actions.reconcileBoundaryTextOnSigChange(
+        seg,
+        prevSnap,
+        rev,
+        { prevSig, nextSig, isZero }
+      );
       if (!svc.hasDraftPayload(rev)) delete state.reviews[ordStr];
-      if (lDel === 0 && rDel === 0 && state.reviews[ordStr]?.label !== "partial") {
+      if (isZero && state.reviews[ordStr]?.label !== "partial") {
         svc.stt.clearPendingEdit(seg);
       }
-      svc.sync.markDirty(seg.ordinal);
+      const dirtySeq = svc.sync.markDirty(seg.ordinal);
+      if (keptManualOnUnavailable) {
+        svc.sync.markManualTextDirty(seg.ordinal, dirtySeq);
+      }
       svc.list.rebuildFiltered(true);
       svc.sync.scheduleSave(150);
-      if (lDel !== 0 || rDel !== 0 || state.reviews[ordStr]?.label === "partial") {
+      if (sttKnownUnavailable && prevSig !== nextSig) {
+        toast.warn(
+          keptManualOnUnavailable
+            ? "当前无可用语音识别引擎，已保留原人工校对稿，请手动核对或补录台词"
+            : "当前无可用语音识别引擎，音频边界已变更，请手动核对或补录台词",
+          5500
+        );
+      } else if (!isZero || state.reviews[ordStr]?.label === "partial") {
         svc.stt.scheduleAutoEdit(seg);
-      } else if (prevSig && !nextSig) {
+      } else if (prevSig && !nextSig && !keptManualOnUnavailable) {
         svc.stt.scheduleAutoRawIfEmpty(seg);
       }
       toast.info(
@@ -637,6 +1092,8 @@ export function createDeckViewController(svc) {
 
   function clearCurrentSelection() {
     if (state.inlineEditOrd !== null) svc.list.commitInlineEdit({ rerender: false });
+    if (state.bottomTranscriptDirty) svc.list.commitBottomTranscriptEdit?.({ rerender: false });
+    closeSpeakerPicker();
     svc.ops.closeWaveCtxMenu();
     if (svc.sync.hasSaveTimer() || svc.sync.isDirty()) svc.sync.saveNow(true, { commitInline: true });
     state.currentSegIndex = -1;
@@ -731,6 +1188,10 @@ export function createDeckViewController(svc) {
     if (state.inlineEditOrd !== null && Number(segs[segIdx]?.ordinal) !== state.inlineEditOrd) {
       svc.list.commitInlineEdit({ rerender: false });
     }
+    if (state.bottomTranscriptDirty && Number(segs[segIdx]?.ordinal) !== state.bottomTranscriptOrd) {
+      svc.list.commitBottomTranscriptEdit?.({ rerender: false });
+    }
+    closeSpeakerPicker();
     svc.ops.closeWaveCtxMenu();
     if (svc.sync.hasSaveTimer() || svc.sync.isDirty()) svc.sync.saveNow(true);
     syncActiveSegmentView(segIdx, { autoPlay, overridePad });
@@ -756,6 +1217,8 @@ export function createDeckViewController(svc) {
         if (emptyBtn) emptyBtn.classList.remove("is-hidden");
       }
       svc.renderSegmentLangPill(null, null);
+      syncDeckSpeakerPill(null);
+      svc.list.syncBottomTranscriptBar?.(null);
       svc.video.syncVideoSource(null);
       svc.syncSegmentOpButtons();
       svc.stt.syncButton();
@@ -770,13 +1233,7 @@ export function createDeckViewController(svc) {
     container.querySelector("#deck-ord").textContent = `#${svc.padOrd(seg.ordinal)}`;
     container.querySelector("#deck-filename").textContent = seg.filename || basename(seg.path);
 
-    const spkPill = container.querySelector("#deck-spk-pill");
-    if (seg.speaker_label && !(svc.isSpeakerAttributionView() && rev.label === "wrong")) {
-      spkPill.textContent = seg.speaker_label;
-      spkPill.classList.remove("is-hidden");
-    } else {
-      spkPill.classList.add("is-hidden");
-    }
+    syncDeckSpeakerPill(seg);
 
     const tele = container.querySelector("#deck-telemetry");
     if (blind) {
@@ -824,6 +1281,7 @@ export function createDeckViewController(svc) {
     }
 
     svc.renderSegmentLangPill(seg, rev);
+    svc.list.syncBottomTranscriptBar?.(seg);
     syncDecisionGridState(seg);
     const segPath = seg.path || seg.file || seg.audio_file || "";
     if (segPath && deck.path === segPath) {
@@ -855,14 +1313,19 @@ export function createDeckViewController(svc) {
   return {
     formatPadValue,
     formatBoundaryStatus,
-    clearAllSpkSelectBlur,
-    releaseAllSpkSelectFocus,
-    scheduleAllSpkSelectBlur,
     renderFilterChips,
-    openAllSpkSelectPicker,
+    openSpeakerPicker,
+    closeSpeakerPicker,
+    closeSpeakerPickerIfStale,
+    isSpeakerPickerOpen,
+    handleSpeakerPickerPointerDown,
     handleAllSpkConfirmAction,
+    syncDeckSpeakerPill,
     syncDecisionGridState,
     renderDecisionGrid,
+    resolveValidDropTargetSpeaker,
+    markDragDropCandidates,
+    clearDragReassignState,
     renderSpeakerStrip,
     syncSpeakerStripFade,
     getSegmentCoreDuration,

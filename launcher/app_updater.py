@@ -32,8 +32,8 @@ except ImportError:  # The portable worker may predate the generated release man
     REQUIRED_MODEL_FILES = ()
     RESOURCE_SHA256 = RESOURCE_URL = ""
 
-APP_VERSION = "1.4.2"
-APP_BUILD = 2026123103
+APP_VERSION = "1.4.3"
+APP_BUILD = 2027010101
 PACK_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 GITHUB_REPO = "guhechudaisuki/-Voice-Extractor"
 DEFAULT_MANIFEST_URLS: tuple[str, ...] = (
@@ -682,27 +682,38 @@ def _stat_cache_key(path: Path, root: Path) -> str:
         return path.as_posix()
 
 
-def _cached_local_sha256(path: Path, root: Path, stat_cache: dict[str, list]) -> tuple[str | None, str]:
+def _cached_local_sha256(
+    path: Path, root: Path, stat_cache: dict[str, list], *, force_rehash: bool = False,
+) -> tuple[str | None, str]:
     rel_key = _stat_cache_key(path, root)
     if not path.is_file():
         return None, rel_key
     st = path.stat()
-    cached = stat_cache.get(rel_key)
-    if cached is None:
-        cached = stat_cache.get(path.as_posix())
-    if (
-        isinstance(cached, list)
-        and len(cached) == 3
-        and cached[0] == st.st_size
-        and cached[1] == st.st_mtime_ns
-        and isinstance(cached[2], str)
-        and len(cached[2]) == 64
-    ):
-        stat_cache[rel_key] = cached
-        return cached[2], rel_key
+    if not force_rehash:
+        cached = stat_cache.get(rel_key)
+        if cached is None:
+            cached = stat_cache.get(path.as_posix())
+        if (
+            isinstance(cached, list)
+            and len(cached) == 3
+            and cached[0] == st.st_size
+            and cached[1] == st.st_mtime_ns
+            and isinstance(cached[2], str)
+            and len(cached[2]) == 64
+        ):
+            stat_cache[rel_key] = cached
+            return cached[2], rel_key
     digest = sha256_file(path)
     stat_cache[rel_key] = [st.st_size, st.st_mtime_ns, digest]
     return digest, rel_key
+
+
+def _launcher_hash_repairs(files: dict, recorded: object) -> set[str]:
+    targets = {rel for rel in files if _syncable_resource(rel) and _is_launcher_hash_target(rel)}
+    # An extra entry can also block activation. Rebuild the index from verified targets.
+    if not isinstance(recorded, dict) or recorded.keys() - targets:
+        return targets
+    return {rel for rel in targets if str(recorded.get(rel, "")).lower() != str(files[rel]["sha256"]).lower()}
 
 
 def runtime_archive_for(manifest: dict, profile: str) -> dict:
@@ -817,6 +828,14 @@ def compute_update_plan(
     active_stat_cache: dict[str, list] = {}
     raw_base = str(manifest.get("raw_base_url") or "").rstrip("/")
     remote_files: dict[str, dict] = manifest["files"]
+    repair_hashes = _launcher_hash_repairs(remote_files, state.get("launcher_hashes")) if allow_repair else set()
+
+    def local_digest(path: Path, cache: dict[str, list]) -> str | None:
+        digest, key = _cached_local_sha256(path, root, cache, force_rehash=allow_repair)
+        if digest is not None:
+            active_stat_cache[key] = cache[key]
+        return digest
+
     previous = {}
     if plan.update_resources:
         for files in (installed.get("files"), state.get("tracked_files")):
@@ -853,13 +872,14 @@ def compute_update_plan(
         if rename:
             plan.case_renames.append((old_rel, rel))
         local_file = resource / (old_rel if rename else rel)
-        local_sha, rel_key = _cached_local_sha256(local_file, root, old_stat_cache)
+        local_sha = local_digest(local_file, old_stat_cache)
         # A code upgrade or repair must not opt the user into additional model groups.
         if (local_sha is None and required_model and not include_missing_models
                 and (is_partial_install or models_separate or (installed_keys and key not in installed_keys))):
             continue
-        if local_sha is not None and rel_key in old_stat_cache:
-            active_stat_cache[rel_key] = old_stat_cache[rel_key]
+        if local_sha == expected_sha and rel in repair_hashes:
+            plan.changed_files.append(FileDelta(rel, expected_sha, 0, "", action="repair_metadata"))
+            continue
         check_content = plan.update_resources or in_full or required_model or (pack_id and media_tool)
         if check_content and local_sha != expected_sha:
             if in_full and not pack_id:
@@ -897,11 +917,7 @@ def compute_update_plan(
         expected_exe_sha = str(exe_meta["sha256"]).strip().lower()
         exe_build = _safe_int(exe_meta.get("build"), rem_build)
         # A deferred swap can leave the old shell at the target build. Don't reuse its cached hash.
-        local_exe_sha = None
-        if exe_path.is_file():
-            st_exe = exe_path.stat()
-            local_exe_sha = sha256_file(exe_path)
-            active_stat_cache[_stat_cache_key(exe_path, root)] = [st_exe.st_size, st_exe.st_mtime_ns, local_exe_sha]
+        local_exe_sha = local_digest(exe_path, {} if state.get("pending_exe") else old_stat_cache)
         shell_build = _installed_exe_build(state, local_exe_sha, cur_build)
         repair_shell = exe_build == shell_build and (
             local_exe_sha is not None or bool(state.get("pending_exe")) or allow_repair
@@ -1156,7 +1172,12 @@ def _apply_code_update(root: Path, plan: UpdatePlan, report: Callable[[float, st
         backup_root = stage_dir / "backup"
         backup_root.mkdir(parents=True, exist_ok=True)
 
-        pack_groups = _pack_groups(plan.changed_files, plan.packs)
+        payloads = [f for f in plan.changed_files if f.action != "repair_metadata"]
+
+        def unstaged_files() -> list[FileDelta]:
+            return [f for f in payloads if not (staged_files_root / f.path).is_file()]
+
+        pack_groups = _pack_groups(payloads, plan.packs)
         direct_fallback = set()
         for pack_id in sorted(pack_groups):
             deltas = pack_groups[pack_id]
@@ -1180,7 +1201,7 @@ def _apply_code_update(root: Path, plan: UpdatePlan, report: Callable[[float, st
                 continue
             _stage_archive_members(archive, deltas, staged_files_root, allow_missing=False)
 
-        full_deltas = [f for f in plan.changed_files if f.in_full_archive and f.pack not in direct_fallback
+        full_deltas = [f for f in payloads if f.in_full_archive and f.pack not in direct_fallback
                        and not (staged_files_root / f.path).is_file()]
         if full_deltas:
             full = plan.full_archive
@@ -1203,7 +1224,7 @@ def _apply_code_update(root: Path, plan: UpdatePlan, report: Callable[[float, st
                 fetch_archive(fallback["url"])
             _stage_archive_members(archive, full_deltas, staged_files_root)
 
-        direct_deltas = [f for f in plan.changed_files if not (staged_files_root / f.path).is_file()]
+        direct_deltas = unstaged_files()
         can_use_patch = bool(
             plan.patch_archive
             and plan.patch_archive.get("url")
@@ -1223,11 +1244,11 @@ def _apply_code_update(root: Path, plan: UpdatePlan, report: Callable[[float, st
                     add_bytes,
                     report,
                 )
-                direct_deltas = [f for f in plan.changed_files if not (staged_files_root / f.path).is_file()]
+                direct_deltas = unstaged_files()
             except _ChecksumMismatchError:
                 raise
             except Exception:
-                direct_deltas = [f for f in plan.changed_files if not (staged_files_root / f.path).is_file()]
+                direct_deltas = unstaged_files()
 
         # 2. Parallel per-file incremental download & SHA-256 verification (with automatic patch.zip fallback if raw host is blocked)
         if direct_deltas:
@@ -1266,7 +1287,7 @@ def _apply_code_update(root: Path, plan: UpdatePlan, report: Callable[[float, st
             except _ChecksumMismatchError:
                 raise
             except Exception as direct_err:
-                remaining = [f for f in plan.changed_files if not (staged_files_root / f.path).is_file()]
+                remaining = unstaged_files()
                 if can_use_patch and plan.patch_archive is not None and all(f.in_patch for f in remaining):
                     _stage_from_patch_archive(
                         plan.patch_archive,
@@ -1276,7 +1297,7 @@ def _apply_code_update(root: Path, plan: UpdatePlan, report: Callable[[float, st
                         add_bytes,
                         report,
                     )
-                    still_missing = [f.path for f in plan.changed_files if not (staged_files_root / f.path).is_file()]
+                    still_missing = [f.path for f in unstaged_files()]
                     if still_missing:
                         raise RuntimeError(f"增量补丁缺少文件：{still_missing[0]}") from direct_err
                 else:
@@ -1297,7 +1318,7 @@ def _apply_code_update(root: Path, plan: UpdatePlan, report: Callable[[float, st
             )
 
         # 4. Atomic Commit into resource/ with rollback protection
-        for delta in plan.changed_files:
+        for delta in payloads:
             _verify_staged_file(staged_files_root / delta.path, delta.sha256, delta.path)
         if staged_exe is not None:
             _verify_staged_file(staged_exe, plan.exe_update.sha256, "VoiceExtractor.exe")
@@ -1320,6 +1341,10 @@ def _apply_code_update(root: Path, plan: UpdatePlan, report: Callable[[float, st
                 dst = resource / delta.path
                 if not _is_within_root(dst, resource):
                     raise RuntimeError(f"目标路径越界：{delta.path}")
+                if delta.action == "repair_metadata":
+                    if not dst.is_file() or sha256_file(dst) != delta.sha256:
+                        raise _ChecksumMismatchError(f"启动器文件在检查后发生变化，请重新检查：{delta.path}")
+                    continue
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 backup(dst)
                 os.replace(src, dst)
@@ -1513,7 +1538,7 @@ def _commit_update_metadata(root: Path, plan: UpdatePlan, exe_swapped: bool, pen
                 stat_cache[key] = [st.st_size, st.st_mtime_ns, verified[rel]]
             elif isinstance(prior, list) and prior[:2] == [st.st_size, st.st_mtime_ns]:
                 stat_cache[key] = prior
-            if _is_launcher_hash_target(rel):
+            if _syncable_resource(rel) and _is_launcher_hash_target(rel):
                 launcher_hashes[rel] = str(plan.manifest["files"][rel]["sha256"]).lower()
 
     res_arch = plan.manifest.get("resource_archive")
@@ -1601,9 +1626,26 @@ def _discard_stale_pending_exe(root: Path, state: dict) -> None:
 
 
 def _resolve_pending_exe(root: Path, state: dict) -> Path | None:
-    if not state.get("pending_exe") or _pending_exe_is_downgrade(root, state):
+    if not state.get("pending_exe"):
         return None
-    return _verified_pending_exe(root, state)
+    try:
+        if _pending_exe_is_downgrade(root, state):
+            return None
+        pending = _verified_pending_exe(root, state)
+        if pending is not None:
+            return pending
+        reason = "待更新文件路径无效、文件缺失或 SHA-256 校验失败"
+    except OSError as exc:
+        reason = str(exc)
+    log = root / "logs" / "desktop_startup.log"
+    message = f"已取消换壳，启动现有主程序：{reason}"
+    try:
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("a", encoding="utf-8") as stream:
+            stream.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [EXE update] {message}\n")
+    except OSError:
+        logging.getLogger(__name__).warning("%s，无法写入启动日志 %s", message, log, exc_info=True)
+    return None
 
 
 def _swap_pending_exe(pending_exe: Path, live_exe: Path) -> None:
@@ -1663,7 +1705,7 @@ def apply_pending_exe_if_ready(install_root: Path) -> bool:
         return False
     live_exe = root / "VoiceExtractor.exe"
     try:
-        # A successful PowerShell Move-Item has already consumed the staged file.
+        # A successful PowerShell swap has already consumed the staged file.
         if live_exe.is_file() and sha256_file(live_exe) == expected_sha:
             leftover = _verified_pending_exe(root, state)
             if leftover is not None:
@@ -1698,32 +1740,123 @@ def apply_pending_exe_if_ready(install_root: Path) -> bool:
     return True
 
 
+def _build_pending_exe_relaunch_ps_script() -> str:
+    """Return a Windows PowerShell 5.1 script. All installation data comes from the environment."""
+    return r"""
+$ErrorActionPreference = 'Stop'
+
+function Write-RelaunchLog([string]$message) {
+    $line = '{0:yyyy-MM-dd HH:mm:ss.fff} [EXE update] {1}' -f (Get-Date), $message
+    try {
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($env:VE_LOG))
+        [IO.File]::AppendAllText($env:VE_LOG, $line + [Environment]::NewLine)
+    } catch {
+        Write-Warning ('{0} (cannot write log: {1})' -f $line, $_.Exception.Message)
+    }
+}
+
+function Assert-ExeHash([string]$exePath) {
+    if (-not [IO.File]::Exists($exePath)) { throw ('Missing EXE: ' + $exePath) }
+    $digest = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($digest -ne $env:VE_PENDING_SHA256) { throw ('SHA-256 mismatch: ' + $exePath) }
+}
+
+try {
+    $owner = Get-Process | Where-Object Id -EQ ([int]$env:VE_PID)
+    if ($null -ne $owner -and -not $owner.WaitForExit(15000)) {
+        Write-RelaunchLog ('Timeout waiting 15 seconds for PID {0}. EXE unchanged.' -f $env:VE_PID)
+        exit 0
+    }
+} catch {
+    Write-RelaunchLog ('Cannot wait for PID {0}: {1}' -f $env:VE_PID, $_.Exception.Message)
+    exit 1
+}
+
+$recoveryDir = $null
+$backup = $null
+$installed = $false
+$phase = 'verify pending EXE'
+try {
+    Assert-ExeHash $env:VE_PENDING
+    if ([IO.File]::Exists($env:VE_LIVE)) {
+        $phase = 'back up original EXE'
+        $tempRoot = [IO.Path]::Combine($env:VE_ROOT, 'resource', 'temp')
+        $stamp = [DateTime]::UtcNow.Ticks
+        $recoveryDir = [IO.Path]::Combine($tempRoot, 'recovery_exe_' + $stamp)
+        [void][IO.Directory]::CreateDirectory($recoveryDir)
+        $original = [IO.Path]::Combine($recoveryDir, 'VoiceExtractor.exe')
+        [IO.File]::Move($env:VE_LIVE, $original)
+        $backup = $original
+    }
+    # File.Move never removes an existing destination, even if the source is locked.
+    $phase = 'move pending EXE'
+    [IO.File]::Move($env:VE_PENDING, $env:VE_LIVE)
+    $installed = $true
+    $phase = 'verify installed EXE'
+    Assert-ExeHash $env:VE_LIVE
+    if ($backup) {
+        try {
+            [IO.File]::Move($backup, [IO.Path]::Combine($tempRoot, 'prev_VoiceExtractor_' + $stamp + '.bak'))
+        } catch {
+            Write-RelaunchLog ('EXE installed. Backup retained at {0}: {1}' -f $backup, $_.Exception.Message)
+        }
+    }
+} catch {
+    $reason = 'EXE swap failed ({0}): {1}' -f $phase, $_.Exception.Message
+    try {
+        if ($installed -and [IO.File]::Exists($env:VE_LIVE)) {
+            [IO.File]::Move($env:VE_LIVE, $env:VE_PENDING)
+        }
+        if ($backup) {
+            [IO.File]::Move($backup, $env:VE_LIVE)
+            $reason += ' Original EXE restored.'
+        }
+    } catch {
+        Write-RelaunchLog ('{0} Rollback failed. Backup: {1}. {2}' -f $reason, $backup, $_.Exception.Message)
+        exit 1
+    }
+    Write-RelaunchLog $reason
+} finally {
+    if ($recoveryDir -and [IO.Directory]::Exists($recoveryDir) -and -not [IO.File]::Exists($backup)) {
+        try {
+            [IO.Directory]::Delete($recoveryDir)
+        } catch {
+            Write-RelaunchLog ('Cannot remove {0}: {1}' -f $recoveryDir, $_.Exception.Message)
+        }
+    }
+}
+
+try {
+    Start-Process -FilePath $env:VE_LIVE -WorkingDirectory $env:VE_ROOT
+} catch {
+    Write-RelaunchLog ('Cannot start {0}: {1}' -f $env:VE_LIVE, $_.Exception.Message)
+    exit 1
+}
+""".strip()
+
+
 def relaunch_application(install_root: Path) -> None:
     """Spawn a fresh instance of VoiceExtractor (applying any deferred EXE swap) and allow caller to exit."""
     root = install_root.resolve()
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-    state = load_update_state(root)
-    pending_exe = _resolve_pending_exe(root, state)
-
     if getattr(sys, "frozen", False):
         live_exe = root / "VoiceExtractor.exe"
         env = os.environ.copy()
         env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
-        if pending_exe is not None and pending_exe.is_file():
+        state = load_update_state(root)
+        pending_exe = _resolve_pending_exe(root, state)
+        if pending_exe is not None:
             # Pass paths via environment variables to avoid PowerShell quoting/injection hazards
             env["VE_PID"] = str(os.getpid())
-            env["VE_PENDING"] = str(pending_exe.resolve())
-            env["VE_LIVE"] = str(live_exe.resolve())
+            env["VE_PENDING"] = str(pending_exe)
+            env["VE_PENDING_SHA256"] = str(state["pending_exe_sha256"]).strip().lower()
+            env["VE_LIVE"] = str(live_exe)
             env["VE_ROOT"] = str(root)
-            ps_cmd = (
-                "$ErrorActionPreference = 'SilentlyContinue'; "
-                "Wait-Process -Id ([int]$env:VE_PID) -Timeout 15; "
-                "Move-Item -LiteralPath $env:VE_PENDING -Destination $env:VE_LIVE -Force; "
-                "Start-Process -FilePath $env:VE_LIVE -WorkingDirectory $env:VE_ROOT"
-            )
+            env["VE_LOG"] = str(root / "logs" / "desktop_startup.log")
             # Keep the pending state until the next launch verifies the live EXE.
             subprocess.Popen(
-                ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd],
+                ["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
+                 _build_pending_exe_relaunch_ps_script()],
                 cwd=root,
                 env=env,
                 creationflags=creationflags,

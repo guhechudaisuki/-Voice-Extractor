@@ -435,6 +435,33 @@ def _list_text(text: str) -> str:
     return ' '.join(text.replace('|', '／').splitlines()).strip()
 
 
+def _boundary_clip_text(row, review, keep, *, extended):
+    """A whole-sentence transcript is usable only when its words prove the retained text."""
+    from extractor.timed_text import complete_timing, slice_timed_text
+    from extractor.word_boundaries import real_words
+
+    # An explicitly cleared transcript is a decision, even when the original has timed words.
+    if review.get("revised_text") is not None and (
+            not review.get("boundary_stt_auto") or review.get("stt_edit_sig") == _stt_edit_signature(review)):
+        revised = _list_text(str(review["revised_text"]))
+        return revised if _has_valid_text(revised) else ""
+    diagnostics = row.get("diagnostics") or {}
+    if extended or row.get("timing_estimated") or diagnostics.get("timing_estimated"):
+        return ""
+    raw = diagnostics.get("word_timestamps") or row.get("word_timestamps")
+    if not isinstance(raw, list) or not raw:
+        return ""
+    words = real_words(raw)
+    if len(words) != len(raw):
+        return ""
+    start, end = float(row.get("start") or 0), float(row.get("end") or 0)
+    full = training_text(row)
+    timed = complete_timing(full, words, (start, end))
+    if not timed:
+        return ""
+    return _list_text(slice_timed_text(full, timed, (start + keep[0], start + keep[1])))
+
+
 def _partial_text_parts(review: dict) -> list[str]:
     explicit = str(review.get("partial_text") or "").strip()
     if not explicit:
@@ -632,6 +659,9 @@ def _report_markdown(report: dict) -> str:
         skipped = (skipped_boundary if isinstance(skipped_boundary, dict) else
                    (f"{item['batch_id']} 第 {item['ordinal']} 段" for item in skipped_boundary))
         lines += [f"边界裁切失败，已跳过片段 {', '.join(map(str, skipped))}。", '']
+    if report.get('pending_boundary_text'):
+        ordinals = ', '.join(map(str, report['pending_boundary_text']))
+        lines += [f"调整边界后缺少可靠台词，已保留音频，片段 {ordinals} 需补录台词。", '']
     curation = report.get('curation') or {}
     if curation.get('available') is False:
         lines += [f"已跳过语料策展和黄金参考句，所需组件不可用（{curation['reason']}）。", '']
@@ -812,6 +842,9 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                                 and len(parts) not in (len(keeps_orig), len(raw_slots))):
                             raise ValueError(f"第 {ordinal} 段部分混入的手工台词分段数（{len(parts)}）"
                                              f"与保留段数（{len(keeps_orig)}）不一致，请先重新对齐台词后再导出")
+                    elif cropped:
+                        text = _boundary_clip_text(row, review, keep_orig,
+                                                   extended=applied_left < -1e-4 or applied_right > 1e-4)
                     qc = _quality(row, audio, cropped=cropped)
                     grade = _quality_grade(qc)
                     if min_quality_grade is not None and _QUALITY_RANK.get(grade, -1) < _QUALITY_RANK[min_quality_grade]:
@@ -822,6 +855,8 @@ def export_review_zip(batch: Path, manifest: dict, reviews: dict, destination: P
                         skipped['duplicate_ordinals'].append(ordinal)
                         continue
                     identities.add(identity)
+                    if cropped and not partial and not _has_valid_text(text) and export_format != 'rvc':
+                        skipped.setdefault('pending_boundary_text', []).append(ordinal)
                     language_code = _language(row, language, review)
                     cand_items.append({
                         'ordinal': ordinal, 'piece_index': piece_index, 'row': row,

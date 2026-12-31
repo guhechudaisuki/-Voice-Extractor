@@ -128,6 +128,45 @@ def _trim_outer_silence(
     return round(min(keep_start, v_start), 4), round(max(keep_end, v_end), 4)
 
 
+def _touching_conflict(left, right, wave, measure, prefetch, p_floor, s_floor):
+    """Use disjoint probes so one weak syllable cannot count as two failed windows."""
+    import numpy as np
+
+    width = 9600  # 600 ms at 16 kHz, up to 1.2 s on either side of the seam.
+    probes = []
+    for turn, at_end in ((left, True), (right, False)):
+        start, end = max(0, round(turn.start * 16000)), min(len(wave), round(turn.end * 16000))
+        count = min(2, (end - start) // width)
+        first = end - count * width if at_end else start
+        for i in range(count):
+            a = first + i * width
+            probes.append((a / 16000, (a + width) / 16000))
+    prefetch(probes)
+    failures = []
+    for a, b in probes:
+        metrics = measure(a, b)
+        if not metrics["voiced"]:
+            failures.clear()
+            continue
+        # A single transient in an otherwise quiet pause is insufficient voice evidence.
+        samples = wave[round(a * 16000):round(b * 16000)]
+        power = np.mean(np.square(samples.reshape(-1, 320)), axis=1)
+        if np.count_nonzero(power >= 0.004 ** 2) < 10:
+            failures.clear()
+            continue
+        row = {"span": [a, b], "primary": round(metrics["p"], 5), "secondary": round(metrics["s"], 5)}
+        if metrics["excl"]:
+            return "excluded_role", [row]
+        if (metrics.get("dual", True) and not metrics.get("accepted")
+                and metrics["p"] < p_floor - 0.12 and metrics["s"] < s_floor - 0.12):
+            failures.append(row)
+            if len(failures) >= 2:
+                return "sustained_dual_mismatch", failures
+        else:
+            failures.clear()
+    return None
+
+
 def refine_direct_selections(
     candidates: list[CandidateSentence],
     *,
@@ -285,6 +324,9 @@ def refine_direct_selections(
             ca, cb = max(0.0, float(sp.start)), min(audio_duration, float(sp.end))
             if cb > ca:
                 speech_cues.append((ca, cb))
+
+    def actor_conflict(a: float, b: float) -> bool:
+        return len({actor for start, end, actor in actor_cues if start < b and end > a}) > 1
 
     raw_envelopes: list[tuple[float, float]] = []
     for ca, cb in speech_cues:
@@ -537,16 +579,13 @@ def refine_direct_selections(
             p = float(match.primary.score)
             s = float(match.secondary.score) if match.secondary is not None else 0.0
             if exclusions and hasattr(verifier, "exclusion_audit"):
-                try:
-                    ex = verifier.exclusion_audit(match, profile, exclusions) or {}
-                    excl = bool(ex.get("excluded_role_rejected"))
-                except AttributeError:
-                    excl = False
+                ex = verifier.exclusion_audit(match, profile, exclusions) or {}
+                excl = bool(ex.get("excluded_role_rejected"))
                 p_neg = max(
                     (
                         float(match.primary.embedding @ e.primary.centroid)
                         for e in exclusions
-                        if match.primary.embedding is not None
+                        if getattr(match.primary, "embedding", None) is not None
                         and hasattr(e, "primary")
                         and getattr(e.primary, "centroid", None) is not None
                     ),
@@ -556,6 +595,8 @@ def refine_direct_selections(
         res = {
             "voiced": True,
             "rms": rms,
+            "dual": match.secondary is not None,
+            "accepted": bool(match.accepted),
             "p": p,
             "s": s,
             "p_neg": p_neg,
@@ -1454,7 +1495,8 @@ def refine_direct_selections(
     # 7. Intra-monologue gap healing: rejoin fragments of the same target parent turn across short pure interior speech
     def gap_healing_blocked(a1: float, b2: float) -> bool:
         return (
-            any(min(b2, bb) > max(a1, ba) for ba, bb in blocks)
+            actor_conflict(a1, b2)
+            or any(min(b2, bb) > max(a1, ba) for ba, bb in blocks)
             or any(min(b2, ob) > max(a1, oa) for oa, ob in cue_overlaps)
             or any(a1 < cp < b2 for cp in change_points)
             or any(pa - 0.05 <= a1 and b2 <= pb + 0.05 for pa, pb, _ in rival_raw_parents)
@@ -2048,7 +2090,7 @@ def refine_direct_selections(
             return False
         if any(start < b and end > a for start, end in blocks):
             return False
-        if len({actor for start, end, actor in actor_cues if start < b and end > a}) > 1:
+        if actor_conflict(a, b):
             return False
         sub = waveform[max(0, round(a * 16000)):min(len(waveform), round(b * 16000))]
         fresh = verifier.verify_waveform(sub, profile, threshold=threshold, duration=b - a)
@@ -2061,6 +2103,17 @@ def refine_direct_selections(
             return False
 
         parts = [[a, float(left.end)], [float(right.start), b]]
+        conflict = _touching_conflict(left, right, wave_np, measure_span, prefetch_measure_spans, p_floor, s_floor)
+        if conflict:
+            reason, windows = conflict
+            detail = {
+                "decision": "rejected_touching_merge", "reason": reason, "from": parts,
+                "speaker_score": score, "windows": windows, "floors": [p_floor, s_floor],
+            }
+            refinement_audit.append(detail)
+            for turn in (left, right):
+                turn.diagnostics.setdefault("touching_merge_rejections", []).append(detail)
+            return False
         left.diagnostics.setdefault("merged_touching_parts", [parts[0]]).append(parts[1])
         _merge_verified_parts(left, right, fresh)
         union = left.diagnostics.get("timeline_union")

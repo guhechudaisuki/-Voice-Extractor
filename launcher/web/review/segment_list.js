@@ -2,7 +2,8 @@
  * Voice Extractor Studio — Virtualized Segment List & Inline Transcript Edit Controller
  */
 
-import { applyManualTextToReview } from "./sync_store.js";
+import { applyManualTextToReview, attachSegmentIdentity, resolveSegmentAudioRel } from "./sync_store.js";
+import { segAudioIdentity } from "./undo_controller.js";
 
 const OVERSCAN = 6;
 const PARTIAL_TRANSCRIPT_PLACEHOLDER = "多段以 ;; 分隔，留空自动截取";
@@ -17,6 +18,7 @@ export function createSegmentListController(svc) {
   const { store, toast, escapeHtml } = ctx;
 
   let inlineEditClosing = false;
+  let bottomTranscriptClosing = false;
 
   function matchesFilter(seg, filterKey) {
     if (filterKey === "seeds") return svc.seed.isEffectiveSeed(seg);
@@ -159,37 +161,112 @@ export function createSegmentListController(svc) {
     return { isPartial, hasOverride, rawVal, initialVal };
   }
 
-  function syncCleanInlineEditFromSeg(seg, rev = svc.rev(seg)) {
-    if (!seg || state.inlineEditOrd === null || Number(seg.ordinal) !== Number(state.inlineEditOrd)) {
-      return false;
-    }
-    const inlineEl = getActiveInlineEditEl();
-    const liveDraftVal = inlineEl ? inlineEl.value : state.inlineEditDraftVal;
-    if (liveDraftVal !== state.inlineEditInitialVal) return false;
+  function clearBottomTranscriptState() {
+    state.bottomTranscriptOrd = null;
+    state.bottomTranscriptInitialVal = "";
+    state.bottomTranscriptDraftVal = "";
+    state.bottomTranscriptDirty = false;
+  }
 
+  function syncBottomTranscriptBar(seg = svc.seg()) {
+    const bar = container.querySelector("#rev-bottom-transcript-bar");
+    const input = container.querySelector("#rev-bottom-transcript-input");
+    const labelEl = container.querySelector("#rev-bottom-transcript-label");
+    const hintEl = container.querySelector("#rev-bottom-transcript-hint");
+    if (!bar || !input) return;
+
+    const enabled = Boolean(store.settings.review_show_bottom_transcript);
+    if (!enabled || !seg) {
+      bar.classList.add("is-hidden");
+      bar.classList.remove("is-partial");
+      clearBottomTranscriptState();
+      return;
+    }
+
+    bar.classList.remove("is-hidden");
+    const rev = svc.rev(seg);
     const snap = computeInlineEditSnapshot(seg, rev);
-    state.inlineEditRawVal = snap.rawVal;
-    state.inlineEditInitialVal = snap.initialVal;
-    state.inlineEditDraftVal = snap.initialVal;
-    state.inlineEditIsPartial = snap.isPartial;
-    state.inlineEditHadOverride = snap.hasOverride;
-    if (inlineEl) {
-      const wasFocused = document.activeElement === inlineEl;
-      if (inlineEl.value !== snap.initialVal) {
-        inlineEl.value = snap.initialVal;
-        if (wasFocused) {
-          try {
-            const end = snap.initialVal.length;
-            inlineEl.setSelectionRange(end, end);
-          } catch {
-            // ignore selection errors on detached inputs
-          }
+    const ordNum = Number(seg.ordinal);
+    const locked = svc.cmd.isInteractionLocked() || svc.isRegroupPending();
+
+    bar.classList.toggle("is-partial", snap.isPartial);
+    if (labelEl) labelEl.textContent = snap.isPartial ? "保留段台词" : "台词";
+    if (hintEl) {
+      hintEl.textContent = snap.isPartial ? "多段以 ;; 分隔" : "";
+      hintEl.classList.toggle("is-hidden", !snap.isPartial);
+    }
+    input.placeholder = snap.isPartial ? PARTIAL_TRANSCRIPT_PLACEHOLDER : DEFAULT_TRANSCRIPT_PLACEHOLDER;
+    input.readOnly = locked;
+    input.setAttribute("aria-busy", locked ? "true" : "false");
+    input.title = svc.isRegroupPending() ? svc.REGROUP_PENDING_HINT : "";
+
+    if (state.inlineEditOrd !== null && Number(state.inlineEditOrd) === ordNum) {
+      state.bottomTranscriptOrd = ordNum;
+      state.bottomTranscriptInitialVal = state.inlineEditInitialVal;
+      state.bottomTranscriptDraftVal = state.inlineEditDraftVal;
+      state.bottomTranscriptDirty = state.inlineEditDraftVal !== state.inlineEditInitialVal;
+      if (input.value !== state.inlineEditDraftVal) input.value = state.inlineEditDraftVal;
+      return;
+    }
+
+    if (state.bottomTranscriptOrd === ordNum && state.bottomTranscriptDirty) {
+      if (input.value !== state.bottomTranscriptDraftVal) input.value = state.bottomTranscriptDraftVal;
+      return;
+    }
+
+    state.bottomTranscriptOrd = ordNum;
+    state.bottomTranscriptInitialVal = snap.initialVal;
+    state.bottomTranscriptDraftVal = snap.initialVal;
+    state.bottomTranscriptDirty = false;
+    const wasFocused = document.activeElement === input;
+    if (input.value !== snap.initialVal) {
+      input.value = snap.initialVal;
+      if (wasFocused) {
+        try {
+          const end = snap.initialVal.length;
+          input.setSelectionRange?.(end, end);
+        } catch {
+          // ignore selection errors
         }
       }
-      const nextPlaceholder = snap.isPartial ? PARTIAL_TRANSCRIPT_PLACEHOLDER : DEFAULT_TRANSCRIPT_PLACEHOLDER;
-      if (inlineEl.placeholder !== nextPlaceholder) inlineEl.placeholder = nextPlaceholder;
     }
-    return true;
+  }
+
+  function syncCleanInlineEditFromSeg(seg, rev = svc.rev(seg)) {
+    let syncedInline = false;
+    if (seg && state.inlineEditOrd !== null && Number(seg.ordinal) === Number(state.inlineEditOrd)) {
+      const inlineEl = getActiveInlineEditEl();
+      const liveDraftVal = inlineEl ? inlineEl.value : state.inlineEditDraftVal;
+      if (liveDraftVal === state.inlineEditInitialVal) {
+        const snap = computeInlineEditSnapshot(seg, rev);
+        state.inlineEditRawVal = snap.rawVal;
+        state.inlineEditInitialVal = snap.initialVal;
+        state.inlineEditDraftVal = snap.initialVal;
+        state.inlineEditIsPartial = snap.isPartial;
+        state.inlineEditHadOverride = snap.hasOverride;
+        if (inlineEl) {
+          const wasFocused = document.activeElement === inlineEl;
+          if (inlineEl.value !== snap.initialVal) {
+            inlineEl.value = snap.initialVal;
+            if (wasFocused) {
+              try {
+                const end = snap.initialVal.length;
+                inlineEl.setSelectionRange(end, end);
+              } catch {
+                // ignore selection errors on detached inputs
+              }
+            }
+          }
+          const nextPlaceholder = snap.isPartial ? PARTIAL_TRANSCRIPT_PLACEHOLDER : DEFAULT_TRANSCRIPT_PLACEHOLDER;
+          if (inlineEl.placeholder !== nextPlaceholder) inlineEl.placeholder = nextPlaceholder;
+        }
+        syncedInline = true;
+      }
+    }
+    if (seg && state.bottomTranscriptOrd !== null && Number(seg.ordinal) === Number(state.bottomTranscriptOrd) && !state.bottomTranscriptDirty) {
+      syncBottomTranscriptBar(seg);
+    }
+    return syncedInline;
   }
 
   function buildVirtualRowParts(seg, segIdx, { blind, allSpkView }) {
@@ -238,12 +315,26 @@ export function createSegmentListController(svc) {
       textPreviewHtml = `<span class="seg-text-preview truncate" title="${escapeHtml(previewTitle)}">${escapeHtml(text)}</span>`;
     }
 
+    const isDraggable = Boolean(
+      !isInlineEditing &&
+        svc.concreteSpeakers().length > 0 &&
+        svc.isBatchStructureEditable()
+    );
+    const isDragging = Boolean(
+      state.dragReassign &&
+        state.dragReassign.batchId === state.currentBatch &&
+        Array.isArray(state.dragReassign.ordinals) &&
+        state.dragReassign.ordinals.includes(Number(seg.ordinal))
+    );
+
     const rowClasses = [
       "vlist-row",
       isActive ? "is-active" : "",
       isMultiSel ? "is-multi-selected" : "",
       isNeighborHover ? "is-neighbor-hover" : "",
       isInlineEditing ? "is-inline-editing" : "",
+      isDraggable ? "is-draggable" : "",
+      isDragging ? "is-dragging" : "",
     ]
       .filter(Boolean)
       .join(" ");
@@ -275,13 +366,14 @@ export function createSegmentListController(svc) {
       ${multiCheckHtml}
     `;
 
-    return { rowClasses, topInnerHtml, textPreviewHtml, badgeHtml, isInlineEditing };
+    return { rowClasses, topInnerHtml, textPreviewHtml, badgeHtml, isInlineEditing, isDraggable };
   }
 
   function buildVirtualRowHtml(seg, segIdx, pos, ctxFlags) {
     const parts = buildVirtualRowParts(seg, segIdx, ctxFlags);
+    const dragAttr = parts.isDraggable ? ' draggable="true"' : "";
     return `
-      <div class="${parts.rowClasses}" data-seg-idx="${segIdx}" style="top:${pos * ROW_HEIGHT}px;">
+      <div class="${parts.rowClasses}" data-seg-idx="${segIdx}"${dragAttr} style="top:${pos * ROW_HEIGHT}px;">
         <div class="vlist-row-top">${parts.topInnerHtml}</div>
         <div class="vlist-row-bottom">
           ${parts.textPreviewHtml}
@@ -300,6 +392,8 @@ export function createSegmentListController(svc) {
     });
     rowEl.className = parts.rowClasses;
     rowEl.dataset.segIdx = String(segIdx);
+    if (parts.isDraggable) rowEl.setAttribute("draggable", "true");
+    else rowEl.removeAttribute("draggable");
     rowEl.innerHTML = `
       <div class="vlist-row-top">${parts.topInnerHtml}</div>
       <div class="vlist-row-bottom">
@@ -373,6 +467,73 @@ export function createSegmentListController(svc) {
       input.focus({ preventScroll: true });
       input.select();
     }
+    syncBottomTranscriptBar(liveSeg);
+  }
+
+  function commitManualTranscriptForOrd(ordNum, nextVal, initialVal, { scheduleSave = true, rerender = true } = {}) {
+    const committedVal = nextVal.trim() === "" ? "" : nextVal;
+    const segs = state.detail?.segments || [];
+    const segIdx = segs.findIndex((s) => Number(s.ordinal) === ordNum);
+    const seg = segIdx >= 0 ? segs[segIdx] : null;
+    const changed = Boolean(seg) && !svc.isRegroupPending() && committedVal !== initialVal;
+    if (!changed) {
+      if (rerender) restoreInlineEditRowDom(segIdx);
+      if (seg && Number(svc.seg()?.ordinal) === ordNum) syncBottomTranscriptBar(seg);
+      return false;
+    }
+
+    const ordStr = String(seg.ordinal);
+    const segKey = svc.stt.segKey(seg);
+    svc.undo.pushUndo([ordStr]);
+    svc.stt.cancelAuto(segKey || seg);
+    svc.stt.clearPendingEdit(seg);
+    const draftSeq = svc.sync.recordTranscriptDraft(seg.ordinal);
+    if (segKey) svc.stt.recordManualEdit(segKey, draftSeq);
+
+    let rev = state.reviews[ordStr];
+    if (!rev) {
+      rev = attachSegmentIdentity({ ordinal: seg.ordinal, filename: seg.filename }, seg);
+      state.reviews[ordStr] = rev;
+    } else {
+      attachSegmentIdentity(rev, seg);
+    }
+    const isPartial = rev.label === "partial";
+    applyManualTextToReview(rev, isPartial, committedVal);
+
+    const textDirtySeq = svc.sync.markDirty(ordNum);
+    svc.sync.markManualTextDirty(ordNum, textDirtySeq);
+
+    if (state.bottomTranscriptOrd === ordNum) {
+      const snapAfter = computeInlineEditSnapshot(seg, rev);
+      state.bottomTranscriptInitialVal = snapAfter.initialVal;
+      state.bottomTranscriptDraftVal = snapAfter.initialVal;
+      state.bottomTranscriptDirty = false;
+    }
+
+    if (rerender) {
+      const spacer = container.querySelector("#rev-vlist-spacer");
+      const existingRow = spacer?.querySelector(`.vlist-row[data-seg-idx="${segIdx}"]`) || null;
+      if (existingRow) renderSingleVirtualRow(existingRow, segIdx);
+      else restoreInlineEditRowDom(segIdx);
+    }
+    if (Number(svc.seg()?.ordinal) === ordNum) syncBottomTranscriptBar(seg);
+    svc.stt.syncButton();
+    if (!state.seedMode) svc.deckView.syncDecisionGridState(svc.seg());
+
+    if (isPartial) {
+      const { dur, effStart, effEnd } = svc.partial.segEffectiveBounds(seg, rev);
+      svc.partial.warnIfPartialTextCountMismatch(rev, dur, svc.getIntervals(rev), effStart, effEnd);
+    }
+
+    const curSegNow = svc.seg();
+    if (curSegNow && Number(curSegNow.ordinal) !== ordNum) {
+      const curPath = curSegNow.path || curSegNow.file || curSegNow.audio_file || "";
+      if (curPath && deck.path === curPath) {
+        deck.setNeighbors(svc.computeDeckNeighbors(curSegNow));
+      }
+    }
+    if (scheduleSave) svc.sync.scheduleSave(150);
+    return true;
   }
 
   function commitInlineEdit({ scheduleSave = true, rerender = true } = {}) {
@@ -382,53 +543,12 @@ export function createSegmentListController(svc) {
       const ordNum = state.inlineEditOrd;
       const input = getActiveInlineEditEl();
       const nextVal = String(input ? input.value : state.inlineEditDraftVal ?? "");
-      const committedVal = nextVal.trim() === "" ? "" : nextVal;
       const initialVal = state.inlineEditInitialVal;
-      const segs = state.detail?.segments || [];
-      const segIdx = segs.findIndex((s) => Number(s.ordinal) === ordNum);
-      const seg = segIdx >= 0 ? segs[segIdx] : null;
-
       clearInlineEditState();
-
-      const changed = Boolean(seg) && !svc.isRegroupPending() && committedVal !== initialVal;
-      if (!changed) {
-        if (rerender) restoreInlineEditRowDom(segIdx);
-        return false;
+      if (state.bottomTranscriptOrd === ordNum) {
+        state.bottomTranscriptDirty = false;
       }
-
-      const ordStr = String(seg.ordinal);
-      const segKey = svc.stt.segKey(seg);
-      svc.undo.pushUndo([ordStr]);
-      svc.stt.cancelAuto(segKey || seg);
-      svc.stt.clearPendingEdit(seg);
-      const draftSeq = svc.sync.recordTranscriptDraft(seg.ordinal);
-      if (segKey) svc.stt.recordManualEdit(segKey, draftSeq);
-
-      let rev = state.reviews[ordStr];
-      if (!rev) {
-        rev = { ordinal: seg.ordinal, filename: seg.filename };
-        state.reviews[ordStr] = rev;
-      } else if (!rev.filename && seg.filename) {
-        rev.filename = seg.filename;
-      }
-      applyManualTextToReview(rev, rev.label === "partial", committedVal);
-
-      const textDirtySeq = svc.sync.markDirty(ordNum);
-      svc.sync.markManualTextDirty(ordNum, textDirtySeq);
-
-      if (rerender) restoreInlineEditRowDom(segIdx);
-      svc.stt.syncButton();
-      if (!state.seedMode) svc.deckView.syncDecisionGridState(svc.seg());
-
-      const curSegNow = svc.seg();
-      if (curSegNow && Number(curSegNow.ordinal) !== ordNum) {
-        const curPath = curSegNow.path || curSegNow.file || curSegNow.audio_file || "";
-        if (curPath && deck.path === curPath) {
-          deck.setNeighbors(svc.computeDeckNeighbors(curSegNow));
-        }
-      }
-      if (scheduleSave) svc.sync.scheduleSave(150);
-      return true;
+      return commitManualTranscriptForOrd(ordNum, nextVal, initialVal, { scheduleSave, rerender });
     } finally {
       inlineEditClosing = false;
     }
@@ -442,9 +562,46 @@ export function createSegmentListController(svc) {
       const segs = state.detail?.segments || [];
       const segIdx = segs.findIndex((s) => Number(s.ordinal) === ordNum);
       clearInlineEditState();
+      if (state.bottomTranscriptOrd === ordNum) {
+        state.bottomTranscriptDirty = false;
+      }
       if (rerender) restoreInlineEditRowDom(segIdx);
+      if (Number(svc.seg()?.ordinal) === ordNum) syncBottomTranscriptBar(svc.seg());
     } finally {
       inlineEditClosing = false;
+    }
+  }
+
+  function commitBottomTranscriptEdit({ scheduleSave = true, rerender = true } = {}) {
+    if (bottomTranscriptClosing || state.bottomTranscriptOrd === null) return false;
+    if (state.inlineEditOrd !== null && Number(state.inlineEditOrd) === Number(state.bottomTranscriptOrd)) {
+      return commitInlineEdit({ scheduleSave, rerender });
+    }
+    const input = container.querySelector("#rev-bottom-transcript-input");
+    const nextVal = String(input ? input.value : state.bottomTranscriptDraftVal ?? "");
+    const initialVal = state.bottomTranscriptInitialVal;
+    const ordNum = Number(state.bottomTranscriptOrd);
+    if (!state.bottomTranscriptDirty && nextVal === initialVal) return false;
+    bottomTranscriptClosing = true;
+    try {
+      state.bottomTranscriptDirty = false;
+      state.bottomTranscriptDraftVal = nextVal;
+      return commitManualTranscriptForOrd(ordNum, nextVal, initialVal, { scheduleSave, rerender });
+    } finally {
+      bottomTranscriptClosing = false;
+    }
+  }
+
+  function cancelBottomTranscriptEdit() {
+    if (state.bottomTranscriptOrd === null) return;
+    const ordNum = Number(state.bottomTranscriptOrd);
+    const revertVal = state.bottomTranscriptInitialVal;
+    state.bottomTranscriptDraftVal = revertVal;
+    state.bottomTranscriptDirty = false;
+    const input = container.querySelector("#rev-bottom-transcript-input");
+    if (input) input.value = revertVal;
+    if (state.inlineEditOrd !== null && Number(state.inlineEditOrd) === ordNum) {
+      cancelInlineEdit({ rerender: true });
     }
   }
 
@@ -484,6 +641,7 @@ export function createSegmentListController(svc) {
         const parts = buildVirtualRowParts(activeSeg, activeSegIdx, ctxFlags);
         existingRow.className = parts.rowClasses;
         existingRow.dataset.segIdx = String(activeSegIdx);
+        existingRow.removeAttribute("draggable");
         existingRow.style.top = `${activePos * ROW_HEIGHT}px`;
         const topEl = existingRow.querySelector(".vlist-row-top");
         if (topEl) topEl.innerHTML = parts.topInnerHtml;
@@ -564,6 +722,16 @@ export function createSegmentListController(svc) {
     const onInput = (ev) => {
       if (!ev.target.matches("input.seg-inline-edit")) return;
       state.inlineEditDraftVal = ev.target.value;
+      if (
+        store.settings.review_show_bottom_transcript &&
+        state.bottomTranscriptOrd !== null &&
+        Number(state.bottomTranscriptOrd) === Number(state.inlineEditOrd)
+      ) {
+        state.bottomTranscriptDraftVal = ev.target.value;
+        state.bottomTranscriptDirty = ev.target.value !== state.bottomTranscriptInitialVal;
+        const bottomInput = container.querySelector("#rev-bottom-transcript-input");
+        if (bottomInput && bottomInput.value !== ev.target.value) bottomInput.value = ev.target.value;
+      }
     };
 
     const onKeyDown = (ev) => {
@@ -599,18 +767,196 @@ export function createSegmentListController(svc) {
     };
   }
 
+  function bindBottomTranscriptEvents() {
+    const input = container.querySelector("#rev-bottom-transcript-input");
+    if (!input) return () => {};
+
+    const onInput = (ev) => {
+      if (svc.cmd.isInteractionLocked() || svc.isRegroupPending()) {
+        ev.target.value = state.bottomTranscriptDraftVal;
+        return;
+      }
+      if (state.bottomTranscriptOrd === null) {
+        const curSeg = svc.seg();
+        if (!curSeg) return;
+        syncBottomTranscriptBar(curSeg);
+      }
+      state.bottomTranscriptDraftVal = ev.target.value;
+      state.bottomTranscriptDirty = state.bottomTranscriptDraftVal !== state.bottomTranscriptInitialVal;
+      if (state.inlineEditOrd !== null && Number(state.inlineEditOrd) === Number(state.bottomTranscriptOrd)) {
+        state.inlineEditDraftVal = state.bottomTranscriptDraftVal;
+        const inlineEl = getActiveInlineEditEl();
+        if (inlineEl && inlineEl.value !== state.bottomTranscriptDraftVal) {
+          inlineEl.value = state.bottomTranscriptDraftVal;
+        }
+      }
+    };
+
+    const onKeyDown = (ev) => {
+      if (ev.key === "Enter") {
+        if (ev.isComposing || ev.keyCode === 229) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        commitBottomTranscriptEdit();
+        input.blur?.();
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        cancelBottomTranscriptEdit();
+        input.blur?.();
+      }
+    };
+
+    const onBlur = () => {
+      if (bottomTranscriptClosing || !state.bottomTranscriptDirty) return;
+      commitBottomTranscriptEdit();
+    };
+
+    input.addEventListener("input", onInput);
+    input.addEventListener("keydown", onKeyDown);
+    input.addEventListener("blur", onBlur);
+
+    return () => {
+      input.removeEventListener?.("input", onInput);
+      input.removeEventListener?.("keydown", onKeyDown);
+      input.removeEventListener?.("blur", onBlur);
+    };
+  }
+
+  function bindDragReassignEvents(viewportEl = container.querySelector("#rev-vlist-viewport")) {
+    if (!viewportEl) return () => {};
+
+    const onDragStart = (ev) => {
+      if (
+        ev.target?.closest?.(".seg-inline-edit") ||
+        svc.cmd.isInteractionLocked() ||
+        !svc.isBatchStructureEditable() ||
+        !svc.concreteSpeakers().length
+      ) {
+        ev.preventDefault?.();
+        return;
+      }
+      const row = ev.target?.closest?.(".vlist-row[data-seg-idx]");
+      if (!row) return;
+      const segIdx = Number(row.dataset?.segIdx);
+      if (!Number.isInteger(segIdx) || segIdx < 0) return;
+
+      const dragIndices =
+        state.selectedSegIndices.has(segIdx) && state.selectedSegIndices.size >= 2
+          ? [...state.selectedSegIndices]
+          : [segIdx];
+      const segs = state.detail?.segments || [];
+      const targetMap = new Map();
+      const spkSet = new Set();
+      let hasUnattributed = false;
+      for (const idx of dragIndices) {
+        const s = segs[idx];
+        if (!s || s.ordinal == null || !Number.isFinite(Number(s.ordinal))) continue;
+        const ordNum = Number(s.ordinal);
+        if (!targetMap.has(ordNum)) {
+          targetMap.set(ordNum, {
+            ordinal: ordNum,
+            audioRel: resolveSegmentAudioRel(s),
+            identity: segAudioIdentity(s),
+          });
+        }
+        if (svc.isMinorSpeakerLabel(s.speaker_label, s.speaker_kind) || !String(s.speaker_label || "").trim()) {
+          hasUnattributed = true;
+        } else {
+          spkSet.add(String(s.speaker_label).trim());
+        }
+      }
+      const uniqueOrds = [...targetMap.keys()].sort((a, b) => a - b);
+      if (!uniqueOrds.length) {
+        ev.preventDefault?.();
+        return;
+      }
+      const targets = uniqueOrds.map((ord) => targetMap.get(ord));
+      const structureRevision = state.detail?.structure_revision ?? null;
+
+      const allSameSpeaker = !hasUnattributed && spkSet.size === 1 ? [...spkSet][0] : "";
+      svc.ops.closeWaveCtxMenu();
+      svc.deckView.closeSpeakerPicker();
+      state.dragReassign = {
+        batchId: state.currentBatch,
+        ordinals: uniqueOrds,
+        allSameSpeaker,
+        structureRevision,
+        targets,
+      };
+
+      const labelText =
+        uniqueOrds.length > 1
+          ? `移动 ${uniqueOrds.length} 段片段至目标人物`
+          : `移动 #${svc.padOrd(uniqueOrds[0])} 至目标人物`;
+      if (ev.dataTransfer) {
+        ev.dataTransfer.effectAllowed = "move";
+        try {
+          ev.dataTransfer.setData?.(
+            "application/x-ve-segments",
+            JSON.stringify({
+              batchId: state.currentBatch,
+              ordinals: uniqueOrds,
+              allSameSpeaker,
+              structureRevision,
+              targets,
+            })
+          );
+          ev.dataTransfer.setData?.("text/plain", labelText);
+        } catch {
+          // ignore restricted dataTransfer
+        }
+        if (typeof ev.dataTransfer.setDragImage === "function" && typeof document?.body?.appendChild === "function") {
+          const ghost = document.createElement("div");
+          ghost.className = "drag-reassign-ghost";
+          ghost.textContent = uniqueOrds.length > 1 ? `移动 ${uniqueOrds.length} 段片段` : `移动 #${svc.padOrd(uniqueOrds[0])}`;
+          document.body.appendChild(ghost);
+          try {
+            ev.dataTransfer.setDragImage(ghost, 14, 14);
+          } catch {
+            // ignore setDragImage errors
+          }
+          window.requestAnimationFrame(() => ghost.remove());
+        }
+      }
+
+      const draggedSet = new Set(dragIndices);
+      container.querySelectorAll("#rev-vlist-spacer .vlist-row[data-seg-idx]").forEach((el) => {
+        if (draggedSet.has(Number(el.dataset?.segIdx))) el.classList.add("is-dragging");
+      });
+      svc.deckView.markDragDropCandidates(true);
+    };
+
+    const onDragEnd = () => {
+      svc.deckView.clearDragReassignState();
+    };
+
+    viewportEl.addEventListener("dragstart", onDragStart);
+    viewportEl.addEventListener("dragend", onDragEnd);
+    return () => {
+      viewportEl.removeEventListener?.("dragstart", onDragStart);
+      viewportEl.removeEventListener?.("dragend", onDragEnd);
+    };
+  }
+
   return {
     isInlineEditClosing: () => inlineEditClosing,
     matchesFilter,
     rebuildFiltered,
     getActiveInlineEditEl,
     clearInlineEditState,
+    clearBottomTranscriptState,
+    syncBottomTranscriptBar,
     syncCleanInlineEditFromSeg,
     startInlineEdit,
     commitInlineEdit,
     cancelInlineEdit,
+    commitBottomTranscriptEdit,
+    cancelBottomTranscriptEdit,
     renderVirtualRows,
     scrollSegIntoView,
     bindInlineEditEvents,
+    bindBottomTranscriptEvents,
+    bindDragReassignEvents,
   };
 }

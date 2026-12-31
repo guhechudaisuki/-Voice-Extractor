@@ -86,6 +86,29 @@ def _separate_stems(pipeline, reference_items, target_item, model_sha256, progre
             common.shutil.copyfile(original, duplicate)
 
 
+def attach_episode_transcripts(candidates, fragments, *, forced_language, normalize_punctuation=True):
+    """Keep alignment provenance alongside the real word timestamps used for cutting."""
+    from .s06_transcription import S06TranscriptionMethods
+
+    attach_transcripts(candidates, fragments, forced_language=forced_language,
+                       normalize_punctuation=normalize_punctuation)
+    for fragment in fragments:
+        source = fragment.diagnostics
+        index = int(source.get("transcription_span_index", -1))
+        if not 0 <= index < len(candidates):
+            continue
+        diagnostics = candidates[index].diagnostics
+        for key in ("transcription_coverage_retry", "transcription_text_mismatch", "transcription_silence_padding_retry"):
+            if key in source:
+                diagnostics[key] = source[key]
+        if source.get("timing_estimated") and not S06TranscriptionMethods._is_hallucinated_text(
+                fragment.whisper_text or fragment.text):
+            diagnostics["timing_estimated"] = True
+            diagnostics.setdefault("estimated_word_timestamps", []).extend(
+                item for item in source.get("transcription_fragments", ()) if item.get("timing_estimated")
+            )
+
+
 def remaining_sentences(pipeline, speech, selected, blocked, stem, waveform, guide, progress, *, change_points=None):
     """Partition once on the dry master's sample grid, independently of role scores."""
     import soundfile as sf
@@ -110,7 +133,7 @@ def remaining_sentences(pipeline, speech, selected, blocked, stem, waveform, gui
     if remaining and options.use_stt:
         progress(0.0, f"导出全部：转写目标结果之外的 {len(remaining)} 个单句")
         fragments = pipeline._transcribe_spans(stem, extra_spans, progress=progress, waveform=waveform)
-        attach_transcripts(remaining, fragments, forced_language=options.stt_language, normalize_punctuation=False)
+        attach_episode_transcripts(remaining, fragments, forced_language=options.stt_language, normalize_punctuation=False)
         by_span = {i: [] for i in range(len(remaining))}
         for fragment in fragments:
             index = int(fragment.diagnostics.get("transcription_span_index", -1))
@@ -126,15 +149,23 @@ def remaining_sentences(pipeline, speech, selected, blocked, stem, waveform, gui
     return remaining
 
 
+def deduplicate_episode_candidates(pipeline, groups, waveform, *, progress):
+    """Compare PCM only within a speaker, including when transcription is disabled."""
+    for accepted, rejected in groups:
+        if len(accepted) > 1:
+            pipeline._deduplicate_content_clips(accepted, waveform, progress=progress, rejected=rejected)
+
+
 def finalize_direct_transcripts(pipeline, groups, fragments, waveform, *, progress):
-    """Deduplicate each speaker independently, preserving the original ASR indexes."""
+    """Preserve the original ASR indexes when an earlier clip is a duplicate."""
     original = [c for accepted, _ in groups for c in accepted]
+    deduplicate_episode_candidates(pipeline, groups, waveform, progress=progress)
+    # Undiarized preprocessing already limits duration and attaches normalized text directly.
+    if not pipeline.options.use_stt or not pipeline.options.use_diarization:
+        return
     max_seconds = pipeline.options.max_sentence_seconds
     split_groups = []
-    for accepted, rejected in groups:
-        if not accepted:
-            continue
-        pipeline._deduplicate_content_clips(accepted, waveform, progress=progress, rejected=rejected)
+    for accepted, _ in groups:
         # Both children need at least one sample on the 16 kHz timeline.
         if max_seconds >= 2 / 16000 and any(c.end - c.start > max_seconds + 1e-9 for c in accepted):
             split_groups.append(accepted)
@@ -185,6 +216,7 @@ class RunnerMethods:
         disable_subtitle: bool = False,
         _source_sha256: str | None = None,
         _has_next_episode: bool = False,
+        _episode_output: common.Path | None = None,
     ) -> common.PipelineResult:
         progress = progress or common._noop_progress
         self._active_cross_bank = cross_bank if isinstance(cross_bank, CrossEpisodeBank) else tuple(cross_bank or ())
@@ -217,7 +249,9 @@ class RunnerMethods:
             self._local_identity_model_sha256 = ""
             self._reference_sha256 = reference_sha256
         job_id = job_id or common.time.strftime("%Y%m%d_%H%M%S") + "_" + common.uuid.uuid4().hex[:6]
-        paths = self._job_paths(job_id)
+        paths = self._job_paths(job_id, batch_dir=_episode_output)
+        if _episode_output is not None:
+            paths["output"] = _episode_output
         output = paths["output"]
         if output.is_symlink() or (output.exists() and (not output.is_dir() or any(output.iterdir()))):
             raise FileExistsError(f"任务输出目录已被占用，请更换 job_id：{output}")
@@ -747,7 +781,7 @@ class RunnerMethods:
                     precomputed_cue_spans=precomputed_cue_spans,
                     precomputed_cue_audit=precomputed_cue_audit,
                     track2_extra_singing=track2_extra_singing,
-                    track2_extra_overlap=track2_extra_overlap)
+                    track2_extra_overlap=track2_extra_overlap, bootstrap_root=_episode_output)
                 self._subtitle_guide = guide_for_tracks
                 accepted_turns = guard_merged_selection(self, identity_result.accepted, rejected)
                 review_pool.extend(identity_result.review_spans)
@@ -770,6 +804,7 @@ class RunnerMethods:
                     else:
                         kept_direct.append(candidate)
                 accepted = kept_direct
+            fragments = ()
             if not self.options.use_stt:
                 for candidate in accepted:
                     candidate.text = candidate.whisper_text = ""
@@ -779,11 +814,11 @@ class RunnerMethods:
                     stem, [common.TimeSpan(c.start,c.end) for c in accepted],
                     progress=lambda value,message: progress(.80+.13*value,message),
                     waveform=target_waveform)
-                attach_transcripts(accepted, fragments, forced_language=self.options.stt_language,
-                                   normalize_punctuation=False)
-                finalize_direct_transcripts(
-                    self, [(accepted, rejected)], fragments, target_waveform,
-                    progress=lambda _value, message: progress(0.92, message))
+                attach_episode_transcripts(accepted, fragments, forced_language=self.options.stt_language,
+                                           normalize_punctuation=False)
+            finalize_direct_transcripts(
+                self, [(accepted, rejected)], fragments, target_waveform,
+                progress=lambda _value, message: progress(0.92, message))
 
             from ..acoustic_qc import apply_safe_export_padding
             export_blocks = [*self._raw_blocked_spans,

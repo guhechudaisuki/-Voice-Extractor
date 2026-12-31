@@ -17,6 +17,92 @@ function isReviewConflictError(err) {
   return code === "review_conflict";
 }
 
+export function normalizeAudioRel(raw) {
+  return String(raw || "").replace(/\\/g, "/").replace(/^\.\//, "").trim();
+}
+
+export function resolveSegmentAudioRel(seg) {
+  if (!seg || typeof seg !== "object") return "";
+  const rel = normalizeAudioRel(seg.relative || seg.row?.audio_file || "");
+  if (rel) return rel;
+  return normalizeAudioRel(seg.audio_file || seg.path || seg.file || "");
+}
+
+export function attachSegmentIdentity(entry, seg) {
+  if (!entry || typeof entry !== "object" || !seg || typeof seg !== "object") return entry;
+  if (seg.ordinal != null) entry.ordinal = seg.ordinal;
+  if (!entry.filename && seg.filename) entry.filename = seg.filename;
+  const audioRel = resolveSegmentAudioRel(seg);
+  if (audioRel) entry.audio_rel = audioRel;
+  return entry;
+}
+
+function buildAmbiguousFilenames(segmentLists) {
+  const relsByName = new Map();
+  for (const segs of segmentLists || []) {
+    for (const s of segs || []) {
+      if (!s || typeof s !== "object") continue;
+      const fname = String(s.filename || "").trim().toLowerCase();
+      const rel = resolveSegmentAudioRel(s);
+      if (!fname || !rel) continue;
+      let set = relsByName.get(fname);
+      if (!set) {
+        set = new Set();
+        relsByName.set(fname, set);
+      }
+      set.add(rel);
+    }
+  }
+  const ambiguous = new Set();
+  for (const [fname, set] of relsByName.entries()) {
+    if (set.size > 1) ambiguous.add(fname);
+  }
+  return ambiguous;
+}
+
+function checkSegmentIdentity(localEntry, prevSeg, liveSeg, ambiguousFilenames) {
+  if (!liveSeg || typeof liveSeg !== "object") return { matched: false, ambiguous: false };
+  const localRel = normalizeAudioRel(localEntry?.audio_rel);
+  const liveRel = resolveSegmentAudioRel(liveSeg);
+  const prevRel = resolveSegmentAudioRel(prevSeg);
+  const localFname = String(localEntry?.filename || "").trim();
+  const liveFname = String(liveSeg.filename || "").trim();
+  const localFnameKey = localFname.toLowerCase();
+  const liveFnameKey = liveFname.toLowerCase();
+
+  if (localRel && liveRel) {
+    if (localRel !== liveRel) return { matched: false, ambiguous: false };
+    if (localFname && liveFname && localFname !== liveFname) return { matched: false, ambiguous: false };
+    return { matched: true, ambiguous: false };
+  }
+  if (!localRel) {
+    if (
+      (liveFnameKey && ambiguousFilenames.has(liveFnameKey)) ||
+      (localFnameKey && ambiguousFilenames.has(localFnameKey))
+    ) {
+      return { matched: false, ambiguous: true };
+    }
+    if (prevRel && liveRel && prevRel !== liveRel) {
+      return { matched: false, ambiguous: false };
+    }
+  }
+  if (localFname && liveFname && localFname !== liveFname) {
+    return { matched: false, ambiguous: false };
+  }
+  return { matched: true, ambiguous: false };
+}
+
+function checkSegmentTransitionIdentity(prevSeg, liveSeg, ambiguousFilenames) {
+  if (!prevSeg || !liveSeg || typeof prevSeg !== "object" || typeof liveSeg !== "object") {
+    return { matched: false, ambiguous: false };
+  }
+  const prevIdentity = {
+    audio_rel: resolveSegmentAudioRel(prevSeg),
+    filename: String(prevSeg.filename || "").trim(),
+  };
+  return checkSegmentIdentity(prevIdentity, prevSeg, liveSeg, ambiguousFilenames);
+}
+
 export function applyManualTextToReview(rev, isPartial, textVal) {
   if (isPartial) {
     rev.partial_text = textVal;
@@ -34,15 +120,29 @@ export function normalizeReviewRevision(raw) {
 }
 
 export function snapshotMultiSelection(segs, selectedIndices, anchorIdx) {
-  const ordinals = new Set();
   const list = Array.isArray(segs) ? segs : [];
+  const items = [];
+  const seen = new Set();
   for (const idx of selectedIndices) {
     const s = list[idx];
-    if (s && s.ordinal != null) ordinals.add(Number(s.ordinal));
+    if (!s || s.ordinal == null) continue;
+    const ordinal = Number(s.ordinal);
+    const audioRel = resolveSegmentAudioRel(s);
+    const filename = String(s.filename || "").trim();
+    const dedupKey = `${ordinal}\0${audioRel}\0${filename}`;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    items.push({ ordinal, audioRel, filename });
   }
-  const anchorOrdinal =
-    anchorIdx >= 0 && list[anchorIdx]?.ordinal != null ? Number(list[anchorIdx].ordinal) : null;
-  return { ordinals, anchorOrdinal };
+  const anchorSeg = anchorIdx >= 0 && list[anchorIdx]?.ordinal != null ? list[anchorIdx] : null;
+  const anchor = anchorSeg
+    ? {
+        ordinal: Number(anchorSeg.ordinal),
+        audioRel: resolveSegmentAudioRel(anchorSeg),
+        filename: String(anchorSeg.filename || "").trim(),
+      }
+    : null;
+  return { items, anchor, prevSegs: list };
 }
 
 export function restoreMultiSelection(
@@ -55,29 +155,71 @@ export function restoreMultiSelection(
   state.selectedSegIndices.clear();
   state.lastAnchorSegIdx = -1;
   if (!snap) return;
-  const { ordinals, anchorOrdinal } = snap;
-  if (ordinals.size === 0 && (!preserveSoloAnchor || anchorOrdinal === null)) return;
+  const items = Array.isArray(snap.items) ? snap.items : [];
+  const anchor = snap.anchor || null;
+  if (items.length === 0 && (!preserveSoloAnchor || !anchor)) return;
 
   const list = Array.isArray(nextSegs) ? nextSegs : [];
+  const byAudioRel = new Map();
   const ordToIdx = new Map();
   for (let i = 0; i < list.length; i++) {
-    if (list[i]?.ordinal != null) ordToIdx.set(Number(list[i].ordinal), i);
+    const s = list[i];
+    if (!s) continue;
+    if (s.ordinal != null) ordToIdx.set(Number(s.ordinal), i);
+    const rel = resolveSegmentAudioRel(s);
+    if (rel) {
+      let bucket = byAudioRel.get(rel);
+      if (!bucket) {
+        bucket = [];
+        byAudioRel.set(rel, bucket);
+      }
+      bucket.push(i);
+    }
   }
-  for (const ord of ordinals) {
-    const mapped = ordToIdx.get(ord);
-    if (mapped !== undefined && canSelectSeg(list[mapped])) {
+  const ambiguousFilenames = buildAmbiguousFilenames([snap.prevSegs || [], list]);
+
+  const matchSnapItemIndex = (item) => {
+    if (!item || typeof item !== "object") return -1;
+    const wantRel = normalizeAudioRel(item.audioRel);
+    const wantOrd = Number(item.ordinal);
+    const wantFname = String(item.filename || "").trim();
+    const wantFnameKey = wantFname.toLowerCase();
+
+    if (wantRel) {
+      const candidates = byAudioRel.get(wantRel);
+      if (!candidates || !candidates.length) return -1;
+      if (candidates.length === 1) return candidates[0];
+      if (Number.isFinite(wantOrd)) {
+        const sameOrd = candidates.find((idx) => Number(list[idx]?.ordinal) === wantOrd);
+        if (sameOrd !== undefined) return sameOrd;
+      }
+      return -1;
+    }
+
+    if (wantFnameKey && ambiguousFilenames.has(wantFnameKey)) return -1;
+    if (!Number.isFinite(wantOrd)) return -1;
+    const mapped = ordToIdx.get(wantOrd);
+    if (mapped === undefined) return -1;
+    const cand = list[mapped];
+    const candFname = String(cand?.filename || "").trim();
+    const candFnameKey = candFname.toLowerCase();
+    if (candFnameKey && ambiguousFilenames.has(candFnameKey)) return -1;
+    if (wantFname && candFname && wantFname !== candFname) return -1;
+    return mapped;
+  };
+
+  for (const item of items) {
+    const mapped = matchSnapItemIndex(item);
+    if (mapped >= 0 && canSelectSeg(list[mapped])) {
       state.selectedSegIndices.add(mapped);
     }
   }
+  const mappedAnchor = matchSnapItemIndex(anchor);
   const canRestoreAnchor =
-    anchorOrdinal !== null &&
-    ordToIdx.has(anchorOrdinal) &&
-    (state.selectedSegIndices.size > 0 || (preserveSoloAnchor && ordinals.size === 0));
-  if (canRestoreAnchor) {
-    const mappedAnchor = ordToIdx.get(anchorOrdinal);
-    if (canSelectSeg(list[mappedAnchor])) {
-      state.lastAnchorSegIdx = mappedAnchor;
-    }
+    mappedAnchor >= 0 &&
+    (state.selectedSegIndices.size > 0 || (preserveSoloAnchor && items.length === 0));
+  if (canRestoreAnchor && canSelectSeg(list[mappedAnchor])) {
+    state.lastAnchorSegIdx = mappedAnchor;
   }
 }
 
@@ -193,11 +335,13 @@ export function createSyncStore(svc) {
   const dirtyVersions = new Map();
   const deletedIdentities = new Map();
   const manualVersions = new Map();
+  const manualEditSeqs = new Map();
   const recentSaved = new Map();
 
   let dirtySeq = 0;
   let savedSeq = 0;
   let saveSeq = 0;
+  let manualEditCounter = 0;
   let revision = null;
   let saveTimer = null;
   let dirtyOrd = null;
@@ -245,6 +389,11 @@ export function createSyncStore(svc) {
     return Number.isFinite(ordNum) ? manualVersions.get(ordNum) || 0 : 0;
   }
 
+  function getManualEditSeq(ord) {
+    const ordNum = Number(ord);
+    return Number.isFinite(ordNum) ? manualEditSeqs.get(ordNum) || 0 : 0;
+  }
+
   function isInlineEditDirtyForOrd(ordNum) {
     if (!Number.isFinite(ordNum) || state.inlineEditOrd === null) return false;
     if (Number(state.inlineEditOrd) !== ordNum) return false;
@@ -253,11 +402,18 @@ export function createSyncStore(svc) {
     return liveVal !== state.inlineEditInitialVal;
   }
 
+  function isBottomTranscriptDirtyForOrd(ordNum) {
+    if (!Number.isFinite(ordNum) || state.bottomTranscriptOrd === null) return false;
+    if (Number(state.bottomTranscriptOrd) !== ordNum) return false;
+    return Boolean(state.bottomTranscriptDirty);
+  }
+
   function hasUnsavedTranscriptForOrd(ord) {
     const ordNum = Number(ord);
     if (!Number.isFinite(ordNum)) return false;
     return Boolean(
       isInlineEditDirtyForOrd(ordNum) ||
+        isBottomTranscriptDirtyForOrd(ordNum) ||
         manualVersions.has(ordNum) ||
         (dirtyOrd !== null && Number(dirtyOrd) === ordNum) ||
         (draftSeq > draftSavedSeq && draftOrd !== null && Number(draftOrd) === ordNum)
@@ -302,6 +458,8 @@ export function createSyncStore(svc) {
     if (seq >= (manualVersions.get(ordNum) || 0)) {
       manualVersions.set(ordNum, seq);
     }
+    manualEditCounter += 1;
+    manualEditSeqs.set(ordNum, manualEditCounter);
   }
 
   function recordTranscriptDraft(ord) {
@@ -344,7 +502,10 @@ export function createSyncStore(svc) {
     draftOrd = null;
     draftSavedSeq = draftSeq;
     savedSeq = dirtySeq;
-    if (clearRev) revision = null;
+    if (clearRev) {
+      revision = null;
+      manualEditSeqs.clear();
+    }
     dirtyVersions.clear();
     deletedIdentities.clear();
     recentSaved.clear();
@@ -380,9 +541,7 @@ export function createSyncStore(svc) {
     if (!localRev || typeof localRev !== "object") return null;
     const prevSeg = (prevSegs || []).find((s) => Number(s.ordinal) === Number(targetOrd));
     const draftEntry = cloneJson(localRev);
-    if (!draftEntry.filename && prevSeg?.filename) {
-      draftEntry.filename = prevSeg.filename;
-    }
+    if (prevSeg) attachSegmentIdentity(draftEntry, prevSeg);
     return {
       ordinal: Number(targetOrd),
       key: dirtyKey,
@@ -401,6 +560,7 @@ export function createSyncStore(svc) {
     dirtyOrd = null;
     if (batchChanged || discardLocalDraft) {
       svc.list.clearInlineEditState();
+      svc.list.clearBottomTranscriptState?.();
       resetAllTracking();
       return { recentSavedAppliedKeys: new Set(), mergedPendingDraftKey: "" };
     }
@@ -424,30 +584,38 @@ export function createSyncStore(svc) {
         if (!entry || entry.saveSeq <= requestSaveSeq) continue;
         const targetSeg = segByKey.get(`${Number(entry.ordinal)}\0${String(entry.filename || "")}`);
         if (!targetSeg) continue;
+        const targetRel = resolveSegmentAudioRel(targetSeg);
+        if (entry.audioRel && targetRel && entry.audioRel !== targetRel) continue;
         const sKey = svc.stt.segKey(targetSeg);
         if (sKey) recentSavedAppliedKeys.add(sKey);
         const key = String(targetSeg.ordinal);
         const srvRev =
           state.reviews[key] && typeof state.reviews[key] === "object"
             ? state.reviews[key]
-            : { ordinal: targetSeg.ordinal, filename: targetSeg.filename };
+            : attachSegmentIdentity({ ordinal: targetSeg.ordinal, filename: targetSeg.filename }, targetSeg);
         if (entry.value !== undefined && srvRev[entry.field] !== entry.value) {
-          state.reviews[key] = applyManualTextToReview({ ...srvRev }, entry.field === "partial_text", entry.value);
+          state.reviews[key] = applyManualTextToReview(
+            attachSegmentIdentity({ ...srvRev }, targetSeg),
+            entry.field === "partial_text",
+            entry.value
+          );
         }
       }
     }
 
     if (pendingDraft) {
-      const targetSeg = (detail.segments || []).find(
-        (s) =>
-          Number(s.ordinal) === pendingDraft.ordinal &&
-          (!pendingDraft.entry.filename || s.filename === pendingDraft.entry.filename)
-      );
+      const draftRel = normalizeAudioRel(pendingDraft.entry.audio_rel);
+      const ambiguousNames = buildAmbiguousFilenames([detail.segments || []]);
+      const targetSeg = (detail.segments || []).find((s) => {
+        if (Number(s.ordinal) !== pendingDraft.ordinal) return false;
+        const segRel = resolveSegmentAudioRel(s);
+        if (draftRel && segRel) return draftRel === segRel;
+        if (!draftRel && s.filename && ambiguousNames.has(String(s.filename).trim().toLowerCase())) return false;
+        return !pendingDraft.entry.filename || s.filename === pendingDraft.entry.filename;
+      });
       if (targetSeg) {
-        const srvRev = state.reviews[pendingDraft.key] || {
-          ordinal: targetSeg.ordinal,
-          filename: targetSeg.filename,
-        };
+        const srvRev = state.reviews[pendingDraft.key] ||
+          attachSegmentIdentity({ ordinal: targetSeg.ordinal, filename: targetSeg.filename }, targetSeg);
         const isPartial = srvRev.label === "partial" || pendingDraft.entry.label === "partial";
         const field = isPartial ? "partial_text" : "revised_text";
         const localVal = pendingDraft.entry[field];
@@ -456,7 +624,11 @@ export function createSyncStore(svc) {
           mergedPendingDraftKey = svc.stt.segKey(targetSeg);
         }
         if (localVal !== undefined && localVal !== srvVal) {
-          state.reviews[pendingDraft.key] = applyManualTextToReview({ ...srvRev }, isPartial, localVal);
+          state.reviews[pendingDraft.key] = applyManualTextToReview(
+            attachSegmentIdentity({ ...srvRev }, targetSeg),
+            isPartial,
+            localVal
+          );
           dirtyOrd = pendingDraft.ordinal;
           draftOrd = pendingDraft.ordinal;
           const seq = markDirty(pendingDraft.ordinal);
@@ -504,10 +676,17 @@ export function createSyncStore(svc) {
         : {};
     const mergedReviews = cloneJson(serverReviews);
 
+    const prevSegments = Array.isArray(state.detail?.segments) ? state.detail.segments : [];
+    const prevSegByOrd = new Map();
+    for (const s of prevSegments) {
+      if (s && s.ordinal != null) prevSegByOrd.set(Number(s.ordinal), s);
+    }
+
     const liveSegByOrd = new Map();
     for (const s of nextSegments) {
       if (s && s.ordinal != null) liveSegByOrd.set(Number(s.ordinal), s);
     }
+    const ambiguousFilenames = buildAmbiguousFilenames([prevSegments, nextSegments]);
 
     const activeInlineOrd =
       state.inlineEditOrd !== null && Number.isFinite(Number(state.inlineEditOrd))
@@ -525,25 +704,34 @@ export function createSyncStore(svc) {
     }
 
     let droppedCount = 0;
+    let ambiguousCount = 0;
     let appliedLocalCount = 0;
 
     for (const ordNum of localDirtyOrds) {
       const key = String(ordNum);
       const liveSeg = liveSegByOrd.get(ordNum);
+      const prevSeg = prevSegByOrd.get(ordNum);
       const hasLocal = Object.prototype.hasOwnProperty.call(localReviews, key);
       const localEntry =
         hasLocal && localReviews[key] && typeof localReviews[key] === "object"
           ? cloneJson(localReviews[key])
           : undefined;
 
-      const changedFile = localEntry === undefined
-        ? deletedIdentities.has(ordNum) && deletedIdentities.get(ordNum) !== svc.stt.segKey(liveSeg)
-        : localEntry.filename && liveSeg?.filename && localEntry.filename !== liveSeg.filename;
+      let changedFile = false;
+      let ambiguousIdentity = false;
+      if (localEntry === undefined) {
+        changedFile = deletedIdentities.has(ordNum) && deletedIdentities.get(ordNum) !== svc.stt.segKey(liveSeg);
+      } else {
+        const idCheck = checkSegmentIdentity(localEntry, prevSeg, liveSeg, ambiguousFilenames);
+        changedFile = !idCheck.matched;
+        ambiguousIdentity = idCheck.ambiguous;
+      }
       if (!liveSeg || changedFile) {
         dirtyVersions.delete(ordNum);
         deletedIdentities.delete(ordNum);
         clearManualTranscriptTracking(ordNum);
         droppedCount += 1;
+        if (ambiguousIdentity) ambiguousCount += 1;
         continue;
       }
 
@@ -567,8 +755,7 @@ export function createSyncStore(svc) {
         continue;
       }
 
-      if (!localEntry.filename && liveSeg.filename) localEntry.filename = liveSeg.filename;
-      localEntry.ordinal = liveSeg.ordinal;
+      attachSegmentIdentity(localEntry, liveSeg);
 
       if (!hasUnsavedTranscriptForOrd(ordNum) && srvEntry) {
         preserveServerAutoText(localEntry, baseEntry, srvEntry, svc.stt);
@@ -584,7 +771,14 @@ export function createSyncStore(svc) {
       appliedLocalCount += 1;
     }
 
-    if (hasDirtyInlineEdit && !localDirtyOrds.has(activeInlineOrd) && liveSegByOrd.has(activeInlineOrd)) {
+    // 仅当打开行内编辑时原本就存在本地已保存台词覆盖（inlineEditHadOverride）且音频身份一致，才保护原覆盖稿不被背景刷新覆写；
+    // 无本地覆盖（未标注或仅标签）的输入中草稿绝不覆盖或删除服务端最新台词，避免连续 409 把旧服务端稿写回覆盖新稿。
+    if (
+      hasDirtyInlineEdit &&
+      state.inlineEditHadOverride &&
+      !localDirtyOrds.has(activeInlineOrd) &&
+      liveSegByOrd.has(activeInlineOrd)
+    ) {
       const key = String(activeInlineOrd);
       const localEntry =
         Object.prototype.hasOwnProperty.call(localReviews, key) &&
@@ -593,13 +787,24 @@ export function createSyncStore(svc) {
           ? localReviews[key]
           : null;
       const srvEntry = mergedReviews[key] && typeof mergedReviews[key] === "object" ? mergedReviews[key] : null;
+      const prevSeg = prevSegByOrd.get(activeInlineOrd) || null;
       const liveSeg = liveSegByOrd.get(activeInlineOrd);
-      const sameFile = !localEntry?.filename || !liveSeg?.filename || localEntry.filename === liveSeg.filename;
-      if (sameFile && srvEntry) {
+      const prevIdCheck = checkSegmentTransitionIdentity(prevSeg, liveSeg, ambiguousFilenames);
+      const entryIdCheck = localEntry
+        ? checkSegmentIdentity(localEntry, prevSeg, liveSeg, ambiguousFilenames)
+        : prevIdCheck;
+      const isPartial = Boolean(localEntry && (localEntry.label ?? srvEntry?.label) === "partial");
+      const textField = isPartial ? "partial_text" : "revised_text";
+      if (
+        prevIdCheck.matched &&
+        entryIdCheck.matched &&
+        localEntry &&
+        srvEntry &&
+        Object.prototype.hasOwnProperty.call(localEntry, textField)
+      ) {
         const nextEntry = cloneJson(srvEntry);
-        const isPartial = (localEntry?.label ?? srvEntry.label) === "partial";
         overlayLocalTextFields(nextEntry, localEntry, isPartial);
-        const resolvedEntry = svc.hasDraftPayload(nextEntry) ? nextEntry : undefined;
+        const resolvedEntry = svc.hasDraftPayload(nextEntry) ? attachSegmentIdentity(nextEntry, liveSeg) : undefined;
         if (JSON.stringify(resolvedEntry ?? null) !== JSON.stringify(srvEntry ?? null)) {
           if (resolvedEntry === undefined) delete mergedReviews[key];
           else mergedReviews[key] = resolvedEntry;
@@ -613,10 +818,12 @@ export function createSyncStore(svc) {
       serverReviews,
       mergedReviews,
       liveSegByOrd,
+      ambiguousFilenames,
       activeInlineOrd,
       hasOpenInlineEdit,
       hasDirtyInlineEdit,
       droppedCount,
+      ambiguousCount,
       appliedLocalCount,
     };
   }
@@ -633,6 +840,7 @@ export function createSyncStore(svc) {
         mergedReviews: cloneJson(state.reviews || {}),
         hasLocalDirty: isDirty(),
         droppedCount: 0,
+        ambiguousCount: 0,
       };
     }
 
@@ -651,12 +859,23 @@ export function createSyncStore(svc) {
       serverReviews,
       mergedReviews,
       liveSegByOrd,
+      ambiguousFilenames,
       activeInlineOrd,
       hasOpenInlineEdit,
       hasDirtyInlineEdit,
       droppedCount,
+      ambiguousCount,
       appliedLocalCount,
     } = mergeReviewsThreeWay(latestDetail, nextSegments);
+
+    const prevStructureRev = state.detail?.structure_revision ?? null;
+    const nextStructureRev = Object.prototype.hasOwnProperty.call(latestDetail, "structure_revision")
+      ? latestDetail.structure_revision ?? null
+      : prevStructureRev;
+    const prevBatchName = state.currentBatch;
+    const nextBatchName = latestDetail.name || prevBatchName;
+    const batchChanged = Boolean(nextBatchName && prevBatchName && nextBatchName !== prevBatchName);
+    const structureChanged = prevStructureRev !== nextStructureRev;
 
     const prevSegsBeforeMerge = Array.isArray(state.detail?.segments) ? state.detail.segments : [];
     const selectionSnap = preserveSelection
@@ -688,19 +907,32 @@ export function createSyncStore(svc) {
     if (reqStartTermSeq !== null) {
       svc.stt.replayCachedEvents(syncedDetail, { reqStartTermSeq, reqStartTokenSeq });
     }
+    svc.deckView.closeSpeakerPickerIfStale?.({ batchChanged, structureChanged });
+    if (batchChanged || structureChanged) {
+      svc.deckView.clearDragReassignState?.();
+    }
 
     const prevInlineSeg = hasOpenInlineEdit
       ? prevSegsBeforeMerge.find((s) => Number(s.ordinal) === activeInlineOrd) || null
       : null;
     const nextInlineSeg = hasOpenInlineEdit ? liveSegByOrd.get(activeInlineOrd) || null : null;
     const inlineSameSeg = Boolean(
-      nextInlineSeg &&
-        (!prevInlineSeg?.filename || !nextInlineSeg.filename || prevInlineSeg.filename === nextInlineSeg.filename)
+      hasOpenInlineEdit && checkSegmentTransitionIdentity(prevInlineSeg, nextInlineSeg, ambiguousFilenames).matched
     );
     if (hasOpenInlineEdit && !hasDirtyInlineEdit && inlineSameSeg) {
       svc.list.syncCleanInlineEditFromSeg(nextInlineSeg);
     } else if (hasOpenInlineEdit && !inlineSameSeg) {
       svc.list.clearInlineEditState();
+    }
+    if (state.bottomTranscriptOrd !== null) {
+      const prevBotSeg = prevSegsBeforeMerge.find((s) => Number(s.ordinal) === Number(state.bottomTranscriptOrd)) || null;
+      const nextBotSeg = liveSegByOrd.get(Number(state.bottomTranscriptOrd)) || null;
+      const botSameSeg = Boolean(
+        checkSegmentTransitionIdentity(prevBotSeg, nextBotSeg, ambiguousFilenames).matched
+      );
+      if (!botSameSeg) {
+        svc.list.clearBottomTranscriptState?.();
+      }
     }
 
     if (latestDetail.seed_overrides && typeof latestDetail.seed_overrides === "object" && !svc.seed.hasPendingSeedSaves()) {
@@ -800,6 +1032,7 @@ export function createSyncStore(svc) {
       mergedReviews,
       hasLocalDirty: appliedLocalCount > 0 || dirtyVersions.size > 0 || manualVersions.size > 0,
       droppedCount,
+      ambiguousCount,
     };
   }
 
@@ -811,11 +1044,13 @@ export function createSyncStore(svc) {
     if (!Number.isFinite(savedOrd) || !savedRev || typeof savedRev !== "object") return null;
     const seg = (state.detail?.segments || []).find((s) => Number(s.ordinal) === savedOrd);
     const savedFilename = String(savedRev.filename || seg?.filename || "");
+    const savedAudioRel = normalizeAudioRel(savedRev.audio_rel) || resolveSegmentAudioRel(seg);
     const field = savedRev.label === "partial" ? "partial_text" : "revised_text";
     if (!Object.prototype.hasOwnProperty.call(savedRev, field) || savedRev[field] == null) return null;
     return {
       ordinal: savedOrd,
       filename: savedFilename,
+      audioRel: savedAudioRel,
       field,
       value: savedRev[field],
     };
@@ -853,9 +1088,18 @@ export function createSyncStore(svc) {
     });
   }
 
+  function commitOpenTranscriptEditors({ scheduleSave = false } = {}) {
+    if (state.inlineEditOrd !== null) {
+      svc.list.commitInlineEdit({ scheduleSave });
+    }
+    if (state.bottomTranscriptDirty) {
+      svc.list.commitBottomTranscriptEdit?.({ scheduleSave });
+    }
+  }
+
   async function saveNow(silent = false, { commitInline = false } = {}) {
-    if (commitInline && state.inlineEditOrd !== null) {
-      svc.list.commitInlineEdit({ scheduleSave: false });
+    if (commitInline) {
+      commitOpenTranscriptEditors({ scheduleSave: false });
     }
     cancelSaveTimer();
     const batchName = state.currentBatch;
@@ -955,12 +1199,32 @@ export function createSyncStore(svc) {
                 if (!Object.prototype.hasOwnProperty.call(latestDetail || {}, "review_revision")) {
                   setRevision(err.review_revision ?? err.payload?.review_revision ?? err.data?.review_revision);
                 }
-                if (mergeInfo.droppedCount > 0) {
-                  toast.warn(`有 ${mergeInfo.droppedCount} 句的序号已在后台变更，已保留服务端最新片段`, 4200);
+                if (mergeInfo.ambiguousCount > 0) {
+                  toast.warn(
+                    `有 ${mergeInfo.ambiguousCount} 句旧标注缺少路径标识且存在同名音频，无法确认身份，已保留服务端最新片段并中止迁移`,
+                    5200
+                  );
+                }
+                const otherDropped = Math.max(0, (mergeInfo.droppedCount || 0) - (mergeInfo.ambiguousCount || 0));
+                if (otherDropped > 0) {
+                  toast.warn(`有 ${otherDropped} 句的序号已在后台变更，已保留服务端最新片段`, 4200);
                 }
                 if (svc.isRegroupPending()) {
                   svc.setSaveIndicator("error", "重整待完成");
                   toast.warn(svc.REGROUP_PENDING_HINT);
+                  return false;
+                }
+                if (mergeInfo.droppedCount > 0 && !mergeInfo.hasLocalDirty) {
+                  savedSeq = Math.max(savedSeq, dirtySeq);
+                  draftSavedSeq = Math.max(draftSavedSeq, draftSeq);
+                  if (draftSeq === draftSavedSeq) {
+                    dirtyOrd = null;
+                    draftOrd = null;
+                  }
+                  svc.setSaveIndicator(
+                    mergeInfo.ambiguousCount > 0 ? "error" : "",
+                    mergeInfo.ambiguousCount > 0 ? "存在未确认冲突" : "已同步最新片段"
+                  );
                   return false;
                 }
                 continue;
@@ -984,8 +1248,8 @@ export function createSyncStore(svc) {
   }
 
   async function flushPendingSave({ commitInline = true, drain = false } = {}) {
-    if (commitInline && state.inlineEditOrd !== null) {
-      svc.list.commitInlineEdit({ scheduleSave: false });
+    if (commitInline) {
+      commitOpenTranscriptEditors({ scheduleSave: false });
     }
     const batchName = state.currentBatch;
     if (!batchName) return true;
@@ -1017,7 +1281,9 @@ export function createSyncStore(svc) {
     isOrdDirty,
     hasManualText,
     getManualVersion,
+    getManualEditSeq,
     isInlineEditDirtyForOrd,
+    isBottomTranscriptDirtyForOrd,
     hasUnsavedTranscriptForOrd,
     markDirty,
     markManualTextDirty,

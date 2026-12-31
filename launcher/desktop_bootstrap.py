@@ -110,6 +110,7 @@ class ComponentSpec:
     check_file: str = ""
     resource_only: bool = False
     optional: bool = False
+    required_files: tuple[str, ...] = ()
 
 
 COMPONENTS = (
@@ -244,6 +245,7 @@ COMPONENTS = (
         950,
         model_id="iic/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-pytorch",
         check_file="model.pt", optional=True,
+        required_files=("model.pt", "configuration.json", "config.yaml", "am.mvn", "tokens.json"),
     ),
     ComponentSpec(
         "vad_model",
@@ -253,6 +255,7 @@ COMPONENTS = (
         6,
         model_id="iic/speech_fsmn_vad_zh-cn-16k-common-pytorch",
         check_file="model.pt",
+        required_files=("model.pt", "configuration.json", "config.yaml", "am.mvn"),
     ),
     ComponentSpec(
         "punc_model",
@@ -262,6 +265,7 @@ COMPONENTS = (
         280,
         model_id="iic/punc_ct-transformer_zh-cn-common-vocab272727-pytorch",
         check_file="model.pt", optional=True,
+        required_files=("model.pt", "configuration.json", "config.yaml", "tokens.json"),
     ),
     ComponentSpec(
         "classifier_v2",
@@ -1061,12 +1065,15 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _valid_file(path: Path, expected_hash: str | None = None) -> bool:
-    if not path.is_file():
-        return False
+def _valid_file(path: Path, expected_hash: str | None = None, *, validate_json: bool = False) -> bool:
     try:
+        if not path.is_file():
+            return False
         size = path.stat().st_size
-    except OSError:
+        if validate_json and path.suffix.lower() == ".json":
+            if not isinstance(json.loads(path.read_text(encoding="utf-8-sig")), (dict, list)):
+                return False
+    except (OSError, ValueError, RecursionError):
         return False
     # A verified release file can be a small calibration checkpoint.
     if expected_hash is not None:
@@ -1089,6 +1096,8 @@ def _ct2_ready(snapshot: Path, valid) -> bool:
 
 
 def _component_ready(spec: ComponentSpec, path: Path) -> bool:
+    if spec.kind == "modelscope" and spec.required_files:
+        return all(_valid_file(path / name, validate_json=True) for name in spec.required_files)
     if spec.kind == "zip":
         required = (spec.check_file, "whisper-cli.exe", "ggml-vulkan.dll", "ggml.dll", "ggml-base.dll", "whisper.dll")
         return all(_valid_file(path / name) for name in required) and any(
@@ -1124,7 +1133,7 @@ def _component_ready(spec: ComponentSpec, path: Path) -> bool:
 def _component_quick_ready(spec: ComponentSpec, path: Path) -> bool:
     """Check cached file metadata without loading or hashing model weights."""
 
-    if spec.kind == "zip":
+    if spec.kind in ("zip", "modelscope"):
         return _component_ready(spec, path)
     if spec.kind == "whisper":
         snapshots = path / f"models--{spec.model_id.replace('/', '--')}" / "snapshots"
@@ -1748,6 +1757,35 @@ def stage_and_switch_runtime(
             "method": "archive" if from_archive else "pip"}
 
 
+def _cleanup_component_directory(path: Path) -> None:
+    try:
+        if path.exists():
+            shutil.rmtree(path)
+    except OSError:
+        logging.getLogger(__name__).warning("无法清理组件临时目录 %s", path, exc_info=True)
+
+
+def _publish_component_directory(staging: Path, destination: Path) -> None:
+    if not destination.exists():
+        staging.replace(destination)
+        return
+    if not destination.is_dir():
+        raise NotADirectoryError(destination)
+    # Keep the backup outside staging so a failed rollback survives temporary cleanup.
+    previous = destination.rename(destination.with_name(f".{destination.name}.previous-{time.time_ns()}"))
+    try:
+        staging.replace(destination)
+    except BaseException as exc:
+        try:
+            previous.rename(destination)
+        except OSError as restore_error:
+            raise RuntimeError(
+                f"无法安装到 {destination}，还原失败，原目录保留在 {previous}：{restore_error}"
+            ) from exc
+        raise
+    _cleanup_component_directory(previous)
+
+
 def _download_modelscope(
     python: Path,
     spec: ComponentSpec,
@@ -1757,6 +1795,7 @@ def _download_modelscope(
     reporter: Reporter,
     progress: float,
 ) -> None:
+    _checked_model_path(layout, destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     code = (
         "from modelscope import snapshot_download; "
@@ -1764,12 +1803,15 @@ def _download_modelscope(
     )
     env = _python_probe_environment([layout.packages, source_root / "vendor"], python)
     env["MODELSCOPE_CACHE"] = str(layout.model / "modelscope_cache")
-    _stream_process(
-        [str(python), "-c", code, spec.model_id, str(destination)],
-        env,
-        reporter,
-        progress,
-    )
+    staging = Path(tempfile.mkdtemp(dir=destination.parent, prefix=f".{spec.key}-"))
+    try:
+        _stream_process([str(python), "-c", code, spec.model_id, str(staging)], env, reporter, progress)
+        if not _component_ready(spec, staging):
+            raise RuntimeError(f"{spec.label} 下载不完整或文件无效，已取消安装")
+        _publish_component_directory(staging, destination)
+    except BaseException:
+        _cleanup_component_directory(staging)
+        raise
 
 
 def _download_whisper(
@@ -1819,19 +1861,7 @@ def _install_zip_component(spec: ComponentSpec, destination: Path, reporter: Rep
             if len(children) != 1 or not children[0].is_dir() or not _component_ready(spec, children[0]):
                 raise RuntimeError(f"{spec.label} 压缩包缺少必要的运行文件")
             staging = children[0]
-        previous = None
-        if destination.exists():
-            if not destination.is_dir():
-                raise NotADirectoryError(destination)
-            previous = destination.rename(folder.with_name(folder.name + "-previous"))
-        try:
-            staging.replace(destination)
-        except OSError:
-            if previous is not None:
-                previous.replace(destination)
-            raise
-        if previous is not None:
-            shutil.rmtree(previous)
+        _publish_component_directory(staging, destination)
 
 
 def ensure_assets(

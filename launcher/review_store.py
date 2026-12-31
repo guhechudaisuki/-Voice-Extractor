@@ -1,4 +1,6 @@
 """Shared annotations, scoped by output root for custom batch directories."""
+from contextlib import contextmanager
+import errno
 from glob import escape
 import hashlib
 import json
@@ -6,11 +8,34 @@ import os
 from pathlib import Path
 import tempfile
 import threading
+import time
+
+if os.name == 'nt':
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    _kernel32 = ctypes.windll.kernel32
+    _kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    _kernel32.OpenProcess.restype = wintypes.HANDLE
+    _kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    _kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+else:
+    import fcntl
 
 from launcher.training_material import clean_reviews
 
-# A desktop save holds this across its revision check and the atomic replacement.
+# Always acquire the batch file lock before this process-local write lock.
 write_lock = threading.RLock()
+_held_locks = threading.local()
+_LIVE_STT_OWNERS = set()
+_STT_LEASE_TIMEOUT = 300
+
+
+class RevisionConflictError(Exception):
+    def __init__(self, current_revision: int):
+        super().__init__(f'标注版本已更新至 {current_revision}')
+        self.current_revision = current_revision
 
 
 def _namespace(root: str) -> str:
@@ -27,6 +52,132 @@ def review_path(batch_dir: Path) -> Path:
     if path.resolve().parent != root.resolve():
         raise ValueError('标注保存路径无效')
     return path
+
+
+@contextmanager
+def batch_file_lock(batch_dir: Path):
+    """Serialize writers across desktop processes, allowing nested calls on the same thread."""
+    path = review_path(batch_dir).with_suffix('.lock')
+    key = (os.getpid(), path)
+    held = _held_locks.__dict__.setdefault('paths', set())
+    if key in held:
+        yield
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise ValueError('批次锁文件不能是符号链接')
+    # Never unlink this file. A waiter may already have opened the same inode.
+    with path.open('a+b', buffering=0) as stream:
+        fd = stream.fileno()
+        while True:
+            try:
+                if os.name == 'nt':
+                    # Another opener can initialize and lock byte zero between stat and write.
+                    if not os.fstat(fd).st_size:
+                        stream.write(b'\0')
+                    stream.seek(0)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EINTR, errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                time.sleep(0.025)
+        held.add(key)
+        try:
+            yield
+        finally:
+            held.remove(key)
+            if os.name == 'nt':
+                stream.seek(0)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def _replace_json(path, payload, *, durable):
+    descriptor, name = tempfile.mkstemp(dir=path.parent, suffix='.review.tmp')
+    temporary = Path(name)
+    try:
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
+            json.dump(payload, stream, ensure_ascii=False, indent=2 if durable else None)
+            if durable:
+                stream.flush()
+                os.fsync(stream.fileno())
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def stt_lease_path(batch_dir: Path) -> Path:
+    return review_path(batch_dir).with_suffix('.stt.json')
+
+
+def _is_stt_owner_alive(pid, owner_id, updated_at, now):
+    if type(pid) is not int or not 0 < pid <= 0x7fffffff or not isinstance(owner_id, str):
+        return False
+    if pid == os.getpid():
+        return owner_id in _LIVE_STT_OWNERS
+    # A recycled PID must not keep a crashed worker's queue alive indefinitely.
+    if not (isinstance(updated_at, (int, float)) and abs(now - updated_at) <= _STT_LEASE_TIMEOUT):
+        return False
+    if os.name == 'nt':
+        handle = _kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = wintypes.DWORD()
+            return bool(_kernel32.GetExitCodeProcess(handle, ctypes.byref(code)) and code.value == 259)
+        finally:
+            _kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            return False
+        if exc.errno != errno.EPERM:
+            raise
+    return True
+
+
+@contextmanager
+def stt_leases(batch_dir: Path):
+    """Read, reap and atomically publish the live tasks of all desktop processes."""
+    with batch_file_lock(batch_dir):
+        path = stt_lease_path(batch_dir)
+        if path.is_symlink():
+            raise ValueError('转写任务文件不能是符号链接')
+        try:
+            saved = json.loads(path.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            saved = {}
+        if not isinstance(saved, dict) or saved.keys() - {'raw', 'effective'}:
+            raise ValueError(f'转写任务文件格式无效：{path.name}')
+        now, owners, leases = time.time(), {}, []
+        for kind in ('raw', 'effective'):
+            entries = saved.get(kind, [])
+            if not isinstance(entries, list) or not all(isinstance(item, dict) for item in entries):
+                raise ValueError(f'转写任务列表格式无效：{path.name} ({kind})')
+            for entry in entries:
+                key = (entry.get('pid'), entry.get('owner_id'), entry.get('updated_at'))
+                if key not in owners:
+                    owners[key] = _is_stt_owner_alive(*key, now)
+                if owners[key]:
+                    if (type(entry.get('ordinal')) is not int or entry['ordinal'] < 1
+                            or not isinstance(entry.get('audio_rel'), str)
+                            or (kind == 'effective' and not isinstance(entry.get('edit_sig'), str))):
+                        raise ValueError(f'转写任务信息无效：{path.name} ({kind})')
+                    leases.append(dict(entry, kind=kind))
+        yield leases
+        if not leases:
+            if saved:
+                path.unlink(missing_ok=True)
+        else:
+            payload = {kind: [entry for entry in leases if entry['kind'] == kind]
+                       for kind in ('raw', 'effective')}
+            if payload != saved:
+                _replace_json(path, payload, durable=False)
 
 
 def _same_batch(owner: Path, batch: Path, annotation: Path) -> bool:
@@ -86,16 +237,21 @@ def read_review(batch_dir: Path, *, preserve_fields: bool = False) -> dict:
         raise ValueError('标注格式无效')
     if type(data.setdefault('revision', 0)) is not int or data['revision'] < 0:
         raise ValueError('标注版本号无效')
+    if type(data.get('seed_revision', 0)) is not int or data.get('seed_revision', 0) < 0:
+        raise ValueError('选种版本号无效')
     if not preserve_fields:
         data['reviews'] = clean_reviews(data['reviews'])
     return data
 
 
-def write_review(batch_dir: Path, data: dict, *, preserve_fields: bool = False) -> Path:
-    """Publish the next on-disk revision, returning it in data only on success."""
-    path = review_path(batch_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {**data, 'batch_dir': str(Path(batch_dir).resolve())}
+def _review_payload(batch_dir, data, current, preserve_fields):
+    payload = {**data, 'revision': current.get('revision', 0) + 1}
+    if 'seed_revision' in current:
+        payload['seed_revision'] = current['seed_revision']
+    if 'seed_overrides' not in data:
+        for name in ('seed_overrides', 'seed_audio_rel'):
+            if name in current:
+                payload[name] = current[name]
     if not preserve_fields:
         payload['reviews'] = clean_reviews(data.get('reviews', {}))
     if payload.get('reviews') and not any((Path(batch_dir) / name).is_file()
@@ -106,18 +262,29 @@ def write_review(batch_dir: Path, data: dict, *, preserve_fields: bool = False) 
             if isinstance(item, dict) and item.get('filename') and 'audio_rel' not in item else item
             for key, item in payload['reviews'].items()
         }
-    with write_lock:
+    return payload
+
+
+def write_review(batch_dir: Path, data: dict, *, preserve_fields: bool = False,
+                 expected_revision=None, bump_review_revision=True) -> Path:
+    """Compare and publish under one lock. Expose the new revision only after replacement."""
+    with batch_file_lock(batch_dir), write_lock:
+        path = review_path(batch_dir)
         current = read_review(batch_dir, preserve_fields=True)
-        payload['revision'] = current.get('revision', 0) + 1
-        descriptor, name = tempfile.mkstemp(dir=path.parent, suffix='.review.tmp')
-        temporary = Path(name)
-        try:
-            with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
-                json.dump(payload, stream, ensure_ascii=False, indent=2)
-                stream.flush()
-                os.fsync(stream.fileno())
-            temporary.replace(path)
-            data.update(revision=payload['revision'], batch_dir=payload['batch_dir'])
-        finally:
-            temporary.unlink(missing_ok=True)
+        revision = current.get('revision', 0)
+        if expected_revision is not None and revision != expected_revision:
+            raise RevisionConflictError(revision)
+        if bump_review_revision:
+            payload = _review_payload(batch_dir, data, current, preserve_fields)
+        else:
+            overrides = data.get('seed_overrides') or {}
+            bindings = data.get('seed_audio_rel', current.get('seed_audio_rel')) or {}
+            payload = {**current, 'reviews': current.get('reviews', {}), 'revision': revision,
+                       'seed_overrides': overrides, 'seed_revision': current.get('seed_revision', 0) + 1,
+                       'seed_audio_rel': {k: bindings[k] for k in overrides if k in bindings}}
+        payload['batch_dir'] = str(Path(batch_dir).resolve())
+        _replace_json(path, payload, durable=True)
+        data.update(revision=payload['revision'], batch_dir=payload['batch_dir'])
+        if 'seed_revision' in payload:
+            data['seed_revision'] = payload['seed_revision']
     return path

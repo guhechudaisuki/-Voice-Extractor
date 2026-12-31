@@ -73,6 +73,26 @@ def _export_frame_rms(samples: np.ndarray, frame: int) -> np.ndarray:
     return np.sqrt(energy / np.minimum(frame, len(samples) - starts))
 
 
+def speech_energy_frames(samples, sample_rate=16000):
+    """Return the 20 ms energy envelope and the active frames used for coverage estimates."""
+    rms = _export_frame_rms(samples, max(1, round(.02 * sample_rate)))
+    signal = float(np.percentile(rms, 85)) if rms.size else 0.
+    return rms, rms > max(10 ** (-50 / 20), signal * 10 ** (-18 / 20))
+
+
+def transcript_gap_reason(text, duration, voiced, delay, leading_voice):
+    """A late first timestamp by itself may describe genuine leading silence."""
+    if duration < 5.0 - 1e-9:
+        return ""
+    if delay > .30 * duration + 1e-9 and leading_voice >= 2.0 - 1e-9:
+        return "late_first_word"
+    characters = re.sub(r"[\W_]+", "", text)
+    if (voiced >= 3.5 - 1e-9 and leading_voice >= 1.0 - 1e-9 and len(characters) < 2 * voiced
+            and re.search(r"[\u3040-\u30ff\u3400-\u9fff]", characters)):
+        return "sparse_leading_speech"
+    return ""
+
+
 def _safe_padding_edge_with_reason(
     wave, edge, limit, direction, inside_rms, quiet_thr, rise_thr, rate,
 ) -> tuple[int, str]:
@@ -791,7 +811,7 @@ def split_overlong_sentences(
                     for key in ('acoustic_identity_audit', 'ledger_candidate_key', 'review_navigation'):
                         child.diagnostics.pop(key, None)
                     child.diagnostics['exact_audio_verified'] = False
-                    for key in ('word_timestamps', 'stt_fragments', 'transcription_fragments'):
+                    for key in ('word_timestamps', 'stt_fragments', 'transcription_fragments', 'estimated_word_timestamps'):
                         entries = child.diagnostics.get(key)
                         if isinstance(entries, list):
                             child.diagnostics[key] = [entry for entry in entries
@@ -805,6 +825,8 @@ def split_overlong_sentences(
                                    and min(finish, entry['end']) > max(begin, entry['start'])
                                    and entry not in child.diagnostics[key] for entry in entries):
                                 child.diagnostics['split_timing_incomplete'] = True
+                    if "estimated_word_timestamps" in child.diagnostics:
+                        child.diagnostics["timing_estimated"] = bool(child.diagnostics["estimated_word_timestamps"])
                     child.diagnostics.pop("acoustic_qc", None)
                     child.diagnostics.pop("overlong_unsplit", None)
                     child.diagnostics.pop("overlong_unsplit_reason", None)
@@ -891,8 +913,9 @@ def evaluate_clip_acoustics(
     clipping = float(np.mean(np.abs(wave) >= .985)) if len(wave) else 0.
     frame = max(1, round(.02 * sample_rate))
     starts = np.arange(0, len(wave), frame)
-    energies = [float(np.sqrt(np.mean(wave[start:start + frame] ** 2))) for start in starts]
-    rms = np.asarray(energies)
+    rms, voiced_frames = speech_energy_frames(wave, sample_rate)
+    lead = wave[:max(1, round(.025 * sample_rate))]
+    lead_rms = float(np.sqrt(np.mean(np.square(lead, dtype=np.float64)))) if len(lead) else 0.
     snr, effective = 0., 0.
     if len(rms):
         signal = float(np.percentile(rms, 85))
@@ -908,9 +931,7 @@ def evaluate_clip_acoustics(
                                  / max(float(spectrum.mean()), 1e-20))
                 noise = max(.001, signal * np.sqrt(min(1., flatness)))
         snr = max(0., 20 * np.log10(max(signal, .001) / noise))
-        threshold = max(10 ** (-50 / 20), signal * 10 ** (-18 / 20))
-        effective = sum(min(frame, len(wave) - int(start))
-                        for start, energy in zip(starts, rms) if energy > threshold) / sample_rate
+        effective = np.minimum(frame, len(wave) - starts[voiced_frames]).sum() / sample_rate
     bw_khz = _effective_bandwidth_khz(wave, sample_rate, rms, starts, frame)
     raw_clipping = 0.0
     raw_difference = 0.0
@@ -954,10 +975,76 @@ def evaluate_clip_acoustics(
         "quality_grade": grade,
         "duration_seconds": round(duration, 3),
         "peak_dbfs": round(float(20 * np.log10(max(peak, 1e-10))), 2),
+        "lead_rms_dbfs_25ms": float(20 * np.log10(max(lead_rms, 1e-10))),
         "effective_bandwidth_khz": bw_khz,
         "raw_clipping_ratio": round(raw_clipping, 6),
         "raw_difference_ratio": round(raw_difference, 4),
     }
+
+
+def _speaker_purity_risk(candidate):
+    diagnostics = candidate.diagnostics
+    if diagnostics.get("excluded_role_rejected") or diagnostics.get("speaker_purity_flag"):
+        return True
+    exact = diagnostics.get("exact_multichannel_certificate") or {}
+    if exact.get("positive_conflict") and exact.get("span") == [candidate.start, candidate.end]:
+        return True
+    # Both neighbours retain the join decision. Flag only the one containing the suspect voice.
+    return any(
+        min(candidate.end, b) - max(candidate.start, a) >= .35 - 1e-9
+        for decision in diagnostics.get("touching_merge_rejections", ())
+        for row in decision["windows"] for a, b in [row["span"]]
+    )
+
+
+def annotate_clip_review(candidate, *, use_stt):
+    """Combine actual WAV measurements and timeline evidence without changing audio or acceptance."""
+    from .word_boundaries import real_words
+
+    diagnostics = candidate.diagnostics
+    qc = diagnostics["acoustic_qc"]
+    text = candidate.whisper_text or candidate.text
+    words = [word for word in real_words(diagnostics.get("word_timestamps", ()))
+             if word["start"] < candidate.end and word["end"] > candidate.start
+             and any(c.isalnum() for c in word.get("text", ""))]
+    voiced = qc["effective_speech_seconds"]
+    delay = max(0., words[0]["start"] - candidate.start) if words else 0.
+    # At least this much speech must have occurred before the first aligned word.
+    leading = max(0., voiced - (candidate.duration - delay))
+    gap = transcript_gap_reason(text, candidate.duration, voiced, delay, leading) if words else ""
+    if use_stt and not text.strip() and voiced >= 3.5 and candidate.duration >= 5.:
+        gap = "missing_transcript"
+    for retry in diagnostics.get("transcription_coverage_retry", ()):
+        a, b = retry["span"]
+        if not retry["adopted"] and candidate.start <= a + .001 and candidate.end >= b - .001:
+            gap = retry["reason"]
+            break
+
+    estimated_lead = any(
+        _estimated(part) and part["start"] <= words[0]["start"] + 1e-6
+        for part in diagnostics.get("estimated_word_timestamps", diagnostics.get("transcription_fragments", ()))
+    ) if words else False
+    aligned = bool(words and not estimated_lead and re.sub(r"[\W_]", "", text).startswith(
+        re.sub(r"[\W_]", "", words[0]["text"])))
+    lead_risk = bool(use_stt and (not aligned or gap) and qc["lead_rms_dbfs_25ms"] > -32.)
+    purity = _speaker_purity_risk(candidate)
+    coverage = None
+    if use_stt:
+        mismatch = any(not row.get("superseded") and row["span"][0] < candidate.end
+                       and row["span"][1] > candidate.start
+                       for row in diagnostics.get("transcription_text_mismatch", ()))
+        coverage = bool(aligned and not gap and not mismatch and not diagnostics.get("timing_estimated")
+                        and not diagnostics.get("split_timing_incomplete"))
+    flags = {"lead_clipped_risk": lead_risk, "transcript_coverage_ok": coverage, "speaker_purity_flag": purity}
+    if gap and use_stt:
+        flags["transcript_coverage_reason"] = gap
+    diagnostics.update(flags)
+    qc.update(flags)
+    if purity or (gap and use_stt):
+        qc["quality_grade"] = "Review"
+    issues = acoustic_qc_flags(qc)
+    if issues:
+        diagnostics["acoustic_qc_flags"] = issues
 
 
 def acoustic_qc_flags(qc: dict) -> list[str]:
@@ -967,4 +1054,10 @@ def acoustic_qc_flags(qc: dict) -> list[str]:
         flags.append("narrow_bandwidth")
     if float(qc.get("raw_clipping_ratio") or 0.0) >= 0.002:
         flags.append("raw_clipping")
+    if qc.get("lead_clipped_risk"):
+        flags.append("lead_clipped_risk")
+    if qc.get("transcript_coverage_ok") is False:
+        flags.append("transcript_coverage_incomplete")
+    if qc.get("speaker_purity_flag"):
+        flags.append("speaker_purity_flag")
     return flags

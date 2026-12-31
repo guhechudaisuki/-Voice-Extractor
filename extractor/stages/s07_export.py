@@ -556,6 +556,75 @@ def write_batch_archive(batch_dir, archive_path, *, checkpoint=None):
         raise
 
 
+def validate_completed_zip(archive: Path, state: dict) -> None:
+    """Verify a finished ZIP against the same layout used by the writer, without opening source media."""
+    if state.get("status") != "completed" or state.get("batch_id") != archive.stem:
+        raise ValueError("ZIP 文件名与完成记录中的批次编号不一致")
+    with zipfile.ZipFile(archive) as saved:
+        manifest = json.loads(saved.read("batch_manifest.json"))
+        targets = state["targets"]
+        summaries = manifest["targets"]
+        if (manifest.get("batch_id") != archive.stem
+                or (manifest.get("mode") or "single") != (state.get("mode") or "single")
+                or not isinstance(summaries, list) or not isinstance(manifest["sentences"], list)
+                or not targets or len(summaries) != len(targets) or len(targets) != state["target_count"]
+                or any(not _same_target_name(row["target"], Path(path).name)
+                       for row, path in zip(summaries, targets))):
+            raise ValueError("ZIP 内清单与完成记录不符")
+        episodes, required = _archive_layout(state, manifest)
+        required.update(episode / "manifest.json" for episode in episodes)
+        if not {path.as_posix() for path in required}.issubset(saved.namelist()):
+            raise ValueError("ZIP 缺少清单或清单列出的文件")
+        bad_entry = saved.testzip()
+        if bad_entry is not None:
+            raise ValueError(f"ZIP 内容损坏：{bad_entry}")
+
+
+def _zip_sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.digest()
+
+
+def publish_zip(archive: Path, output_root: Path) -> Path:
+    """Publish an existing archive atomically, reusing identical copies even on a full disk."""
+    size = archive.stat().st_size
+    if not size:
+        raise ValueError(f"空 ZIP，未发布：{archive}")
+    staged = None
+    digest = None
+    number = 1
+    try:
+        while True:
+            name = archive.name if number == 1 else f"{archive.stem}_{number}{archive.suffix}"
+            destination = output_root / name
+            if destination.is_symlink() or destination.exists():
+                if not destination.is_symlink() and destination.is_file() and destination.stat().st_size == size:
+                    digest = digest or _zip_sha256(archive)
+                    if _zip_sha256(destination) == digest:
+                        return destination
+                number += 1
+                continue
+            if staged is None:
+                with tempfile.NamedTemporaryFile(dir=output_root, prefix=f".{archive.name}.",
+                                                 suffix=".part", delete=False) as handle:
+                    staged = Path(handle.name)
+                shutil.copyfile(archive, staged)
+                if staged.stat().st_size != size:
+                    raise OSError(f"ZIP 大小校验失败，未发布。原文件保留在 {archive}")
+            try:
+                os.link(staged, destination)
+                return destination
+            except FileExistsError:
+                # Another publisher won this name. Recheck its contents before choosing a suffix.
+                continue
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
+
+
 def _read_child_manifest(destination: Path, target_name: str) -> dict:
     child_manifest = destination / "manifest.json"
     try:
@@ -698,6 +767,7 @@ class S07ExportMethods:
         stage_audit=_UNSET,
     ) -> tuple[common.Path, common.Path, common.Path]:
         from .. import pipeline_common as common
+        from ..acoustic_qc import annotate_clip_review
 
         # Recovery can move the same object through several pools. Normalize
         # that state before any audio is written, so a stale accepted flag in
@@ -856,6 +926,7 @@ class S07ExportMethods:
                         target_lufs=lufs_opt,
                     )
                     common._record_acoustic_quality(candidate, audio_path, raw_waveform=raw_episode_wave)
+                annotate_clip_review(candidate, use_stt=self.options.use_stt)
                 text_path.write_text(candidate.text or candidate.whisper_text, encoding="utf-8")
                 candidate.audio_file = str(audio_path.relative_to(output_dir))
                 candidate.text_file = str(text_path.relative_to(output_dir))
@@ -906,6 +977,7 @@ class S07ExportMethods:
                 common.write_clip(export_stem,audio_path,candidate.start,candidate.end,
                                   sample_rate=export_rate,normalize_level=True,target_lufs=lufs_opt)
                 common._record_acoustic_quality(candidate,audio_path)
+                annotate_clip_review(candidate, use_stt=self.options.use_stt)
                 text_path.write_text(candidate.text or candidate.whisper_text,encoding='utf-8')
                 candidate.audio_file=str(audio_path.relative_to(output_dir))
                 candidate.text_file=str(text_path.relative_to(output_dir))
@@ -923,6 +995,7 @@ class S07ExportMethods:
                 rejected_path = rejected_dir / f"{index:04d}_{common._safe_name(candidate.reject_reason, 'rejected')}.wav"
                 common.write_clip(export_stem, rejected_path, candidate.start, candidate.end, sample_rate=export_rate)
                 common._record_acoustic_quality(candidate, rejected_path)
+                annotate_clip_review(candidate, use_stt=False)
                 candidate.audio_file = str(rejected_path.relative_to(output_dir))
         subtitle_guide = getattr(self, "_subtitle_guide", None)
         if subtitle_guide is not None:
@@ -1224,14 +1297,10 @@ class S07ExportMethods:
 
                 report_target(0.0, "准备处理")
                 child_job_id = f"{batch_id}_{target_index:03d}"
-                # An interrupted child can still exist outside the batch, before its move.
-                child_output = common.OUTPUT_ROOT / child_job_id
-                if child_output.exists():
-                    if (resume_batch_dir is None or child_output.parent.resolve() != batch_dir.parent.resolve()
-                            or common.WORK_ROOT.resolve().is_relative_to(child_output.resolve())):
-                        raise FileExistsError(f"拒绝覆盖其他任务的分集目录：{child_output}")
-                    _check_directory(common.OUTPUT_ROOT.resolve(), child_output.absolute())
-                    common.shutil.rmtree(child_output)
+                # Until the snapshot commits this index, clean_pending owns exactly this directory.
+                # A changed output root only selects the ZIP location, never a sibling scratch tree.
+                if destination.exists() or destination.is_symlink():
+                    raise FileExistsError(f"拒绝覆盖未清理的分集目录：{destination}")
                 if self.options.cluster_cross_episode_pool and cross_bank is None:
                     cross_bank = CrossEpisodeBank(batch_dir / "_cross_bank.npz",
                                                   reference_paths, negative_reference_groups)
@@ -1249,22 +1318,8 @@ class S07ExportMethods:
                     audio_stream_index=audio_track_map.get(target),
                     _source_sha256=checkpoint.source_digest(target),
                     _has_next_episode=target_index < target_count,
+                    _episode_output=destination,
                 )
-                if destination.exists() or destination.is_symlink():
-                    raise FileExistsError(f"拒绝覆盖未清理的分集目录：{destination}")
-                common.shutil.move(str(result.output_dir), str(destination))
-
-                old_output_dir = result.output_dir
-                old_output_resolved = old_output_dir.resolve()
-                dest_resolved = destination.resolve()
-                old_manifest_rel = result.manifest_path.relative_to(old_output_dir)
-                old_transcript_rel = result.transcript_path.relative_to(old_output_dir)
-                def remap_masters(diagnostics):
-                    for key in ("aligned_vocal_audio", "aligned_raw_audio"):
-                        value = diagnostics.get(key)
-                        if value and Path(value).is_relative_to(old_output_resolved):
-                            diagnostics[key] = str(dest_resolved / Path(value).relative_to(old_output_resolved))
-
                 for sentence in [*result.accepted, *result.rejected]:
                     if sentence.audio_file:
                         sentence.audio_file = str(common.Path(destination_name) / sentence.audio_file)
@@ -1272,17 +1327,6 @@ class S07ExportMethods:
                         sentence.text_file = str(common.Path(destination_name) / sentence.text_file)
                     if sentence.video_file:
                         sentence.video_file = str(common.Path(destination_name) / sentence.video_file)
-                    remap_masters(sentence.diagnostics)
-                result.output_dir = destination
-                result.manifest_path = destination / old_manifest_rel
-                result.transcript_path = destination / old_transcript_rel
-                if (dest_resolved / "_masters").is_dir():
-                    for manifest_file in (result.manifest_path, destination / "remaining_manifest.json"):
-                        if manifest_file.is_file():
-                            child_data = json.loads(manifest_file.read_text(encoding="utf-8"))
-                            for row in child_data.get("sentences", ()):
-                                remap_masters(row.get("diagnostics") or {})
-                            _atomic_write_text(manifest_file, json.dumps(child_data, ensure_ascii=False, indent=2))
                 results.append(result)
                 completed_indexes.append(target_index)
 

@@ -36,7 +36,7 @@ const DECISIONS = [
 
 const DECISION_MAP = Object.fromEntries(DECISIONS.map((d) => [d.label, d]));
 const REJECT_LABELS = new Set(["wrong", "singing", "overlap", "skip"]);
-const ALL_SPEAKERS_DEFECT_LABELS = new Set(["singing", "overlap", "skip"]);
+const ALL_SPEAKERS_DEFECT_LABELS = new Set(["wrong", "singing", "overlap", "skip"]);
 const REMAINING_SPEAKER_KEY = "__remaining__";
 const UNASSIGNED_SPEAKER_SENTINEL = Symbol("ve:unassigned_remaining");
 const MIN_KEEP_SEGMENT_SEC = 0.35;
@@ -324,6 +324,13 @@ export function initReviewView(container, ctx) {
     inlineEditDraftVal: "",
     inlineEditIsPartial: false,
     inlineEditHadOverride: false,
+    bottomTranscriptOrd: null,
+    bottomTranscriptInitialVal: "",
+    bottomTranscriptDraftVal: "",
+    bottomTranscriptDirty: false,
+    recentReassignSpeakers: [],
+    dragReassign: null,
+    sttRuntimeUnavailable: false,
     detailReqSeq: 0,
     seedSaveChain: Promise.resolve(true),
     mediaVersions: new Map(),
@@ -606,6 +613,50 @@ export function initReviewView(container, ctx) {
     if (rebuild) svc.list.rebuildFiltered(keepScroll);
   }
 
+  function withExpectedStructureRevision(payload, expectedRev = state.detail?.structure_revision) {
+    const base = payload && typeof payload === "object" ? payload : {};
+    if (expectedRev !== undefined && expectedRev !== null && String(expectedRev).trim() !== "") {
+      return { ...base, expected_structure_revision: expectedRev };
+    }
+    return base;
+  }
+
+  function isStructureConflictError(err) {
+    if (!err || Number(err.status) !== 409) return false;
+    const code = String(err.code || err.data?.code || err.payload?.code || "").trim();
+    return code === "review_conflict" || code === "structure_conflict";
+  }
+
+  async function handleStructureConflict(err, batchId, actionLabel = "结构编辑") {
+    if (!isStructureConflictError(err)) return false;
+    toast.warn(`${actionLabel}已中止：当前批次结构已在后台变化，正在刷新最新批次详情，请确认后重试`, 5200);
+    if (!batchId || state.currentBatch !== batchId) return true;
+    const { termSeq: reqStartTermSeq, tokenSeq: reqStartTokenSeq } = stt.snapshotRequestCursor();
+    try {
+      const latestDetail = await api.get(`/api/batches/${encodeURIComponent(batchId)}`);
+      if (state.currentBatch === batchId && latestDetail && typeof latestDetail === "object") {
+        sync.mergeServerDetail(latestDetail, {
+          reqStartTermSeq,
+          reqStartTokenSeq,
+          keepSpeaker: true,
+          keepOrdinal: seg()?.ordinal ?? null,
+          preserveUndo: true,
+          preserveSelection: true,
+        });
+      }
+    } catch {
+      // ignore transient refresh failure after warning
+    }
+    return true;
+  }
+
+  function recordRecentReassignSpeaker(name) {
+    const clean = String(name || "").trim();
+    if (!clean || isMinorSpeakerLabel(clean)) return;
+    const next = [clean, ...state.recentReassignSpeakers.filter((item) => item !== clean)].slice(0, 3);
+    state.recentReassignSpeakers = next;
+  }
+
   function syncSegmentOpButtons() {
     if (state.batchSwitching || state.segmentOpBusy) {
       cancelAudioPrefetch({ clearCache: true });
@@ -642,23 +693,25 @@ export function initReviewView(container, ctx) {
     setBtnState("#tp-clear-partial", locked || regroupPending || !hasPartial, regroupPending ? REGROUP_PENDING_HINT : "");
 
     const mergeConflict = selectedSegmentsSpeakerConflict();
+    const hasMultiSpeakers = concreteSpeakers().length > 0;
+    const reassignBtn = container.querySelector("#rev-reassign-segs-btn");
+    if (reassignBtn) {
+      reassignBtn.classList.toggle("is-hidden", !hasMultiSpeakers);
+      reassignBtn.disabled = locked || !structEditable || state.selectedSegIndices.size < 2 || !hasMultiSpeakers;
+      reassignBtn.title = !structEditable && state.detail ? structHint : "将已选片段批量改归到目标人物";
+    }
     setBtnState(
       "#rev-merge-segs-btn",
       locked || !structEditable || state.selectedSegIndices.size < 2 || Boolean(mergeConflict),
       !structEditable && state.detail ? structHint : mergeConflict
     );
-    const hasSelectable = concreteSpeakers().length > 0 || hasConcreteSpeakerAttribution(curSeg);
-    setBtnState("#rev-allspk-select", locked || !structEditable || !hasSelectable, !structEditable && state.detail ? structHint : "");
     container
-      .querySelectorAll("#rev-decision-grid button[data-label], #rev-decision-grid button[data-seed-action], #rev-decision-grid button[data-allspk-confirm]")
+      .querySelectorAll("#rev-decision-grid button[data-label], #rev-decision-grid button[data-seed-action]")
       .forEach((btn) => {
         btn.disabled = locked || regroupPending;
         if (regroupPending) btn.title = REGROUP_PENDING_HINT;
       });
-    container.querySelectorAll("#rev-decision-grid button[data-allspk-pick]").forEach((btn) => {
-      btn.disabled = locked || !structEditable;
-      btn.title = !structEditable && state.detail ? structHint : "按 2 或点击展开人物下拉框";
-    });
+    svc.deckView?.syncDeckSpeakerPill?.(curSeg);
 
     const inlineEditEl = svc.list.getActiveInlineEditEl();
     if (inlineEditEl) {
@@ -667,6 +720,12 @@ export function initReviewView(container, ctx) {
         inlineEditEl.readOnly = locked;
         inlineEditEl.setAttribute("aria-busy", locked ? "true" : "false");
       }
+    }
+    const bottomInputEl = container.querySelector("#rev-bottom-transcript-input");
+    if (bottomInputEl) {
+      bottomInputEl.readOnly = locked || regroupPending;
+      bottomInputEl.setAttribute("aria-busy", locked ? "true" : "false");
+      bottomInputEl.title = regroupPending ? REGROUP_PENDING_HINT : "";
     }
 
     setBtnState(
@@ -890,13 +949,32 @@ export function initReviewView(container, ctx) {
     computeDeckNeighbors,
     cancelAudioPrefetch,
     prefetchNextSegmentAudio,
+    withExpectedStructureRevision,
+    handleStructureConflict,
+    recordRecentReassignSpeaker,
     reloadAndMergeCurrentBatch,
   };
 
   const cmd = (svc.cmd = createCommandQueue(svc));
   const video = (svc.video = createVideoSyncController(svc));
   const sync = (svc.sync = createSyncStore(svc));
-  const stt = (svc.stt = createSttController(svc));
+  const sttApi = Object.create(api);
+  sttApi.post = async (path, body) => {
+    const res = await ctx.api.post(path, body);
+    if (typeof path === "string" && /\/stt(?:\?|$)/.test(path)) {
+      if (res?.reason === "stt_unavailable") {
+        svc.actions?.handleSttUnavailable?.(body, res);
+      } else {
+        svc.actions?.clearSttDraftStashForResponse?.(body, res);
+      }
+    }
+    return res;
+  };
+  const sttCtx = Object.create(ctx);
+  sttCtx.api = sttApi;
+  const sttSvc = Object.create(svc);
+  sttSvc.ctx = sttCtx;
+  const stt = (svc.stt = createSttController(sttSvc));
   const exportPanel = (svc.exportPanel = createExportPanelController(svc));
   const list = (svc.list = createSegmentListController(svc));
   const deckView = (svc.deckView = createDeckViewController(svc));
@@ -909,7 +987,23 @@ export function initReviewView(container, ctx) {
   const rawLoader = createBatchLoader(svc);
   const rawApplyBatchDetail = rawLoader.applyBatchDetail;
   rawLoader.applyBatchDetail = function applyBatchDetailWithPrefetchReset(detail, options) {
+    const prevBatch = state.currentBatch;
+    const prevStructureRev = state.detail?.structure_revision ?? null;
+    const nextStructureRev =
+      detail && Object.prototype.hasOwnProperty.call(detail, "structure_revision")
+        ? detail.structure_revision ?? null
+        : prevStructureRev;
+    const batchChanged = Boolean(detail?.name && prevBatch && prevBatch !== detail.name);
+    const structureChanged = Boolean(!batchChanged && prevBatch && detail && prevStructureRev !== nextStructureRev);
+    if (!deckView.closeSpeakerPickerIfStale({ batchChanged, structureChanged })) {
+      deckView.closeSpeakerPicker();
+    }
+    deckView.clearDragReassignState();
     cancelAudioPrefetch({ clearCache: true });
+    if (detail?.name && prevBatch !== detail.name) {
+      svc.actions?.clearBoundaryManualDrafts?.();
+      list.clearBottomTranscriptState();
+    }
     return rawApplyBatchDetail.call(this, detail, options);
   };
   const loader = (svc.loader = rawLoader);
@@ -991,17 +1085,83 @@ export function initReviewView(container, ctx) {
     const nextName = nextMode === "speaker" ? rawSpk : "";
     if (nextMode === state.speakerFilterMode && nextName === state.selectedSpeakerName) return;
     if (state.inlineEditOrd !== null) list.commitInlineEdit();
+    if (state.bottomTranscriptDirty) list.commitBottomTranscriptEdit();
     setSpeakerFilter(nextMode, nextName);
     if (state.seedMode && isNonSeedableSpeaker(state.activeSpeaker)) {
       state.seedMode = false;
       if (state.filter === "seeds") state.filter = "all";
     }
+    deckView.closeSpeakerPicker();
     ops.closeWaveCtxMenu();
     clearMultiSelection({ render: false });
     exportPanel.syncExportSpeakerState();
     if (state.seedMode) seed.syncSeedExportName();
     refreshSpeakerAndFilterChrome({ rebuild: true, keepScroll: false });
     deckView.syncSelectionToFiltered({ autoPlay: false });
+  });
+
+  function resolveDragPayloadFromEvent(ev) {
+    if (state.dragReassign && state.dragReassign.batchId === state.currentBatch) {
+      return state.dragReassign;
+    }
+    const raw = ev.dataTransfer?.getData?.("application/x-ve-segments");
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.batchId === state.currentBatch && Array.isArray(parsed.ordinals) && parsed.ordinals.length) {
+        return parsed;
+      }
+    } catch {
+      // ignore invalid drag payload
+    }
+    return null;
+  }
+
+  function clearSpeakerCapsuleDropOver(exceptCap = null) {
+    spkCapsEl.querySelectorAll(".speaker-capsule.is-drop-over").forEach((el) => {
+      if (el === exceptCap) return;
+      el.classList.remove("is-drop-over");
+      if (el.dataset) delete el.dataset.dropHint;
+    });
+  }
+
+  spkCapsEl.addEventListener("dragover", (ev) => {
+    const dragPayload = resolveDragPayloadFromEvent(ev);
+    if (!dragPayload) return;
+    const cap = ev.target?.closest?.("[data-spk]");
+    const targetRole = deckView.resolveValidDropTargetSpeaker(cap, dragPayload);
+    if (!targetRole) {
+      clearSpeakerCapsuleDropOver();
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = "none";
+      return;
+    }
+    ev.preventDefault();
+    if (ev.dataTransfer) ev.dataTransfer.dropEffect = "move";
+    clearSpeakerCapsuleDropOver(cap);
+    cap.classList.add("is-drop-over");
+    cap.dataset.dropHint = `松手归入 ${targetRole}`;
+  });
+
+  spkCapsEl.addEventListener("dragleave", (ev) => {
+    const cap = ev.target?.closest?.("[data-spk]");
+    if (!cap) return;
+    if (ev.relatedTarget && cap.contains?.(ev.relatedTarget)) return;
+    cap.classList.remove("is-drop-over");
+    if (cap.dataset) delete cap.dataset.dropHint;
+  });
+
+  spkCapsEl.addEventListener("drop", (ev) => {
+    const dragPayload = resolveDragPayloadFromEvent(ev);
+    const cap = ev.target?.closest?.("[data-spk]");
+    const targetRole = deckView.resolveValidDropTargetSpeaker(cap, dragPayload);
+    deckView.clearDragReassignState();
+    if (!targetRole || !dragPayload) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    actions.reassignSegmentsToSpeaker(dragPayload.ordinals, targetRole, {
+      fromDrag: true,
+      pickerSnapshot: dragPayload,
+    });
   });
   spkCapsEl.addEventListener(
     "wheel",
@@ -1029,6 +1189,8 @@ export function initReviewView(container, ctx) {
     const chip = ev.target.closest("[data-filter]");
     if (!chip) return;
     if (state.inlineEditOrd !== null) list.commitInlineEdit();
+    if (state.bottomTranscriptDirty) list.commitBottomTranscriptEdit();
+    deckView.closeSpeakerPicker();
     state.filter = chip.dataset.filter;
     container.querySelectorAll(".filter-chip").forEach((c) => c.classList.toggle("is-active", c === chip));
     list.rebuildFiltered(false);
@@ -1038,6 +1200,8 @@ export function initReviewView(container, ctx) {
   container.querySelector("#rev-search-input").addEventListener("input", (ev) => {
     if (cmd.isInteractionLocked()) return;
     if (state.inlineEditOrd !== null) list.commitInlineEdit();
+    if (state.bottomTranscriptDirty) list.commitBottomTranscriptEdit();
+    deckView.closeSpeakerPicker();
     state.search = ev.target.value;
     list.rebuildFiltered(false);
     deckView.syncSelectionToFiltered({ autoPlay: false });
@@ -1046,6 +1210,8 @@ export function initReviewView(container, ctx) {
   container.querySelector("#rev-sort-sel").addEventListener("change", (ev) => {
     if (cmd.isInteractionLocked()) return;
     if (state.inlineEditOrd !== null) list.commitInlineEdit();
+    if (state.bottomTranscriptDirty) list.commitBottomTranscriptEdit();
+    deckView.closeSpeakerPicker();
     state.sort = ev.target.value || "ordinal";
     list.rebuildFiltered(false);
   });
@@ -1055,6 +1221,7 @@ export function initReviewView(container, ctx) {
     "scroll",
     () => {
       if (ops.isWaveCtxMenuOpen()) ops.closeWaveCtxMenu();
+      if (deckView.isSpeakerPickerOpen()) deckView.closeSpeakerPicker();
       if (state.vScrollRaf) return;
       state.vScrollRaf = window.requestAnimationFrame(() => {
         state.vScrollRaf = 0;
@@ -1068,13 +1235,24 @@ export function initReviewView(container, ctx) {
     "scroll",
     () => {
       if (ops.isWaveCtxMenuOpen()) ops.closeWaveCtxMenu();
+      if (deckView.isSpeakerPickerOpen()) deckView.closeSpeakerPicker();
     },
     { passive: true }
   );
 
-  document.addEventListener("pointerdown", ops.handleWaveCtxPointerDown);
-  window.addEventListener("resize", ops.closeWaveCtxMenu);
-  window.addEventListener("blur", ops.closeWaveCtxMenu);
+  document.addEventListener("pointerdown", (ev) => {
+    ops.handleWaveCtxPointerDown(ev);
+    deckView.handleSpeakerPickerPointerDown(ev);
+  });
+  window.addEventListener("resize", () => {
+    ops.closeWaveCtxMenu();
+    deckView.closeSpeakerPicker();
+  });
+  window.addEventListener("blur", () => {
+    ops.closeWaveCtxMenu();
+    deckView.closeSpeakerPicker();
+    deckView.clearDragReassignState();
+  });
 
   vViewport.addEventListener("mousedown", (ev) => {
     if (ev.target.closest(".seg-inline-edit")) ev.stopPropagation();
@@ -1094,6 +1272,7 @@ export function initReviewView(container, ctx) {
     if (ev.ctrlKey || ev.metaKey) {
       ev.preventDefault();
       if (state.inlineEditOrd !== null) list.commitInlineEdit();
+      if (state.bottomTranscriptDirty) list.commitBottomTranscriptEdit();
       if (state.selectedSegIndices.size === 0 && state.currentSegIndex >= 0 && state.currentSegIndex !== segIdx) {
         state.selectedSegIndices.add(state.currentSegIndex);
       }
@@ -1108,6 +1287,7 @@ export function initReviewView(container, ctx) {
     if (ev.shiftKey) {
       ev.preventDefault();
       if (state.inlineEditOrd !== null) list.commitInlineEdit();
+      if (state.bottomTranscriptDirty) list.commitBottomTranscriptEdit();
       const anchor = state.lastAnchorSegIdx >= 0 ? state.lastAnchorSegIdx : state.currentSegIndex;
       const posA = state.filteredIndices.indexOf(anchor);
       const posB = state.filteredIndices.indexOf(segIdx);
@@ -1131,7 +1311,23 @@ export function initReviewView(container, ctx) {
   });
 
   list.bindInlineEditEvents(vViewport);
+  list.bindDragReassignEvents(vViewport);
+  list.bindBottomTranscriptEvents();
 
+  container.querySelector("#deck-spk-pill").addEventListener("click", (ev) => {
+    if (cmd.isInteractionLocked()) return;
+    if (deckView.isSpeakerPickerOpen()) {
+      deckView.closeSpeakerPicker();
+      return;
+    }
+    deckView.openSpeakerPicker({ mode: "single", anchorEl: ev.currentTarget });
+  });
+
+  container.querySelector("#rev-reassign-segs-btn").addEventListener("click", (ev) => {
+    if (cmd.isInteractionLocked()) return;
+    if (state.selectedSegIndices.size < 2) return;
+    deckView.openSpeakerPicker({ mode: "batch", anchorEl: ev.currentTarget });
+  });
   container.querySelector("#rev-merge-segs-btn").addEventListener("click", mergeSelectedSegments);
   container.querySelector("#rev-clear-sel-btn").addEventListener("click", () => clearMultiSelection());
 
@@ -1245,75 +1441,25 @@ export function initReviewView(container, ctx) {
   const decisionGridEl = container.querySelector("#rev-decision-grid");
   decisionGridEl.addEventListener("click", (ev) => {
     if (cmd.isInteractionLocked()) return;
-    if (ev.target.closest("#rev-allspk-select")) {
-      ev.stopPropagation();
-      return;
-    }
     if (state.seedMode) {
       const seedPad = ev.target.closest("[data-seed-action]");
       if (seedPad) setCurrentSeed(seedPad.dataset.seedAction === "keep");
       return;
     }
-    const pickBtn = ev.target.closest("[data-allspk-pick]");
-    if (pickBtn) {
-      ev.preventDefault();
-      deckView.openAllSpkSelectPicker();
-      return;
-    }
-    const confirmBtn = ev.target.closest("[data-allspk-confirm]");
-    if (confirmBtn) {
-      if (ev.detail > 0) confirmBtn.blur();
-      deckView.handleAllSpkConfirmAction();
-      return;
-    }
     const pad = ev.target.closest("[data-label]");
     if (!pad) return;
-    if (isSpeakerAttributionView() && pad.dataset.label !== "partial" && rev(seg())?.label === pad.dataset.label) {
-      clearCurrentDecisionLabel();
-      return;
+    const lbl = pad.dataset.label;
+    if (isSpeakerAttributionView()) {
+      if (lbl === "correct") {
+        deckView.handleAllSpkConfirmAction();
+        return;
+      }
+      if (lbl !== "partial" && rev(seg())?.label === lbl) {
+        clearCurrentDecisionLabel();
+        return;
+      }
     }
-    applyDecision(pad.dataset.label);
-  });
-  decisionGridEl.addEventListener("change", (ev) => {
-    if (cmd.isInteractionLocked()) {
-      deckView.syncDecisionGridState();
-      return;
-    }
-    const sel = ev.target.closest("#rev-allspk-select");
-    if (!sel) return;
-    const targetSpeaker = String(sel.value || "").trim();
-    deckView.clearAllSpkSelectBlur();
-    sel.blur();
-    if (targetSpeaker) actions.assignOrConfirmSpeakerInAllView(targetSpeaker);
-  });
-  decisionGridEl.addEventListener("keydown", (ev) => {
-    const sel = ev.target.closest("#rev-allspk-select");
-    if (!sel) return;
-    if (ev.key === "Escape") {
-      ev.preventDefault();
-      ev.stopPropagation();
-      deckView.releaseAllSpkSelectFocus(sel);
-      return;
-    }
-    if (ev.key === "Enter" && !ev.isComposing && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey) {
-      deckView.scheduleAllSpkSelectBlur(sel);
-    }
-  });
-  decisionGridEl.addEventListener("keyup", (ev) => {
-    const sel = ev.target.closest("#rev-allspk-select");
-    if (!sel) return;
-    if (
-      ev.key === "Escape" ||
-      (ev.key === "Enter" && !ev.isComposing && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey)
-    ) {
-      deckView.releaseAllSpkSelectFocus(sel);
-    }
-  });
-  decisionGridEl.addEventListener("focusin", (ev) => {
-    if (ev.target.closest("#rev-allspk-select")) deckView.clearAllSpkSelectBlur();
-  });
-  decisionGridEl.addEventListener("focusout", (ev) => {
-    if (ev.target.closest("#rev-allspk-select")) deckView.clearAllSpkSelectBlur();
+    applyDecision(lbl);
   });
 
   container.querySelector("#seed-reset-auto-btn").addEventListener("click", resetScopedSeedsToAuto);
@@ -1353,6 +1499,11 @@ export function initReviewView(container, ctx) {
 
   window.addEventListener("keydown", (ev) => {
     if (store.activeView !== "review" || modal.isOpen()) return;
+    if (ev.key === "Escape" && deckView.isSpeakerPickerOpen()) {
+      ev.preventDefault();
+      deckView.closeSpeakerPicker({ restoreFocus: true });
+      return;
+    }
     if (ev.key === "Escape" && ops.isWaveCtxMenuOpen()) {
       ev.preventDefault();
       ops.closeWaveCtxMenu();
@@ -1376,7 +1527,7 @@ export function initReviewView(container, ctx) {
         (!ev.ctrlKey &&
           !ev.metaKey &&
           !ev.altKey &&
-          (["1", "2", "3", "4", "5", "6", "0", "w", "s", "r", " ", "arrowup", "arrowdown", "backspace"].includes(
+          (["1", "2", "3", "4", "5", "6", "0", "w", "s", "r", "m", " ", "arrowup", "arrowdown", "backspace"].includes(
             key
           ) ||
             (!ev.shiftKey && key === "f2") ||
@@ -1434,7 +1585,10 @@ export function initReviewView(container, ctx) {
       }
       if (isSpeakerAttributionView()) {
         if (key === "1") return deckView.handleAllSpkConfirmAction();
-        if (key === "2") return deckView.openAllSpkSelectPicker();
+        if (key === "2") {
+          if (rev(seg())?.label === "wrong") return clearCurrentDecisionLabel();
+          return applyDecision("wrong");
+        }
       }
       applyDecision(numMap[key]);
       return;
@@ -1455,6 +1609,11 @@ export function initReviewView(container, ctx) {
     } else if (key === "r") {
       ev.preventDefault();
       deck.replay();
+    } else if (key === "m" && !ev.shiftKey && !state.seedMode) {
+      ev.preventDefault();
+      if (!ev.repeat && seg()) {
+        deckView.openSpeakerPicker({ mode: "single", anchorEl: container.querySelector("#deck-spk-pill") });
+      }
     } else if (key === "f2" && !ev.shiftKey) {
       ev.preventDefault();
       if (!ev.repeat && state.currentSegIndex >= 0 && seg()) {
@@ -1492,8 +1651,15 @@ export function initReviewView(container, ctx) {
         preserveUndo: true,
         preserveSelection: true,
       });
-      if (mergeInfo.droppedCount > 0) {
-        toast.warn(`有 ${mergeInfo.droppedCount} 句的序号已在后台变更，已保留服务端最新片段`, 4200);
+      if (mergeInfo.ambiguousCount > 0) {
+        toast.warn(
+          `有 ${mergeInfo.ambiguousCount} 句旧标注缺少路径标识且存在同名音频，无法确认身份，已保留服务端最新片段并中止迁移`,
+          5200
+        );
+      }
+      const otherDropped = Math.max(0, (mergeInfo.droppedCount || 0) - (mergeInfo.ambiguousCount || 0));
+      if (otherDropped > 0) {
+        toast.warn(`有 ${otherDropped} 句的序号已在后台变更，已保留服务端最新片段`, 4200);
       }
       if (mergeInfo.hasLocalDirty && !isRegroupPending()) {
         await sync.saveNow(true);
@@ -1508,8 +1674,15 @@ export function initReviewView(container, ctx) {
   }
 
   bus.on("theme:change", () => deck.render());
+  bus.on("bootstrap:updated", () => {
+    state.sttRuntimeUnavailable = false;
+  });
 
   bus.on("settings:change", (prefs) => {
+    state.sttRuntimeUnavailable = false;
+    if (!prefs?.review_show_bottom_transcript && state.bottomTranscriptDirty) {
+      list.commitBottomTranscriptEdit({ scheduleSave: true, rerender: false });
+    }
     container.querySelector("#rev-blind-chk").checked = Boolean(prefs.blind_mode);
     container.querySelector("#rev-autonext-chk").checked = Boolean(prefs.auto_next_on_rate);
     exportPanel.syncExportEdgeControls();
@@ -1617,6 +1790,10 @@ export function initReviewView(container, ctx) {
           const rOk = await sync.flushPendingSave({ drain: true });
           const sOk = await flushSeedSaves();
           if (!rOk || !sOk) return false;
+          if (state.currentBatch && state.detail && !isRegroupPending() && stt.hasPendingAuto()) {
+            await stt.flushPendingAuto({ switchingBatch: true });
+            continue;
+          }
           if (!sync.hasSaveTimer() && !sync.isDirty() && !sync.pendingSaves && !seed.hasPendingSeedSaves()) {
             return true;
           }
@@ -1649,9 +1826,13 @@ export function initReviewView(container, ctx) {
       if (state.inlineEditOrd !== null) {
         list.commitInlineEdit({ scheduleSave: false });
       }
+      if (state.bottomTranscriptDirty) {
+        list.commitBottomTranscriptEdit({ scheduleSave: false });
+      }
       clearActivateSync();
       cancelAudioPrefetch({ clearCache: true });
-      deckView.clearAllSpkSelectBlur();
+      deckView.closeSpeakerPicker();
+      deckView.clearDragReassignState();
       ops.closeWaveCtxMenu();
       deck.cancelDrag?.();
       deck.pause();

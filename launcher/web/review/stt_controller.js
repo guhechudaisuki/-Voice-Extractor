@@ -82,10 +82,15 @@ export function createSttController(svc) {
   const entries = new Map();
   // Terminal SSE replay cache for events arriving during batch/detail loads (S5-v9-4)
   const terminalCache = new Map();
+  // In-flight auto-STT enqueue promises (so batch switches & close flushes wait for /stt responses)
+  const activeAutoRequests = new Set();
 
   let reqSeq = 0;
   let terminalEventSeq = 0;
   let triggerBusy = false;
+  let revisionSyncTimer = null;
+  let revisionSyncInFlight = null;
+  let revisionSyncReschedule = false;
 
   function ensureRecord(key) {
     if (!key) return null;
@@ -535,6 +540,7 @@ export function createSttController(svc) {
   }
 
   function clearAll({ clearTracking = false, clearPendingJobs = clearTracking } = {}) {
+    if (clearTracking) cancelRevisionGapSync();
     for (const [key, rec] of [...entries.entries()]) {
       if (rec.timerId !== null) {
         window.clearTimeout(rec.timerId);
@@ -705,10 +711,15 @@ export function createSttController(svc) {
     if (!job || entries.get(job.segKey)?.job !== job) return false;
     // A batch switch can flush the same job while its timer is waiting for a save.
     if (job.inFlight) return job.inFlight;
-    job.inFlight = dispatchAutoJob(job, options).finally(() => {
+    const tracker = { batchName: job.batchName, promise: null };
+    const promise = dispatchAutoJob(job, options).finally(() => {
       job.inFlight = null;
+      activeAutoRequests.delete(tracker);
     });
-    return job.inFlight;
+    tracker.promise = promise;
+    job.inFlight = promise;
+    activeAutoRequests.add(tracker);
+    return promise;
   }
 
   async function dispatchAutoJob(job, { switchingBatch = false } = {}) {
@@ -743,8 +754,8 @@ export function createSttController(svc) {
         recAfter?.startToken !== reqToken ||
         (liveOrdKey && entries.get(liveOrdKey)?.startToken !== reqToken);
 
-      if (res?.needs_install) {
-        clearActiveEditByToken(activeKey, reqToken);
+      if (res?.needs_install || res?.reason === "stt_unavailable") {
+        if (!isRaw) clearActiveEditByToken(activeKey, reqToken);
         return false;
       }
       if (settledEarly || switchingBatch) return true;
@@ -832,10 +843,27 @@ export function createSttController(svc) {
     scheduleDebouncedJob(seg, "raw", delayMs);
   }
 
+  function hasPendingAuto(batchName = state.currentBatch) {
+    if (!batchName) return false;
+    for (const rec of entries.values()) {
+      if (rec.job && rec.job.batchName === batchName) return true;
+    }
+    for (const req of activeAutoRequests) {
+      if (req.batchName === batchName) return true;
+    }
+    return false;
+  }
+
   async function flushPendingAuto({ switchingBatch = false } = {}) {
     if (!state.currentBatch || !state.detail || svc.isRegroupPending()) return [];
     const batchName = state.currentBatch;
+    const pendingPromises = new Set();
     const jobs = [];
+    for (const req of activeAutoRequests) {
+      if (req.batchName === batchName && req.promise) {
+        pendingPromises.add(req.promise);
+      }
+    }
     for (const [key, rec] of [...entries.entries()]) {
       if (rec.timerId !== null) {
         window.clearTimeout(rec.timerId);
@@ -850,8 +878,11 @@ export function createSttController(svc) {
       }
       syncRecord(key, rec);
     }
-    if (!jobs.length) return [];
-    return await Promise.allSettled(jobs.map((job) => runAutoJob(job, { switchingBatch })));
+    for (const job of jobs) {
+      pendingPromises.add(runAutoJob(job, { switchingBatch }));
+    }
+    if (!pendingPromises.size) return [];
+    return await Promise.allSettled([...pendingPromises]);
   }
 
   function computeSttNeed() {
@@ -1249,6 +1280,61 @@ export function createSttController(svc) {
     return true;
   }
 
+  function cancelRevisionGapSync() {
+    if (revisionSyncTimer !== null) {
+      window.clearTimeout(revisionSyncTimer);
+      revisionSyncTimer = null;
+    }
+    revisionSyncReschedule = false;
+  }
+
+  function scheduleRevisionGapSync(targetBatch = state.currentBatch) {
+    const batchName = String(targetBatch || "").trim();
+    if (!batchName || state.currentBatch !== batchName || !state.detail) return;
+    if (typeof svc.reloadAndMergeCurrentBatch !== "function") return;
+    if (revisionSyncInFlight) {
+      revisionSyncReschedule = true;
+      return;
+    }
+    if (revisionSyncTimer !== null) return;
+    revisionSyncTimer = window.setTimeout(() => {
+      revisionSyncTimer = null;
+      if (state.currentBatch !== batchName || !state.detail) return;
+      if (state.batchSwitching || state.segmentOpBusy) return;
+      const run = Promise.resolve(svc.reloadAndMergeCurrentBatch())
+        .catch(() => false)
+        .finally(() => {
+          if (revisionSyncInFlight === run) revisionSyncInFlight = null;
+          if (revisionSyncReschedule) {
+            revisionSyncReschedule = false;
+            if (state.currentBatch === batchName && !state.batchSwitching && !state.segmentOpBusy) {
+              scheduleRevisionGapSync(batchName);
+            }
+          }
+        });
+      revisionSyncInFlight = run;
+    }, 120);
+  }
+
+  // 单句 STT 事件仅在应用了该句更新且版本号严格 +1 时推进本地基线；
+  // 遇到跳跃或 cancelled 时保留旧基线并触发防抖整批同步，防止跳过其他窗口的保存。
+  function reconcileEventRevision(ev, { applied = false, cancelled = false } = {}) {
+    if (!ev || !Object.prototype.hasOwnProperty.call(ev, "review_revision")) return;
+    const evRev = svc.sync.normalizeRevision(ev.review_revision);
+    if (evRev === null) return;
+    const curRev = svc.sync.revision;
+    if (applied && !cancelled && curRev !== null && evRev === curRev + 1) {
+      svc.sync.setRevision(evRev, { monotonic: true });
+      return;
+    }
+    const shouldSync = cancelled
+      ? curRev === null || evRev > curRev
+      : curRev === null || evRev > curRev + 1 || (!applied && evRev > curRev);
+    if (shouldSync) {
+      scheduleRevisionGapSync(ev.batch || state.currentBatch);
+    }
+  }
+
   function applyEditSttPayload(seg, ev, targetField, localSig, eventSig, { monotonicRevision = false } = {}) {
     const ordStr = String(seg.ordinal);
     const nextText = String(ev.text || "");
@@ -1275,9 +1361,7 @@ export function createSttController(svc) {
           sameSttSig
       );
       if (alreadyApplied) {
-        if (Object.prototype.hasOwnProperty.call(ev, "review_revision")) {
-          svc.sync.setRevision(ev.review_revision, { monotonic: true });
-        }
+        reconcileEventRevision(ev, { applied: true });
         return state.reviews[ordStr];
       }
     }
@@ -1303,9 +1387,7 @@ export function createSttController(svc) {
     if (state.detail?.reviews && typeof state.detail.reviews === "object") {
       state.detail.reviews[ordStr] = JSON.parse(JSON.stringify(rev));
     }
-    if (Object.prototype.hasOwnProperty.call(ev, "review_revision")) {
-      svc.sync.setRevision(ev.review_revision, { monotonic: monotonicRevision });
-    }
+    reconcileEventRevision(ev, { applied: true });
     return rev;
   }
 
@@ -1334,9 +1416,7 @@ export function createSttController(svc) {
         clearRecentEmpty: !monotonicRevision,
       });
     }
-    if (Object.prototype.hasOwnProperty.call(ev, "review_revision")) {
-      svc.sync.setRevision(ev.review_revision, { monotonic: monotonicRevision });
-    }
+    reconcileEventRevision(ev, { applied: true });
   }
 
   function hasNewerPendingEdit(rec, eventSig, isEditField) {
@@ -1389,10 +1469,13 @@ export function createSttController(svc) {
     }
     if (terminalCache.size === 0) return;
     const now = Date.now();
+    const detailRev = svc.sync.normalizeRevision(detail.review_revision);
     for (const [k, cached] of [...terminalCache.entries()]) {
+      const evRev = svc.sync.normalizeRevision(cached.ev?.review_revision);
       if (
         now - cached.ts > RECENT_CACHE_TTL_MS ||
         (cached.batch || cached.ev?.batch) !== detail.name ||
+        (cached.ev.status !== "running" && detailRev !== null && evRev !== null && evRev <= detailRev) ||
         (cached.ev.status !== "running" && reqStartTermSeq !== null &&
           cached.terminalSeq != null && cached.terminalSeq <= reqStartTermSeq)
       ) {
@@ -1435,13 +1518,19 @@ export function createSttController(svc) {
             const isManualCached = Boolean(cached.manualTrigger) || cached.ev.auto === false;
             if (!blockedByLocalManual && !(!isManualCached && hasSavedManualEditText(srvRev))) {
               applyEditSttPayload(s, cached.ev, targetField, localSig, eventSig, { monotonicRevision: true });
+            } else {
+              reconcileEventRevision(cached.ev, { applied: false });
             }
             s.stt_pending = false;
-          } else if (!localSig) {
-            s.stt_pending = false;
+          } else {
+            reconcileEventRevision(cached.ev, { applied: false });
+            if (!localSig) s.stt_pending = false;
           }
         } else if (cached.ev.status === "cancelled" || cached.ev.status === "error") {
           s.stt_pending = false;
+          if (cached.ev.status === "cancelled") {
+            reconcileEventRevision(cached.ev, { applied: false, cancelled: true });
+          }
         }
       } else if (cached.ev.status === "running" && !s.text) {
         s.stt_pending = true;
@@ -1449,9 +1538,14 @@ export function createSttController(svc) {
         s.stt_pending = false;
         if (!blockedByLocalManual) {
           applyRawSttPayload(s, cached.ev, { allowClearOverrides: true, monotonicRevision: true });
+        } else {
+          reconcileEventRevision(cached.ev, { applied: false });
         }
       } else if (cached.ev.status === "error" || cached.ev.status === "cancelled") {
         s.stt_pending = false;
+        if (cached.ev.status === "cancelled") {
+          reconcileEventRevision(cached.ev, { applied: false, cancelled: true });
+        }
       }
       terminalCache.delete(k);
     }
@@ -1514,7 +1608,7 @@ export function createSttController(svc) {
       if (ev.status === "cancelled") {
         deleteCachedForSeg(seg, seg.ordinal, evKey);
         seg.stt_pending = false;
-        if (Object.prototype.hasOwnProperty.call(ev, "review_revision")) svc.sync.setRevision(ev.review_revision);
+        reconcileEventRevision(ev, { applied: false, cancelled: true });
         return finishLiveEventUi(isCurrent, !svc.sync.hasSaveTimer() ? "" : null, "就绪");
       }
 
@@ -1522,6 +1616,7 @@ export function createSttController(svc) {
         seg.stt_pending = false;
 
         if (!sigMatches) {
+          reconcileEventRevision(ev, { applied: false });
           return finishLiveEventUi(isCurrent, !svc.sync.hasSaveTimer() ? "" : null, "就绪");
         }
 
@@ -1539,6 +1634,7 @@ export function createSttController(svc) {
 
         if (userEditedSinceRequest || hasSavedManual) {
           cacheTerminalEvent(ev, { blockedManual: true });
+          reconcileEventRevision(ev, { applied: false });
           svc.list.renderVirtualRows();
           if (userEditedSinceRequest && !svc.sync.hasSaveTimer()) {
             svc.sync.scheduleSave(150);
@@ -1575,7 +1671,7 @@ export function createSttController(svc) {
     if (ev.status === "cancelled") {
       deleteCachedForSeg(seg, seg.ordinal, evKey);
       seg.stt_pending = false;
-      if (Object.prototype.hasOwnProperty.call(ev, "review_revision")) svc.sync.setRevision(ev.review_revision);
+      reconcileEventRevision(ev, { applied: false, cancelled: true });
       return finishLiveEventUi(isCurrent, !svc.sync.hasSaveTimer() ? "" : null, "就绪");
     }
 
@@ -1641,6 +1737,7 @@ export function createSttController(svc) {
     scheduleAutoEdit,
     scheduleAutoRawIfEmpty,
     rescheduleStalledAutoJobs,
+    hasPendingAuto,
     flushPendingAuto,
     triggerBatchStt,
     handleToolbarClick,

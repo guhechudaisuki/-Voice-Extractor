@@ -186,11 +186,23 @@ class ReviewMarkup extends Control {
   }
   matches(selector) {
     if (selector.startsWith("#")) return this.id === selector.slice(1);
-    const match = /^(\w*)\.([\w-]+)(\[data-seg-idx(?:="(\d+)")?\])?$/.exec(selector);
-    if (!match) return false;
-    const [, tag, cls, hasIndex, index] = match;
-    return (!tag || tag.toUpperCase() === this.tagName) && this.classList.contains(cls) &&
-      (!hasIndex || (this.dataset.segIdx != null && (index == null || this.dataset.segIdx === index)));
+    const attrOnly = /^\[data-([\w-]+)(?:="([^"]*)")?\]$/.exec(selector);
+    if (attrOnly) {
+      const key = attrOnly[1].replace(/-(\w)/g, (_, c) => c.toUpperCase());
+      return this.dataset[key] != null && (attrOnly[2] == null || this.dataset[key] === attrOnly[2]);
+    }
+    const multiClass = /^(\w*)((?:\.[\w-]+)+)(?:\[data-([\w-]+)(?:="([^"]*)")?\])?$/.exec(selector);
+    if (!multiClass) return false;
+    const [, tag, classesRaw, dataAttr, dataVal] = multiClass;
+    if (tag && tag.toUpperCase() !== this.tagName) return false;
+    for (const cls of classesRaw.split(".").filter(Boolean)) {
+      if (!this.classList.contains(cls)) return false;
+    }
+    if (dataAttr) {
+      const key = dataAttr.replace(/-(\w)/g, (_, c) => c.toUpperCase());
+      return this.dataset[key] != null && (dataVal == null || this.dataset[key] === dataVal);
+    }
+    return true;
   }
   closest(selector) {
     for (let el = this; el; el = el.parentElement) if (el.matches(selector)) return el;
@@ -353,7 +365,7 @@ Object.assign(WaveformDeck.prototype, {
 const reviewUrl = moduleUrl("review.js", [
   ['"./waveform.js"', JSON.stringify(waveUrl)],
   ["    saveReview: () => {",
-    "    state, deck, stt, sync, loadBatchDetail, _applyBatchDetail, _renderVirtualRows, selectSegment, stepSegment, applyDecision, undoLast,\n" +
+    "    state, deck, stt, sync, deckView, actions, list, ops, seed, loadBatchDetail, _applyBatchDetail, _renderVirtualRows, selectSegment, stepSegment, applyDecision, undoLast,\n" +
     "    splitCurrentSegment, _selectedSegmentsCrossSpeakers, triggerBatchStt, setCurrentSeed, flushSeedSaves, exportSelectedSeeds,\n" +
     "    openLlmCorrectionModal, openCorpusMergeModal,\n    saveReview: () => {"],
 ]);
@@ -607,7 +619,7 @@ await check("双击仅替换台词预览，编辑时屏蔽审听热键，Enter �
   await tick();
   const [saved] = h.requests(reviewPost);
   assert.deepEqual(saved.manual_text_ordinals, [1]);
-  assert.deepEqual(saved.reviews[1], { ...original, revised_text: "校对 <A> & B" });
+  assert.deepEqual(saved.reviews[1], { ...original, audio_rel: "1.wav", revised_text: "校对 <A> & B" });
 
   const next = await h.beginEdit();
   assert.equal(next.value, "校对 <A> & B");
@@ -1133,16 +1145,16 @@ await check("撤销标签保留边界自动稿，只有恢复不同的人工台�
   assert.equal(manual.reviews[1].boundary_stt_auto, undefined);
 });
 
-await check("导出种子同步标注版本和选种，撤销首次改词遇到 409 仍保留删除操作", async () => {
+await check("导出种子不推进标注版本仅同步选种，撤销首次改词遇到 409 仍保留删除操作", async () => {
   const h = review();
-  const original = { ordinal: 1, filename: "1.wav", label: "correct" };
+  const original = { ordinal: 1, filename: "1.wav", audio_rel: "1.wav", label: "correct" };
   h._applyBatchDetail({ ...h.state.detail, reviews: { 1: original }, review_revision: 4 },
     { keepSpeaker: true, keepOrdinal: 1 });
   h.routes.set("POST /api/batches/A/speakers/export-seeds", () => ({
-    count: 3, review_revision: 5, seed_overrides: { 1: true },
+    count: 3, seed_revision: 5, review_revision: 5, seed_overrides: { 1: true },
   }));
   await h.exportSelectedSeeds();
-  assert.equal(h.state.reviewRevision, 5);
+  assert.equal(h.state.reviewRevision, 4);
   assert.deepEqual(h.state.seedOverrides, { 1: true });
   assert.deepEqual(h.state.detail.seed_overrides, { 1: true });
 
@@ -1165,7 +1177,7 @@ await check("导出种子同步标注版本和选种，撤销首次改词遇到 
   } });
   await undo;
   const posts = h.requests(reviewPost);
-  assert.deepEqual(posts.map((p) => p.base_revision), [5, 6, 7]);
+  assert.deepEqual(posts.map((p) => p.base_revision), [4, 6, 7]);
   for (const post of posts.slice(1)) {
     assert.deepEqual(post.manual_text_ordinals, [1]);
     assert.deepEqual(post.reviews[1], original);
@@ -1268,7 +1280,7 @@ await check("S5-v8-4 行内编辑未改字时同步后台 LLM 纠偏，Escape �
 
 await check("后台 LLM 纠偏、防抖保存和 SSE 重连保留行内草稿，只有 Enter 才提交新词", async () => {
   const h = review();
-  const original = { ordinal: 2, filename: "2.wav", label: "correct", revised_text: "已保存台词" };
+  const original = { ordinal: 2, filename: "2.wav", audio_rel: "2.wav", label: "correct", revised_text: "已保存台词" };
   h._applyBatchDetail({ ...h.state.detail, reviews: { 2: { ...original } }, review_revision: 1 },
     { keepSpeaker: true, keepOrdinal: 2 });
   h.routes.set("POST /api/batches/A/llm-correct", () => ({ started: true, batch: "A", job_id: "background" }));
@@ -1496,7 +1508,7 @@ await check("S5-v9-1 无编辑签名的切分新句确认后仍在识别，拦�
   await h.splitCurrentSegment();
   await h.applyDecision("correct");
   assert.equal(h.state.detail.segments[0].stt_pending, true);
-  assert.deepEqual(h.state.reviews[1], { ordinal: 1, filename: "1.wav", label: "correct" });
+  assert.deepEqual(h.state.reviews[1], { ordinal: 1, filename: "1.wav", audio_rel: "1.wav", label: "correct" });
 
   const endpoint = "POST /api/batches/A/export";
   const dialog = "POST /api/dialog/save-file";
@@ -2074,7 +2086,7 @@ await check("单击重识当前句，Alt 只补缺词，Alt+Shift 重识全部�
 
 await check("全部人物视图清空错词后取消确认，保存仍保留显式空台词", async () => {
   const h = reviewWithShortcuts();
-  const confirmed = { ordinal: 1, filename: "1.wav", label: "correct" };
+  const confirmed = { ordinal: 1, filename: "1.wav", audio_rel: "1.wav", label: "correct" };
   h.state.detail.segments[0].text = "原始错词";
   h._applyBatchDetail({ ...h.state.detail, reviews: { 1: confirmed } }, { keepOrdinal: 1 });
   assert.equal(h.state.speakerFilterMode, "all");
@@ -2084,7 +2096,7 @@ await check("全部人物视图清空错词后取消确认，保存仍保留显�
   assert.deepEqual(h.requests(reviewPost)[0].reviews[1], { ...confirmed, revised_text: "" });
   h.keydown({ key: "1", preventDefault() {} });
   await h.$("exp-save-review-btn").fire("click");
-  const draft = { ordinal: 1, filename: "1.wav", revised_text: "" };
+  const draft = { ordinal: 1, filename: "1.wav", audio_rel: "1.wav", revised_text: "" };
   assert.deepEqual(h.state.reviews[1], draft);
   assert.deepEqual(h.requests(reviewPost)[1].reviews[1], draft);
   assert.equal(h.preview(), "(无文本)");
@@ -2150,7 +2162,7 @@ await check("改变句子边界后旧人工稿失效并重识，Ctrl+Z 同时恢
   const trimmed = h.requests(reviewPost).at(-1);
   assert.deepEqual(trimmed.manual_text_ordinals, []);
   assert.deepEqual(trimmed.reviews[1], {
-    ordinal: 1, filename: "1.wav", boundary_adjust: { left_delta: .3, right_delta: 0 },
+    ordinal: 1, filename: "1.wav", audio_rel: "1.wav", boundary_adjust: { left_delta: .3, right_delta: 0 },
   });
   assert.deepEqual(h.requests(endpoint), [{ scope: "current", ordinal: 1, auto: true }]);
   h.ctx.bus.emit("segment_stt", {
@@ -2513,7 +2525,7 @@ await check("部分混入重置边界时保留红区，清空过期自动稿和�
   await h.$("tp-reset-bounds").fire("click");
   await tick();
   assert.deepEqual(h.state.reviews[1], {
-    ordinal: 1, filename: "1.wav", label: "partial", partial_intervals: [[2, 3]],
+    ordinal: 1, filename: "1.wav", audio_rel: "1.wav", label: "partial", partial_intervals: [[2, 3]],
     partial_text: "",
   });
   assert.equal(h.stt.pendingJobCount, 1);
@@ -2569,7 +2581,7 @@ await check("改边界清旧自动台词，离页立即保存和补跑，先到�
   start.resolve({ started: true, queued: 1, ordinals: [1] });
   await tick();
   assert.equal(seg.stt_pending, false);
-  assert.equal(h.state.reviewRevision, 2);
+  assert.equal(h.state.reviewRevision, 1);
   assert.equal(h.stt.activePendingCount, 0);
   assert.equal(h.stt.startingCount, 0);
 });
@@ -2636,9 +2648,9 @@ await check("恢复推荐先等标注落盘，按两次保存返回的自动推�
   assert.deepEqual(h.requests(seeds), [{ seed_overrides: { 1: null, 2: null, 3: null } }]);
   assert.deepEqual(segments.map((s) => s.seed_auto), [false, true, false, true]);
   assert.deepEqual(segments.map((s) => s.is_seed), [false, true, false, false]);
-  reset.resolve({ review_revision: 6, auto_seed_ordinals: [2, 3, 4] });
+  reset.resolve({ seed_revision: 6, review_revision: 6, auto_seed_ordinals: [2, 3, 4] });
   await pending;
-  assert.equal(h.state.reviewRevision, 6);
+  assert.equal(h.state.reviewRevision, 5);
   assert.deepEqual(h.state.seedOverrides, { 4: false });
   assert.deepEqual(segments.map((s) => s.seed_auto), [false, true, true, true]);
   assert.deepEqual(segments.map((s) => s.is_seed), [false, true, true, false]);
@@ -2693,9 +2705,9 @@ await check("P2-37/38/P2-4 取消选种绑定原音频且只前进一条，导�
   await tick();
   assert.equal(h.requests(reviewPost).length, 2);
   assert.deepEqual(h.requests(endpoint), []);
-  seed.resolve({ review_revision: 5 });
+  seed.resolve({ seed_revision: 5, review_revision: 5 });
   await retry;
-  assert.equal(h.state.reviewRevision, 5);
+  assert.equal(h.state.reviewRevision, null);
   assert.deepEqual(h.requests(endpoint), [
     { speaker_label: "Alice", speaker_name: "Alice", ordinals: [2, 3] },
   ]);
@@ -3898,6 +3910,1005 @@ await check("Batch 4B：移除已下线的双路合流追加校验开关，旧�
   settings.ctx.bus.emit("settings:change", settings.ctx.store.settings);
   assert.equal(settings.root.nodes.has("#set-branch"), false);
   assert.equal(settings.$("set-overlap").checked, false);
+});
+
+await check("Package 1 P0-1：标注项写入 audio_rel，409 冲突严格按完整路径防跨人物同名串写并拦截缺失 audio_rel 的同名旧条目", async () => {
+  const h = review();
+  const makeSeg = (ordinal, speaker, rel) => ({
+    ordinal, filename: "001.wav", relative: rel, path: "A/" + rel, audio_file: "A/" + rel,
+    duration: 3, text: speaker + "台词", speaker_label: speaker, row: { audio_file: rel },
+    is_seed: true, seed_auto: true,
+  });
+  const aliceSeg = makeSeg(1, "Alice", "speakers/Alice/001.wav");
+  const bobSeg = makeSeg(2, "Bob", "speakers/Bob/001.wav");
+  h._applyBatchDetail({
+    ...h.state.detail,
+    review_revision: 1,
+    speakers: [{ speaker_label: "Alice" }, { speaker_label: "Bob" }],
+    segments: [aliceSeg, bobSeg],
+    reviews: {},
+  }, { keepOrdinal: 1 });
+
+  h.ctx.store.settings.auto_next_on_rate = false;
+  await h.applyDecision("correct");
+  assert.equal(h.state.reviews[1].audio_rel, "speakers/Alice/001.wav");
+
+  // 场景 A：409 时服务端 #1 已变为 speakers/Bob/001.wav（同名 001.wav），严格按 audio_rel 拒绝串写
+  const bobServerRev = { ordinal: 1, filename: "001.wav", audio_rel: "speakers/Bob/001.wav", label: "wrong" };
+  h.routes.set("GET /api/batches/A", () => ({
+    ...h.state.detail,
+    review_revision: 2,
+    segments: [{ ...bobSeg, ordinal: 1 }, { ...aliceSeg, ordinal: 2 }],
+    reviews: { 1: bobServerRev },
+  }));
+  h.routes.set(reviewPost, ({ base_revision }) => {
+    if (base_revision === 1) throw Object.assign(new Error("标注版本冲突"), { status: 409, code: "review_conflict" });
+    return { review_revision: 3 };
+  });
+  const saveResA = await h.sync.saveNow(true);
+  assert.equal(saveResA, false);
+  assert.equal(h.requests(reviewPost).length, 1);
+  assert.deepEqual(h.state.reviews[1], bobServerRev);
+  assert.ok(h.messages.some((m) => m.level === "warn" && /后台变更/.test(m.message)));
+
+  // 场景 B：旧条目缺少 audio_rel 且同批次存在多目录同名 001.wav -> 身份不可确认，安全提示并中止错误迁移
+  const hLegacy = review();
+  hLegacy._applyBatchDetail({
+    ...hLegacy.state.detail,
+    review_revision: 1,
+    speakers: [{ speaker_label: "Alice" }, { speaker_label: "Bob" }],
+    segments: [aliceSeg, bobSeg],
+    reviews: { 1: { ordinal: 1, filename: "001.wav", label: "skip" } },
+  }, { keepOrdinal: 1 });
+  hLegacy.state.reviews[1] = { ordinal: 1, filename: "001.wav", label: "correct" };
+  hLegacy.sync.markDirty(1);
+  const srvRev = { ordinal: 1, filename: "001.wav", audio_rel: "speakers/Bob/001.wav", label: "wrong" };
+  hLegacy.routes.set("GET /api/batches/A", () => ({
+    ...hLegacy.state.detail,
+    review_revision: 2,
+    segments: [{ ...bobSeg, ordinal: 1 }, { ...aliceSeg, ordinal: 2 }],
+    reviews: { 1: srvRev },
+  }));
+  hLegacy.routes.set(reviewPost, () => {
+    throw Object.assign(new Error("标注版本冲突"), { status: 409, code: "review_conflict" });
+  });
+  const saveResB = await hLegacy.sync.saveNow(true);
+  assert.equal(saveResB, false);
+  assert.equal(hLegacy.requests(reviewPost).length, 1);
+  assert.deepEqual(hLegacy.state.reviews[1], srvRev);
+  assert.ok(hLegacy.messages.some((m) => m.level === "warn" && /缺少路径标识/.test(m.message)));
+});
+
+await check("Package 1 P1-2：改短边界且无可用 STT（前置识别或后端返回 stt_unavailable）时保留人工草稿并警告提示", async () => {
+  // 场景 A：后端动态返回 reason: "stt_unavailable" -> 恢复原人工校对稿并提示待复核
+  const h = review();
+  const sttEp = "POST /api/batches/A/stt";
+  h.routes.set(sttEp, () => ({ started: false, queued: 0, ordinals: [], reason: "stt_unavailable" }));
+  await h.edit("手工精修台词");
+  await h.$("exp-save-review-btn").fire("click");
+  const run = scheduleBoundaryStt(h, 0.3);
+  await run();
+  assert.equal(h.state.reviews[1].revised_text, "手工精修台词");
+  assert.equal(h.state.reviews[1].boundary_stt_auto, undefined);
+  assert.ok(h.sync.hasManualText(1));
+  assert.ok(h.messages.some((m) => m.level === "warn" && /无可用语音识别引擎/.test(m.message)));
+
+  // 场景 B：bootstrap 已知无可用 ASR 模型 -> 调整边界时绝不清空人工稿，也不再发无效自动 STT
+  const hPre = review();
+  hPre.ctx.store.bootstrap = { inspection: { asr_models: [{ id: "whisper_turbo", engine: "whisper", ready: false }] } };
+  hPre.routes.set(sttEp, () => assert.fail("已知无可用 STT 时不应自动请求 /stt"));
+  await hPre.edit("离线手工稿");
+  await hPre.$("exp-save-review-btn").fire("click");
+  hPre.deck.callbacks.onBoundaryChange(0.25, -0.1);
+  assert.equal(hPre.state.reviews[1].revised_text, "离线手工稿");
+  assert.deepEqual(hPre.requests(sttEp), []);
+  assert.ok(hPre.messages.some((m) => m.level === "warn" && /保留原人工校对稿/.test(m.message)));
+});
+
+await check("Package 1 P0-4：结构编辑与撤销携带 expected_structure_revision，遇 409 review_conflict 提示并自动刷新批次详情", async () => {
+  const h = review();
+  h._applyBatchDetail({ ...h.state.detail, structure_revision: "struct-v1", review_revision: 1 }, { keepSpeaker: true, keepOrdinal: 1 });
+  Object.assign(h.deck, { duration: 3, _playheadSec: 1.5, spanSelect: [0.5, 1.2] });
+
+  const splitEp = "POST /api/batches/A/segments/split";
+  const mergeEp = "POST /api/batches/A/segments/merge";
+  const exciseEp = "POST /api/batches/A/segments/excise";
+  const createEp = "POST /api/batches/A/segments/create";
+  const reassignEp = "POST /api/batches/A/segments/reassign";
+  const renameEp = "POST /api/batches/A/speakers/rename";
+  const spkMergeEp = "POST /api/batches/A/speakers/merge";
+  const undoEp = "POST /api/batches/A/undo-edit";
+
+  // 1) split 携带 expected_structure_revision 且遇 409 review_conflict 时自动刷新详情到 struct-v2
+  h.routes.set(splitEp, () => {
+    throw Object.assign(new Error("结构已变化"), { status: 409, code: "review_conflict" });
+  });
+  h.routes.set("GET /api/batches/A", () => ({
+    ...h.state.detail,
+    structure_revision: "struct-v2",
+    review_revision: 2,
+  }));
+  await h.splitCurrentSegment();
+  assert.equal(h.requests(splitEp)[0].expected_structure_revision, "struct-v1");
+  assert.equal(h.requests("GET /api/batches/A").length, 1);
+  assert.equal(h.state.detail.structure_revision, "struct-v2");
+  assert.ok(h.messages.some((m) => m.level === "warn" && /结构已在后台变化/.test(m.message)));
+
+  // 2) merge / excise / create / reassign / rename / speaker-merge / undo-edit 均携带最新 expected_structure_revision
+  h.routes.set(mergeEp, () => ({ merged_ordinal: 1, op_id: "op-m", detail: { ...h.state.detail, structure_revision: "struct-v3" } }));
+  h.state.selectedSegIndices = new Set([0, 1]);
+  await h.ops.mergeSelectedSegments();
+  assert.equal(h.requests(mergeEp)[0].expected_structure_revision, "struct-v2");
+
+  h.routes.set(createEp, () => ({ created_ordinal: 1, op_id: "op-c", detail: { ...h.state.detail, structure_revision: "struct-v4" } }));
+  h.deck.spanSelect = [0.2, 1.0];
+  await h.ops.createSegmentFromSpan();
+  assert.equal(h.requests(createEp)[0].expected_structure_revision, "struct-v3");
+
+  h.routes.set(exciseEp, () => ({ ordinal: 1, duration: 2.2, op_id: "op-e", detail: { ...h.state.detail, structure_revision: "struct-v5" } }));
+  h.deck.spanSelect = [0.2, 0.8];
+  await h.ops.exciseSelectedSpan();
+  assert.equal(h.requests(exciseEp)[0].expected_structure_revision, "struct-v4");
+
+  h.routes.set(reassignEp, () => ({ op_id: "op-r", detail: { ...h.state.detail, structure_revision: "struct-v6" } }));
+  await h.actions.reassignSegmentsToSpeaker([1], "Empty");
+  assert.equal(h.requests(reassignEp)[0].expected_structure_revision, "struct-v5");
+
+  h.ctx.modal.prompt = async () => "AliceRenamed";
+  h.routes.set(renameEp, () => ({
+    renamed_to: "AliceRenamed",
+    op_id: "op-ren",
+    detail: {
+      ...h.state.detail,
+      structure_revision: "struct-v7",
+      speakers: [{ speaker_label: "AliceRenamed" }, { speaker_label: "Empty" }],
+      segments: h.state.detail.segments.map((s) => ({ ...s, speaker_label: "AliceRenamed" })),
+    },
+  }));
+  await h.seed.renameActiveSpeaker();
+  assert.equal(h.requests(renameEp)[0].expected_structure_revision, "struct-v6");
+
+  h.routes.set(spkMergeEp, () => ({
+    op_id: "op-sm",
+    detail: { ...h.state.detail, structure_revision: "struct-v8" },
+  }));
+  await h.seed.mergeActiveSpeaker();
+  const spkMergeHandle = h.ctx.modal.handle;
+  spkMergeHandle.body.querySelector("#spk-merge-target").value = "Empty";
+  await h.ctx.modal.options.footerButtons.at(-1).onClick(spkMergeHandle);
+  assert.equal(h.requests(spkMergeEp)[0].expected_structure_revision, "struct-v7");
+
+  h.routes.set(undoEp, () => {
+    throw Object.assign(new Error("结构版本冲突"), { status: 409, code: "review_conflict" });
+  });
+  h.routes.set("GET /api/batches/A", () => ({
+    ...h.state.detail,
+    structure_revision: "struct-v9",
+    structure_undo_ids: [],
+  }));
+  await h.undoLast();
+  assert.equal(h.requests(undoEp)[0].expected_structure_revision, "struct-v8");
+  assert.equal(h.state.detail.structure_revision, "struct-v9");
+});
+
+await check("Package 1 P1-3：合批导出检查所有选中批次（含非当前批次）的在途 STT，并妥善呈现后端 409 BusyError", async () => {
+  const h = review();
+  h.routes.set("GET /api/batches", () => [
+    { name: "A", accepted_count: 3, stt_pending: false },
+    { name: "B", accepted_count: 2 },
+    { name: "C", accepted_count: 2, stt_pending: true },
+  ]);
+  h.routes.set("GET /api/batches/B", () => ({
+    name: "B",
+    speakers: [],
+    reviews: {},
+    segments: [{ ordinal: 1, filename: "b1.wav", view: "A", stt_pending: true, row: { accepted: true } }],
+  }));
+  await h.openCorpusMergeModal();
+  const { handle, options } = h.ctx.modal;
+  const submit = options.footerButtons.find((btn) => btn.onClick);
+  const selected = { checked: true, dataset: { mergeKind: "batch", batch: "B" } };
+  handle.body.querySelector("#cm-batch-list").querySelectorAll = (sel) =>
+    sel === 'input[type="checkbox"]:checked' ? [selected] : [];
+
+  // 非当前批次 B 的详情中含 stt_pending 片段 -> 拦截，不弹保存框
+  await submit.onClick(handle);
+  assert.equal(h.requests("GET /api/batches/B").length, 1);
+  assert.deepEqual(h.requests("POST /api/dialog/save-file"), []);
+  assert.ok(h.messages.some((m) => m.level === "warn" && /B.*自动识别台词/.test(m.message)));
+
+  // 非当前批次 C 的 summary 标明 stt_pending: true -> 直接拦截，不需额外 GET
+  selected.dataset = { mergeKind: "batch", batch: "C" };
+  await submit.onClick(handle);
+  assert.deepEqual(h.requests("POST /api/dialog/save-file"), []);
+  assert.ok(h.messages.some((m) => m.level === "warn" && /C.*自动识别台词/.test(m.message)));
+
+  // 后端返回 409 BusyError -> 解除忙状态并以 warn 清晰展示后端消息
+  h.routes.set("GET /api/batches/B", () => ({
+    name: "B",
+    speakers: [],
+    reviews: {},
+    segments: [{ ordinal: 1, filename: "b1.wav", view: "A", stt_pending: false, row: { accepted: true } }],
+  }));
+  h.routes.set("POST /api/dialog/save-file", () => "C:/merged.zip");
+  h.routes.set("POST /api/corpus/merge", () => {
+    throw Object.assign(new Error("批次 B 正在进行语音识别，请稍后再合并"), { status: 409 });
+  });
+  selected.dataset = { mergeKind: "batch", batch: "B" };
+  await submit.onClick(handle);
+  assert.equal(h.state.exportBusy, false);
+  assert.ok(h.messages.some((m) => m.level === "warn" && /批次 B 正在进行语音识别/.test(m.message)));
+});
+
+await check("Package 1 P2-3：更新重启与切换运行库重启前统一调用 flushBeforeClose，保存失败时中止自动重启", async () => {
+  const makeModalHarness = (flushResult) => {
+    const h = harness();
+    const baseModal = modalHost();
+    const origOpen = baseModal.open.bind(baseModal);
+    baseModal.open = (options) => {
+      const handle = origOpen(options);
+      handle.body = new ReviewMarkup("div");
+      handle.body.innerHTML = options.bodyHtml || "";
+      handle.footer = new ReviewMarkup("div");
+      return handle;
+    };
+    let flushCalls = 0;
+    h.ctx.modal = baseModal;
+    h.ctx.store.controllers = {
+      review: {
+        flushBeforeClose: async () => {
+          flushCalls += 1;
+          return flushResult;
+        },
+      },
+    };
+    return { ...h, getFlushCalls: () => flushCalls };
+  };
+
+  // 1) 更新弹窗「下载更新并重启」：flushBeforeClose 失败 -> 中止，不发 /api/updates/apply
+  const hUpdFail = makeModalHarness(false);
+  hUpdFail.routes.set("GET /api/updates/check", () => ({
+    has_update: true, has_code_update: true, is_newer_version: true,
+    current_version: "1.4.0", remote_version: "1.5.0", download_size: "100 KB",
+    changed_files: [{ path: "launcher/web/app.js", action: "modify" }], removed_files: [], changelog: [],
+  }));
+  hUpdFail.routes.set("POST /api/updates/apply", () => ({ started: true }));
+  await openUpdaterModal(hUpdFail.ctx);
+  await hUpdFail.ctx.modal.handle.footer.children.at(-1).fire("click");
+  assert.equal(hUpdFail.getFlushCalls(), 1);
+  assert.deepEqual(hUpdFail.requests("POST /api/updates/apply"), []);
+  assert.ok(hUpdFail.messages.some((m) => m.level === "error" && /未保存的审听编辑/.test(m.message)));
+  hUpdFail.ctx.modal.handle.close();
+
+  // 2) 更新弹窗「仅下载不重启」不阻断，而「下载更新并重启」在 flush 成功后正常提交
+  const hUpdOk = makeModalHarness(true);
+  hUpdOk.routes.set("GET /api/updates/check", () => ({
+    has_update: true, has_code_update: true, is_newer_version: true,
+    current_version: "1.4.0", remote_version: "1.5.0", download_size: "100 KB",
+    changed_files: [{ path: "launcher/web/app.js", action: "modify" }], removed_files: [], changelog: [],
+  }));
+  hUpdOk.routes.set("POST /api/updates/apply", () => ({ started: true }));
+  await openUpdaterModal(hUpdOk.ctx);
+  await hUpdOk.ctx.modal.handle.footer.children.at(-1).fire("click");
+  assert.equal(hUpdOk.getFlushCalls(), 1);
+  assert.equal(hUpdOk.requests("POST /api/updates/apply").length, 1);
+  hUpdOk.ctx.modal.handle.close();
+
+  // 3) 切换运行库并重启：flushBeforeClose 失败 -> 中止，不发 /api/runtime/switch
+  const hRtFail = harness();
+  let rtFlushCalls = 0;
+  hRtFail.ctx.store.bootstrap = {
+    runtime: { cuda_available: true, torch: "2.5.1+cu118" },
+    inspection: {
+      runtime_compat: {
+        current_profile: "cu118",
+        recommended_profile: "cu128",
+        profiles: [
+          { id: "cu118", label: "CUDA 11.8", supported: true },
+          { id: "cu128", label: "CUDA 12.8", supported: true },
+        ],
+      },
+    },
+  };
+  hRtFail.ctx.store.controllers = {
+    review: {
+      flushBeforeClose: async () => {
+        rtFlushCalls += 1;
+        return false;
+      },
+    },
+  };
+  hRtFail.routes.set("POST /api/runtime/switch", () => ({ started: true }));
+  openRuntimeSwitchModal(hRtFail.ctx);
+  const rtHandle = hRtFail.ctx.modal.handle;
+  rtHandle.body.querySelector("#rt-switch-relaunch").checked = true;
+  const confirmSwitchBtn = hRtFail.ctx.modal.options.footerButtons.at(-1);
+  await confirmSwitchBtn.onClick(rtHandle);
+  assert.equal(rtFlushCalls, 1);
+  assert.deepEqual(hRtFail.requests("POST /api/runtime/switch"), []);
+  assert.ok(hRtFail.messages.some((m) => m.level === "error" && /未保存的审听编辑/.test(m.message)));
+  rtHandle.close();
+});
+
+await check("Package 3 #1：全视图统一 6 张决策卡无 #rev-allspk-pad，全部/未归属按 1 弹改归菜单、按 2 标非目标且可再次按 2 取消", async () => {
+  const h = reviewWithShortcuts();
+  const grid = new ReviewMarkup("div");
+  grid.id = "rev-decision-grid";
+  h.root.nodes.set("#rev-decision-grid", grid);
+  h._applyBatchDetail({
+    ...h.state.detail,
+    speakers: [
+      { speaker_label: "Alice", reviewable_count: 2 },
+      { speaker_label: "Bob", reviewable_count: 1 },
+    ],
+    segments: [
+      { ...h.state.detail.segments[0], ordinal: 1, speaker_label: "", view: "remaining", speaker_kind: "remaining" },
+      { ...h.state.detail.segments[1], ordinal: 2, speaker_label: "Alice" },
+      { ...h.state.detail.segments[2], ordinal: 3, speaker_label: "Bob" },
+    ],
+    reviews: {},
+  }, { keepOrdinal: 1 });
+
+  // 全部人物视图：必须是 6 张标准决策卡，彻底移除 #rev-allspk-pad / #rev-allspk-select
+  assert.equal(h.state.speakerFilterMode, "all");
+  h.deckView.renderDecisionGrid();
+  assert.equal(grid.querySelector("#rev-allspk-pad"), null);
+  assert.equal(grid.querySelector("#rev-allspk-select"), null);
+  assert.deepEqual(
+    grid.querySelectorAll("[data-label]").map((el) => el.dataset.label),
+    ["correct", "wrong", "partial", "singing", "overlap", "skip"]
+  );
+
+  // 未归属片段按 1 -> 自动弹出顶部人物改归菜单 + 轻提示
+  h.keydown({ key: "1", preventDefault() {} });
+  assert.equal(h.deckView.isSpeakerPickerOpen(), true);
+  assert.ok(h.messages.some((m) => m.level === "info" && /未归属片段/.test(m.message)));
+  h.deckView.closeSpeakerPicker();
+
+  // 按 2 -> 直接标为 wrong（非目标），再次按 2 -> 取消标注
+  h.ctx.store.settings.auto_next_on_rate = false;
+  h.keydown({ key: "2", preventDefault() {} });
+  assert.equal(h.state.reviews[1].label, "wrong");
+  h.keydown({ key: "2", preventDefault() {} });
+  assert.equal(h.state.reviews[1], undefined);
+  document.body.children.findLast((el) => el.id === "rev-spk-picker")?.remove();
+});
+
+await check("Package 3 #2：顶部胶囊与快捷键 M 弹出人物搜索菜单（最近 3 人置顶/当前置灰/键盘选人）+ 多选批量改归 + Ctrl+Z 一步撤销", async () => {
+  const h = reviewWithShortcuts();
+  h.ctx.store.settings.auto_next_on_rate = true;
+  const speakers = [
+    { speaker_label: "Alice", reviewable_count: 2 },
+    { speaker_label: "Bob", reviewable_count: 1 },
+    { speaker_label: "Carol", reviewable_count: 1 },
+  ];
+  const segs = [
+    { ...h.state.detail.segments[0], ordinal: 1, speaker_label: "Alice" },
+    { ...h.state.detail.segments[1], ordinal: 2, speaker_label: "Alice" },
+    { ...h.state.detail.segments[2], ordinal: 3, speaker_label: "Bob" },
+  ];
+  h._applyBatchDetail({ ...h.state.detail, structure_revision: "s1", speakers, segments: segs, reviews: {} },
+    { keepSpeaker: true, keepOrdinal: 1 });
+  h.state.activeSpeaker = "Alice";
+  h.list.rebuildFiltered(false);
+  h.deckView.renderDeck();
+
+  const pill = h.$("deck-spk-pill");
+  assert.equal(pill.classList.contains("is-hidden"), false);
+  assert.equal(pill.disabled, false);
+
+  // 按快捷键 M 打开人物改归菜单，Alice（当前）应置灰禁用
+  h.keydown({ key: "m", preventDefault() {} });
+  assert.equal(h.deckView.isSpeakerPickerOpen(), true);
+  const picker = document.body.children.findLast((el) => el.id === "rev-spk-picker");
+  const listEl = picker.children.find((el) => el.id === "rev-spk-picker-list");
+  const searchEl = picker.children.find((el) => el.className?.includes("spk-picker-search-wrap")).children[0];
+  assert.equal(listEl.children.find((b) => b.dataset.targetSpeaker === "Alice").disabled, true);
+  assert.equal(listEl.children.find((b) => b.dataset.targetSpeaker === "Bob").disabled, false);
+
+  // 搜索过滤 "car" -> 仅显示 Carol，按 Enter 确认归入 Carol；单人物视图自动顺延到 Alice 的下一句 (#2)
+  const reassignEp = "POST /api/batches/A/segments/reassign";
+  let reassignSeq = 1;
+  h.routes.set(reassignEp, ({ ordinals, target_speaker }) => {
+    const seq = ++reassignSeq;
+    return {
+      op_id: "op-reassign-" + seq,
+      detail: {
+        ...h.state.detail,
+        structure_revision: "s" + seq,
+        segments: h.state.detail.segments.map((s) =>
+          ordinals.includes(s.ordinal) ? { ...s, speaker_label: target_speaker } : s
+        ),
+      },
+    };
+  });
+  searchEl.value = "car";
+  await searchEl.fire("input");
+  assert.deepEqual(listEl.children.map((b) => b.dataset.targetSpeaker), ["Carol"]);
+  await searchEl.fire("keydown", { key: "Enter" });
+  await tick();
+  assert.equal(h.deckView.isSpeakerPickerOpen(), false);
+  assert.deepEqual(h.requests(reassignEp)[0], {
+    ordinals: [1], target_speaker: "Carol", expected_structure_revision: "s1",
+  });
+  assert.deepEqual(h.state.recentReassignSpeakers, ["Carol"]);
+  assert.equal(h.state.detail.segments[h.state.currentSegIndex].ordinal, 2);
+
+  // 再次打开菜单时，最近移入的 Carol 应置顶排在第一位
+  await pill.fire("click");
+  assert.equal(listEl.children[0].dataset.targetSpeaker, "Carol");
+  await searchEl.fire("keydown", { key: "Escape" });
+  assert.equal(h.deckView.isSpeakerPickerOpen(), false);
+
+  // 多选批量改归：点击「改归到…」一次提交多个 ordinals，并支持 Ctrl+Z 一步撤销
+  h.state.activeSpeaker = "";
+  h.list.rebuildFiltered(false);
+  h.state.selectedSegIndices = new Set([0, 1]);
+  h.list.renderVirtualRows();
+  h.$("rev-reassign-segs-btn").classList.remove("is-hidden");
+  await h.$("rev-reassign-segs-btn").fire("click");
+  assert.equal(h.deckView.isSpeakerPickerOpen(), true);
+  const bobBtn = listEl.children.find((b) => b.dataset.targetSpeaker === "Bob");
+  await bobBtn.fire("click");
+  await tick();
+  assert.deepEqual(h.requests(reassignEp)[1], {
+    ordinals: [1, 2], target_speaker: "Bob", expected_structure_revision: "s2",
+  });
+  assert.deepEqual(h.state.recentReassignSpeakers, ["Bob", "Carol"]);
+
+  const undoEp = "POST /api/batches/A/undo-edit";
+  h.routes.set(undoEp, () => ({ detail: { ...h.state.detail, structure_revision: "s1", segments: segs } }));
+  await h.undoLast();
+  assert.deepEqual(h.requests(undoEp), [{ op_id: "op-reassign-3", expected_structure_revision: "s3" }]);
+  picker.remove();
+});
+
+await check("Package 3 #3：拖拽左侧单句或多选片段到顶部具名角色胶囊高亮提示并松手归入，非法落点被拒绝", async () => {
+  const h = review();
+  const origCaps = h.$("rev-speaker-capsules");
+  const speakers = [
+    { speaker_label: "Alice", reviewable_count: 2 },
+    { speaker_label: "Bob", reviewable_count: 1 },
+    { speaker_label: "_minor_speakers", kind: "minor", reviewable_count: 1 },
+  ];
+  const segs = [
+    { ...h.state.detail.segments[0], ordinal: 1, speaker_label: "Alice" },
+    { ...h.state.detail.segments[1], ordinal: 2, speaker_label: "Alice" },
+    { ...h.state.detail.segments[2], ordinal: 3, speaker_label: "Bob" },
+  ];
+  h._applyBatchDetail({ ...h.state.detail, structure_revision: "d1", speakers, segments: segs, reviews: {} },
+    { keepSpeaker: true, keepOrdinal: 1 });
+
+  // 验证片段行具备 draggable="true"
+  assert.equal(h.row(0).getAttribute("draggable"), "true");
+
+  // 多选第 0、1 句并拖动第 0 句 -> 一次拖走两段 [1, 2]
+  h.state.selectedSegIndices = new Set([0, 1]);
+  const transfer = { data: new Map(), effectAllowed: "", dropEffect: "", setData(k, v) { this.data.set(k, v); }, getData(k) { return this.data.get(k) || ""; } };
+  await h.viewport.fire("dragstart", { target: h.row(0), dataTransfer: transfer });
+  assert.deepEqual(h.state.dragReassign.ordinals, [1, 2]);
+  assert.equal(h.state.dragReassign.allSameSpeaker, "Alice");
+
+  // 拖到非法落点（全部人物 / 当前角色 Alice / _minor_speakers）均不触发 preventDefault
+  for (const invalid of [
+    { spk: "", spkMode: "all" },
+    { spk: "Alice", spkMode: "speaker" },
+    { spk: "_minor_speakers", spkMode: "speaker" },
+    { spk: "", spkMode: "unassigned" },
+  ]) {
+    const cap = new ReviewMarkup("button");
+    cap.className = "speaker-capsule" + (invalid.spk === "_minor_speakers" ? " is-minor" : "");
+    Object.assign(cap.dataset, invalid);
+    let prevented = false;
+    await origCaps.fire("dragover", { target: cap, dataTransfer: transfer, preventDefault() { prevented = true; } });
+    assert.equal(prevented, false);
+    assert.equal(cap.classList.contains("is-drop-over"), false);
+  }
+
+  // 拖到合法目标胶囊 Bob -> 高亮 is-drop-over + 提示「松手归入 Bob」，松手调用 /segments/reassign
+  const bobCap = new ReviewMarkup("button");
+  bobCap.className = "speaker-capsule";
+  Object.assign(bobCap.dataset, { spk: "Bob", spkMode: "speaker" });
+  let bobPrevented = false;
+  await origCaps.fire("dragover", { target: bobCap, dataTransfer: transfer, preventDefault() { bobPrevented = true; } });
+  assert.equal(bobPrevented, true);
+  assert.equal(bobCap.classList.contains("is-drop-over"), true);
+  assert.equal(bobCap.dataset.dropHint, "松手归入 Bob");
+
+  const reassignEp = "POST /api/batches/A/segments/reassign";
+  h.routes.set(reassignEp, () => ({
+    op_id: "op-drag-1",
+    detail: { ...h.state.detail, structure_revision: "d2" },
+  }));
+  await origCaps.fire("drop", { target: bobCap, dataTransfer: transfer });
+  await tick();
+  assert.deepEqual(h.requests(reassignEp), [
+    { ordinals: [1, 2], target_speaker: "Bob", expected_structure_revision: "d1" },
+  ]);
+  assert.equal(h.state.dragReassign, null);
+});
+
+await check("Package 3 #4：可选底部台词编辑栏默认关闭，偏好设置开关控制显隐、与行内编辑实时同步、关窗前刷盘保存", async () => {
+  assert.equal(app.store.settings.review_show_bottom_transcript, false);
+
+  // 设置页开关默认未勾选，切换后提交 review_show_bottom_transcript
+  const s = settingsWithPendingWrites();
+  const toggle = s.$("set-bottom-transcript");
+  assert.equal(toggle.checked, false);
+  toggle.checked = true;
+  const savingPref = toggle.fire("change");
+  await tick();
+  assert.deepEqual(s.writes[0].patch, { review_show_bottom_transcript: true });
+  s.writes[0].resolve();
+  await savingPref;
+
+  // 审听页默认隐藏底部台词栏
+  const h = reviewWithShortcuts();
+  const bar = h.$("rev-bottom-transcript-bar");
+  const bottomInput = h.$("rev-bottom-transcript-input");
+  h.deckView.renderDeck();
+  assert.equal(bar.classList.contains("is-hidden"), true);
+
+  // 开启设置后立即显示并填充当前句台词
+  h.ctx.store.settings.review_show_bottom_transcript = true;
+  h.ctx.bus.emit("settings:change", h.ctx.store.settings);
+  assert.equal(bar.classList.contains("is-hidden"), false);
+  assert.equal(bottomInput.value, "台词1");
+
+  // 左侧行内编辑输入实时同步到底部台词栏
+  const inlineInput = await h.beginEdit();
+  await h.typeText(inlineInput, "行内同步草稿");
+  assert.equal(bottomInput.value, "行内同步草稿");
+  await h.viewport.fire("keydown", { target: inlineInput, key: "Enter" });
+  assert.equal(h.state.reviews[1].revised_text, "行内同步草稿");
+  assert.equal(bottomInput.value, "行内同步草稿");
+
+  // 在底部台词栏编辑后直接调用 flushBeforeClose -> 自动提交草稿并落盘
+  bottomInput.value = "底部栏精修台词";
+  await bottomInput.fire("input");
+  assert.equal(h.state.bottomTranscriptDirty, true);
+  assert.equal(h.sync.hasUnsavedTranscriptForOrd(1), true);
+  const flushed = await h.flushBeforeClose();
+  assert.equal(flushed, true);
+  assert.equal(h.requests(reviewPost).at(-1).reviews[1].revised_text, "底部栏精修台词");
+  assert.equal(h.preview(), "底部栏精修台词");
+
+  // Ctrl+Z 撤销恢复为上一次的「行内同步草稿」并同步底部栏
+  h.keydown({ key: "z", ctrlKey: true, preventDefault() {} });
+  await tick();
+  assert.equal(h.preview(), "行内同步草稿");
+  assert.equal(bottomInput.value, "行内同步草稿");
+
+  // 部分混入片段显示保留段提示，Escape 取消不标脏
+  h.state.reviews[1] = {
+    ordinal: 1, filename: "1.wav", audio_rel: "1.wav", label: "partial",
+    partial_intervals: [[1, 2]], partial_text: "前段\n后段",
+  };
+  h.deckView.renderDeck();
+  assert.equal(bar.classList.contains("is-partial"), true);
+  assert.equal(bottomInput.value, "前段 ;; 后段");
+  bottomInput.value = "临时取消稿";
+  await bottomInput.fire("input");
+  await bottomInput.fire("keydown", { key: "Escape" });
+  assert.equal(bottomInput.value, "前段 ;; 后段");
+  assert.equal(h.state.bottomTranscriptDirty, false);
+});
+
+await check("冷审 P1 #1：无本地标注行内编辑中遇 409 换音频或同音频合并均不删除服务端人工台词", async () => {
+  // 场景 A：409 时服务端 #1 已换为另一份音频（同文件名不同目录），绝不删改服务端台词且清理失效行内编辑框
+  const h = review();
+  h.ctx.conflictRetryDelays = [0];
+  const makeSeg = (ordinal, speaker, filename, rel) => ({
+    ordinal, filename, relative: rel, path: "A/" + rel, audio_file: "A/" + rel,
+    duration: 3, text: speaker + "原词", speaker_label: speaker, row: { audio_file: rel },
+    is_seed: true, seed_auto: true,
+  });
+  const aliceSeg = makeSeg(1, "Alice", "001.wav", "speakers/Alice/001.wav");
+  const bobSeg = makeSeg(2, "Bob", "001.wav", "speakers/Bob/001.wav");
+  const seg3 = makeSeg(3, "Alice", "003.wav", "speakers/Alice/003.wav");
+  h._applyBatchDetail({
+    ...h.state.detail,
+    review_revision: 1,
+    speakers: [{ speaker_label: "Alice" }, { speaker_label: "Bob" }],
+    segments: [aliceSeg, bobSeg, seg3],
+    reviews: {},
+  }, { keepOrdinal: 1 });
+
+  const inputA = await h.beginEdit();
+  assert.ok(inputA);
+  await h.typeText(inputA, "输入中未提交草稿");
+  assert.equal(h.state.reviews[1], undefined);
+
+  h.state.reviews[3] = { ordinal: 3, filename: "003.wav", audio_rel: "speakers/Alice/003.wav", label: "correct" };
+  h.sync.markDirty(3);
+
+  const bobSrvRev = {
+    ordinal: 1, filename: "001.wav", audio_rel: "speakers/Bob/001.wav", revised_text: "Bob服务端人工台词",
+  };
+  h.routes.set("GET /api/batches/A", () => ({
+    ...h.state.detail,
+    review_revision: 2,
+    segments: [{ ...bobSeg, ordinal: 1 }, { ...aliceSeg, ordinal: 2 }, seg3],
+    reviews: { 1: bobSrvRev },
+  }));
+  h.routes.set(reviewPost, ({ base_revision }) => {
+    if (base_revision === 1) throw Object.assign(new Error("版本冲突"), { status: 409, code: "review_conflict" });
+    return { review_revision: 3 };
+  });
+
+  assert.equal(await h.sync.saveNow(true), true);
+  assert.equal(h.state.reviews[1].revised_text, "Bob服务端人工台词");
+  assert.equal(h.requests(reviewPost)[1].reviews[1].revised_text, "Bob服务端人工台词");
+  assert.equal(h.state.inlineEditOrd, null);
+
+  // 场景 B：同音频在行内编辑输入中（localEntry == null）遇 409，服务端已有新台词 -> 不删服务端文本且保留输入中的 <input>
+  const hSame = review();
+  hSame.ctx.conflictRetryDelays = [0];
+  hSame._applyBatchDetail({ ...hSame.state.detail, review_revision: 1, reviews: {} }, { keepSpeaker: true, keepOrdinal: 1 });
+  const inputSame = await hSame.beginEdit();
+  await hSame.typeText(inputSame, "正在输入的新台词");
+  assert.equal(hSame.state.reviews[1], undefined);
+
+  hSame.state.reviews[2] = { ordinal: 2, filename: "2.wav", audio_rel: "2.wav", label: "correct" };
+  hSame.sync.markDirty(2);
+
+  const srvRevSame = { ordinal: 1, filename: "1.wav", audio_rel: "1.wav", revised_text: "另一窗口保存的台词" };
+  hSame.routes.set("GET /api/batches/A", () => ({
+    ...hSame.state.detail,
+    review_revision: 2,
+    reviews: { 1: srvRevSame },
+  }));
+  hSame.routes.set(reviewPost, ({ base_revision }) => {
+    if (base_revision === 1) throw Object.assign(new Error("版本冲突"), { status: 409, code: "review_conflict" });
+    return { review_revision: 3 };
+  });
+
+  assert.equal(await hSame.sync.saveNow(true), true);
+  assert.equal(hSame.state.reviews[1].revised_text, "另一窗口保存的台词");
+  assert.equal(hSame.requests(reviewPost)[1].reviews[1].revised_text, "另一窗口保存的台词");
+  assert.equal(hSame.state.inlineEditOrd, 1);
+  assert.equal(hSame.row(0).querySelector("input.seg-inline-edit"), inputSame);
+  assert.equal(inputSame.value, "正在输入的新台词");
+  await hSame.viewport.fire("keydown", { target: inputSame, key: "Escape" });
+  assert.equal(hSame.preview(), "另一窗口保存的台词");
+});
+
+await check("冷审 P1 #2：STT 单句 SSE 版本号从 5 跳 7 或取消时不盲目推进基线，触发防抖同步且保存走 409 不覆盖第 2 句", async () => {
+  // 场景 A：窗口 A 持有版本 5，窗口 B 保存第 2 句变为 6，STT 推送版本 7 -> 保持基线 5 并合并防抖同步；保存走 409 保留第 2 句
+  const h = review();
+  h.ctx.conflictRetryDelays = [0];
+  const rev1Base = {
+    ordinal: 1, filename: "1.wav", audio_rel: "1.wav", boundary_adjust: { left_delta: 0.1, right_delta: 0 },
+  };
+  h._applyBatchDetail({
+    ...h.state.detail,
+    review_revision: 5,
+    reviews: { 1: rev1Base },
+  }, { keepSpeaker: true, keepOrdinal: 1 });
+
+  const sig = JSON.stringify([false, 0.1, 0, []]);
+  const { timers } = captureTimers(() => {
+    h.ctx.bus.emit("segment_stt", {
+      batch: "A", ordinal: 1, audio_file: "1.wav", status: "done", target_field: "revised_text",
+      auto: true, edit_sig: sig, text: "第1句STT自动稿", review_revision: 7,
+    });
+    h.ctx.bus.emit("segment_stt", {
+      batch: "A", ordinal: 3, audio_file: "3.wav", status: "done", text: "第3句STT词", review_revision: 8,
+    });
+  });
+  assert.equal(h.state.reviews[1].revised_text, "第1句STT自动稿");
+  assert.equal(h.state.reviewRevision, 5);
+  assert.equal([...timers.values()].filter((t) => t.delay === 120).length, 1);
+
+  h.selectSegment(2, false);
+  await h.edit("窗口A编辑第3句");
+  const winBRev2 = { ordinal: 2, filename: "2.wav", audio_rel: "2.wav", revised_text: "窗口B修改第2句" };
+  h.routes.set("GET /api/batches/A", () => ({
+    ...h.state.detail,
+    review_revision: 8,
+    reviews: {
+      1: { ...rev1Base, revised_text: "第1句STT自动稿", boundary_stt_auto: true, stt_edit_sig: sig },
+      2: winBRev2,
+    },
+  }));
+  h.routes.set(reviewPost, ({ base_revision }) => {
+    if (base_revision !== 8) throw Object.assign(new Error("版本冲突"), { status: 409, code: "review_conflict" });
+    return { review_revision: 9 };
+  });
+  assert.deepEqual(await h.$("exp-save-review-btn").fire("click"), [true]);
+  const posts = h.requests(reviewPost);
+  assert.deepEqual(posts.map((p) => p.base_revision), [5, 8]);
+  assert.equal(posts[1].reviews[2].revised_text, "窗口B修改第2句");
+  assert.equal(posts[1].reviews[3].revised_text, "窗口A编辑第3句");
+  assert.equal(h.state.reviewRevision, 9);
+
+  // 场景 B：cancelled 且 review_revision > 当前版本时不推进；防抖回调在 segmentOpBusy 时跳过、空闲时同步合并
+  const hSync = review();
+  hSync._applyBatchDetail({ ...hSync.state.detail, review_revision: 5, reviews: {} }, { keepSpeaker: true, keepOrdinal: 1 });
+  hSync.routes.set("GET /api/batches/A", () => ({
+    ...hSync.state.detail,
+    review_revision: 7,
+    reviews: { 2: winBRev2 },
+  }));
+  const capCancel = captureTimers(() => {
+    hSync.ctx.bus.emit("segment_stt", {
+      batch: "A", ordinal: 1, audio_file: "1.wav", status: "cancelled", review_revision: 6,
+    });
+  });
+  assert.equal(hSync.state.reviewRevision, 5);
+  const cancelSyncTimer = [...capCancel.timers.values()].find((t) => t.delay === 120);
+  assert.ok(cancelSyncTimer);
+  hSync.state.segmentOpBusy = true;
+  cancelSyncTimer.fn();
+  await tick();
+  assert.equal(hSync.requests("GET /api/batches/A").length, 0);
+  hSync.state.segmentOpBusy = false;
+
+  const capJump = captureTimers(() => {
+    hSync.ctx.bus.emit("segment_stt", {
+      batch: "A", ordinal: 1, audio_file: "1.wav", status: "done", text: "新原音台词", review_revision: 7,
+    });
+  });
+  assert.equal(hSync.state.reviewRevision, 5);
+  const jumpSyncTimer = [...capJump.timers.values()].find((t) => t.delay === 120);
+  assert.ok(jumpSyncTimer);
+  jumpSyncTimer.fn();
+  await tick();
+  assert.equal(hSync.requests("GET /api/batches/A").length, 1);
+  assert.equal(hSync.state.reviewRevision, 7);
+  assert.deepEqual(hSync.state.reviews[2], winBRev2);
+});
+
+await check("冷审 P1 #3：无 STT 时连续两次调边界、刚改词即调边界后自动保存、立即切批及 flushBeforeClose 均保住人工手稿", async () => {
+  const sttEp = "POST /api/batches/A/stt";
+
+  // 1) 连续调整两次边界 -> 第 2 次继承原暂存草稿并更新 sig，遇 stt_unavailable 仍恢复原人工稿
+  const h1 = review();
+  h1.routes.set(sttEp, () => ({ started: false, queued: 0, ordinals: [], reason: "stt_unavailable" }));
+  await h1.edit("连续两次调边界人工稿");
+  await h1.$("exp-save-review-btn").fire("click");
+  h1.deck.callbacks.onBoundaryChange(0.15, 0);
+  assert.equal(h1.state.reviews[1].revised_text, undefined);
+  const runSecond = scheduleBoundaryStt(h1, 0.35);
+  await runSecond();
+  assert.equal(h1.state.reviews[1].revised_text, "连续两次调边界人工稿");
+  assert.equal(h1.state.reviews[1].boundary_adjust.left_delta, 0.35);
+  assert.ok(h1.sync.hasManualText(1));
+
+  // 2) 刚改词（未保存）立即调边界 -> 自动保存清掉 manualVersions 后，stt_unavailable 仍凭单调 manualEditSeq 恢复手稿
+  const h2 = review();
+  h2.routes.set(sttEp, () => ({ started: false, queued: 0, ordinals: [], reason: "stt_unavailable" }));
+  await h2.edit("刚改词即调边界手稿");
+  const runAfterSave = scheduleBoundaryStt(h2, 0.25);
+  await h2.sync.saveNow(true);
+  assert.equal(h2.sync.manualTextCount, 0);
+  await runAfterSave();
+  assert.equal(h2.state.reviews[1].revised_text, "刚改词即调边界手稿");
+  assert.ok(h2.sync.hasManualText(1));
+
+  // 3) 调边界后立即切批 -> 等自动 STT 入队探活返回 stt_unavailable 恢复草稿，并再次刷盘落盘后才切到 B
+  const h3 = review();
+  const sttSwitch = deferred();
+  h3.routes.set(sttEp, () => sttSwitch.promise);
+  h3.routes.set("GET /api/batches/B", () => ({
+    name: "B", segments: [], speakers: [], reviews: {}, manifest: {}, seed_overrides: {},
+  }));
+  await h3.edit("切批前手稿");
+  await h3.$("exp-save-review-btn").fire("click");
+  scheduleBoundaryStt(h3, 0.2);
+  const switching = h3.loadBatchDetail("B");
+  await tick();
+  assert.equal(h3.requests(sttEp).length, 1);
+  assert.equal(h3.requests("GET /api/batches/B").length, 0);
+  sttSwitch.resolve({ started: false, queued: 0, ordinals: [], reason: "stt_unavailable" });
+  assert.equal(await switching, true);
+  const savedBeforeSwitch = h3.requests(reviewPost).at(-1);
+  assert.equal(savedBeforeSwitch.reviews[1].revised_text, "切批前手稿");
+  assert.equal(savedBeforeSwitch.reviews[1].boundary_adjust.left_delta, 0.2);
+  assert.deepEqual(savedBeforeSwitch.manual_text_ordinals, [1]);
+  assert.equal(h3.state.currentBatch, "B");
+
+  // 4) 调边界后（含 /stt 请求已在途）立即 flushBeforeClose -> 等待探活恢复草稿并真正保存落盘
+  const h4 = review();
+  const sttClose = deferred();
+  h4.routes.set(sttEp, () => sttClose.promise);
+  await h4.edit("关窗前手稿");
+  const runCloseAuto = scheduleBoundaryStt(h4, 0.3);
+  const inFlightAuto = runCloseAuto();
+  await tick();
+  assert.equal(h4.requests(sttEp).length, 1);
+  const closing = h4.flushBeforeClose();
+  await tick();
+  sttClose.resolve({ started: false, queued: 0, ordinals: [], reason: "stt_unavailable" });
+  assert.equal(await closing, true);
+  await inFlightAuto;
+  const savedBeforeClose = h4.requests(reviewPost).at(-1);
+  assert.equal(savedBeforeClose.reviews[1].revised_text, "关窗前手稿");
+  assert.equal(savedBeforeClose.reviews[1].boundary_adjust.left_delta, 0.3);
+  assert.deepEqual(savedBeforeClose.manual_text_ordinals, [1]);
+  assert.equal(h4.state.reviews[1].revised_text, "关窗前手稿");
+});
+
+await check("冷审 P1 #4：结构刷新按 audio_rel 恢复多选、自动关闭旧选人弹窗并拒绝陈旧快照、种子导出带结构版本遇 409 刷新", async () => {
+  const h = review();
+  const makeSeg = (ordinal, rel, filename) => ({
+    ordinal, filename, relative: rel, path: "A/" + rel, audio_file: "A/" + rel,
+    duration: 3, text: "词" + ordinal, speaker_label: "Alice", row: { audio_file: rel },
+    is_seed: true, seed_auto: true,
+  });
+  const s1 = makeSeg(1, "speakers/Alice/s1.wav", "s1.wav");
+  const s2 = makeSeg(2, "speakers/Alice/s2.wav", "s2.wav");
+  const s3 = makeSeg(3, "speakers/Alice/s3.wav", "s3.wav");
+  h._applyBatchDetail({
+    ...h.state.detail,
+    structure_revision: "struct-1",
+    speakers: [{ speaker_label: "Alice" }, { speaker_label: "Bob" }],
+    segments: [s1, s2, s3],
+    reviews: {},
+  }, { keepSpeaker: true, keepOrdinal: 1 });
+
+  // 选中 #1(s1.wav) 与 #2(s2.wav)，锚点在 #2，同时打开人物改归弹窗
+  h.state.selectedSegIndices = new Set([0, 1]);
+  h.state.lastAnchorSegIdx = 1;
+  assert.equal(h.deckView.openSpeakerPicker({ mode: "single" }), true);
+  assert.equal(h.deckView.isSpeakerPickerOpen(), true);
+
+  // 后台拆分 #1 为 s1_a.wav + s1_b.wav，旧 s2.wav 移至索引 2（ordinal=3），结构版本升级为 struct-2
+  const s1a = makeSeg(1, "speakers/Alice/s1_a.wav", "s1_a.wav");
+  const s1b = makeSeg(2, "speakers/Alice/s1_b.wav", "s1_b.wav");
+  const s2Moved = { ...s2, ordinal: 3 };
+  const s3Moved = { ...s3, ordinal: 4 };
+  h.sync.mergeServerDetail({
+    ...h.state.detail,
+    structure_revision: "struct-2",
+    segments: [s1a, s1b, s2Moved, s3Moved],
+    reviews: {},
+  }, { keepSpeaker: true, preserveSelection: true });
+
+  // 多选必须按 audio_rel 剔除已消失的 s1.wav、只保留移位后的 s2.wav（索引 2），绝不滑移到 s1_a/s1_b
+  assert.deepEqual(h.state.selectedSegIndices, new Set([2]));
+  assert.equal(h.state.lastAnchorSegIdx, 2);
+  // 结构版本变化必须立即关闭打开中的选人弹窗并警告提示
+  assert.equal(h.deckView.isSpeakerPickerOpen(), false);
+  assert.ok(h.messages.some((m) => m.level === "warn" && /结构已在后台刷新/.test(m.message)));
+
+  // 陈旧快照直接调用 reassignSegmentsToSpeaker 时必须拦截，不发改归请求
+  const reassignEp = "POST /api/batches/A/segments/reassign";
+  h.routes.set(reassignEp, () => assert.fail("陈旧选人快照不应发出改归请求"));
+  const staleOk = await h.actions.reassignSegmentsToSpeaker([1], "Bob", {
+    pickerSnapshot: {
+      batchId: "A",
+      structureRevision: "struct-1",
+      targets: [{ ordinal: 1, audioRel: "speakers/Alice/s1.wav", identity: { audio_rel: "speakers/Alice/s1.wav", file_name: "s1.wav" } }],
+    },
+  });
+  assert.equal(staleOk, false);
+  assert.deepEqual(h.requests(reassignEp), []);
+  assert.ok(h.messages.some((m) => m.level === "warn" && /已取消改归/.test(m.message)));
+
+  // 种子导出请求体携带 expected_structure_revision，遇 409 review_conflict 时 warn 提示并自动刷新详情
+  const seedExportEp = "POST /api/batches/A/speakers/export-seeds";
+  h.routes.set(seedExportEp, () => {
+    throw Object.assign(new Error("结构冲突"), { status: 409, code: "review_conflict" });
+  });
+  h.routes.set("GET /api/batches/A", () => ({
+    ...h.state.detail,
+    structure_revision: "struct-3",
+    review_revision: 5,
+  }));
+  await h.exportSelectedSeeds();
+  assert.equal(h.requests(seedExportEp).length, 1);
+  assert.equal(h.requests(seedExportEp)[0].expected_structure_revision, "struct-2");
+  assert.equal(h.requests("GET /api/batches/A").length, 1);
+  assert.equal(h.state.detail.structure_revision, "struct-3");
+  assert.equal(h.state.seedExportBusy, false);
+  assert.ok(h.messages.some((m) => m.level === "warn" && /导出种子已中止/.test(m.message)));
+  document.body.children.findLast((el) => el.id === "rev-spk-picker")?.remove();
+});
+
+await check("冷审 P1 #5：选人弹窗 Tab 聚焦 Carol 按钮同步高亮，按 Enter 确认 Carol 而非旧高亮 Bob", async () => {
+  const h = review();
+  const speakers = [
+    { speaker_label: "Alice", reviewable_count: 1 },
+    { speaker_label: "Bob", reviewable_count: 1 },
+    { speaker_label: "Carol", reviewable_count: 1 },
+  ];
+  const segs = [
+    { ...h.state.detail.segments[0], ordinal: 1, speaker_label: "Alice" },
+    { ...h.state.detail.segments[1], ordinal: 2, speaker_label: "Bob" },
+    { ...h.state.detail.segments[2], ordinal: 3, speaker_label: "Carol" },
+  ];
+  h._applyBatchDetail({
+    ...h.state.detail,
+    structure_revision: "p1",
+    speakers,
+    segments: segs,
+    reviews: {},
+  }, { keepOrdinal: 1 });
+
+  assert.equal(h.deckView.openSpeakerPicker({ mode: "single" }), true);
+  const picker = document.body.children.findLast((el) => el.id === "rev-spk-picker");
+  const listEl = picker.children.find((el) => el.id === "rev-spk-picker-list");
+  const bobBtn = listEl.children.find((b) => b.dataset.targetSpeaker === "Bob");
+  const carolBtn = listEl.children.find((b) => b.dataset.targetSpeaker === "Carol");
+  assert.equal(bobBtn.classList.contains("is-highlighted"), true);
+  assert.equal(carolBtn.classList.contains("is-highlighted"), false);
+
+  // Tab 聚焦 Carol 按钮应同步 highlightedIdx 与 DOM 高亮
+  await carolBtn.fire("focus");
+  assert.equal(bobBtn.classList.contains("is-highlighted"), false);
+  assert.equal(carolBtn.classList.contains("is-highlighted"), true);
+  assert.equal(carolBtn.getAttribute("aria-selected"), "true");
+
+  // 即便鼠标悬停回 Bob 导致 highlightedIdx 指向 Bob，在聚焦 Carol 按钮上按 Enter 仍必须改归给 Carol
+  await bobBtn.fire("pointerenter");
+  assert.equal(bobBtn.classList.contains("is-highlighted"), true);
+
+  const reassignEp = "POST /api/batches/A/segments/reassign";
+  h.routes.set(reassignEp, ({ target_speaker }) => ({
+    op_id: "op-tab-carol",
+    detail: {
+      ...h.state.detail,
+      structure_revision: "p2",
+      segments: segs.map((s) => (s.ordinal === 1 ? { ...s, speaker_label: target_speaker } : s)),
+    },
+  }));
+  await picker.fire("keydown", { key: "Enter", target: carolBtn });
+  await tick();
+  assert.equal(h.deckView.isSpeakerPickerOpen(), false);
+  assert.equal(h.requests(reassignEp).length, 1);
+  assert.equal(h.requests(reassignEp)[0].target_speaker, "Carol");
+  picker.remove();
+});
+
+await check("冷审 P2 #1：锁定期间渲染的列表行带 draggable=true，锁定中拦截 dragstart、解锁后无需重渲即可直接拖拽", async () => {
+  const h = review();
+  h.state.detail.speakers = [
+    { speaker_label: "Alice", reviewable_count: 2 },
+    { speaker_label: "Bob", reviewable_count: 1 },
+  ];
+
+  // 模拟加载切批锁定期间渲染虚拟列表行
+  h.state.batchSwitching = true;
+  h._renderVirtualRows();
+  const row0 = h.row(0);
+  assert.equal(row0.getAttribute("draggable"), "true");
+  assert.equal(row0.classList.contains("is-draggable"), true);
+
+  // 锁定期间触发 dragstart 必须被阻止且不写入 dragReassign
+  const transfer = {
+    data: new Map(),
+    effectAllowed: "",
+    setData(k, v) { this.data.set(k, v); },
+    getData(k) { return this.data.get(k) || ""; },
+  };
+  let preventedLocked = false;
+  await h.viewport.fire("dragstart", {
+    target: row0,
+    dataTransfer: transfer,
+    preventDefault() { preventedLocked = true; },
+  });
+  assert.equal(preventedLocked, true);
+  assert.equal(h.state.dragReassign, null);
+
+  // 解除锁定后不触发重渲染、直接拖拽同一行即可进入拖拽改归状态
+  h.state.batchSwitching = false;
+  let preventedUnlocked = false;
+  await h.viewport.fire("dragstart", {
+    target: row0,
+    dataTransfer: transfer,
+    preventDefault() { preventedUnlocked = true; },
+  });
+  assert.equal(preventedUnlocked, false);
+  assert.deepEqual(h.state.dragReassign, {
+    batchId: "A",
+    ordinals: [1],
+    allSameSpeaker: "Alice",
+    structureRevision: null,
+    targets: [{ ordinal: 1, audioRel: "1.wav", identity: { audio_rel: "1.wav", file_name: "1.wav" } }],
+  });
+  await h.viewport.fire("dragend", { target: row0 });
+  assert.equal(h.state.dragReassign, null);
 });
 
 console.log("前端回归检查通过，共 " + passed + " 项");

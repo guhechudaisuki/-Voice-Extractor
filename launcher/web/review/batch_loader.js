@@ -326,6 +326,15 @@ export function createBatchLoader(svc) {
         svc.cmd.closeActiveModal();
         if (state.currentBatch) {
           await svc.stt.flushPendingAuto({ switchingBatch: true });
+          // 若自动 STT 探活返回 stt_unavailable 并恢复了人工校对稿，必须在切批前落盘保存。
+          if (svc.sync.hasSaveTimer() || svc.sync.isDirty() || svc.sync.pendingSaves > 0) {
+            const savedAfterStt = await svc.sync.flushPendingSave({ drain: true });
+            if (!savedAfterStt) {
+              syncBatchSelectValue();
+              toast.error("当前批次标注尚未保存成功，已阻止切换批次，请先重试保存", 5200);
+              return false;
+            }
+          }
         }
         svc.stt.clearAll({ clearTracking: true });
       }

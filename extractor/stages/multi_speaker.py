@@ -1,6 +1,7 @@
 """Single-pass multi-speaker, zero-reference discovery, and global hard exclusion engine."""
 from __future__ import annotations
 
+import heapq
 import json
 import os
 from bisect import bisect_left, bisect_right
@@ -19,7 +20,9 @@ from . import discovery_clustering as discovery
 from .discovery_clustering import _DiscoveryGroup
 from .dual_track import _trim_cue_dead_silence_edges
 from .identity_support import CrossEpisodeBank, guard_merged_selection, invalidate_exact_audio
-from .runner import finalize_direct_transcripts, finish_episode, prepare_identity_models, remaining_sentences
+from .runner import (
+    attach_episode_transcripts, finalize_direct_transcripts, finish_episode, prepare_identity_models, remaining_sentences,
+)
 from .s01_media import cleanup_work, work_directory
 from .s07_export import (
     BatchCheckpoint, _atomic_write_text, _check_directory, _sync_archive_transcripts, episode_directory,
@@ -103,13 +106,36 @@ def _unique_role_specs(
     return specs
 
 
-def _resolve_named_overlaps(named_outputs, minimum):
-    """Only surviving higher-scored roles may claim samples from a lower-scored one."""
-    ranked = sorted(
-        ((name, c) for name, (accepted, *_) in named_outputs.items() for c in accepted),
-        key=lambda item: (-float(item[1].speaker_score), item[0].casefold(), item[1].start, item[1].end),
-    )
-    # Index only intersecting intervals. Subsequent cuts can shrink this set, never grow it.
+def _reverify_named_crop(pipeline, verifier, waveform, profile, exclusions, candidate, start, end):
+    """Score the retained stem with its own role, independent of the last role's pitch guard."""
+    threshold = max(pipeline.options.speaker_threshold, profile.primary.suggested_threshold)
+    clip = waveform[round(start * 16000):round(end * 16000)]
+    match = verifier.verify_waveform(clip, profile, threshold=threshold, duration=end - start)
+    audit = verifier.exclusion_audit(match, profile, exclusions) if exclusions else {}
+    previous_score = candidate.speaker_score
+    pipeline._apply_speaker_match(candidate, match, profile, threshold)
+    passed = bool(match.accepted and match.tier != "rejected" and match.secondary is not None
+                  and np.isfinite([match.primary.score, match.secondary.score]).all()
+                  and audit is not None and not audit.get("excluded_role_rejected"))
+    candidate.diagnostics.update(audit or {})
+    candidate.diagnostics.update(exact_audio_verified=passed, acoustic_identity_audit={
+        "method": "cross_role_crop", "span": [start, end], "passed": passed,
+        "authority": "dual", "exclusion_checked": audit is not None and bool(exclusions),
+        "score_before_crop": previous_score, "score_after_crop": candidate.speaker_score,
+    })
+    return passed
+
+
+def _resolve_named_overlaps(named_outputs, minimum, reverify=None):
+    """A crop competes at its new score. The optional callback updates the candidate and returns acceptance."""
+    ranked = [(name, c) for name, (accepted, *_) in named_outputs.items() for c in accepted]
+    original = [(c.start, c.end) for _, c in ranked]
+
+    def priority(index):
+        name, candidate = ranked[index]
+        return (-float(candidate.speaker_score), name.casefold(), candidate.start, candidate.end, index)
+
+    # A cut may invert the original score order, so index conflicts in both directions.
     conflicts = defaultdict(list)
     active = []
     for i in sorted(range(len(ranked)), key=lambda index: ranked[index][1].start):
@@ -117,57 +143,79 @@ def _resolve_named_overlaps(named_outputs, minimum):
         active = [j for j in active if ranked[j][1].end > candidate.start]
         for j in active:
             if ranked[j][0] != name:
-                conflicts[max(i, j)].append(min(i, j))
+                conflicts[i].append(j)
+                conflicts[j].append(i)
         active.append(i)
 
-    dropped = set()
+    pending = set(range(len(ranked)))
+    queue = [priority(i) for i in pending]
+    heapq.heapify(queue)
+    pieces = [[span] for span in original]
+    measured = original.copy()
     lost = defaultdict(list)
-    for i, (name, candidate) in enumerate(ranked):
-        original = (candidate.start, candidate.end)
-        pieces = [original]
-        trims = []
-        reason = ""
-        for j in sorted(conflicts.get(i, ())):
-            if j in dropped:
+    while queue:
+        entry = heapq.heappop(queue)
+        j = entry[-1]
+        if j not in pending or entry != priority(j):
+            continue
+        pending.remove(j)
+        other_name, winner = ranked[j]
+        for i in conflicts.get(j, ()):
+            if i not in pending:
                 continue
-            other_name, winner = ranked[j]
-            overlap = min(original[1], winner.end) - max(original[0], winner.start)
+            name, candidate = ranked[i]
+            first, last = original[i]
+            overlap = min(last, winner.end) - max(first, winner.start)
             if overlap <= 0:
                 continue
-            if overlap >= 0.5 * (original[1] - original[0]) - 1e-9:
+            if overlap >= 0.5 * (last - first) - 1e-9:
                 reason = f"归属更高分目标角色（{other_name}）"
-                break
-            # Keep both sides of an interior cut. Use exact WAV boundaries even for sub-50 ms jitter.
-            pieces = [
-                (left, right)
-                for a, b in pieces
-                for left, right in ((a, min(b, winner.start)), (max(a, winner.end), b))
-                if left < right
-            ]
-            trims.append({"speaker_label": other_name, "overlap_seconds": round(overlap, 6),
-                          "boundary_jitter": overlap < 0.05 - 1e-9})
-        if trims and not reason:
-            surviving = [(a, b) for a, b in pieces if b - a >= minimum - 1e-9]
-            kept = max(surviving, key=lambda p: (p[1] - p[0], -p[0]), default=())
-            candidate.diagnostics["cross_role_overlap_trimmed"] = {
-                "from": list(original), "to": list(kept), "conflicts": trims,
-            }
-            if not kept:
-                reason = "跨角色交叠裁剪后不足最短输出时长"
             else:
-                start, end = kept
-                candidate.start, candidate.end = start, end
-                invalidate_exact_audio(candidate)
-                if original[0] < start:
-                    lost[name].append((original[0], start))
-                if end < original[1]:
-                    lost[name].append((end, original[1]))
-        if reason:
-            dropped.add(i)
-            lost[name].append(original)
+                # Keep both sides until all higher-ranked claims have been subtracted.
+                pieces[i] = [
+                    (left, right)
+                    for a, b in pieces[i]
+                    for left, right in ((a, min(b, winner.start)), (max(a, winner.end), b))
+                    if left < right and right - left >= minimum - 1e-9
+                ]
+                kept = max(pieces[i], key=lambda p: (p[1] - p[0], -p[0]), default=())
+                trim = candidate.diagnostics.setdefault("cross_role_overlap_trimmed", {
+                    "from": [first, last], "conflicts": [],
+                })
+                trim["to"] = list(kept)
+                trim["conflicts"].append({"speaker_label": other_name, "overlap_seconds": round(overlap, 6),
+                                          "boundary_jitter": overlap < 0.05 - 1e-9})
+                if kept == (candidate.start, candidate.end):
+                    continue
+                reason = "跨角色交叠裁剪后不足最短输出时长"
+                if kept:
+                    candidate.start, candidate.end = kept
+                    invalidate_exact_audio(candidate)
+                    for key in ("timeline_union", "timeline_selection"):
+                        info = candidate.diagnostics.get(key)
+                        if isinstance(info, dict):
+                            candidate.diagnostics[key] = {**info, "span": list(kept)}
+                    # Sub-50 ms boundary jitter still moves the WAV edge. Accumulate repeated shifts.
+                    shift = sum(abs(x - y) for x, y in zip(kept, measured[i]))
+                    if reverify is None or shift < 0.05 - 1e-9 or reverify(name, candidate, *kept):
+                        if shift >= 0.05 - 1e-9:
+                            measured[i] = kept
+                        heapq.heappush(queue, priority(i))
+                        continue
+                    reason = ("跨角色交叠裁剪后命中排除角色" if candidate.diagnostics.get("excluded_role_rejected")
+                              else "跨角色交叠裁剪后声纹复核未通过")
+            pending.remove(i)
             candidate.accepted = False
             candidate.reject_reason = reason
             named_outputs[name][1].append(candidate)
+    for (name, candidate), (first, last) in zip(ranked, original):
+        if not candidate.accepted:
+            lost[name].append((first, last))
+        else:
+            if first < candidate.start:
+                lost[name].append((first, candidate.start))
+            if candidate.end < last:
+                lost[name].append((candidate.end, last))
     for accepted, *_ in named_outputs.values():
         accepted[:] = [c for c in accepted if c.accepted]
     return lost
@@ -1014,7 +1062,7 @@ class MultiSpeakerMethods:
     ) -> list[common.TimeSpan]:
         duration = len(target_waveform) / 16000
         pool = [common.TimeSpan(max(0.0, sp.start), min(duration, sp.end)) for sp in remaining_pool]
-        pool = [sp for sp in pool if sp.duration >= min_output_seconds]
+        pool = [sp for sp in pool if sp.duration >= min_output_seconds - 1e-9]
         if not pool:
             return []
         if guide is None or not guide.aligned:
@@ -1033,14 +1081,14 @@ class MultiSpeakerMethods:
         wave = common.torch.as_tensor(target_waveform).detach().cpu().numpy()
         clean = []
         for sp in common.subtitle_atomic_spans(guide, pool):
-            if sp.duration < min_output_seconds:
+            if sp.duration < min_output_seconds - 1e-9:
                 continue
             start, end = common.snap_crop_boundaries_to_valley(
                 wave, sp.start, sp.end, hard_bounds=(sp.start, sp.end), pad_seconds=0.0,
             )
             a, b = _trim_cue_dead_silence_edges(wave, start, end)
             piece = common.TimeSpan(max(start, a), min(end, b))
-            if piece.duration >= min_output_seconds:
+            if piece.duration >= min_output_seconds - 1e-9:
                 clean.append(piece)
         return clean
 
@@ -1098,7 +1146,7 @@ class MultiSpeakerMethods:
                 # A midpoint leaves at least half of a 220 ms pause at the edge.
                 a, b = _trim_cue_dead_silence_edges(wave, start, end, min_gap_seconds=0.10)
                 piece = common.TimeSpan(max(start, a), min(end, b))
-                if piece.duration >= min_output_seconds:
+                if piece.duration >= min_output_seconds - 1e-9:
                     pieces.append(piece)
         return pieces
 
@@ -1171,7 +1219,7 @@ class MultiSpeakerMethods:
                     sp.start, sp.end, "", reject_reason="干声无有效人声",
                     diagnostics={"stem_rms_db": rms_db, "stem_active_seconds": active},
                 ))
-            elif sp.duration >= max(0.35, min_output_seconds):
+            elif sp.duration >= max(0.35, min_output_seconds) - 1e-9:
                 eligible.append(sp)
         if not eligible:
             return []
@@ -1502,7 +1550,7 @@ class MultiSpeakerMethods:
     def _preprocess_sentences(self, spans, blocked, target_duration):
         spans = sorted(spans, key=lambda s: (s.start, s.end))
         minimum = self.options.min_output_seconds
-        if target_duration <= 30 or all(s.duration < minimum for s in spans):
+        if target_duration <= 30 or all(s.duration < minimum - 1e-9 for s in spans):
             minimum = 0.25
         maximum = self.options.max_sentence_seconds
         if maximum <= 0:
@@ -1563,7 +1611,6 @@ class MultiSpeakerMethods:
         from ..acoustic_qc import apply_safe_export_padding
         from ..config import PANNS_LABELS
         from ..nextgen.embedding_cache import file_digest
-        from ..stages.export_timeline import attach_transcripts
         from ..stages.s04_features import FrameFeatureStage
         from ..training_context import save_training_context
 
@@ -2130,6 +2177,7 @@ class MultiSpeakerMethods:
                             from .dual_track import run_tracks
                             from .s05_identity import IdentityInput
 
+                            role_profiles = {}
                             for role_idx, role in enumerate(role_specs):
                                 report_ep(0.56 + 0.16 * role_idx / len(role_specs), f"识别角色 [{role.name}]")
                                 r_clips, r_raw_clips = role_clips[role.name]
@@ -2151,6 +2199,7 @@ class MultiSpeakerMethods:
                                     )
                                     if mutual_neg_clips else []
                                 )
+                                role_profiles[role.name] = (r_profile, r_exclusions)
                                 self._reference_audio_paths = list(r_clips)
                                 self._reference_sha256 = sorted(file_digest(p) for p in role.references)
                                 self._invalidate_changed_tail_scorer()
@@ -2228,7 +2277,14 @@ class MultiSpeakerMethods:
                                     )
 
                             if len(role_specs) >= 2:
-                                role_losses = _resolve_named_overlaps(named_outputs, self.options.min_output_seconds)
+                                def reverify(name, candidate, start, end):
+                                    return _reverify_named_crop(
+                                        self, verifier, target_waveform, *role_profiles[name], candidate, start, end,
+                                    )
+
+                                role_losses = _resolve_named_overlaps(
+                                    named_outputs, self.options.min_output_seconds, reverify=reverify,
+                                )
 
                             for role in role_specs:
                                 for cand in named_outputs[role.name][0]:
@@ -2241,6 +2297,21 @@ class MultiSpeakerMethods:
                         if effective_export_all:
                             report_ep(0.74, "无监督发现其余人物并执行全局硬排除")
                             pool_spans = list(single_speaker_parts)
+                            support = (precomputed_cue_audit or {}).get("vad_speech_spans")
+                            if support:
+                                extra = self._subtract_claimed_spans(
+                                    support, [*pool_spans, *base_raw_blocked, *guide_for_tracks.overlapping_speech_spans()],
+                                    self.options.min_output_seconds,
+                                )
+                                if extra:
+                                    self._candidate_cut_anchors = base_cut_anchors
+                                    pool_spans.extend(self._split_micro_window_changes(
+                                        extra, verifier, None, target_waveform,
+                                        progress=lambda v, m: report_ep(0.74 + 0.01 * v, m),
+                                    ))
+                                    review_cuts.update(self._speaker_change_points)
+                                    self._speaker_change_points = tuple(sorted(review_cuts))
+                                    pool_spans.sort(key=lambda s: (s.start, s.end))
                             if excluded:
                                 pool_spans = [
                                     sp for sp in pool_spans
@@ -2353,6 +2424,7 @@ class MultiSpeakerMethods:
                         )
 
                     all_stt_candidates = [c for bundle in speaker_bundles for c in bundle["accepted"]]
+                    fragments = ()
                     if not self.options.use_stt:
                         for candidate in all_stt_candidates:
                             candidate.text = candidate.whisper_text = ""
@@ -2364,12 +2436,12 @@ class MultiSpeakerMethods:
                             progress=lambda value, message: report_ep(0.78 + 0.12 * value, message),
                             waveform=target_waveform,
                         )
-                        attach_transcripts(all_stt_candidates, fragments, forced_language=self.options.stt_language,
-                                           normalize_punctuation=not diarize)
-                        if diarize:
-                            all_stt_candidates = _finalize_speaker_transcripts(
-                                self, speaker_bundles, fragments, target_waveform,
-                                progress=lambda _value, message: report_ep(.90, message))
+                        attach_episode_transcripts(all_stt_candidates, fragments, forced_language=self.options.stt_language,
+                                                   normalize_punctuation=not diarize)
+                    if all_stt_candidates:
+                        all_stt_candidates = _finalize_speaker_transcripts(
+                            self, speaker_bundles, fragments, target_waveform,
+                            progress=lambda _value, message: report_ep(.90, message))
                     self._finish_transcripts(all_stt_candidates, guide_for_tracks,
                                              lambda value, message: report_ep(.90 + .02 * value, message))
 

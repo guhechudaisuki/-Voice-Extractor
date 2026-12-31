@@ -315,20 +315,127 @@ export function createCorpusMergeController(svc) {
     `;
   }
 
-  function checkMergeStt({ exportFormat, entries }) {
+  function detailHasPendingSttForExport(detail, speakerFilter) {
+    const segs = Array.isArray(detail?.segments) ? detail.segments : [];
+    const reviews = detail?.reviews && typeof detail.reviews === "object" ? detail.reviews : {};
+    const speakers = Array.isArray(detail?.speakers) ? detail.speakers : [];
+    const targetSpeaker = String(speakerFilter || "").trim();
+    const minor =
+      targetSpeaker === "_minor_speakers" ||
+      speakers.some((s) => s && s.speaker_label === targetSpeaker && s.kind === "minor");
+    const matchesSpeaker = (seg) => !targetSpeaker || String(seg?.speaker_label || "").trim() === targetSpeaker;
+    const includeAccepted =
+      !minor &&
+      !segs.some((seg) => matchesSpeaker(seg) && Object.hasOwn(svc.DECISION_MAP, reviews[String(seg?.ordinal)]?.label));
+    for (const seg of segs) {
+      if (!seg || !matchesSpeaker(seg)) continue;
+      const rev = reviews[String(seg.ordinal)];
+      const accepted = includeAccepted && !rev?.label && (seg.row?.accepted ?? seg.view === "A");
+      if (!accepted && rev?.label !== "correct" && rev?.label !== "partial") continue;
+      if (seg.stt_pending) return true;
+    }
+    return false;
+  }
+
+  function summaryHasPendingStt(batchMeta, speakers) {
+    if (!batchMeta || typeof batchMeta !== "object") return false;
+    const spkList = Array.isArray(batchMeta.speakers) ? batchMeta.speakers : [];
+    if (Array.isArray(speakers) && speakers.length && spkList.length) {
+      let hasSpeakerLevelSignal = false;
+      for (const spkName of speakers) {
+        const spkObj = spkList.find((s) => s && s.speaker_label === spkName);
+        if (!spkObj) continue;
+        if (
+          Object.prototype.hasOwnProperty.call(spkObj, "stt_pending") ||
+          Object.prototype.hasOwnProperty.call(spkObj, "has_pending_stt") ||
+          Object.prototype.hasOwnProperty.call(spkObj, "stt_pending_count") ||
+          Object.prototype.hasOwnProperty.call(spkObj, "pending_stt_count")
+        ) {
+          hasSpeakerLevelSignal = true;
+          if (
+            spkObj.stt_pending === true ||
+            spkObj.has_pending_stt === true ||
+            Number(spkObj.stt_pending_count || spkObj.pending_stt_count || 0) > 0
+          ) {
+            return true;
+          }
+        }
+      }
+      if (hasSpeakerLevelSignal) return false;
+    }
+    return Boolean(
+      batchMeta.stt_pending === true ||
+        batchMeta.has_pending_stt === true ||
+        Number(batchMeta.stt_pending_count || batchMeta.pending_stt_count || 0) > 0
+    );
+  }
+
+  function summaryExplicitlyIdle(batchMeta) {
+    if (!batchMeta || typeof batchMeta !== "object") return false;
+    if (batchMeta.stt_pending === false || batchMeta.has_pending_stt === false) return true;
+    if (
+      Object.prototype.hasOwnProperty.call(batchMeta, "stt_pending_count") &&
+      Number(batchMeta.stt_pending_count) === 0
+    ) {
+      return true;
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(batchMeta, "pending_stt_count") &&
+      Number(batchMeta.pending_stt_count) === 0
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  async function checkMergeStt({ exportFormat, entries }, batchesByName = new Map()) {
     if (exportFormat === "rvc") return true;
+    const remoteDetailCache = new Map();
     for (const entry of entries) {
-      if (entry.batch !== state.currentBatch) continue;
-      for (const speaker of entry.speakers || [""]) {
-        const minor = speaker === "_minor_speakers" ||
-          svc.batchSpeakers().some((s) => s.speaker_label === speaker && s.kind === "minor");
-        // Any review decision, including a rejection, disables the main-output fallback.
-        const includeAccepted = !minor && !(state.detail?.segments || []).some(
-          (seg) => svc.segMatchesActiveSpeaker(seg, speaker) && Object.hasOwn(svc.DECISION_MAP, svc.rev(seg)?.label)
-        );
-        if (!svc.stt.hasPendingForExport(speaker, state.currentBatch, { includeAccepted })) continue;
-        toast.warn("所选当前批次仍有片段正在自动识别台词，请稍候识别完成后再合并导出");
+      const batchName = String(entry.batch || "").trim();
+      if (!batchName) continue;
+      const speakers = Array.isArray(entry.speakers) && entry.speakers.length ? entry.speakers : [""];
+      if (batchName === state.currentBatch) {
+        for (const speaker of speakers) {
+          const minor =
+            speaker === "_minor_speakers" ||
+            svc.batchSpeakers().some((s) => s.speaker_label === speaker && s.kind === "minor");
+          // Any review decision, including a rejection, disables the main-output fallback.
+          const includeAccepted =
+            !minor &&
+            !(state.detail?.segments || []).some(
+              (seg) => svc.segMatchesActiveSpeaker(seg, speaker) && Object.hasOwn(svc.DECISION_MAP, svc.rev(seg)?.label)
+            );
+          if (!svc.stt.hasPendingForExport(speaker, state.currentBatch, { includeAccepted })) continue;
+          toast.warn("所选当前批次仍有片段正在自动识别台词，请稍候识别完成后再合并导出");
+          return false;
+        }
+        continue;
+      }
+
+      const batchMeta = batchesByName.get(batchName) || null;
+      if (summaryHasPendingStt(batchMeta, entry.speakers)) {
+        toast.warn(`所选批次「${batchName}」仍有片段正在自动识别台词，请稍候识别完成后再合并导出`);
         return false;
+      }
+      if (summaryExplicitlyIdle(batchMeta)) continue;
+
+      let remoteDetail = remoteDetailCache.get(batchName);
+      if (remoteDetail === undefined) {
+        try {
+          remoteDetail = await api.get(`/api/batches/${encodeURIComponent(batchName)}`);
+        } catch {
+          remoteDetail = null;
+        }
+        remoteDetailCache.set(batchName, remoteDetail);
+      }
+      if (remoteDetail && typeof remoteDetail === "object") {
+        for (const speaker of speakers) {
+          if (detailHasPendingSttForExport(remoteDetail, speaker)) {
+            toast.warn(`所选批次「${batchName}」仍有片段正在自动识别台词，请稍候识别完成后再合并导出`);
+            return false;
+          }
+        }
       }
     }
     return true;
@@ -359,6 +466,7 @@ export function createCorpusMergeController(svc) {
     const regroupPendingBatches = new Set(
       batches.filter((b) => b && b.regroup_pending === true).map((b) => String(b.name || ""))
     );
+    const batchesByName = new Map(batches.filter((b) => b && b.name).map((b) => [String(b.name), b]));
 
     let onlySelected = false;
     let currentRawQuery = "";
@@ -783,7 +891,7 @@ export function createCorpusMergeController(svc) {
                 toast.error("当前批次标注尚未保存成功，已取消合并导出，请先重试保存", 5200);
                 return;
               }
-              if (!checkMergeStt(mergeSnap)) return;
+              if (!(await checkMergeStt(mergeSnap, batchesByName))) return;
               try {
                 dest =
                   mergeSnap.outputMode === "folder"
@@ -807,7 +915,7 @@ export function createCorpusMergeController(svc) {
                 toast.warn("当前已有导出、合并或编辑任务正在进行中");
                 return;
               }
-              if (!checkMergeStt(mergeSnap)) return;
+              if (!(await checkMergeStt(mergeSnap, batchesByName))) return;
             } finally {
               mergeSubmitting = false;
             }
@@ -840,7 +948,11 @@ export function createCorpusMergeController(svc) {
               state.exportBusy = false;
               svc.exportPanel.setExportProgress(false, 0, "");
               svc.syncSegmentOpButtons();
-              toast.error(`启动合并失败：${err.message}`);
+              if (Number(err?.status) === 409 || err?.code === "busy") {
+                toast.warn(err.message || "所选批次仍有识别或导出任务正在进行，请稍候完成后再合并导出", 5500);
+              } else {
+                toast.error(`启动合并失败：${err.message}`);
+              }
             }
           },
         },

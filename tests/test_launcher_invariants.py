@@ -302,7 +302,8 @@ class StudioTests(Workspace):
         self.backend.save_seeds("batch", {"seed_overrides": {"1": True}})
         result = self.backend.export_seeds("batch", request)
         self.assertEqual(result["count"], 1)
-        self.assertEqual(result["review_revision"], studio.read_review(self.batch)["revision"])
+        self.assertEqual(result["seed_revision"], studio.read_review(self.batch)["seed_revision"])
+        self.assertNotIn("review_revision", result)
         self.assertEqual(result["seed_overrides"], {"1": True, "2": False})
 
     def test_unfinished_batches_allow_review_but_block_structural_edits(self):
@@ -524,7 +525,7 @@ class StudioTests(Workspace):
         restored = self.backend.undo_batch_edit("batch")["detail"]
         segment = restored["segments"][0]
         self.assertEqual((segment["speaker_label"], segment["relative"]), ("Alice", self.rows[0]["audio_file"]))
-        self.assertEqual(restored["reviews"]["1"], dict(edited, label="wrong"))
+        self.assertEqual(restored["reviews"]["1"], dict(edited, label="wrong", audio_rel=self.rows[0]["audio_file"]))
         self.assertEqual(restored["seed_overrides"], {"1": True})
 
     def test_speaker_merge_rolls_back_files_and_manifest_if_review_write_fails(self):
@@ -968,10 +969,10 @@ class StudioTests(Workspace):
         item.update(stt_edit_sig=signature, language="ja", language_sig=signature)
         studio.write_review(self.batch, {"reviews": {"1": item}})
         reset = self.backend.save_review("batch", {"reviews": {"1": review(1)}, "manual_text_ordinals": []})
-        self.assertEqual(studio.read_review(self.batch)["reviews"]["1"], review(1))
+        self.assertEqual(studio.read_review(self.batch)["reviews"]["1"], dict(review(1), audio_rel=self.rows[0]["audio_file"]))
         self.backend.save_review("batch", {"reviews": {"1": item}, "manual_text_ordinals": [],
                                            "base_revision": reset["review_revision"]})
-        self.assertEqual(studio.read_review(self.batch)["reviews"]["1"], item)
+        self.assertEqual(studio.read_review(self.batch)["reviews"]["1"], dict(item, audio_rel=self.rows[0]["audio_file"]))
 
     def test_stt_blocks_only_the_batch_currently_being_extracted(self):
         for row in self.rows:
@@ -1113,7 +1114,7 @@ class StudioTests(Workspace):
         relative = self.rows[0]["audio_file"]
         item = review(1, boundary_adjust={"left_delta": .2, "right_delta": 0}, revised_text="排队时的台词")
         signature = studio._stt_edit_signature(item)
-        edited = dict(item, revised_text="排队期间的手工稿")
+        edited = dict(item, revised_text="排队期间的手工稿", audio_rel=relative)
         self.enter(patch.object(self.backend, "_stt_ffmpeg"))
         for retry in (False, True):
             with self.subTest(retry=retry):
@@ -1209,7 +1210,7 @@ class StudioTests(Workspace):
                     changed = self.backend.split_segment("other", {"ordinal": 1, "split_time": .5})
                     self.assertEqual(changed["created_ordinals"], [1, 2])
                     self.backend.undo_batch_edit("other")
-                    data = {"reviews": {"1": review(1, revised_text=f"{operation} 期间修改")}}
+                    data = {"reviews": {"1": review(1, revised_text=f"{operation} 期间修改", audio_rel=self.rows[0]["audio_file"])}}
                     with self.assertRaisesRegex(ValueError, "导出或合批"):
                         self.backend.save_review("batch", data)
                     self.backend.save_review("other", data)
@@ -1494,6 +1495,71 @@ class StudioTests(Workspace):
                         desktop_bootstrap._remove_components(layout, {spec.key})
                     self.assertTrue(blob.is_file())
                 self.assertEqual(foreign.read_bytes(), b"other model")
+
+    def test_modelscope_requires_companion_files_and_publishes_only_complete_downloads(self):
+        layout = desktop_bootstrap.InstallLayout(self.root)
+        specs = {spec.key: spec for spec in desktop_bootstrap.COMPONENTS if spec.kind == "modelscope"}
+        weights = b"x" * (1024 * 1024)
+        config = {"configuration.json": b'{"model": {}}', "config.yaml": b"model: test\n"}
+        tokens = {"tokens.json": b'["a", "b"]'}
+        cmvn = {"am.mvn": b"<AddShift>"}
+
+        def assert_ready(spec, folder, expected):
+            self.assertEqual(desktop_bootstrap._component_ready(spec, folder), expected)
+            self.assertEqual(desktop_bootstrap._component_quick_ready(spec, folder), expected)
+
+        for key, extra in (("paraformer_model", {**cmvn, **tokens}), ("punc_model", tokens), ("vad_model", cmvn)):
+            with self.subTest(model=key):
+                spec = specs[key]
+                folder = layout.resource / spec.relative_path
+                folder.mkdir(parents=True)
+                (folder / "model.pt").write_bytes(weights)
+                assert_ready(spec, folder, False)
+                companions = {**config, **extra}
+                for name, data in companions.items():
+                    (folder / name).write_bytes(data)
+                assert_ready(spec, folder, True)
+                for name, data in companions.items():
+                    with self.subTest(invalid=name):
+                        invalid = {"configuration.json": b"{", "tokens.json": b"null"}.get(name, b"")
+                        (folder / name).write_bytes(invalid)
+                        assert_ready(spec, folder, False)
+                        (folder / name).write_bytes(data)
+
+        spec = specs["vad_model"]
+        destination = layout.resource / spec.relative_path
+        (destination / "am.mvn").unlink()
+        original = snapshot(destination)
+        args = (layout.python, spec, destination, layout, self.root, Mock(), 0.5)
+
+        def download(command, *_):
+            staging = Path(command[-1])
+            self.assertEqual(staging.parent, destination.parent)
+            self.assertNotEqual(staging, destination)
+            (staging / "model.pt").write_bytes(b"y" * len(weights))
+            if mode == "interrupted":
+                raise RuntimeError("download interrupted")
+            if mode != "incomplete":
+                for name, data in {**config, **cmvn}.items():
+                    (staging / name).write_bytes(data)
+
+        with patch.object(desktop_bootstrap, "_stream_process", side_effect=download):
+            for mode in ("interrupted", "incomplete", "locked"):
+                with self.subTest(mode=mode):
+                    if mode == "locked":
+                        with patch.object(Path, "replace", side_effect=PermissionError("publish locked")), \
+                                self.assertRaisesRegex(PermissionError, "publish locked"):
+                            desktop_bootstrap._download_modelscope(*args)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "download interrupted|下载不完整"):
+                            desktop_bootstrap._download_modelscope(*args)
+                    self.assertEqual(snapshot(destination), original)
+                    self.assertFalse(list(destination.parent.glob(".*")))
+            mode = "complete"
+            desktop_bootstrap._download_modelscope(*args)
+        assert_ready(spec, destination, True)
+        self.assertEqual((destination / "model.pt").read_bytes(), b"y" * len(weights))
+        self.assertFalse(list(destination.parent.glob(".*")))
 
     def test_vulkan_runtime_needs_the_complete_ggml_family(self):
         spec = next(s for s in desktop_bootstrap.COMPONENTS if s.key == "whisper_vulkan_runtime")

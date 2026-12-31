@@ -975,6 +975,7 @@ export const store = {
     blind_mode: true,
     auto_next_on_rate: true,
     auto_jump_on_create: true,
+    review_show_bottom_transcript: false,
     merge_audio_mode: "timeline",
     check_updates_on_startup: true,
     speaker_threshold: 0.68,
@@ -2835,6 +2836,16 @@ export function setUpdateIndicator(hasUpdate, info = null) {
   if (dot) dot.classList.toggle("is-hidden", !hasUpdate);
 }
 
+export async function flushReviewBeforeClose(targetStore = store) {
+  const flush = targetStore?.controllers?.review?.flushBeforeClose;
+  if (typeof flush !== "function") return true;
+  try {
+    return Boolean(await flush());
+  } catch {
+    return false;
+  }
+}
+
 const _ctx = {
   api,
   bus,
@@ -2882,6 +2893,7 @@ const _ctx = {
   calcGroupsDownloadStats,
   openInstallModal,
   setUpdateIndicator,
+  flushBeforeClose: () => flushReviewBeforeClose(store),
   openUpdater: () => openUpdaterModal(_ctx),
 };
 
@@ -3287,7 +3299,7 @@ window.__veStartCloseFlush = (token) => {
     return false;
   }
   Promise.resolve()
-    .then(() => flush())
+    .then(() => flushReviewBeforeClose(store))
     .then(
       (ok) => Promise.resolve(pyApi.finish_close_flush(token, Boolean(ok))).catch(() => {}),
       () => Promise.resolve(pyApi.finish_close_flush(token, false)).catch(() => {})

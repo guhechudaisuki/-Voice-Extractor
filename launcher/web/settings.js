@@ -1300,6 +1300,13 @@ export function initSettingsView(container, ctx) {
           </div>
           <div class="settings-row">
             <div class="settings-row-info">
+              <span class="settings-row-label">审听页显示底部台词编辑栏</span>
+              <span class="settings-row-desc">在波形与决策卡之间显示紧凑单行台词输入框，与左侧双击 / F2 行内编辑实时同步</span>
+            </div>
+            <label class="check-label"><input type="checkbox" id="set-bottom-transcript" /><span>启用</span></label>
+          </div>
+          <div class="settings-row">
+            <div class="settings-row-info">
               <span class="settings-row-label">多段音频合并方式</span>
             </div>
             <div class="theme-switch-group" id="set-merge-mode-group">
@@ -1707,6 +1714,7 @@ export function initSettingsView(container, ctx) {
     container.querySelector("#set-blind").checked = Boolean(s.blind_mode);
     container.querySelector("#set-autonext").checked = Boolean(s.auto_next_on_rate);
     container.querySelector("#set-autojump-create").checked = Boolean(s.auto_jump_on_create ?? true);
+    container.querySelector("#set-bottom-transcript").checked = Boolean(s.review_show_bottom_transcript);
     const mergeMode = s.merge_audio_mode === "concat" ? "concat" : "timeline";
     container.querySelectorAll("[data-merge-mode]").forEach((btn) => {
       btn.classList.toggle("is-active", btn.dataset.mergeMode === mergeMode);
@@ -2456,6 +2464,7 @@ export function initSettingsView(container, ctx) {
   bindCheck("#set-blind", "blind_mode");
   bindCheck("#set-autonext", "auto_next_on_rate");
   bindCheck("#set-autojump-create", "auto_jump_on_create");
+  bindCheck("#set-bottom-transcript", "review_show_bottom_transcript");
 
   container.querySelector("#set-merge-mode-group").addEventListener("click", (ev) => {
     const btn = ev.target.closest("[data-merge-mode]");
@@ -3000,6 +3009,28 @@ export function initSettingsView(container, ctx) {
 // 2. Runtime Profile Switch Modal (callable from Settings View)
 // ============================================================================
 
+async function _flushReviewBeforeRelaunch(ctx, actionLabel) {
+  const { store, toast } = ctx || {};
+  const flushFn =
+    typeof store?.controllers?.review?.flushBeforeClose === "function"
+      ? () => store.controllers.review.flushBeforeClose()
+      : typeof ctx?.flushBeforeClose === "function"
+      ? () => ctx.flushBeforeClose()
+      : null;
+  if (!flushFn) return true;
+  let ok = false;
+  try {
+    ok = Boolean(await flushFn());
+  } catch {
+    ok = false;
+  }
+  if (!ok) {
+    toast?.error?.(`审听台存在未保存的编辑或保存失败，已中止${actionLabel}，请先处理未保存的审听编辑`, 6500);
+    return false;
+  }
+  return true;
+}
+
 export function openRuntimeSwitchModal(ctx) {
   const { api, bus, store, toast, modal, escapeHtml, refreshBootstrap, getBootstrapProbeSeq } = ctx;
   const boot = store.bootstrap || {};
@@ -3296,6 +3327,20 @@ export function openRuntimeSwitchModal(ctx) {
         setLocked(true, "运行库正在切换中，请等待完成");
         setControlsDisabled(true);
         progWrap?.classList.remove("is-hidden", "is-error", "is-complete");
+        if (relaunch) {
+          if (msgEl) msgEl.textContent = "正在保存当前审听编辑…";
+          const flushed = await _flushReviewBeforeRelaunch(ctx, "切换运行库并重启");
+          if (closed) return;
+          if (!flushed) {
+            switching = false;
+            setLocked(false);
+            setControlsDisabled(false);
+            syncOptionUI();
+            progWrap?.classList.add("is-error");
+            if (msgEl) msgEl.textContent = "审听台存在未保存的编辑或保存失败，已中止切换运行库并重启";
+            return;
+          }
+        }
         if (msgEl) msgEl.textContent = "正在启动运行库切换…";
         if (pctEl) pctEl.textContent = "0%";
         if (fillEl) fillEl.style.width = "0%";
@@ -3753,6 +3798,19 @@ export async function openUpdaterModal(ctx) {
           if (repairBtn) repairBtn.disabled = false;
           if (rtChk && !hasDriverWarning) rtChk.disabled = false;
         };
+
+        if (relaunch) {
+          if (msgEl) msgEl.textContent = "正在保存当前审听编辑…";
+          const actionLabel = isRuntimeOnly ? "升级运行库并重启" : "更新并重启";
+          const flushed = await _flushReviewBeforeRelaunch(ctx, actionLabel);
+          if (closed) return;
+          if (!flushed) {
+            restoreOnError();
+            wrap?.classList.add("is-error");
+            if (msgEl) msgEl.textContent = `审听台存在未保存的编辑或保存失败，已中止${actionLabel}`;
+            return;
+          }
+        }
 
         const handleUpdateProgress = (ev, { skipRefresh = false } = {}) => {
           _syncBootstrapTaskSnapshot(store, "update_progress", ev);

@@ -3,6 +3,7 @@
  */
 
 import { computeKeepSegments, hasValidKeepSegment, mergeIntervals } from "../waveform.js";
+import { attachSegmentIdentity } from "./sync_store.js";
 
 const DEFAULT_MIN_KEEP_SEGMENT_SEC = 0.35;
 
@@ -248,6 +249,7 @@ export function createPartialModalController(svc) {
                 nextReview.language_sig = prevLive.language_sig;
               }
             }
+            attachSegmentIdentity(nextReview, seg);
             state.reviews[ordStr] = nextReview;
             if (wasSeedBlocked) svc.seed.restoreAutoSeedIfNeeded(seg, ordStr);
             const partialDirtySeq = svc.sync.markDirty(seg.ordinal);

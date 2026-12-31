@@ -3,6 +3,7 @@
  */
 
 import { segAudioIdentity } from "./undo_controller.js";
+import { attachSegmentIdentity } from "./sync_store.js";
 
 function segSeedAudioFile(seg) {
   if (!seg || typeof seg !== "object") return "";
@@ -136,9 +137,6 @@ export function createSpeakerSeedController(svc) {
         try {
           const res = await api.post(`/api/batches/${encodeURIComponent(batchName)}/seeds`, payload);
           if (state.currentBatch === batchName) {
-            if (res && typeof res === "object" && Object.prototype.hasOwnProperty.call(res, "review_revision")) {
-              svc.sync.setRevision(res.review_revision);
-            }
             const hasAutoOrdinals = Array.isArray(res?.auto_seed_ordinals);
             const autoSet = hasAutoOrdinals
               ? new Set(res.auto_seed_ordinals.map(Number).filter(Number.isFinite))
@@ -277,12 +275,15 @@ export function createSpeakerSeedController(svc) {
     svc.undo.pushUndo(ordinals);
     for (const seg of pending) {
       const prev = state.reviews[String(seg.ordinal)];
-      state.reviews[String(seg.ordinal)] = {
-        ...(prev && typeof prev === "object" ? prev : {}),
-        ordinal: seg.ordinal,
-        filename: seg.filename,
-        label: "correct",
-      };
+      state.reviews[String(seg.ordinal)] = attachSegmentIdentity(
+        {
+          ...(prev && typeof prev === "object" ? prev : {}),
+          ordinal: seg.ordinal,
+          filename: seg.filename,
+          label: "correct",
+        },
+        seg
+      );
     }
     svc.sync.markDirty(ordinals);
     svc.list.rebuildFiltered(true);
@@ -410,6 +411,7 @@ export function createSpeakerSeedController(svc) {
     const batchId = modalBatch;
     const prevSpeaker = curSpeakerName;
     const prevOrd = svc.seg()?.ordinal ?? null;
+    const expectedStructureRevision = state.detail?.structure_revision;
     const prevSpeakers = new Set(
       (state.detail?.speakers || []).map((s) => String(s?.speaker_label || "").trim()).filter(Boolean)
     );
@@ -422,10 +424,16 @@ export function createSpeakerSeedController(svc) {
           return;
         }
         const requestSaveSeq = svc.sync.saveSeq;
-        const updated = await api.post(`/api/batches/${encodeURIComponent(batchId)}/speakers/rename`, {
-          old_label: prevSpeaker,
-          new_label: next.trim(),
-        });
+        const updated = await api.post(
+          `/api/batches/${encodeURIComponent(batchId)}/speakers/rename`,
+          svc.withExpectedStructureRevision(
+            {
+              old_label: prevSpeaker,
+              new_label: next.trim(),
+            },
+            expectedStructureRevision
+          )
+        );
         const detailPayload = updated?.detail || updated;
         const nextSpeakers = (detailPayload?.speakers || [])
           .map((s) => String(s?.speaker_label || "").trim())
@@ -462,6 +470,7 @@ export function createSpeakerSeedController(svc) {
           toast.info(`人物名仍为「${finalName}」，未发生变更`);
         }
       } catch (err) {
+        if (await svc.handleStructureConflict(err, batchId, "重命名人物")) return;
         toast.error(`重命名失败：${err.message}`);
       }
     });
@@ -514,6 +523,7 @@ export function createSpeakerSeedController(svc) {
             const target = body.querySelector("#spk-merge-target").value;
             const prevSpeaker = curSpeakerName;
             const prevOrd = svc.seg()?.ordinal ?? null;
+            const expectedStructureRevision = state.detail?.structure_revision;
             close();
             await svc.cmd.runSegmentOp(async () => {
               try {
@@ -523,10 +533,16 @@ export function createSpeakerSeedController(svc) {
                   return;
                 }
                 const requestSaveSeq = svc.sync.saveSeq;
-                const updated = await api.post(`/api/batches/${encodeURIComponent(batchId)}/speakers/merge`, {
-                  source_label: prevSpeaker,
-                  target_label: target,
-                });
+                const updated = await api.post(
+                  `/api/batches/${encodeURIComponent(batchId)}/speakers/merge`,
+                  svc.withExpectedStructureRevision(
+                    {
+                      source_label: prevSpeaker,
+                      target_label: target,
+                    },
+                    expectedStructureRevision
+                  )
+                );
                 const detailPayload = updated?.detail || updated;
                 const prevActiveSpeaker = state.activeSpeaker;
                 svc.setSpeakerFilter("speaker", target);
@@ -546,6 +562,7 @@ export function createSpeakerSeedController(svc) {
                 });
                 toast.success(`已合并至「${target}」`);
               } catch (err) {
+                if (await svc.handleStructureConflict(err, batchId, "合并人物")) return;
                 toast.error(`合并失败：${err.message}`);
               }
             });
@@ -805,6 +822,7 @@ export function createSpeakerSeedController(svc) {
       batchId: state.currentBatch,
       speakerLabel: activeSpeaker,
       speakerName,
+      expectedStructureRevision: state.detail?.structure_revision,
     });
 
     const btn = container.querySelector("#seed-run-export-btn");
@@ -834,15 +852,18 @@ export function createSpeakerSeedController(svc) {
         toast.warn("请至少保留或选择 1 句种子音频");
         return;
       }
-      const res = await api.post(`/api/batches/${encodeURIComponent(seedSnap.batchId)}/speakers/export-seeds`, {
-        speaker_label: seedSnap.speakerLabel,
-        speaker_name: seedSnap.speakerName,
-        ordinals,
-      });
+      const res = await api.post(
+        `/api/batches/${encodeURIComponent(seedSnap.batchId)}/speakers/export-seeds`,
+        svc.withExpectedStructureRevision(
+          {
+            speaker_label: seedSnap.speakerLabel,
+            speaker_name: seedSnap.speakerName,
+            ordinals,
+          },
+          seedSnap.expectedStructureRevision
+        )
+      );
       if (state.currentBatch === seedSnap.batchId && res && typeof res === "object") {
-        if (Object.prototype.hasOwnProperty.call(res, "review_revision")) {
-          svc.sync.setRevision(res.review_revision);
-        }
         if (res.seed_overrides && typeof res.seed_overrides === "object" && !Array.isArray(res.seed_overrides)) {
           const serverOverrides = JSON.parse(JSON.stringify(res.seed_overrides));
           if (state.detail) state.detail.seed_overrides = JSON.parse(JSON.stringify(serverOverrides));
@@ -867,6 +888,7 @@ export function createSpeakerSeedController(svc) {
         api.post("/api/open-path", { path: res.output_dir }).catch(() => {});
       }
     } catch (err) {
+      if (await svc.handleStructureConflict(err, seedSnap.batchId, "导出种子")) return;
       toast.error(`导出种子失败：${err.message}`);
     } finally {
       state.seedExportBusy = false;

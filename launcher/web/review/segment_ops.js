@@ -70,6 +70,7 @@ export function createSegmentOpsController(svc) {
       endAdjust: Number((deck.rightDelta || 0).toFixed(4)),
       prevOrd: seg.ordinal,
       prevSpeaker: state.activeSpeaker,
+      expectedStructureRevision: state.detail?.structure_revision,
     };
 
     await svc.cmd.runSegmentOp(
@@ -78,12 +79,18 @@ export function createSegmentOpsController(svc) {
           if (!(await ensureFlushedForOp("切分片段"))) return;
           if (!resolveTargetIndices(opSnap.batchId, [opSnap])) return;
           const requestSaveSeq = svc.sync.saveSeq;
-          const res = await api.post(`/api/batches/${encodeURIComponent(opSnap.batchId)}/segments/split`, {
-            ordinal: opSnap.ordinal,
-            split_time: opSnap.splitTime,
-            start_adjust: opSnap.startAdjust,
-            end_adjust: opSnap.endAdjust,
-          });
+          const res = await api.post(
+            `/api/batches/${encodeURIComponent(opSnap.batchId)}/segments/split`,
+            svc.withExpectedStructureRevision(
+              {
+                ordinal: opSnap.ordinal,
+                split_time: opSnap.splitTime,
+                start_adjust: opSnap.startAdjust,
+                end_adjust: opSnap.endAdjust,
+              },
+              opSnap.expectedStructureRevision
+            )
+          );
           const created = Array.isArray(res?.created_ordinals) ? res.created_ordinals : [];
           const keepOrd = created.length ? created[0] : opSnap.ordinal;
           if (res?.detail) {
@@ -108,6 +115,7 @@ export function createSegmentOpsController(svc) {
             toast.success(`片段已切分${sttHint}`, 4000);
           }
         } catch (err) {
+          if (await svc.handleStructureConflict(err, opSnap.batchId, "切分片段")) return;
           toast.error(`切分片段失败：${err.message}`);
         }
       },
@@ -145,6 +153,7 @@ export function createSegmentOpsController(svc) {
       targets,
       prevOrd: svc.seg()?.ordinal ?? ordinals[0],
       prevSpeaker: state.activeSpeaker,
+      expectedStructureRevision: state.detail?.structure_revision,
     };
 
     await svc.cmd.runSegmentOp(
@@ -159,9 +168,15 @@ export function createSegmentOpsController(svc) {
             return;
           }
           const requestSaveSeq = svc.sync.saveSeq;
-          const res = await api.post(`/api/batches/${encodeURIComponent(opSnap.batchId)}/segments/merge`, {
-            ordinals: opSnap.ordinals,
-          });
+          const res = await api.post(
+            `/api/batches/${encodeURIComponent(opSnap.batchId)}/segments/merge`,
+            svc.withExpectedStructureRevision(
+              {
+                ordinals: opSnap.ordinals,
+              },
+              opSnap.expectedStructureRevision
+            )
+          );
           const mergedOrd = res?.merged_ordinal ?? opSnap.ordinals[0];
           state.selectedSegIndices.clear();
           svc.renderMultiSelectBar();
@@ -190,6 +205,7 @@ export function createSegmentOpsController(svc) {
             toast.success(`已直接拼接 ${n} 段为 #${svc.padOrd(mergedOrd)}${sttHint}`, 4200);
           }
         } catch (err) {
+          if (await svc.handleStructureConflict(err, opSnap.batchId, "合并片段")) return;
           toast.error(`合并片段失败：${err.message}`);
         }
       },
@@ -364,6 +380,7 @@ export function createSegmentOpsController(svc) {
       prevSpeaker: state.activeSpeaker,
       savedPad: state.activeContextPad,
       savedCust: state.contextPadCustomized,
+      expectedStructureRevision: state.detail?.structure_revision,
     };
 
     await svc.cmd.runSegmentOp(async () => {
@@ -371,10 +388,17 @@ export function createSegmentOpsController(svc) {
         if (!(await ensureFlushedForOp("归入角色"))) return;
         if (!resolveTargetIndices(opSnap.batchId, [opSnap])) return;
         const requestSaveSeq = svc.sync.saveSeq;
-        const res = await api.post(`/api/batches/${encodeURIComponent(opSnap.batchId)}/segments/reassign`, {
-          ordinals: [opSnap.ordinal],
-          target_speaker: opSnap.targetRole,
-        });
+        const res = await api.post(
+          `/api/batches/${encodeURIComponent(opSnap.batchId)}/segments/reassign`,
+          svc.withExpectedStructureRevision(
+            {
+              ordinals: [opSnap.ordinal],
+              target_speaker: opSnap.targetRole,
+            },
+            opSnap.expectedStructureRevision
+          )
+        );
+        svc.recordRecentReassignSpeaker?.(opSnap.targetRole);
         if (res?.detail) {
           svc.loader.applyBatchDetail(res.detail, {
             keepSpeaker: true,
@@ -395,6 +419,7 @@ export function createSegmentOpsController(svc) {
         });
         toast.success(`已将 #${svc.padOrd(opSnap.ordinal)} 归入「${opSnap.targetRole}」`);
       } catch (err) {
+        if (await svc.handleStructureConflict(err, opSnap.batchId, "归入角色")) return;
         toast.error(`归入角色失败：${err.message}`);
       }
     });
@@ -624,6 +649,7 @@ export function createSegmentOpsController(svc) {
       prevSeedMode: state.seedMode,
       savedPad: state.activeContextPad,
       savedCust: state.contextPadCustomized,
+      expectedStructureRevision: state.detail?.structure_revision,
     };
 
     await svc.cmd.runSegmentOp(
@@ -632,12 +658,18 @@ export function createSegmentOpsController(svc) {
           if (!(await ensureFlushedForOp("收录新句"))) return;
           if (!resolveTargetIndices(opSnap.batchId, [opSnap])) return;
           const requestSaveSeq = svc.sync.saveSeq;
-          const res = await api.post(`/api/batches/${encodeURIComponent(opSnap.batchId)}/segments/create`, {
-            anchor_ordinal: opSnap.ordinal,
-            rel_start: opSnap.relStart,
-            rel_end: opSnap.relEnd,
-            target_speaker: opSnap.targetSpeaker,
-          });
+          const res = await api.post(
+            `/api/batches/${encodeURIComponent(opSnap.batchId)}/segments/create`,
+            svc.withExpectedStructureRevision(
+              {
+                anchor_ordinal: opSnap.ordinal,
+                rel_start: opSnap.relStart,
+                rel_end: opSnap.relEnd,
+                target_speaker: opSnap.targetSpeaker,
+              },
+              opSnap.expectedStructureRevision
+            )
+          );
           deck.clearSpanSelect(false);
           renderSpanBar();
           const autoJump = Boolean(store.settings.auto_jump_on_create ?? true);
@@ -697,6 +729,7 @@ export function createSegmentOpsController(svc) {
             toast.success("已收录为新句", 3600);
           }
         } catch (err) {
+          if (await svc.handleStructureConflict(err, opSnap.batchId, "收录新句")) return;
           toast.error(`收录新句失败：${err.message}`);
         }
       },
@@ -742,6 +775,7 @@ export function createSegmentOpsController(svc) {
       oldPath: seg.path || seg.file || seg.audio_file || "",
       prevOrd: seg.ordinal,
       prevSpeaker: state.activeSpeaker,
+      expectedStructureRevision: state.detail?.structure_revision,
     };
 
     await svc.cmd.runSegmentOp(
@@ -751,12 +785,18 @@ export function createSegmentOpsController(svc) {
           if (!(await ensureFlushedForOp("剪除区间"))) return;
           if (!resolveTargetIndices(opSnap.batchId, [opSnap])) return;
           const requestSaveSeq = svc.sync.saveSeq;
-          const res = await api.post(`/api/batches/${encodeURIComponent(opSnap.batchId)}/segments/excise`, {
-            ordinal: opSnap.ordinal,
-            intervals: opSnap.intervals,
-            start_adjust: opSnap.startAdjust,
-            end_adjust: opSnap.endAdjust,
-          });
+          const res = await api.post(
+            `/api/batches/${encodeURIComponent(opSnap.batchId)}/segments/excise`,
+            svc.withExpectedStructureRevision(
+              {
+                ordinal: opSnap.ordinal,
+                intervals: opSnap.intervals,
+                start_adjust: opSnap.startAdjust,
+                end_adjust: opSnap.endAdjust,
+              },
+              opSnap.expectedStructureRevision
+            )
+          );
           svc.stt.cancelForSegment(seg, opSnap.ordinal);
           deck.clearSpanSelect(false);
           renderSpanBar();
@@ -795,6 +835,7 @@ export function createSegmentOpsController(svc) {
           const sttHint = Number(res?.stt_queued || 0) > 0 ? "，正在后台重新识别台词…" : "";
           toast.success(`已剪除所选区间并拼接（现长 ${newDur.toFixed(2)}s）${sttHint}`);
         } catch (err) {
+          if (await svc.handleStructureConflict(err, opSnap.batchId, "剪除区间")) return;
           toast.error(`剪除区间失败：${err.message}`);
         }
       },

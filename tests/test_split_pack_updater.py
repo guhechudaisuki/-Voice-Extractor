@@ -9,6 +9,7 @@ from itertools import product
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import threading
@@ -221,10 +222,53 @@ class SplitPackTests(unittest.TestCase):
         self.assertEqual(result["updated_files"], 1)
         self.assertEqual((self.resource / rel).read_bytes(), b"restored")
 
+        for hashes in (None, {rel: "0" * 64}):
+            with self.subTest(launcher_hashes=hashes):
+                state = updater.load_update_state(self.root)
+                if hashes is None:
+                    state.pop("launcher_hashes")
+                else:
+                    state["launcher_hashes"] = hashes
+                updater.save_update_state(self.root, state)
+                self.requests.clear()
+                result = backend.check_updates(allow_repair=True)
+                self.assertEqual([item["path"] for item in result["changed_files"]], [rel])
+                self.assertTrue(result["has_code_update"])
+                backend.apply_updates({"allow_repair": True})
+                self.assertEqual(self.requests, [])
+                self.assertEqual(updater.load_update_state(self.root)["launcher_hashes"],
+                                 {rel: manifest["files"][rel]["sha256"]})
+
         manifest["build"] = updater.APP_BUILD - 1
         skipped = backend.check_updates(allow_repair=True)
         self.assertIs(skipped["repair_verified"], False)
         self.assertIn("低于本地", skipped["repair_skip_reason"])
+
+    def test_explicit_repair_rehashes_same_size_files_with_unchanged_mtime(self):
+        manifest = self.program_release()
+        live = self.root / "VoiceExtractor.exe"
+        live.write_bytes(b"shell")
+        manifest["exe"] = dict(self.source("shell.exe", b"shell"), build=updater.APP_BUILD)
+        portable.ensure_program_files(self.root, self.report)
+        self.assertFalse(updater.compute_update_plan(self.root, manifest).has_code_update)
+
+        damaged = ("desktop_worker.py", "launcher/web/index.html", "tools/ffmpeg.exe")
+        paths = [live, *(self.resource / rel for rel in damaged)]
+        for path in paths:
+            info = path.stat()
+            path.write_bytes(b"!" + path.read_bytes()[1:])
+            os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+        with patch.object(updater, "sha256_file", wraps=updater.sha256_file) as digest:
+            normal = updater.compute_update_plan(self.root, manifest, allow_repair=False)
+            self.assertFalse(normal.has_code_update)
+            digest.assert_not_called()
+        repair = updater.compute_update_plan(self.root, manifest, allow_repair=True)
+        self.assertCountEqual([delta.path for delta in repair.changed_files], damaged)
+        self.assertEqual(repair.exe_update.sha256, manifest["exe"]["sha256"])
+        cache = updater.load_update_state(self.root)["stat_cache"]
+        for path in paths:
+            self.assertEqual(cache[path.relative_to(self.root).as_posix()][2], updater.sha256_file(path))
 
     def test_direct_model_downloads_require_sha256(self):
         direct = {spec.key: spec.files for spec in desktop_bootstrap.COMPONENTS if spec.kind == "direct"}
@@ -237,6 +281,7 @@ class SplitPackTests(unittest.TestCase):
 
     def queued_stt_batch(self, *, reviews=None, flush_interval=60.0):
         backend = studio_backend.StudioBackend(self.root)
+        self.addCleanup(backend.close)
         batch = backend.output_root / "batch"
         batch.mkdir(parents=True)
         rows = [dict(audio_file=f"{i}.wav", accepted=True, start=i, end=i + 1, text="旧稿") for i in range(1, 16)]
@@ -337,8 +382,11 @@ class SplitPackTests(unittest.TestCase):
             rows = json.loads(manifest.read_text(encoding="utf-8"))["sentences"]
             self.assertEqual([row["text"] for row in rows[:i]], [f"新稿{j}" for j in range(1, i + 1)])
             self.assertFalse(any(row.get("stt_pending") for row in rows[:i]))
-            self.assertTrue(all(row.get("stt_pending") for row in rows[i:]))
-        self.assertEqual(studio_backend.read_review(batch)["reviews"]["1"], manual)
+            if i == 9:
+                self.assertFalse(any(row.get("stt_pending") for row in rows[i:]))
+            else:
+                self.assertTrue(all(row.get("stt_pending") for row in rows[i:]))
+        self.assertEqual(studio_backend.read_review(batch)["reviews"]["1"], {**manual, "audio_rel": "1.wav"})
 
     def test_manifest_rejects_unsafe_or_inconsistent_pack_metadata(self):
         manifest = self.tool_release()
@@ -867,6 +915,68 @@ class SplitPackTests(unittest.TestCase):
         self.assertIn("cannot restore EXE", str(failure.exception))
         updater.cleanup_old_exe_backups(self.root)
         self.assertEqual((recovery / live.name).read_bytes(), b"original")
+
+    @unittest.skipUnless(os.name == "nt", "Requires Windows PowerShell and Windows file sharing")
+    def test_powershell_relaunch_restores_locked_pending_exe_then_swaps_and_keeps_backup(self):
+        live = self.root / "VoiceExtractor.exe"
+        live.write_bytes(b"original")
+        temp = self.resource / "temp"
+        temp.mkdir()
+        pending = temp / "VoiceExtractor.pending.exe"
+        pending.write_bytes(b"upgraded")
+        log = self.root / "logs" / "desktop_startup.log"
+        state = dict(build=updater.APP_BUILD + 1, pending_exe=pending.relative_to(self.root).as_posix())
+        for digest in ("", "0" * 64):
+            with self.subTest(invalid_digest=digest), patch.object(updater.subprocess, "Popen") as spawn:
+                updater.save_update_state(self.root, dict(state, pending_exe_sha256=digest))
+                updater.relaunch_application(self.root)
+                self.assertEqual(spawn.call_args.args[0], [str(live)])
+
+        expected = updater.sha256_file(pending)
+        updater.save_update_state(self.root, dict(state, pending_exe_sha256=expected))
+        with patch.object(updater.subprocess, "Popen") as spawn:
+            updater.relaunch_application(self.root)
+        command = spawn.call_args.args[0]
+        env = spawn.call_args.kwargs["env"]
+        self.assertEqual(command[-1], updater._build_pending_exe_relaunch_ps_script())
+        self.assertEqual(env["VE_PENDING_SHA256"], expected)
+        self.assertEqual(env["VE_PID"], str(os.getpid()))
+        env["VE_PID"] = "2147483647"  # No running owner. Never wait on the test runner.
+
+        def run_relaunch(*, locked=False):
+            # Keep all real file operations. Only intercept the launch of our dummy binary.
+            preamble = """
+function Start-Process([string]$FilePath, [string]$WorkingDirectory) {
+    if ($FilePath -ne $env:VE_LIVE -or $WorkingDirectory -ne $env:VE_ROOT) { throw 'Unexpected launch' }
+    [IO.File]::ReadAllText($FilePath)
+}
+"""
+            if locked:
+                preamble += "$held = [IO.File]::OpenRead($env:VE_PENDING)\n"
+            result = subprocess.run([*command[:-1], preamble + command[-1]], cwd=self.root, env=env,
+                                    capture_output=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), live.read_bytes())
+            self.assertFalse(list(temp.glob("recovery_exe_*")))
+
+        pending.write_bytes(b"changed after Python verification")
+        run_relaunch()
+        self.assertEqual(live.read_bytes(), b"original")
+        self.assertIn("SHA-256 mismatch", log.read_text(encoding="utf-8"))
+        pending.write_bytes(b"upgraded")
+        run_relaunch(locked=True)
+        self.assertEqual(live.read_bytes(), b"original")
+        self.assertEqual(pending.read_bytes(), b"upgraded")
+        messages = log.read_text(encoding="utf-8")
+        self.assertIn("move pending EXE", messages)
+        self.assertIn("Original EXE restored", messages)
+        self.assertFalse(list(temp.glob("prev_VoiceExtractor_*.bak")))
+
+        run_relaunch()
+        self.assertEqual(live.read_bytes(), b"upgraded")
+        self.assertFalse(pending.exists())
+        backup, = temp.glob("prev_VoiceExtractor_*.bak")
+        self.assertEqual(backup.read_bytes(), b"original")
 
     def test_pending_swap_and_restore_failures_preserve_original_across_cleanup(self):
         live = self.root / "VoiceExtractor.exe"

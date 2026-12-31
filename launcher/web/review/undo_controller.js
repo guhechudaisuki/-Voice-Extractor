@@ -126,8 +126,11 @@ export function createUndoController(svc) {
               : {}),
           };
         }
-      } else if (snapshot[k]?.filename) {
-        audioIdentities[k] = { audio_rel: "", file_name: String(snapshot[k].filename) };
+      } else if (snapshot[k]?.audio_rel || snapshot[k]?.filename) {
+        audioIdentities[k] = {
+          audio_rel: String(snapshot[k].audio_rel || "").replace(/\\/g, "/").trim(),
+          file_name: String(snapshot[k].filename || ""),
+        };
       }
     }
     return pushStackEntry({
@@ -266,6 +269,7 @@ export function createUndoController(svc) {
       return;
     }
     const batchId = state.currentBatch;
+    const expectedStructureRevision = state.detail?.structure_revision;
     const curSeg = svc.seg();
     const curOrd = curSeg?.ordinal ?? null;
     const curPath = curSeg ? curSeg.path || curSeg.file || curSeg.audio_file || "" : "";
@@ -284,10 +288,11 @@ export function createUndoController(svc) {
             return;
           }
           svc.stt.clearAll({ clearTracking: true });
-          const undoPayload =
+          const baseUndoPayload =
             top.opId !== null && top.opId !== undefined && String(top.opId).trim() !== ""
               ? { op_id: String(top.opId).trim() }
               : {};
+          const undoPayload = svc.withExpectedStructureRevision(baseUndoPayload, expectedStructureRevision);
           const res = await api.post(`/api/batches/${encodeURIComponent(batchId)}/undo-edit`, undoPayload);
           if (state.undoStack[state.undoStack.length - 1] === top) state.undoStack.pop();
 
@@ -327,6 +332,11 @@ export function createUndoController(svc) {
           }
           toast.info(`已撤销${top.label || "上一次片段修改"}`);
         } catch (err) {
+          const errCode = String(err?.code || err?.data?.code || err?.payload?.code || "").trim();
+          if (Number(err?.status) === 409 && (errCode === "review_conflict" || errCode === "structure_conflict")) {
+            await svc.handleStructureConflict(err, batchId, "撤销结构修改");
+            return;
+          }
           const msg = String(err?.message || err || "");
           const errUndoIds =
             (Array.isArray(err?.structure_undo_ids) && err.structure_undo_ids) ||
@@ -472,7 +482,10 @@ export function createUndoController(svc) {
       const ordNum = Number(k);
       const restoredSeg = liveSegs.find((s) => Number(s.ordinal) === ordNum);
       const expectedIdentity =
-        audioIdentities[k] || (prev?.filename ? { audio_rel: "", file_name: String(prev.filename) } : null);
+        audioIdentities[k] ||
+        (prev?.audio_rel || prev?.filename
+          ? { audio_rel: String(prev.audio_rel || "").replace(/\\/g, "/").trim(), file_name: String(prev.filename || "") }
+          : null);
       if (expectedIdentity && (!restoredSeg || !segMatchesAudioIdentity(restoredSeg, expectedIdentity))) {
         syncUndoButton();
         toast.warn("目标片段音频已变化，已安全取消该条标注撤销以免错写其他音频", 4200);
@@ -481,6 +494,7 @@ export function createUndoController(svc) {
     }
 
     if (state.inlineEditOrd !== null) svc.list.cancelInlineEdit({ rerender: false });
+    if (state.bottomTranscriptDirty) svc.list.cancelBottomTranscriptEdit?.();
     const draftSeq = svc.sync.resetDraftForUndo();
     const restoredOrds = [];
     const restoredManualOrds = [];

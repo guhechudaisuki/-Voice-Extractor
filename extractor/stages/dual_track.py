@@ -58,8 +58,21 @@ def _trim_cue_dead_silence_edges(
     return new_a, new_b
 
 
+def _merged_cue_support(spans):
+    """Overlapping subtitle windows can detect the same speech. Preserve separate touching turns."""
+    merged = []
+    for span in sorted(spans, key=lambda s: (s.start, s.end)):
+        if merged and span.start < merged[-1].end:
+            merged[-1] = TimeSpan(merged[-1].start, max(merged[-1].end, span.end))
+        else:
+            merged.append(span)
+    return merged
+
+
 def cue_units(guide, waveform, *, vad_tools=None, acoustic_vad=(), audit=None):
     """Timing proposals only; no text, actor name or score grants identity."""
+    if audit is not None:
+        audit["vad_speech_spans"] = []
     if guide is None or not guide.aligned:
         return []
     from ..acoustic_qc import snap_crop_boundaries_to_valley
@@ -104,7 +117,7 @@ def cue_units(guide, waveform, *, vad_tools=None, acoustic_vad=(), audit=None):
         windows = {i:torch.nn.functional.pad(waveform[round(limits[s][0]*16000):round(limits[s][1]*16000)],
                     (8000,8000)) for i,s in enumerate(missing)}
         detected = vad_tools.vad_waveforms(windows) if windows else {}
-        replacements = {}
+        replacements, detected_speech = {}, []
         for i,s in enumerate(missing):
             lo,hi = limits[s]
             origin = round(lo*16000)/16000-.5
@@ -116,9 +129,16 @@ def cue_units(guide, waveform, *, vad_tools=None, acoustic_vad=(), audit=None):
                     hard_bounds=(lo,hi))
                 a = max(lo, min(hi, round(a * 100.0) / 100.0))
                 b = max(lo, min(hi, round(b * 100.0) / 100.0))
-                replacements[s] = TimeSpan(min(a,s.start),max(b,s.end))
+                unit = replacements[s] = TimeSpan(min(a,s.start),max(b,s.end))
+                if audit is not None:
+                    # Keep only the VAD samples inside the cue screened by the second track.
+                    detected_speech.extend(
+                        TimeSpan(max(v.start, unit.start), min(v.end, unit.end)) for v in support
+                        if v.start < unit.end and v.end > unit.start
+                    )
         units = [replacements.get(s,s) for s in units]
         if audit is not None:
+            audit["vad_speech_spans"] = _merged_cue_support(detected_speech)
             audit['subtitle_vad_retry'] = {'in_memory':True,'windows':len(windows),
                 'speech_windows':sum(bool(rows) for rows in detected.values()),
                 'identity_authority':False}
@@ -210,7 +230,7 @@ def run_tracks(value, guide, pre_singing, *, vad_tools=None,
                track1_singing=None, track1_overlap=None,
                precomputed_cue_spans=None, precomputed_cue_audit=None,
                track2_extra_singing=None, track2_extra_overlap=None,
-               preserve_shared_caches: bool = False):
+               preserve_shared_caches: bool = False, bootstrap_root=None):
     p = value.pipeline
     if not (preserve_shared_caches and isinstance(getattr(p, '_episode_shared_caches', None), dict)):
         p._episode_shared_caches = {}
@@ -228,6 +248,7 @@ def run_tracks(value, guide, pre_singing, *, vad_tools=None,
             precomputed_cue_audit=precomputed_cue_audit,
             track2_extra_singing=track2_extra_singing,
             track2_extra_overlap=track2_extra_overlap,
+            bootstrap_root=bootstrap_root,
         )
         # Track two can veto audio even when no cue survives to run its analyzer.
         # The single-role runner clears its masks before the episode is committed.
@@ -254,19 +275,26 @@ def run_tracks(value, guide, pre_singing, *, vad_tools=None,
 def _run_tracks_inner(value, guide, pre_singing, *, vad_tools=None,
                       track1_singing=None, track1_overlap=None,
                       precomputed_cue_spans=None, precomputed_cue_audit=None,
-                      track2_extra_singing=None, track2_extra_overlap=None):
+                      track2_extra_singing=None, track2_extra_overlap=None, bootstrap_root=None):
     from .. import pipeline_common as common
     p = value.pipeline
     dual_track = guide is not None and guide.aligned
 
     def run_identity(track_value, subdir):
-        if not dual_track:
+        if not dual_track and bootstrap_root is None:
             return ContinuousIdentityStage().run(track_value)
         missing = object()
         previous = getattr(p, '_bootstrap_subdir', missing)
-        p._bootstrap_subdir = subdir
+        subdir = subdir if dual_track else "bootstrap"
+        p._bootstrap_subdir = bootstrap_root.resolve() / subdir if bootstrap_root is not None else subdir
         try:
-            return ContinuousIdentityStage().run(track_value)
+            result = ContinuousIdentityStage().run(track_value)
+            if bootstrap_root is not None:
+                # The bootstrap writer receives an absolute path, reports stay portable.
+                for report in (p._stage_audit, (p._cluster_report or {}).get("diagnostics")):
+                    if report and "bootstrap_report_path" in report:
+                        report["bootstrap_report_path"] = f"{subdir}/bootstrap_report.json"
+            return result
         finally:
             if previous is missing:
                 del p._bootstrap_subdir
@@ -310,11 +338,17 @@ def _run_tracks_inner(value, guide, pre_singing, *, vad_tools=None,
     track_rejected = []
     if precomputed_cue_spans is not None:
         cue_spans = list(precomputed_cue_spans)
-        if precomputed_cue_audit is not None and 'subtitle_vad_retry' in precomputed_cue_audit:
-            p._stage_audit['subtitle_vad_retry'] = dict(precomputed_cue_audit['subtitle_vad_retry'])
+        cue_audit = precomputed_cue_audit or {}
+        if 'subtitle_vad_retry' in cue_audit:
+            p._stage_audit['subtitle_vad_retry'] = dict(cue_audit['subtitle_vad_retry'])
     else:
+        cue_audit = p._stage_audit
         cue_spans = cue_units(guide,value.waveform,vad_tools=vad_tools,
-            acoustic_vad=value.vad,audit=p._stage_audit)
+            acoustic_vad=value.vad,audit=cue_audit)
+    if "vad_speech_spans" in cue_audit:
+        p._stage_audit["vad_speech_spans"] = [
+            [s.start, s.end] for s in cue_audit["vad_speech_spans"]
+        ]
     p._candidate_cut_anchors = tuple(sorted(set(shared_anchors)
         | {t for s in cue_spans for t in (s.start,s.end)}))
     p._trace_spans('subtitle_cue_units',cue_spans)

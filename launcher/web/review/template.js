@@ -95,6 +95,7 @@ export function buildReviewLayoutHtml({
               <span class="multiselect-mode-badge" id="rev-multiselect-mode" title="可在「偏好设置」中切换默认合并方式">时间轴跨度</span>
             </div>
             <div class="multiselect-actions">
+              <button class="btn btn-xs btn-accent-soft is-hidden" id="rev-reassign-segs-btn" type="button" title="将已选片段批量改归到目标人物">改归到…</button>
               <button class="btn btn-xs btn-primary" id="rev-merge-segs-btn" type="button">合并为 1 段</button>
               <button class="btn btn-xs btn-ghost" id="rev-clear-sel-btn" type="button">取消</button>
             </div>
@@ -119,7 +120,7 @@ export function buildReviewLayoutHtml({
                 <span class="deck-ordinal mono" id="deck-ord">#001</span>
                 <span class="deck-filename truncate" id="deck-filename">—</span>
                 <span class="pill mono" id="deck-dur">0.00s</span>
-                <span class="pill is-hidden" id="deck-spk-pill"></span>
+                <button class="pill deck-spk-pill is-hidden" id="deck-spk-pill" type="button" aria-haspopup="listbox" aria-expanded="false"></button>
                 <span class="pill mono seg-lang-pill is-hidden" id="rev-lang-pill"></span>
               </div>
               <div class="deck-header-right">
@@ -214,6 +215,13 @@ export function buildReviewLayoutHtml({
                 <button class="btn btn-sm btn-ghost reset-bounds-btn" id="tp-reset-bounds" type="button" disabled title="一键重置左右边界回到原始切割位置 (快捷键 0)">重置边界 <span class="kbd">0</span></button>
                 <button class="btn btn-sm btn-ghost" id="tp-clear-partial" type="button" disabled>清除混入</button>
               </div>
+            </div>
+
+            <!-- Optional Compact Single-Line Bottom Transcript Bar -->
+            <div class="bottom-transcript-bar is-hidden" id="rev-bottom-transcript-bar">
+              <span class="bottom-transcript-label" id="rev-bottom-transcript-label">台词</span>
+              <input class="input input-sm bottom-transcript-input" id="rev-bottom-transcript-input" type="text" autocomplete="off" spellcheck="false" placeholder="输入或校对台词" aria-label="编辑当前片段台词" />
+              <span class="bottom-transcript-hint is-hidden" id="rev-bottom-transcript-hint"></span>
             </div>
 
             <!-- 6 Tactile Decision Hotkey Cards -->

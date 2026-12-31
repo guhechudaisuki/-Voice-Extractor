@@ -12,6 +12,7 @@ from extractor.languages import normalize_stt_language
 DEFAULT_SETTINGS: dict[str, object] = {
     "auto_next_on_rate": True,
     "auto_jump_on_create": True,
+    "review_show_bottom_transcript": False,
     "blind_mode": True,
     "check_updates_on_startup": True,
     "speaker_threshold": 0.68,
@@ -124,6 +125,7 @@ def sanitize_settings(raw: dict | None) -> dict[str, object]:
         "llm_api_key": str(merged.get("llm_api_key") or "").strip(),
         "auto_next_on_rate": bool(merged.get("auto_next_on_rate", True)),
         "auto_jump_on_create": bool(merged.get("auto_jump_on_create", True)),
+        "review_show_bottom_transcript": bool(merged.get("review_show_bottom_transcript", False)),
         "blind_mode": bool(merged.get("blind_mode", True)),
         "check_updates_on_startup": bool(merged.get("check_updates_on_startup", True)),
         "speaker_threshold": round(threshold, 2),

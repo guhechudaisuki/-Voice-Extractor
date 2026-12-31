@@ -3,11 +3,190 @@
  */
 
 import { hasValidKeepSegment, mergeIntervals } from "../waveform.js";
-import { segAudioIdentity } from "./undo_controller.js";
+import { segAudioIdentity, segMatchesAudioIdentity } from "./undo_controller.js";
+import { attachSegmentIdentity, normalizeAudioRel, resolveSegmentAudioRel } from "./sync_store.js";
+
+const REASSIGN_MAX_SEGMENTS = 200;
+const STALE_REASSIGN_HINT = "当前批次片段顺序已在后台变化，已取消改归，请确认片段后重试";
 
 export function createReviewActions(svc) {
   const { state, deck, ctx } = svc;
   const { api, store, toast } = ctx;
+
+  // Preserve manual transcript drafts if boundary adjustment triggers auto-STT and backend responds stt_unavailable.
+  const pendingBoundaryManualDrafts = new Map();
+
+  function sttDraftKey(batchId, ordinal) {
+    return `${String(batchId || "")}\0${Number(ordinal)}`;
+  }
+
+  function clearBoundaryManualDrafts(batchId = null) {
+    if (!batchId) {
+      pendingBoundaryManualDrafts.clear();
+      return;
+    }
+    const prefix = `${String(batchId)}\0`;
+    for (const k of [...pendingBoundaryManualDrafts.keys()]) {
+      if (k.startsWith(prefix)) pendingBoundaryManualDrafts.delete(k);
+    }
+  }
+
+  function isSttKnownUnavailable() {
+    if (state.sttRuntimeUnavailable) return true;
+    const scan = store.bootstrap?.inspection;
+    if (!scan || (!Array.isArray(scan.asr_models) && !Array.isArray(scan.component_rows))) {
+      return false;
+    }
+    if (String(store.settings?.asr_model || "").trim() === "custom") {
+      const hasApi = Boolean(ctx.isAsrApiConfigured?.(store.settings));
+      const hasPath = Boolean(String(store.settings?.asr_model_path || "").trim());
+      return !hasApi && !hasPath;
+    }
+    if (typeof ctx.getAsrModels === "function") {
+      return !ctx.getAsrModels(store.bootstrap).some((m) => m.ready === true);
+    }
+    return false;
+  }
+
+  function clearSttDraftStashForResponse(postBody, res) {
+    if (!res || (!res.started && !(Number(res.queued || 0) > 0))) return;
+    state.sttRuntimeUnavailable = false;
+    if (postBody?.ordinal != null && state.currentBatch) {
+      pendingBoundaryManualDrafts.delete(sttDraftKey(state.currentBatch, postBody.ordinal));
+    }
+  }
+
+  function handleSttUnavailable(postBody) {
+    state.sttRuntimeUnavailable = true;
+    const batchId = state.currentBatch;
+    const ordNum = postBody?.ordinal != null ? Number(postBody.ordinal) : null;
+    if (batchId && Number.isFinite(ordNum)) {
+      const key = sttDraftKey(batchId, ordNum);
+      const stash = pendingBoundaryManualDrafts.get(key);
+      pendingBoundaryManualDrafts.delete(key);
+      if (stash && stash.batchId === batchId) {
+        const liveSeg = (state.detail?.segments || []).find((s) => Number(s.ordinal) === ordNum);
+        const ordStr = String(ordNum);
+        const curRev = state.reviews[ordStr];
+        const liveRel = resolveSegmentAudioRel(liveSeg);
+        const sameAudio = Boolean(liveSeg && (!stash.audioRel || !liveRel || stash.audioRel === liveRel));
+        const sameSig = Boolean(curRev && svc.stt.editSigMatches(svc.stt.editSignature(curRev), stash.sig));
+        const untouchedSince =
+          !svc.sync.hasUnsavedTranscriptForOrd(ordNum) &&
+          svc.sync.getManualEditSeq(ordNum) === stash.manualEditSeq &&
+          !svc.stt.hasSavedManualEditText(curRev);
+        if (sameAudio && sameSig && untouchedSince) {
+          if (stash.isPartial) {
+            curRev.partial_text = stash.text;
+            delete curRev.partial_stt_auto;
+          } else {
+            curRev.revised_text = stash.text;
+            delete curRev.boundary_stt_auto;
+          }
+          attachSegmentIdentity(curRev, liveSeg);
+          const seq = svc.sync.markDirty(ordNum);
+          svc.sync.markManualTextDirty(ordNum, seq);
+          svc.list.rebuildFiltered(true);
+          svc.deckView.renderDeck();
+          svc.sync.scheduleSave(150);
+          toast.warn("当前无可用语音识别引擎，已保留原人工校对稿，请手动核对或补录台词", 5500);
+          return;
+        }
+      }
+    }
+    toast.warn("当前无可用语音识别引擎，音频边界已变更，请手动校对或补录台词", 5500);
+  }
+
+  function reconcileBoundaryTextOnSigChange(seg, prev, entry, { prevSig, nextSig, isZero }) {
+    const sttKnownUnavailable = isSttKnownUnavailable();
+    let keptManualOnUnavailable = false;
+    if (prevSig === nextSig) {
+      return { sttKnownUnavailable, keptManualOnUnavailable };
+    }
+    const draftKey = sttDraftKey(state.currentBatch, seg.ordinal);
+    const hadManualRevised = Boolean(
+      prev &&
+        prev.revised_text !== undefined &&
+        prev.revised_text !== null &&
+        String(prev.revised_text).trim() !== "" &&
+        !prev.boundary_stt_auto
+    );
+    const hadManualPartial = Boolean(
+      prev &&
+        prev.label === "partial" &&
+        prev.partial_text !== undefined &&
+        prev.partial_text !== null &&
+        String(prev.partial_text).trim() !== "" &&
+        !prev.partial_stt_auto
+    );
+    const curAudioRel = resolveSegmentAudioRel(seg);
+    const curManualEditSeq = svc.sync.getManualEditSeq(seg.ordinal);
+    const existingStash = pendingBoundaryManualDrafts.get(draftKey) || null;
+    const canInheritStash = Boolean(
+      existingStash &&
+        existingStash.batchId === state.currentBatch &&
+        (!existingStash.audioRel || !curAudioRel || existingStash.audioRel === curAudioRel) &&
+        existingStash.isPartial === (entry.label === "partial") &&
+        existingStash.manualEditSeq === curManualEditSeq &&
+        !svc.sync.hasUnsavedTranscriptForOrd(seg.ordinal)
+    );
+
+    if (sttKnownUnavailable || (isZero && canInheritStash)) {
+      pendingBoundaryManualDrafts.delete(draftKey);
+      if (entry.label !== "partial" && hadManualRevised) {
+        svc.stt.invalidateEditTextForSigChange(entry, seg, { keepRevisedText: true });
+        keptManualOnUnavailable = true;
+      } else if (entry.label === "partial" && hadManualPartial) {
+        svc.stt.invalidateEditTextForSigChange(entry, seg, { keepRevisedText: true });
+        entry.partial_text = prev.partial_text;
+        keptManualOnUnavailable = true;
+      } else if (canInheritStash) {
+        if (existingStash.isPartial) {
+          svc.stt.invalidateEditTextForSigChange(entry, seg, { keepRevisedText: true });
+          entry.partial_text = existingStash.text;
+        } else {
+          svc.stt.invalidateEditTextForSigChange(entry, seg);
+          entry.revised_text = existingStash.text;
+        }
+        keptManualOnUnavailable = true;
+      } else {
+        svc.stt.invalidateEditTextForSigChange(entry, seg);
+      }
+      return { sttKnownUnavailable, keptManualOnUnavailable };
+    }
+
+    if (!isZero && entry.label !== "partial" && hadManualRevised) {
+      pendingBoundaryManualDrafts.set(draftKey, {
+        batchId: state.currentBatch,
+        ordinal: Number(seg.ordinal),
+        audioRel: curAudioRel,
+        sig: nextSig,
+        text: prev.revised_text,
+        isPartial: false,
+        manualEditSeq: curManualEditSeq,
+      });
+    } else if (!isZero && entry.label === "partial" && hadManualPartial) {
+      pendingBoundaryManualDrafts.set(draftKey, {
+        batchId: state.currentBatch,
+        ordinal: Number(seg.ordinal),
+        audioRel: curAudioRel,
+        sig: nextSig,
+        text: prev.partial_text,
+        isPartial: true,
+        manualEditSeq: curManualEditSeq,
+      });
+    } else if (!isZero && canInheritStash) {
+      pendingBoundaryManualDrafts.set(draftKey, {
+        ...existingStash,
+        audioRel: curAudioRel || existingStash.audioRel,
+        sig: nextSig,
+      });
+    } else {
+      pendingBoundaryManualDrafts.delete(draftKey);
+    }
+    svc.stt.invalidateEditTextForSigChange(entry, seg);
+    return { sttKnownUnavailable, keptManualOnUnavailable };
+  }
 
   function handleBoundaryChange(leftDelta, rightDelta) {
     const seg = svc.seg();
@@ -22,7 +201,10 @@ export function createReviewActions(svc) {
     svc.undo.pushUndo([ordStr]);
     const prev = state.reviews[ordStr];
     const prevSig = svc.stt.editSignature(prev);
-    const entry = prev ? { ...prev } : { ordinal: seg.ordinal, filename: seg.filename };
+    const entry = attachSegmentIdentity(
+      prev ? { ...prev } : { ordinal: seg.ordinal, filename: seg.filename },
+      seg
+    );
     const cleanL = Math.abs(Number(leftDelta) || 0) <= 1e-4 ? 0 : Number(Number(leftDelta).toFixed(4));
     const cleanR = Math.abs(Number(rightDelta) || 0) <= 1e-4 ? 0 : Number(Number(rightDelta).toFixed(4));
     const isZero = cleanL === 0 && cleanR === 0;
@@ -34,9 +216,11 @@ export function createReviewActions(svc) {
       entry.boundary_adjust = { left_delta: cleanL, right_delta: cleanR };
     }
     const nextSig = svc.stt.editSignature(entry);
-    if (prevSig !== nextSig) {
-      svc.stt.invalidateEditTextForSigChange(entry, seg);
-    }
+    const { sttKnownUnavailable, keptManualOnUnavailable } = reconcileBoundaryTextOnSigChange(seg, prev, entry, {
+      prevSig,
+      nextSig,
+      isZero,
+    });
     if (isZero && !svc.hasDraftPayload(entry)) {
       delete state.reviews[ordStr];
     } else {
@@ -45,7 +229,10 @@ export function createReviewActions(svc) {
     if (isZero && state.reviews[ordStr]?.label !== "partial") {
       svc.stt.clearPendingEdit(seg);
     }
-    svc.sync.markDirty(seg.ordinal);
+    const dirtySeq = svc.sync.markDirty(seg.ordinal);
+    if (keptManualOnUnavailable) {
+      svc.sync.markManualTextDirty(seg.ordinal, dirtySeq);
+    }
     svc.list.rebuildFiltered(true);
     svc.deckView.renderDeck();
     if (!(state.detail?.speakers || []).some((s) => s.speaker_label)) {
@@ -55,9 +242,16 @@ export function createReviewActions(svc) {
       svc.video.syncVideoSource(seg);
     }
     svc.sync.scheduleSave(200);
-    if (!isZero || state.reviews[ordStr]?.label === "partial") {
+    if (sttKnownUnavailable && prevSig !== nextSig) {
+      toast.warn(
+        keptManualOnUnavailable
+          ? "当前无可用语音识别引擎，已保留原人工校对稿，请手动核对或补录台词"
+          : "当前无可用语音识别引擎，音频边界已变更，请手动校对或补录台词",
+        5500
+      );
+    } else if (!isZero || state.reviews[ordStr]?.label === "partial") {
       svc.stt.scheduleAutoEdit(seg);
-    } else if (prevSig && !nextSig) {
+    } else if (prevSig && !nextSig && !keptManualOnUnavailable) {
       svc.stt.scheduleAutoRawIfEmpty(seg);
     }
     if (prevSig !== nextSig && state.reviews[ordStr]?.label === "partial") {
@@ -102,17 +296,30 @@ export function createReviewActions(svc) {
     svc.undo.pushUndo([ordStr]);
     let prevSig = "";
     let boundarySigChanged = false;
+    let keptManualOnUnavailable = false;
+    let sttKnownUnavailable = false;
     if (prev) {
+      const prevSnap = { ...prev };
       prevSig = svc.stt.editSignature(prev);
       if (prev.boundary_adjust) delete prev.boundary_adjust;
       const nextSig = svc.stt.editSignature(prev);
       if (prevSig !== nextSig) {
         boundarySigChanged = true;
-        svc.stt.invalidateEditTextForSigChange(prev, seg);
+        const transition = reconcileBoundaryTextOnSigChange(seg, prevSnap, prev, {
+          prevSig,
+          nextSig,
+          isZero: true,
+        });
+        keptManualOnUnavailable = transition.keptManualOnUnavailable;
+        sttKnownUnavailable = transition.sttKnownUnavailable;
       }
       if (!svc.hasDraftPayload(prev)) delete state.reviews[ordStr];
+      else attachSegmentIdentity(prev, seg);
     }
-    svc.sync.markDirty(seg.ordinal);
+    const dirtySeq = svc.sync.markDirty(seg.ordinal);
+    if (keptManualOnUnavailable) {
+      svc.sync.markManualTextDirty(seg.ordinal, dirtySeq);
+    }
     const stillPartial = Boolean(state.reviews[ordStr]?.label === "partial");
     if (!stillPartial) svc.stt.clearPendingEdit(seg);
 
@@ -137,9 +344,16 @@ export function createReviewActions(svc) {
       );
     }
     deck.play(0, false, { previewToEdge: false });
-    if (stillPartial) {
+    if (stillPartial && !sttKnownUnavailable) {
       svc.stt.scheduleAutoEdit(seg);
-    } else if (saved && state.currentBatch === batchAtStart && prevSig && !svc.stt.editSignature(state.reviews[ordStr])) {
+    } else if (
+      saved &&
+      !keptManualOnUnavailable &&
+      !sttKnownUnavailable &&
+      state.currentBatch === batchAtStart &&
+      prevSig &&
+      !svc.stt.editSignature(state.reviews[ordStr])
+    ) {
       const liveSeg = svc.stt.locateLiveSegByKey(svc.stt.segKey(seg, batchAtStart), seg.ordinal, seg.filename) || seg;
       svc.stt.scheduleAutoRawIfEmpty(liveSeg, { delayMs: 150 });
     }
@@ -184,18 +398,21 @@ export function createReviewActions(svc) {
     svc.undo.pushUndo([ordStr], { includeSeedState: wasSeedBlocked });
     const prevSig = svc.stt.editSignature(prev);
     const keepManualRevisedText = prev.revised_text !== undefined && !prev.boundary_stt_auto;
-    const nextEntry = {
-      ...(keepManualRevisedText ? { revised_text: prev.revised_text } : {}),
-      ...(prev.boundary_adjust ? { boundary_adjust: prev.boundary_adjust } : {}),
-      ...(prev.notes !== undefined && prev.notes !== null ? { notes: prev.notes } : {}),
-      partial_text: "",
-      ordinal: seg.ordinal,
-      filename: seg.filename,
-      label: "partial",
-      partial_intervals: merged,
-      partial_start: merged[0][0],
-      partial_end: merged[0][1],
-    };
+    const nextEntry = attachSegmentIdentity(
+      {
+        ...(keepManualRevisedText ? { revised_text: prev.revised_text } : {}),
+        ...(prev.boundary_adjust ? { boundary_adjust: prev.boundary_adjust } : {}),
+        ...(prev.notes !== undefined && prev.notes !== null ? { notes: prev.notes } : {}),
+        partial_text: "",
+        ordinal: seg.ordinal,
+        filename: seg.filename,
+        label: "partial",
+        partial_intervals: merged,
+        partial_start: merged[0][0],
+        partial_end: merged[0][1],
+      },
+      seg
+    );
     const nextSig = svc.stt.editSignature(nextEntry);
     if (prevSig !== nextSig) {
       svc.stt.invalidateEditTextForSigChange(nextEntry, seg, { keepRevisedText: true });
@@ -252,7 +469,7 @@ export function createReviewActions(svc) {
       }
       hasNonZeroBoundary = Boolean(nextSig);
       if (!svc.hasDraftPayload(next)) delete state.reviews[ordStr];
-      else state.reviews[ordStr] = next;
+      else state.reviews[ordStr] = attachSegmentIdentity(next, seg);
       svc.sync.markDirty(seg.ordinal);
       svc.stt.clearPendingEdit(seg);
       svc.sync.scheduleSave(150);
@@ -298,7 +515,7 @@ export function createReviewActions(svc) {
     const prevSeedBlocked = svc.seed.isSeedBlockedLabel(prev.label);
     svc.undo.pushUndo([ordStr], { includeSeedState: nextSeedBlocked || prevSeedBlocked });
 
-    const entry = { ordinal: seg.ordinal, filename: seg.filename, label };
+    const entry = attachSegmentIdentity({ ordinal: seg.ordinal, filename: seg.filename, label }, seg);
     if (prev.revised_text !== undefined && prev.revised_text !== null) entry.revised_text = prev.revised_text;
     if (prev.boundary_stt_auto) entry.boundary_stt_auto = true;
     if (prev.boundary_adjust) entry.boundary_adjust = prev.boundary_adjust;
@@ -394,7 +611,7 @@ export function createReviewActions(svc) {
     }
     const hasNonZeroBoundary = Boolean(nextSig);
     if (!svc.hasDraftPayload(next)) delete state.reviews[ordStr];
-    else state.reviews[ordStr] = next;
+    else state.reviews[ordStr] = attachSegmentIdentity(next, seg);
 
     if (wasSeedBlocked) svc.seed.restoreAutoSeedIfNeeded(seg, ordStr);
     svc.sync.markDirty(seg.ordinal);
@@ -407,6 +624,241 @@ export function createReviewActions(svc) {
     svc.sync.scheduleSave(200);
     if (wasPartial && hasNonZeroBoundary) svc.stt.scheduleAutoEdit(seg);
     else if (prevSig && !hasNonZeroBoundary) svc.stt.scheduleAutoRawIfEmpty(seg);
+  }
+
+  async function reassignSegmentsToSpeaker(
+    rawOrdinals,
+    targetSpeaker,
+    { fromDrag = false, clearSelection = true, pickerSnapshot = null } = {}
+  ) {
+    const target = String(targetSpeaker || "").trim();
+    const ordList = Array.from(
+      new Set(
+        (Array.isArray(rawOrdinals) ? rawOrdinals : [rawOrdinals])
+          .map(Number)
+          .filter((n) => Number.isInteger(n) && n >= 1)
+      )
+    ).sort((a, b) => a - b);
+
+    if (!state.currentBatch || !state.detail || svc.cmd.isInteractionLocked() || !target || !ordList.length) {
+      svc.deckView.syncDecisionGridState();
+      return false;
+    }
+    if (!svc.isBatchStructureEditable()) {
+      toast.warn(svc.structEditLockHint());
+      svc.deckView.syncDecisionGridState();
+      return false;
+    }
+    if (ordList.length > REASSIGN_MAX_SEGMENTS) {
+      toast.warn(`单次最多改归 ${REASSIGN_MAX_SEGMENTS} 段音频，请分批操作`);
+      return false;
+    }
+
+    const segs = state.detail.segments || [];
+    const segByOrd = new Map();
+    for (const s of segs) {
+      if (s && s.ordinal != null) segByOrd.set(Number(s.ordinal), s);
+    }
+
+    if (pickerSnapshot && typeof pickerSnapshot === "object") {
+      const snapBatch = String(pickerSnapshot.batchId || "");
+      const normStructRev = (v) => (v === undefined || v === null || v === "" ? null : v);
+      const snapStructRev = normStructRev(pickerSnapshot.structureRevision);
+      const curStructRev = normStructRev(state.detail?.structure_revision);
+      const snapTargets = Array.isArray(pickerSnapshot.targets) ? pickerSnapshot.targets : [];
+      let staleSnapshot =
+        (snapBatch && snapBatch !== state.currentBatch) ||
+        snapStructRev !== curStructRev ||
+        snapTargets.length !== ordList.length;
+      if (!staleSnapshot) {
+        for (const snapItem of snapTargets) {
+          const ordNum = Number(snapItem?.ordinal);
+          const liveSeg = segByOrd.get(ordNum);
+          if (!liveSeg) {
+            staleSnapshot = true;
+            break;
+          }
+          const wantRel = normalizeAudioRel(snapItem.audioRel);
+          const liveRel = resolveSegmentAudioRel(liveSeg);
+          if (wantRel && liveRel !== wantRel) {
+            staleSnapshot = true;
+            break;
+          }
+          if (snapItem.identity && !segMatchesAudioIdentity(liveSeg, snapItem.identity)) {
+            staleSnapshot = true;
+            break;
+          }
+        }
+      }
+      if (staleSnapshot) {
+        toast.warn(STALE_REASSIGN_HINT);
+        svc.deckView.syncDecisionGridState();
+        return false;
+      }
+    }
+
+    const targets = [];
+    for (const ord of ordList) {
+      const s = segByOrd.get(ord);
+      if (!s) {
+        toast.warn(STALE_REASSIGN_HINT);
+        return false;
+      }
+      targets.push({ ordinal: ord, identity: segAudioIdentity(s), seg: s });
+    }
+
+    const allAlreadyTarget = targets.every(
+      ({ seg: s }) => !svc.isMinorSpeakerLabel(s.speaker_label, s.speaker_kind) && String(s.speaker_label || "").trim() === target
+    );
+    if (allAlreadyTarget) {
+      toast.info(`所选片段均已在「${target}」中`, 1800);
+      return false;
+    }
+
+    const curSeg = svc.seg();
+    const curOrd = curSeg?.ordinal != null ? Number(curSeg.ordinal) : null;
+    const movedOrdSet = new Set(ordList);
+    const isSingle = ordList.length === 1;
+    const singleSeg = isSingle ? targets[0].seg : null;
+    const isPartialSingle = Boolean(isSingle && svc.rev(singleSeg)?.label === "partial");
+    const movingCurrentSeg = curOrd !== null && movedOrdSet.has(curOrd);
+    const isLeavingCurrentView =
+      (state.speakerFilterMode === "speaker" && state.selectedSpeakerName !== target) ||
+      state.speakerFilterMode === "unassigned";
+
+    let nextKeepOrd = curOrd ?? ordList[0];
+    let shouldAutoPlay = false;
+
+    if (movingCurrentSeg && (isLeavingCurrentView || (isSingle && !isPartialSingle && store.settings.auto_next_on_rate))) {
+      const posBefore = state.filteredIndices.indexOf(state.currentSegIndex);
+      let candidateIdx = -1;
+      if (posBefore >= 0) {
+        for (let p = posBefore + 1; p < state.filteredIndices.length; p++) {
+          const idx = state.filteredIndices[p];
+          if (!movedOrdSet.has(Number(segs[idx]?.ordinal))) {
+            candidateIdx = idx;
+            break;
+          }
+        }
+        if (candidateIdx < 0 && isLeavingCurrentView) {
+          for (let p = posBefore - 1; p >= 0; p--) {
+            const idx = state.filteredIndices[p];
+            if (!movedOrdSet.has(Number(segs[idx]?.ordinal))) {
+              candidateIdx = idx;
+              break;
+            }
+          }
+        }
+      }
+      if (candidateIdx >= 0 && segs[candidateIdx]) {
+        nextKeepOrd = segs[candidateIdx].ordinal;
+        shouldAutoPlay = Boolean(store.settings.auto_next_on_rate && !(isSingle && isPartialSingle));
+      } else if (isLeavingCurrentView) {
+        nextKeepOrd = null;
+      }
+    }
+
+    const opSnap = {
+      batchId: state.currentBatch,
+      ordinals: ordList,
+      targets: targets.map(({ ordinal, identity }) => ({ ordinal, identity })),
+      target,
+      affectedPaths: targets.map(({ seg: s }) => s.path || s.file || s.audio_file || "").filter(Boolean),
+      prevOrd: curOrd ?? ordList[0],
+      prevSpeaker: state.activeSpeaker,
+      prevFilter: state.filter,
+      prevSearch: state.search,
+      prevSeedMode: state.seedMode,
+      savedPad: state.activeContextPad,
+      savedCust: state.contextPadCustomized,
+      expectedStructureRevision: state.detail?.structure_revision,
+      isSingle,
+      isPartialSingle,
+      nextKeepOrd,
+      shouldAutoPlay,
+      shouldClearSel: Boolean(clearSelection && (ordList.length > 1 || fromDrag)),
+    };
+
+    let succeeded = false;
+    await svc.cmd.runSegmentOp(async () => {
+      try {
+        const saved = await svc.sync.flushPendingSave();
+        if (!saved) {
+          svc.deckView.syncDecisionGridState();
+          return;
+        }
+        if (!(await svc.seed.flushSeedSaves())) {
+          toast.error("选种状态保存存在失败，已取消改归人物，请确认后重试");
+          svc.deckView.syncDecisionGridState();
+          return;
+        }
+        if ((opSnap.expectedStructureRevision ?? null) !== (state.detail?.structure_revision ?? null)) {
+          toast.warn(STALE_REASSIGN_HINT);
+          svc.deckView.syncDecisionGridState();
+          return;
+        }
+        if (!svc.ops.resolveTargetIndices(opSnap.batchId, opSnap.targets)) {
+          svc.deckView.syncDecisionGridState();
+          return;
+        }
+        const requestSaveSeq = svc.sync.saveSeq;
+        const payload = svc.withExpectedStructureRevision(
+          {
+            ordinals: opSnap.ordinals,
+            target_speaker: opSnap.target,
+          },
+          opSnap.expectedStructureRevision
+        );
+        const res = await api.post(`/api/batches/${encodeURIComponent(opSnap.batchId)}/segments/reassign`, payload);
+        svc.recordRecentReassignSpeaker?.(opSnap.target);
+        if (opSnap.shouldClearSel && state.selectedSegIndices.size > 0) {
+          state.selectedSegIndices.clear();
+          svc.renderMultiSelectBar();
+        }
+        const updated = res?.detail || res;
+        if (updated) {
+          svc.loader.applyBatchDetail(updated, {
+            keepSpeaker: true,
+            keepOrdinal: opSnap.nextKeepOrd,
+            preserveUndo: true,
+            autoPlay: Boolean(opSnap.shouldAutoPlay && opSnap.nextKeepOrd != null && opSnap.nextKeepOrd !== opSnap.prevOrd),
+            requestSaveSeq,
+          });
+        }
+        const undoLabel = !opSnap.isSingle
+          ? `批量改归 ${opSnap.ordinals.length} 段至 ${opSnap.target}`
+          : opSnap.isPartialSingle
+          ? `改归 ${opSnap.target}（保留混入）`
+          : `归入 ${opSnap.target}`;
+        svc.undo.pushBatchEditUndo({
+          label: undoLabel,
+          opId: res?.op_id ?? res?.undo_op_id ?? null,
+          syncDetail: updated || null,
+          prevOrdinal: opSnap.prevOrd,
+          prevSpeaker: opSnap.prevSpeaker,
+          prevFilter: opSnap.prevFilter,
+          prevSearch: opSnap.prevSearch,
+          prevSeedMode: opSnap.prevSeedMode,
+          prevContextPad: opSnap.savedPad,
+          prevContextPadCustomized: opSnap.savedCust,
+          affectedPaths: opSnap.affectedPaths,
+        });
+        toast.success(
+          !opSnap.isSingle
+            ? `已将 ${opSnap.ordinals.length} 段改归到「${opSnap.target}」`
+            : opSnap.isPartialSingle
+            ? `已改归「${opSnap.target}」（保留部分混入）`
+            : `已确认为「${opSnap.target}」`,
+          1800
+        );
+        succeeded = true;
+      } catch (err) {
+        if (await svc.handleStructureConflict(err, opSnap.batchId, "改归人物")) return;
+        toast.error(`改归人物失败：${err.message}`);
+        svc.deckView.syncDecisionGridState();
+      }
+    });
+    return succeeded;
   }
 
   async function assignOrConfirmSpeakerInAllView(targetSpeaker) {
@@ -435,95 +887,7 @@ export function createReviewActions(svc) {
       await applyDecision("correct");
       return;
     }
-    if (!svc.isBatchStructureEditable()) {
-      toast.warn(svc.structEditLockHint());
-      svc.deckView.syncDecisionGridState();
-      return;
-    }
-
-    const opSnap = {
-      batchId: state.currentBatch,
-      ordinal: seg.ordinal,
-      identity: segAudioIdentity(seg),
-      target,
-      affectedPath: seg.path || seg.file || seg.audio_file || "",
-      prevOrd: seg.ordinal,
-      prevSpeaker: state.activeSpeaker,
-      prevFilter: state.filter,
-      prevSearch: state.search,
-      prevSeedMode: state.seedMode,
-      savedPad: state.activeContextPad,
-      savedCust: state.contextPadCustomized,
-      isPartial,
-    };
-
-    const isRemainingView = svc.isRemainingSpeakerActive();
-    const posBefore = state.filteredIndices.indexOf(state.currentSegIndex);
-    const nextSegIdx =
-      posBefore >= 0 && posBefore + 1 < state.filteredIndices.length
-        ? state.filteredIndices[posBefore + 1]
-        : isRemainingView && posBefore > 0
-        ? state.filteredIndices[posBefore - 1]
-        : -1;
-    const shouldAdvance = (!isPartial && store.settings.auto_next_on_rate) || isRemainingView;
-    const nextKeepOrd =
-      shouldAdvance && nextSegIdx >= 0 && state.detail?.segments?.[nextSegIdx]
-        ? state.detail.segments[nextSegIdx].ordinal
-        : opSnap.ordinal;
-
-    await svc.cmd.runSegmentOp(async () => {
-      try {
-        const saved = await svc.sync.flushPendingSave();
-        if (!saved) {
-          svc.deckView.syncDecisionGridState();
-          return;
-        }
-        if (!(await svc.seed.flushSeedSaves())) {
-          toast.error("选种状态保存存在失败，已取消改归人物，请确认后重试");
-          svc.deckView.syncDecisionGridState();
-          return;
-        }
-        if (!svc.ops.resolveTargetIndices(opSnap.batchId, [opSnap])) {
-          svc.deckView.syncDecisionGridState();
-          return;
-        }
-        const requestSaveSeq = svc.sync.saveSeq;
-        const res = await api.post(`/api/batches/${encodeURIComponent(opSnap.batchId)}/segments/reassign`, {
-          ordinals: [opSnap.ordinal],
-          target_speaker: opSnap.target,
-        });
-        const updated = res?.detail || res;
-        if (updated) {
-          svc.loader.applyBatchDetail(updated, {
-            keepSpeaker: true,
-            keepOrdinal: nextKeepOrd,
-            preserveUndo: true,
-            autoPlay: Boolean(!opSnap.isPartial && store.settings.auto_next_on_rate && nextKeepOrd !== opSnap.ordinal),
-            requestSaveSeq,
-          });
-        }
-        svc.undo.pushBatchEditUndo({
-          label: opSnap.isPartial ? `改归 ${opSnap.target}（保留混入）` : `归入 ${opSnap.target}`,
-          opId: res?.op_id ?? res?.undo_op_id ?? null,
-          syncDetail: updated || null,
-          prevOrdinal: opSnap.prevOrd,
-          prevSpeaker: opSnap.prevSpeaker,
-          prevFilter: opSnap.prevFilter,
-          prevSearch: opSnap.prevSearch,
-          prevSeedMode: opSnap.prevSeedMode,
-          prevContextPad: opSnap.savedPad,
-          prevContextPadCustomized: opSnap.savedCust,
-          affectedPaths: [opSnap.affectedPath].filter(Boolean),
-        });
-        toast.success(
-          opSnap.isPartial ? `已改归「${opSnap.target}」（保留部分混入）` : `已确认为「${opSnap.target}」`,
-          1800
-        );
-      } catch (err) {
-        toast.error(`确认人物失败：${err.message}`);
-        svc.deckView.syncDecisionGridState();
-      }
-    });
+    await reassignSegmentsToSpeaker([seg.ordinal], target, { clearSelection: false });
   }
 
   function stepSegment(delta) {
@@ -546,7 +910,12 @@ export function createReviewActions(svc) {
     clearPartialIntervals,
     applyDecision,
     clearCurrentDecisionLabel,
+    reassignSegmentsToSpeaker,
     assignOrConfirmSpeakerInAllView,
+    handleSttUnavailable,
+    reconcileBoundaryTextOnSigChange,
+    clearSttDraftStashForResponse,
+    clearBoundaryManualDrafts,
     stepSegment,
   };
 }

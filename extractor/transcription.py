@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import gc
 import heapq
+import logging
 import math
 import os
 import re
+import zlib
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -114,6 +117,75 @@ def _deduplicate_timed_parts(windows, tolerance: float = 0.35):
         previous_end = right
     # Merge timelines without reordering words within any one model response.
     return list(heapq.merge(*retained, key=lambda p: p[1]))
+
+
+def _word_coverage(parts, start, active):
+    """Count a voiced frame once, even if Whisper aligned several words to it."""
+    covered = np.zeros_like(active)
+    for part in parts:
+        if part.timing_estimated or not any(c.isalnum() for c in part[0]):
+            continue
+        a = max(0, round((part[1] - start) * 50))
+        b = min(len(active), round((part[2] - start) * 50))
+        if b > a:
+            covered[a:b] = True
+    return covered & active
+
+
+def _retry_boundaries(rms, samples):
+    """Cut the ASR input only, at low-energy valleys close to evenly spaced anchors."""
+    count = max(2, math.ceil(samples / (9 * 16000)))
+    width = len(rms) / count
+    envelope = np.convolve(rms, np.full(5, .2), mode="same")
+    cuts = [0]
+    for index in range(1, count):
+        center = index * width
+        radius = min(100, width * .3)
+        lo, hi = round(center - radius), round(center + radius)
+        region = envelope[lo:hi + 1]
+        low = float(region.min())
+        choices = np.flatnonzero(region <= low * 1.01 + 1e-8) + lo
+        cuts.append(int(choices[np.argmin(abs(choices - center))]) * 320)
+    return [*cuts, samples]
+
+
+def _unaligned_text(result, parts):
+    reported = str(result.get("text") or "").strip()
+    assembled = "".join(part[0] for part in parts).strip()
+    if reported and re.sub(r"[\W_]", "", reported) != re.sub(r"[\W_]", "", assembled):
+        return {"reported": reported, "assembled": assembled}
+    return None
+
+
+def _compact_retry_text(text):
+    return re.sub(r"[\W_]+", "", text).casefold()
+
+
+def _preserves_retry_tail(original_text, parts, retried):
+    original = _compact_retry_text(original_text)
+    if not original:
+        return True
+    start = min(part[1] for part in parts) - .25
+    end = max(part[2] for part in parts) + .25
+    overlap = _compact_retry_text("".join(p[0] for p in retried if p[1] < end and p[2] > start))
+    if not overlap:
+        return False
+    if original in overlap:
+        return True
+    if len(original) < 3:
+        return any(ch in overlap for ch in original)
+    matcher = SequenceMatcher(None, original, overlap)
+    return (matcher.ratio() >= .55
+            or sum(block.size for block in matcher.get_matching_blocks()) >= .60 * len(original))
+
+
+def _repetitive_retry(text):
+    from .llm_correction import is_runaway_repetition
+
+    encoded = text.encode("utf-8")
+    compact = _compact_retry_text(text)
+    return (len(encoded) > 2.4 * len(zlib.compress(encoded)) or is_runaway_repetition(text)
+            or bool(re.search(r"(.{2,16}?)\1{3,}", compact)))
 
 
 class WhisperSegmenter:
@@ -377,6 +449,82 @@ class WhisperSegmenter:
         flush(tail=True)
         return candidates
 
+    @classmethod
+    def _retry_partial_window(cls, pipe, samples, start, end, parts, language):
+        from .acoustic_qc import speech_energy_frames, transcript_gap_reason
+
+        first = next((part for part in parts if any(c.isalnum() for c in part[0])), None)
+        # A missing end time need not invalidate a late, explicit start. Fully untimed
+        # transcripts start at the window edge and never pass this check.
+        if first is None or first[1] - start < 1.0 - 1e-9:
+            return parts, None
+        delay = first[1] - start
+        rms, active = speech_energy_frames(samples)
+        before = int((delay + 1e-9) * 50)
+        voiced, leading = np.count_nonzero(active) / 50, np.count_nonzero(active[:before]) / 50
+        original_text = "".join(part[0] for part in parts)
+        reason = transcript_gap_reason(original_text, end - start, voiced, delay, leading)
+        if not reason:
+            return parts, None
+
+        edges = _retry_boundaries(rms, len(samples))
+        ranges = list(zip(edges, edges[1:]))
+        old = _word_coverage(parts, start, active)
+        audit = {
+            "span": [start, end], "reason": reason, "adopted": False,
+            "voiced_seconds": voiced, "uncovered_lead_seconds": leading,
+            "covered_before": np.count_nonzero(old) / 50,
+            "original_estimated_parts": [
+                {"text": p[0], "start": p[1], "end": p[2], "timing_estimated": True}
+                for p in parts if p.timing_estimated
+            ],
+        }
+        try:
+            results = pipe.recognize_many([samples[a:b] for a, b in ranges], language=language)
+        except (OSError, RuntimeError, ValueError) as exc:
+            logging.getLogger(__name__).warning("Whisper 分段补识失败，保留原文 [%.3f, %.3f]：%s", start, end, exc)
+            audit["rejected"] = "recognition_error"
+            return parts, audit
+        if len(results) != len(ranges):
+            audit["rejected"] = "incomplete_batch"
+            return parts, audit
+        retried = []
+        previous_text = ""
+        for (a, b), result in zip(ranges, results):
+            if not isinstance(result, dict):
+                audit["rejected"] = "invalid_result"
+                return parts, audit
+            left, right = start + a / 16000, min(end, start + b / 16000)
+            chunk = cls._timed_parts_for_result(result, left, right, TimeSpan(left, right))
+            if _unaligned_text(result, chunk) or float(result.get("compression_ratio") or 0) > 2.4:
+                audit["rejected"] = "unreliable_alignment_or_compression"
+                return parts, audit
+            chunk_text = "".join(part[0] for part in chunk)
+            compact = _compact_retry_text(chunk_text)
+            if _repetitive_retry(chunk_text) or (len(compact) >= 5 and compact == previous_text):
+                audit["rejected"] = "repetition"
+                return parts, audit
+            previous_text = compact
+            retried.extend(chunk)
+
+        new = _word_coverage(retried, start, active)
+        audit["covered_after"] = np.count_nonzero(new) / 50
+        new_text = "".join(part[0] for part in retried)
+        gain = audit["covered_after"] - audit["covered_before"]
+        # Filling a gap cannot justify losing the already recognized end of the utterance.
+        if _repetitive_retry(new_text):
+            audit["rejected"] = "repetition"
+        elif (gain < max(.75, .12 * voiced) or np.count_nonzero(new[:before]) < 35
+              or np.count_nonzero(new & old) < .65 * np.count_nonzero(old)
+              or sum(c.isalnum() for c in new_text) <= sum(c.isalnum() for c in original_text)):
+            audit["rejected"] = "insufficient_word_coverage"
+        elif not _preserves_retry_tail(original_text, parts, retried):
+            audit["rejected"] = "tail_text_mismatch"
+        else:
+            audit["adopted"] = True
+            return retried, audit
+        return parts, audit
+
     def transcribe_spans(
         self,
         audio_path: Path,
@@ -440,6 +588,20 @@ class WhisperSegmenter:
         }
         window_language: dict[tuple, str] = {}
         padding_retries: set[int] = set()
+        coverage_retries = {}
+        text_differences = {}
+
+        def supersede_alignment(index, start, end):
+            for previous in text_differences.get(index, ()):
+                if previous["span"] == [start, end]:
+                    previous["superseded"] = True
+
+        def remember_alignment(index, start, end, result, parts):
+            supersede_alignment(index, start, end)
+            difference = _unaligned_text(result, parts)
+            if difference:
+                text_differences.setdefault(index, []).append({"span": [start, end], **difference})
+
         forced_language = None if requested == "auto" else requested
         locked_language = forced_language
         try:
@@ -453,9 +615,9 @@ class WhisperSegmenter:
                 result = results[plan_index]
                 if not isinstance(result, dict):
                     result = {}
-                parts_by_window[span_index][(window_index, start, end)] = (
-                    self._timed_parts_for_result(result, start, end, span)
-                )
+                parts = self._timed_parts_for_result(result, start, end, span)
+                parts_by_window[span_index][(window_index, start, end)] = parts
+                remember_alignment(span_index, start, end, result, parts)
                 window_language[(span_index, window_index)] = str(
                     result.get("language") or "auto").lower()
 
@@ -496,10 +658,28 @@ class WhisperSegmenter:
                 retried_parts = self._timed_parts_for_result(result, start, end, span)
                 if retried_parts:
                     parts_by_window[span_index][(window_index, start, end)] = retried_parts
+                    remember_alignment(span_index, start, end, result, retried_parts)
                 redo_progress(
                     (redo_index + 1) / len(redo),
                     f"Whisper：语言锁定重转写 {redo_index + 1}/{len(redo)}",
                 )
+
+            # Nonempty but demonstrably incomplete windows get one bounded pass. Neither
+            # subsegment edges nor the retry's timestamps change the caller's audio fences.
+            for span_index, window_index, start, end in plan:
+                key = (window_index, start, end)
+                parts = parts_by_window[span_index][key]
+                if not parts or end - start < 5.0 - 1e-9:
+                    continue
+                samples = waveform[round(start * 16000):round(end * 16000)].numpy()
+                selected, audit = self._retry_partial_window(pipe, samples, start, end, parts, locked_language)
+                if audit is not None:
+                    if audit["adopted"]:
+                        supersede_alignment(span_index, start, end)
+                    parts_by_window[span_index][key] = selected
+                    coverage_retries.setdefault(span_index, []).append(audit)
+                    outcome = "采用补识" if audit["adopted"] else "保留原文"
+                    progress(.95, f"Whisper：前段漏转复核 {start:.2f}–{end:.2f}s，{outcome}")
 
             empty_windows = [
                 item for item in plan
@@ -529,12 +709,11 @@ class WhisperSegmenter:
                 )
                 padding_retries.add(span_index)
                 if isinstance(result, dict):
-                    parts_by_window[span_index][(window_index, start, end)] = (
-                        self._timed_parts_for_result(
-                            result, start - padding, end + padding,
-                            TimeSpan(start, end),
-                        )
+                    parts = self._timed_parts_for_result(
+                        result, start - padding, end + padding, TimeSpan(start, end),
                     )
+                    parts_by_window[span_index][(window_index, start, end)] = parts
+                    remember_alignment(span_index, start, end, result, parts)
                 retry_progress(
                     (retry_index + 1) / len(empty_windows),
                     f"Whisper：短句静音垫重试 {retry_index + 1}/{len(empty_windows)}",
@@ -549,9 +728,13 @@ class WhisperSegmenter:
             span_candidates = self._candidates_from_span_parts(
                 timed_parts, span, max_gap=max_gap, span_index=orig_span_index, forced_language=forced_language
             )
-            if span_index in padding_retries:
-                for candidate in span_candidates:
+            for candidate in span_candidates:
+                if span_index in padding_retries:
                     candidate.diagnostics["transcription_silence_padding_retry"] = True
+                if span_index in coverage_retries:
+                    candidate.diagnostics["transcription_coverage_retry"] = coverage_retries[span_index]
+                if span_index in text_differences:
+                    candidate.diagnostics["transcription_text_mismatch"] = text_differences[span_index]
             candidates.extend(span_candidates)
         candidates.sort(key=lambda candidate: (candidate.start, candidate.end))
         progress(1.0, f"Whisper：目标段识别完成，得到 {len(candidates)} 条文本")
