@@ -14,6 +14,7 @@ import tempfile
 import threading
 import wave
 
+from launcher import review_store
 from launcher.media_probe import resolve_ffprobe, win_cli_path
 from launcher.training_material import LABELS, reviewable
 
@@ -411,6 +412,45 @@ def invoke(operation: str, payload: dict, *, install_root=None, cancel_event=Non
     return json.loads(stdout)
 
 
+def select_export_reviews(batch, manifest, reviews, label):
+    return {str(i): reviews[str(i)] for i, row, _, _ in reviewable(batch, manifest)
+            if (not label or _row_speaker(row) == label) and str(i) in reviews}
+
+
+def _read_corpus_source(batch, fallback=None):
+    from launcher.studio_edits import recover_pending_edit_wal
+
+    recovered = recover_pending_edit_wal(batch)
+    manifest = load_batch_manifest(batch, None if recovered else fallback)
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("sentences"), list):
+        raise ValueError(f"批次「{batch.name}」的清单格式无效")
+    annotation = review_store.read_review(batch)
+    validate_annotation_audio(manifest, annotation)
+    return manifest, annotation.get("reviews", {}), recovered
+
+
+def _export_snapshot(batch, payload):
+    supplied = payload.get("manifest")
+    manifest, saved, recovered = _read_corpus_source(batch, supplied)
+    reviews = payload.get("reviews")
+    if recovered or supplied != manifest or not isinstance(reviews, dict):
+        reviews = select_export_reviews(batch, manifest, saved, payload.get("speaker_label_filter"))
+    else:
+        validate_review_audio(manifest, reviews)
+    return manifest, reviews
+
+
+def _merge_snapshot(selections):
+    batches = []
+    for path, speakers in selections:
+        manifest, reviews, _ = _read_corpus_source(path)
+        effective, resolved, trusted = resolve_batch_merge_reviews(path, manifest, reviews, speakers)
+        batches.append((path, manifest, effective, {
+            "selected_speakers": resolved, "trusted_main_speakers": trusted,
+        }))
+    return batches
+
+
 def execute(operation: str, payload: dict) -> dict:
     if operation == "prepare_seeds":
         from launcher.training_material import prepare_training_audio
@@ -423,57 +463,38 @@ def execute(operation: str, payload: dict) -> dict:
         from launcher.review_export import export_review_zip
 
         batch = Path(payload["batch"])
-        manifest = load_batch_manifest(batch, payload.get("manifest"))
-        reviews = payload.get("reviews")
-        if not isinstance(reviews, dict):
-            from launcher.review_store import read_review
-            annotation = read_review(batch)
-            validate_annotation_audio(manifest, annotation)
-            reviews = annotation.get("reviews", {})
         destination = Path(payload["destination"])
         options = payload.get("options") or {}
         stats: dict = {}
-        count = export_review_zip(
-            batch,
-            manifest,
-            reviews,
-            destination,
-            include_material=False,
-            gpt_sovits_list=bool(options.get("gpt_sovits_list", True)),
-            min_quality_grade=options.get("min_quality_grade"),
-            speaker=str(options.get("speaker", "target")),
-            language=str(options.get("language") or "JA"),
-            stats=stats,
-            export_format=str(options.get("export_format", "standard")),
-            output_mode=str(options.get("output_mode", "zip")),
-            condition_duration=bool(options.get("condition_duration", False)),
-            export_video_clips=bool(options.get("export_video_clips", False)),
-            min_duration=float(options.get("min_duration", 3.0)),
-            max_duration=float(options.get("max_duration", 10.0)),
-            fade_ms=float(options.get("fade_ms", 20.0)),
-            pad_ms=float(options.get("pad_ms", 0.0)),
-        )
+        with review_store.corpus_snapshot((batch,), lambda: _export_snapshot(batch, payload)) as (manifest, reviews):
+            count = export_review_zip(
+                batch, manifest, reviews, destination,
+                include_material=False,
+                gpt_sovits_list=bool(options.get("gpt_sovits_list", True)),
+                min_quality_grade=options.get("min_quality_grade"),
+                speaker=str(options.get("speaker", "target")),
+                language=str(options.get("language") or "JA"),
+                stats=stats,
+                export_format=str(options.get("export_format", "standard")),
+                output_mode=str(options.get("output_mode", "zip")),
+                condition_duration=bool(options.get("condition_duration", False)),
+                export_video_clips=bool(options.get("export_video_clips", False)),
+                min_duration=float(options.get("min_duration", 3.0)),
+                max_duration=float(options.get("max_duration", 10.0)),
+                fade_ms=float(options.get("fade_ms", 20.0)),
+                pad_ms=float(options.get("pad_ms", 0.0)),
+            )
         return {"count": count, "stats": stats}
 
     if operation == "merge":
         from launcher.dataset_merger import merge_datasets
-        from launcher.review_store import read_review
 
-        batches = []
-        for entry in payload["batches"]:
-            identifier, selected_speakers = parse_merge_entry(entry)
-            path = Path(identifier)
-            manifest = load_batch_manifest(path)
-            annotation = read_review(path)
-            validate_annotation_audio(manifest, annotation)
-            raw_reviews = annotation.get("reviews", {})
-            effective, resolved, trusted = resolve_batch_merge_reviews(path, manifest, raw_reviews, selected_speakers)
-            batches.append((path, manifest, effective, {
-                "selected_speakers": resolved, "trusted_main_speakers": trusted,
-            }))
+        selections = [(Path(name), speakers) for name, speakers in map(parse_merge_entry, payload["batches"])]
+        paths = [path for path, _ in selections]
         supported = {"speaker", "language", "target_lufs", "true_peak", "min_quality_grade",
                      "restore_high_frequencies", "export_format", "output_mode", "fade_ms", "pad_ms"}
         options = {key: value for key, value in (payload.get("options") or {}).items() if key in supported}
-        return merge_datasets(batches, Path(payload["destination"]), **options)
+        with review_store.corpus_snapshot(paths, lambda: _merge_snapshot(selections)) as batches:
+            return merge_datasets(batches, Path(payload["destination"]), **options)
 
     raise ValueError("未知批次操作")

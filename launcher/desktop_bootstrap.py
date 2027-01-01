@@ -392,7 +392,7 @@ ASR_MODELS = (
          component_keys=("whisper_cache", "vad_model"), own_component_keys=("whisper_cache",),
          estimate_mb=1550, default=True, requires_python=True),
     dict(id="whisper_turbo_vulkan", engine="whisper_vulkan", label="Whisper large-v3-turbo（A卡/核显 Vulkan）",
-         description="AMD 独显/核显与 Intel 核显 Vulkan 加速，零 PyTorch 依赖（免装 2.6 GB 运行库）",
+         description="AMD 独显/核显与 Intel 核显 Vulkan 加速；审听台词识别免装 2.6 GB Python 运行库（完整音视频提取仍需按需安装）",
          languages="全 100 语种",
          component_keys=("whisper_vulkan_runtime", "whisper_turbo_ggml"),
          own_component_keys=("whisper_vulkan_runtime", "whisper_turbo_ggml"),

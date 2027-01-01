@@ -296,7 +296,11 @@ column(kw_only=True)
         excluded = options["excludes"]
         pending = {name for name in options["hiddenimports"]
                    if name.partition(".")[0] in ("launcher", "extractor")}
-        pending.update(("launcher.app_entry", "launcher.studio_backend"))
+        studio_modules = {f"launcher.studio_{name}" for name in (
+            "backend", "preferences", "runtime", "corpus", "transcription", "batches", "edits",
+        )}
+        pending.update(studio_modules)
+        pending.add("launcher.app_entry")
         # Importing a hidden submodule also executes each package initializer.
         for name in tuple(pending):
             while "." in name:
@@ -314,11 +318,12 @@ column(kw_only=True)
             self.assertIsNotNone(path, f"{spec}: missing local module {module}")
             package = module if path.name == "__init__.py" else module.rpartition(".")[0]
             tree = ast.parse(path.read_text(encoding="utf-8"), str(path))
-            if module == "launcher.studio_backend":
+            if module in studio_modules:
                 for node in ast.walk(tree):
                     if isinstance(node, (ast.Import, ast.ImportFrom)):
                         for name in imported_names(node, package):
-                            if ".".join(name.split(".")[:2]) in {"launcher.review_export", "launcher.dataset_merger"}:
+                            if (name.partition(".")[0] in excluded or ".".join(name.split(".")[:2]) in {
+                                    "launcher.review_export", "launcher.dataset_merger"}):
                                 self.fail(f"{path}:{node.lineno}: forbidden direct import {name}")
             for node, scope, optional in import_sites(tree.body, module):
                 if optional:

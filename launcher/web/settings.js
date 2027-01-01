@@ -642,6 +642,7 @@ export function renderSetupGate(container, ctx) {
               })
               .join("")}
           </div>
+          <div class="settings-inline-hint is-hidden" id="setup-python-free-note"></div>
           ${
             compRows.length
               ? `<details class="setup-details">
@@ -700,6 +701,7 @@ export function renderSetupGate(container, ctx) {
   const progBox = container.querySelector("#setup-progress-box");
   const estPill = container.querySelector("#setup-est-pill");
   const runtimeHint = container.querySelector("#setup-runtime-hint");
+  const pyFreeNoteEl = container.querySelector("#setup-python-free-note");
   const profileSelect = container.querySelector("#setup-runtime-profile");
   const profileMetaEl = container.querySelector("#setup-runtime-profile-meta");
   const profileSizeEl = container.querySelector("#setup-runtime-profile-size");
@@ -781,19 +783,33 @@ export function renderSetupGate(container, ctx) {
       runtimeProfile: _setupRuntimeProfile,
       asrModels: selectedAsrIds,
     });
+    const pyFreeHint = stats.skipPythonRuntime
+      ? stats.pythonFreeHint ||
+        "仅用于审听台词识别与普通复核导出时免装 Python / PyTorch 运行库；3–10s 智能切拼、多批次响度合并及完整音视频提取仍需按需安装运行环境。"
+      : "";
     if (selectedKeys.length === 0) {
       if (estPill) {
         estPill.textContent = "跳过模型 · 0 MB";
         estPill.className = "pill mono";
       }
       if (runtimeHint) runtimeHint.textContent = "0 下载，后续可按需一键补装";
+      if (pyFreeNoteEl) {
+        pyFreeNoteEl.textContent = "";
+        pyFreeNoteEl.classList.add("is-hidden");
+      }
       btnInstall.textContent = "跳过模型，直接进入工作台";
     } else if (stats.allReady) {
       if (estPill) {
         estPill.textContent = "所选环境已就绪 · 0 MB";
         estPill.className = "pill pill-success mono";
       }
-      if (runtimeHint) runtimeHint.textContent = "";
+      if (runtimeHint) {
+        runtimeHint.textContent = stats.skipPythonRuntime ? "审听识别免装运行环境（完整提取按需安装）" : "";
+      }
+      if (pyFreeNoteEl) {
+        pyFreeNoteEl.textContent = pyFreeHint;
+        pyFreeNoteEl.classList.toggle("is-hidden", !pyFreeHint);
+      }
       btnInstall.textContent = "直接进入工作台";
     } else {
       if (estPill) {
@@ -802,7 +818,15 @@ export function renderSetupGate(container, ctx) {
       }
       if (runtimeHint) {
         runtimeHint.textContent =
-          stats.runtimeMb > 0 ? `含 ${effectiveShort} 运行环境约 ${stats.runtimeMb} MB` : "";
+          stats.runtimeMb > 0
+            ? `含 ${effectiveShort} 运行环境约 ${stats.runtimeMb} MB`
+            : stats.skipPythonRuntime
+            ? "审听识别免装运行环境（完整提取按需安装）"
+            : "";
+      }
+      if (pyFreeNoteEl) {
+        pyFreeNoteEl.textContent = pyFreeHint;
+        pyFreeNoteEl.classList.toggle("is-hidden", !pyFreeHint);
       }
       btnInstall.textContent = "一键部署所选环境";
     }
@@ -1842,7 +1866,7 @@ export function initSettingsView(container, ctx) {
       } else if (effectiveModel === "sensevoice_small" || (isCustomAsr && curAsrEngine === "sensevoice_onnx")) {
         langHintText = "提示：SenseVoiceSmall 专精中/粤/英/日/韩 5 语种极速识别。";
       } else if (effectiveModel === "whisper_turbo_vulkan" || (isCustomAsr && curAsrEngine === "whisper_vulkan")) {
-        langHintText = "提示：当前使用 Vulkan 硬件加速引擎，支持 AMD/Intel 显卡与核显（无 Vulkan 驱动时自动回退 CPU），零 PyTorch 依赖。";
+        langHintText = "提示：当前使用 Vulkan 硬件加速引擎，支持 AMD/Intel 显卡与核显（无 Vulkan 驱动时自动回退 CPU）；审听台词识别零 PyTorch 依赖，完整音视频提取仍需 Python 运行环境。";
       }
       paraHint.textContent = langHintText;
       paraHint.classList.toggle("is-hidden", !langHintText);

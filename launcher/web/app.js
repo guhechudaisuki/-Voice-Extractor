@@ -450,7 +450,7 @@ export const modal = {
 
     const body = document.createElement("div");
     body.className = "modal-body";
-    if (bodyNode instanceof Node) {
+    if (bodyNode && typeof Node !== "undefined" && bodyNode instanceof Node) {
       body.appendChild(bodyNode);
     } else {
       body.innerHTML = bodyHtml;
@@ -1366,7 +1366,7 @@ export const DEFAULT_ASR_MODELS = [
     id: "whisper_turbo_vulkan",
     engine: "whisper_vulkan",
     label: "Whisper large-v3-turbo（A卡/核显 Vulkan）",
-    description: "AMD 独显/核显与 Intel 核显 Vulkan 加速，零 PyTorch 依赖（免装 2.6 GB 运行库）",
+    description: "AMD 独显/核显与 Intel 核显 Vulkan 加速；审听台词识别免装 2.6 GB 运行库（完整音视频提取仍需按需安装）",
     languages: "全 100 语种",
     component_keys: ["whisper_vulkan_runtime", "whisper_turbo_ggml"],
     own_component_keys: ["whisper_vulkan_runtime", "whisper_turbo_ggml"],
@@ -1769,6 +1769,9 @@ export function renderSttLanguageOptionsHtml(selectedCode = "auto", boot = store
   return parts.join("");
 }
 
+export const PYTHON_FREE_ASR_SCOPE_HINT =
+  "仅用于审听台词识别与普通复核导出时免装 Python / PyTorch 运行库；3–10s 智能切拼、多批次响度合并及完整音视频提取仍需按需安装运行环境。";
+
 export function calcGroupsDownloadStats(boot, selectedKeys, options = {}) {
   const scan = boot?.inspection || {};
   const compat = boot?.runtime_compat || scan.runtime_compat || null;
@@ -1797,6 +1800,8 @@ export function calcGroupsDownloadStats(boot, selectedKeys, options = {}) {
       missingCompKeys: [],
       allReady: false,
       hasSelection: false,
+      skipPythonRuntime: false,
+      pythonFreeHint: "",
     };
   }
 
@@ -1911,6 +1916,8 @@ export function calcGroupsDownloadStats(boot, selectedKeys, options = {}) {
     missingCompKeys,
     allReady,
     hasSelection: true,
+    skipPythonRuntime,
+    pythonFreeHint: skipPythonRuntime ? PYTHON_FREE_ASR_SCOPE_HINT : "",
   };
 }
 
@@ -1935,15 +1942,21 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
   if (isDemandMode) {
     const reasonText = installSpec.reason || "当前功能需要以下本地组件";
     const missingRuntime = Boolean(installSpec.missing_runtime);
-    const runtimeMb = Math.round(Number(installSpec.runtime_download_mb || 0));
+    const rawRuntimeMb = Math.round(Number(installSpec.runtime_download_mb || 0));
     const missingComps = Array.isArray(installSpec.missing_components) ? installSpec.missing_components : [];
-    const totalMb = Math.round(Number(installSpec.total_download_mb || 0));
+    const missingCompsMb = missingComps.reduce((sum, c) => sum + Math.round(Number(c?.download_mb || 0)), 0);
+    const rawTotalMb = Math.round(Number(installSpec.total_download_mb || 0));
+    const runtimeMb =
+      rawRuntimeMb > 0 ? rawRuntimeMb : missingRuntime && missingComps.length === 0 && rawTotalMb > 0 ? rawTotalMb : 0;
+    const totalMb = rawTotalMb > 0 ? rawTotalMb : runtimeMb + missingCompsMb;
+    const runtimeMbText = runtimeMb > 0 ? `${runtimeMb} MB` : "按需下载";
+    const totalMbText = totalMb > 0 ? `预计下载约 ${totalMb} MB` : "按需下载";
     const compKeys = Array.isArray(installSpec.component_keys) ? installSpec.component_keys : [];
     const demandAsrModels = Array.isArray(installSpec.asr_models) ? installSpec.asr_models : null;
 
     const rowsHtml = [
       missingRuntime
-        ? `<div class="install-comp-row"><span>Python / PyTorch 运行环境</span><span class="mono muted">${runtimeMb} MB</span></div>`
+        ? `<div class="install-comp-row"><span>Python / PyTorch 运行环境</span><span class="mono muted">${runtimeMbText}</span></div>`
         : "",
       ...missingComps.map(
         (c) =>
@@ -1965,7 +1978,7 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
         }
         <div class="install-comp-summary">
           <span>预计下载体积</span>
-          <span class="pill pill-amber mono">预计下载约 ${totalMb} MB</span>
+          <span class="pill pill-amber mono">${totalMbText}</span>
         </div>
         <div class="install-modal-progress is-hidden" id="im-prog-wrap">
           <div class="install-modal-prog-head">
@@ -2614,6 +2627,7 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
         <span id="im-manual-note"></span>
         <span class="pill mono" id="im-manual-mb">0 MB</span>
       </div>
+      <div class="settings-inline-hint is-hidden" id="im-python-free-note"></div>
       <div class="install-modal-progress is-hidden" id="im-prog-wrap">
         <div class="install-modal-prog-head">
           <span class="truncate" id="im-prog-msg">正在准备安装…</span>
@@ -2626,6 +2640,7 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
     onMount: ({ body, footer }) => {
       const noteEl = body.querySelector("#im-manual-note");
       const mbEl = body.querySelector("#im-manual-mb");
+      const pyFreeNoteEl = body.querySelector("#im-python-free-note");
       const installBtn = footer?.querySelector("#im-install-btn");
       const readyGroupMap = new Map(nonSttGroups.map((g) => [g.key, g.ready]));
       const readyAsrMap = new Map(asrModels.map((m) => [m.id, m.ready]));
@@ -2659,6 +2674,10 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
             mbEl.textContent = "无需下载";
             mbEl.className = "pill pill-success mono";
           }
+          if (pyFreeNoteEl) {
+            pyFreeNoteEl.textContent = "";
+            pyFreeNoteEl.classList.add("is-hidden");
+          }
           if (installBtn) installBtn.disabled = true;
           return;
         }
@@ -2667,6 +2686,10 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
           if (mbEl) {
             mbEl.textContent = "0 MB";
             mbEl.className = "pill mono";
+          }
+          if (pyFreeNoteEl) {
+            pyFreeNoteEl.textContent = "";
+            pyFreeNoteEl.classList.add("is-hidden");
           }
           if (installBtn) installBtn.disabled = true;
           return;
@@ -2679,6 +2702,11 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
         if (mbEl) {
           mbEl.textContent = `预计下载约 ${stats.totalMb} MB`;
           mbEl.className = "pill pill-amber mono";
+        }
+        if (pyFreeNoteEl) {
+          const hintText = stats.skipPythonRuntime ? stats.pythonFreeHint || PYTHON_FREE_ASR_SCOPE_HINT : "";
+          pyFreeNoteEl.textContent = hintText;
+          pyFreeNoteEl.classList.toggle("is-hidden", !hintText);
         }
         if (installBtn && !installing) installBtn.disabled = false;
       };

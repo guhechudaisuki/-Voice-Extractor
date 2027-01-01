@@ -1,5 +1,5 @@
 """Shared annotations, scoped by output root for custom batch directories."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import errno
 from glob import escape
 import hashlib
@@ -9,6 +9,7 @@ from pathlib import Path
 import tempfile
 import threading
 import time
+import uuid
 
 if os.name == 'nt':
     import ctypes
@@ -19,6 +20,7 @@ if os.name == 'nt':
     _kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
     _kernel32.OpenProcess.restype = wintypes.HANDLE
     _kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    _kernel32.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
     _kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
 else:
     import fcntl
@@ -29,6 +31,7 @@ from launcher.training_material import clean_reviews
 write_lock = threading.RLock()
 _held_locks = threading.local()
 _LIVE_STT_OWNERS = set()
+_LIVE_BUSY_OWNERS = set()
 _STT_LEASE_TIMEOUT = 300
 
 
@@ -49,7 +52,9 @@ def review_path(batch_dir: Path) -> Path:
     if os.path.normcase(batch.parent.name) != 'output':
         suffix = '.' + _namespace(batch.parent.name)
     path = root / (batch.name + suffix + '.json')
-    if path.resolve().parent != root.resolve():
+    # The batch is already resolved. Resolving the annotations directory as well
+    # would allow a junction to redirect locks and edit recovery to another root.
+    if path.resolve().parent != root:
         raise ValueError('标注保存路径无效')
     return path
 
@@ -110,23 +115,68 @@ def _replace_json(path, payload, *, durable):
         temporary.unlink(missing_ok=True)
 
 
+def edit_wal_path(batch_dir: Path) -> Path:
+    return review_path(batch_dir).with_suffix('.edit_wal.json')
+
+
+def _sync_directory(directory: Path) -> None:
+    # POSIX needs a separate sync for the directory entry after replace/unlink.
+    if os.name != 'nt':
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def write_edit_wal(batch_dir: Path, payload: dict) -> None:
+    """Never overwrite a previous edit that still needs recovery."""
+    with batch_file_lock(batch_dir):
+        path = edit_wal_path(batch_dir)
+        if os.path.lexists(path):
+            raise ValueError(f'无法创建编辑恢复记录，请检查标注目录及未恢复的编辑：{path}')
+        _replace_json(path, payload, durable=True)
+        try:
+            _sync_directory(path.parent)
+        except OSError:
+            # No batch file has been touched until publication returns.
+            path.unlink(missing_ok=True)
+            raise
+
+
+def remove_edit_wal(batch_dir: Path) -> None:
+    with batch_file_lock(batch_dir):
+        path = edit_wal_path(batch_dir)
+        if path.is_symlink():
+            raise ValueError(f'编辑恢复记录路径不能包含链接：{path}')
+        path.unlink(missing_ok=True)
+        _sync_directory(path.parent)
+
+
 def stt_lease_path(batch_dir: Path) -> Path:
     return review_path(batch_dir).with_suffix('.stt.json')
 
 
-def _is_stt_owner_alive(pid, owner_id, updated_at, now):
+def _is_lease_owner_alive(pid, owner_id, updated_at, now, *, busy=False):
     if type(pid) is not int or not 0 < pid <= 0x7fffffff or not isinstance(owner_id, str):
         return False
     if pid == os.getpid():
-        return owner_id in _LIVE_STT_OWNERS
-    # A recycled PID must not keep a crashed worker's queue alive indefinitely.
-    if not (isinstance(updated_at, (int, float)) and abs(now - updated_at) <= _STT_LEASE_TIMEOUT):
+        return owner_id in (_LIVE_BUSY_OWNERS if busy else _LIVE_STT_OWNERS)
+    if not isinstance(updated_at, (int, float)) or not (busy or abs(now - updated_at) <= _STT_LEASE_TIMEOUT):
         return False
     if os.name == 'nt':
         handle = _kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
         if not handle:
             return False
         try:
+            if busy:
+                # A long export has no STT heartbeat. Reject a PID reused after the claim.
+                times = [wintypes.FILETIME() for _ in range(4)]
+                if not _kernel32.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+                    raise ctypes.WinError()
+                created = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+                if created / 10_000_000 - 11_644_473_600 > updated_at:
+                    return False
             code = wintypes.DWORD()
             return bool(_kernel32.GetExitCodeProcess(handle, ctypes.byref(code)) and code.value == 259)
         finally:
@@ -139,6 +189,63 @@ def _is_stt_owner_alive(pid, owner_id, updated_at, now):
         if exc.errno != errno.EPERM:
             raise
     return True
+
+
+def busy_lease_path(batch_dir: Path) -> Path:
+    return review_path(batch_dir).with_suffix('.busy.json')
+
+
+@contextmanager
+def _busy_leases(batch_dir):
+    with batch_file_lock(batch_dir):
+        path = busy_lease_path(batch_dir)
+        if path.is_symlink():
+            raise ValueError('导出任务文件不能是符号链接')
+        try:
+            saved = json.loads(path.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            saved = None
+        else:
+            if not isinstance(saved, list) or not all(isinstance(item, dict) for item in saved):
+                raise ValueError(f'导出任务文件格式无效：{path.name}')
+        now = time.time()
+        leases = [item for item in saved or ()
+                  if _is_lease_owner_alive(item.get('pid'), item.get('owner_id'), item.get('updated_at'), now,
+                                           busy=True)]
+        yield leases
+        if leases and leases != saved:
+            _replace_json(path, leases, durable=False)
+        elif not leases and saved is not None:
+            path.unlink(missing_ok=True)
+
+
+def batch_busy(batch_dir: Path) -> bool:
+    with _busy_leases(batch_dir) as leases:
+        return bool(leases)
+
+
+def _release_busy(batch_dir, owner_id):
+    with _busy_leases(batch_dir) as leases:
+        leases[:] = [item for item in leases if item['owner_id'] != owner_id]
+
+
+@contextmanager
+def corpus_snapshot(batch_dirs, snapshot):
+    """Lock all sources in one order, then keep only read leases while processing audio."""
+    batches = sorted({Path(path).resolve() for path in batch_dirs}, key=lambda path: os.path.normcase(str(path)))
+    with ExitStack() as release:
+        with ExitStack() as locks:
+            for batch in batches:
+                locks.enter_context(batch_file_lock(batch))
+            payload = snapshot()
+            owner = uuid.uuid4().hex
+            _LIVE_BUSY_OWNERS.add(owner)
+            release.callback(_LIVE_BUSY_OWNERS.discard, owner)
+            for batch in batches:
+                with _busy_leases(batch) as leases:
+                    leases.append(dict(owner_id=owner, pid=os.getpid(), updated_at=time.time()))
+                release.callback(_release_busy, batch, owner)
+        yield payload
 
 
 @contextmanager
@@ -162,7 +269,7 @@ def stt_leases(batch_dir: Path):
             for entry in entries:
                 key = (entry.get('pid'), entry.get('owner_id'), entry.get('updated_at'))
                 if key not in owners:
-                    owners[key] = _is_stt_owner_alive(*key, now)
+                    owners[key] = _is_lease_owner_alive(*key, now)
                 if owners[key]:
                     if (type(entry.get('ordinal')) is not int or entry['ordinal'] < 1
                             or not isinstance(entry.get('audio_rel'), str)

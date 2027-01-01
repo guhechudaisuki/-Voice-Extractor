@@ -798,7 +798,7 @@ export function initExtractView(container, ctx) {
       } else if (effectiveModel === "sensevoice_small" || (isCustomAsr && curAsrEngine === "sensevoice_onnx")) {
         hintText = "SenseVoiceSmall 专精中/粤/英/日/韩 5 语种极速识别";
       } else if (effectiveModel === "whisper_turbo_vulkan" || (isCustomAsr && curAsrEngine === "whisper_vulkan")) {
-        hintText = "Vulkan 加速版支持 AMD/Intel 独显与核显，无 Vulkan 驱动时自动回退 CPU";
+        hintText = "Vulkan 加速版支持 AMD/Intel 独显与核显（无 Vulkan 驱动时自动回退 CPU）；提取页运行完整切句/提取流水线仍需 Python 运行环境";
       }
       paraHintEl.textContent = hintText;
       paraHintEl.classList.toggle("is-hidden", !hintText);

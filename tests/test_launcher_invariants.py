@@ -2257,10 +2257,7 @@ class ExportTests(Workspace):
         stale.write_bytes(b"obsolete")
         write_json(marker, {"files": [alias.name, stale.name]})
         before = snapshot(resource)
-        files = ("desktop_worker.py", "extractor/pipeline.py", "launcher/voice_extractor_desktop.py",
-                 "launcher/studio_backend.py", "launcher/studio_server.py", "launcher/studio_window.py",
-                 "launcher/desktop_settings.py", "tools/ffmpeg.exe", "tools/ffprobe.exe",
-                 "dependencies/uvr5/vr.py", "dependencies/eres2net/ERes2NetV2.py")
+        files = updater.REQUIRED_PROGRAM_FILES
 
         def download(url, archive, *args):
             with zipfile.ZipFile(archive, "w") as package:

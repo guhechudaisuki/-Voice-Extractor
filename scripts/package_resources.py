@@ -32,6 +32,8 @@ MODEL_FILES = ('models/anime_t3/classifier_v2.pt',
                'models/anime-speaker-char/anime_speaker_char_ecapa.onnx',
                'models/anime-speaker-va/anime_speaker_va_ecapa.onnx')
 TOOL_FILES = ('tools/ffmpeg.exe', 'tools/ffprobe.exe')
+REQUIRED_RUNTIME_FILES = (*app_updater.REQUIRED_PROGRAM_FILES,
+                          'launcher/release_manifest.py', 'dependencies/LICENSE.GPT-SoVITS')
 COLD_PREFIXES = ('tools/', 'models/')
 TEXT_SUFFIXES = {'.py', '.json', '.yaml', '.yml', '.txt', '.csv', '.md',
                  '.html', '.css', '.js', '.svg', '.typed'}
@@ -293,12 +295,7 @@ def collect_files(gpt_root: Path | None) -> dict[str, Path]:
         file = source / name
         add(file, name, source)
         validate_model(file)
-    required = ('extractor/pipeline.py', 'launcher/voice_extractor_desktop.py',
-                'launcher/studio_backend.py', 'launcher/studio_server.py',
-                'launcher/studio_window.py', 'launcher/desktop_settings.py',
-                'launcher/release_manifest.py', 'dependencies/uvr5/vr.py',
-                'dependencies/eres2net/ERes2NetV2.py', 'dependencies/LICENSE.GPT-SoVITS')
-    for name in required:
+    for name in REQUIRED_RUNTIME_FILES:
         if name not in entries:
             raise FileNotFoundError(f'Missing runtime source: {name}')
     return entries

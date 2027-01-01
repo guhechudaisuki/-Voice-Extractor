@@ -4911,4 +4911,140 @@ await check("冷审 P2 #1：锁定期间渲染的列表行带 draggable=true，�
   assert.equal(h.state.dragReassign, null);
 });
 
+await check("P2-4：仅选 Vulkan 时安装摘要澄清审听免装范围，按需补装仅缺运行环境正常渲染，设置/提取提示无误导承诺", async () => {
+  const prevBoot = app.store.bootstrap;
+  const boot = {
+    status: "needs_setup",
+    inspection: { runtime_missing_mb: 2650 },
+  };
+  try {
+    // 1) 默认兜底描述与 calcGroupsDownloadStats：仅选 Vulkan 跳过运行库并给出清晰适用范围提示
+    const vulkanDefault = app.getAsrModels(boot).find((m) => m.id === "whisper_turbo_vulkan");
+    assert.ok(vulkanDefault);
+    assert.match(vulkanDefault.description, /审听台词识别免装.*2\.6\s*GB.*完整音视频提取仍需按需安装/);
+    assert.doesNotMatch(vulkanDefault.description, /零\s*PyTorch\s*依赖（免装/);
+
+    const vulkanOnly = app.calcGroupsDownloadStats(boot, ["stt"], { asrModels: ["whisper_turbo_vulkan"] });
+    assert.equal(vulkanOnly.skipPythonRuntime, true);
+    assert.equal(vulkanOnly.runtimeMb, 0);
+    assert.equal(vulkanOnly.totalMb, 595);
+    assert.match(vulkanOnly.pythonFreeHint, /仅用于审听台词识别与普通复核导出时免装 Python \/ PyTorch 运行库.*智能切拼.*多批次响度合并.*完整音视频提取.*按需/);
+
+    const withDiarize = app.calcGroupsDownloadStats(boot, ["diarize", "stt"], { asrModels: ["whisper_turbo_vulkan"] });
+    assert.equal(withDiarize.skipPythonRuntime, false);
+    assert.equal(withDiarize.runtimeMb, 2650);
+    assert.equal(withDiarize.pythonFreeHint, "");
+
+    // 组件选择弹窗（手动补装模式）：仅选 Vulkan 展示免装范围说明，同时勾选声纹切人后隐藏
+    app.store.bootstrap = boot;
+    const manualVulkan = app.openInstallModal(null, {
+      _restoreSelection: { groups: [], asr: ["whisper_turbo_vulkan"] },
+    });
+    assert.ok(manualVulkan);
+    assert.match(manualVulkan.body.querySelector("#im-manual-mb").textContent, /595 MB/);
+    const imPyFree = manualVulkan.body.querySelector("#im-python-free-note");
+    assert.equal(imPyFree.classList.contains("is-hidden"), false);
+    assert.match(imPyFree.textContent, /审听台词识别.*免装 Python \/ PyTorch 运行库.*完整音视频提取.*按需/);
+
+    const manualMixed = app.openInstallModal(null, {
+      _restoreSelection: { groups: ["diarize"], asr: ["whisper_turbo_vulkan"] },
+    });
+    assert.equal(manualMixed.body.querySelector("#im-python-free-note").classList.contains("is-hidden"), true);
+    app.modal.close({ force: true });
+
+    // 首次安装向导：切换到仅选 Vulkan 时摘要与提示区均澄清免装适用范围，测完恢复默认勾选
+    const setup = harness();
+    setup.ctx.store.bootstrap = boot;
+    renderSetupGate(setup.root, setup.ctx);
+    const featureList = setup.$("setup-feature-list");
+    const fireChk = (cls, dataset, checked) => {
+      const target = { checked, dataset, closest: (sel) => (sel === cls ? target : null) };
+      return featureList.fire("change", { target });
+    };
+    try {
+      await fireChk(".setup-group-chk", { groupKey: "diarize" }, false);
+      await fireChk(".setup-asr-chk", { asrId: "whisper_turbo_vulkan" }, true);
+      await fireChk(".setup-asr-chk", { asrId: "whisper_turbo" }, false);
+      assert.match(setup.$("setup-est-pill").textContent, /595 MB/);
+      assert.match(setup.$("setup-runtime-hint").textContent, /审听识别免装运行环境.*完整提取按需安装/);
+      const setupNote = setup.$("setup-python-free-note");
+      assert.equal(setupNote.classList.contains("is-hidden"), false);
+      assert.match(setupNote.textContent, /仅用于审听台词识别与普通复核导出时免装 Python \/ PyTorch 运行库.*智能切拼.*多批次响度合并.*完整音视频提取.*按需/);
+    } finally {
+      await fireChk(".setup-group-chk", { groupKey: "diarize" }, true);
+      await fireChk(".setup-group-chk", { groupKey: "target_extract" }, true);
+      await fireChk(".setup-asr-chk", { asrId: "whisper_turbo" }, true);
+      await fireChk(".setup-asr-chk", { asrId: "whisper_turbo_vulkan" }, false);
+    }
+
+    // 2) isDemandMode 仅缺 Python 运行环境（missing_components 为空）时正常渲染原因与运行环境行
+    const demandReason = "Vulkan 引擎已就绪，完整音视频提取仍需安装 Python / PyTorch 运行环境";
+    const demandHandle = app.openInstallModal({
+      needs_install: true,
+      missing_runtime: true,
+      runtime_download_mb: 2650,
+      missing_components: [],
+      component_keys: [],
+      total_download_mb: 2650,
+      reason: demandReason,
+    });
+    assert.ok(demandHandle);
+    const demandDom = new ReviewMarkup();
+    demandDom.innerHTML = demandHandle.body.innerHTML;
+    assert.equal(demandDom.querySelector(".install-modal-reason")?.textContent, demandReason);
+    const demandRows = demandDom.querySelectorAll(".install-comp-row");
+    assert.equal(demandRows.length, 1);
+    assert.match(demandHandle.body.innerHTML, /Python \/ PyTorch 运行环境/);
+    assert.match(demandHandle.body.innerHTML, /2650 MB/);
+    assert.match(demandHandle.body.innerHTML, /预计下载约 2650 MB/);
+
+    // 缺少体积字段时也不显示空白卡片或 0 MB
+    const demandMinimal = app.openInstallModal({
+      needs_install: true,
+      missing_runtime: true,
+      missing_components: [],
+      reason: "Vulkan 引擎已就绪，仅缺 Python 运行环境",
+    });
+    assert.match(demandMinimal.body.innerHTML, /install-comp-list/);
+    assert.match(demandMinimal.body.innerHTML, /Python \/ PyTorch 运行环境/);
+    assert.doesNotMatch(demandMinimal.body.innerHTML, /\b0 MB\b/);
+    app.modal.close({ force: true });
+
+    // 3) settings.js 与 extract.js 选中 Vulkan 时的提示明确限定免装范围，不含误导性全局免装承诺
+    const readyVulkanBoot = {
+      inspection: {
+        asr_models: [
+          {
+            id: "whisper_turbo_vulkan",
+            engine: "whisper_vulkan",
+            label: "Whisper large-v3-turbo（A卡/核显 Vulkan）",
+            ready: true,
+            requires_python: false,
+          },
+        ],
+      },
+    };
+    const settingsH = harness();
+    settingsH.ctx.store.bootstrap = readyVulkanBoot;
+    Object.assign(settingsH.ctx.store.settings, { asr_model: "whisper_turbo_vulkan" });
+    initSettingsView(settingsH.root, settingsH.ctx);
+    const settingsHint = settingsH.$("set-paraformer-lang-hint");
+    assert.equal(settingsHint.classList.contains("is-hidden"), false);
+    assert.match(settingsHint.textContent, /审听台词识别零 PyTorch 依赖.*完整音视频提取仍需 Python 运行环境/);
+    assert.doesNotMatch(settingsHint.textContent, /全局免装|免装\s*2\.6\s*GB/);
+
+    const extractH = harness();
+    extractH.ctx.store.bootstrap = readyVulkanBoot;
+    Object.assign(extractH.ctx.store.settings, { use_stt: true, asr_model: "whisper_turbo_vulkan" });
+    initExtractView(extractH.root, extractH.ctx);
+    const extractHint = extractH.$("ext-paraformer-hint");
+    assert.equal(extractHint.classList.contains("is-hidden"), false);
+    assert.match(extractHint.textContent, /提取页运行完整切句\/提取流水线仍需 Python 运行环境/);
+    assert.doesNotMatch(extractHint.textContent, /零\s*PyTorch|免装|全局免装/);
+  } finally {
+    app.modal.close({ force: true });
+    app.store.bootstrap = prevBoot;
+  }
+});
+
 console.log("前端回归检查通过，共 " + passed + " 项");

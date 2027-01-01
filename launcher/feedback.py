@@ -115,7 +115,11 @@ def _category(value, rules, default='other'):
 
 def _error(message, level, stage):
     item = {'time': _now(), 'level': level, 'stage': stage, 'category': _category(message, _FAILURES)}
-    frames = re.findall(r'[/\\](desktop_worker|studio_backend|voice_extractor_desktop|speaker|model_pool|runner|multi_speaker|s07_export|whisper_backend)\.py", line (\d+)', message)
+    frames = re.findall(
+        r'[/\\](desktop_worker|studio_(?:backend|preferences|runtime|corpus|transcription|batches|edits)|'
+        r'voice_extractor_desktop|speaker|model_pool|runner|multi_speaker|s07_export|whisper_backend)\.py", line (\d+)',
+        message,
+    )
     if frames:
         component, line = frames[-1]
         item.update(component=component, line=int(line))
