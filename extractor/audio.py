@@ -17,9 +17,10 @@ import soundfile as sf
 import torch
 import torchaudio
 
-from .config import FFMPEG, FFPROBE, UVR_MODEL, UVR_ROOT
+from .config import FFMPEG, FFPROBE, UVR_ROOT
 from .types import TimeSpan
 from .stem_stitching import write_stitched_stem
+from .vocal_separator import RoformerEngine, resolve_vocal_separator
 try:
     from launcher.media_probe import (
         probe_media_streams as _probe_media_streams_fn,
@@ -682,10 +683,15 @@ def speech_ratio(spans: Iterable[TimeSpan], start: float, end: float) -> float:
 
 
 class UVR5Separator:
-    """Loads GPT-SoVITS' HP2 model without modifying its installation."""
+    """Route the selected vocal separator through the shared model pool."""
 
-    def __init__(self, device: str = "cuda") -> None:
+    def __init__(self, device: str = "cuda", *, separator_spec=None, vocal_separator_model="uvr_hp2",
+                 vocal_separator_path="", vocal_separator_config_path="", vocal_separator_overlap=2) -> None:
         self.device = device if device == "cuda" and torch.cuda.is_available() else "cpu"
+        self.spec = separator_spec or resolve_vocal_separator(
+            "custom" if vocal_separator_path else vocal_separator_model, vocal_separator_path,
+            vocal_separator_config_path, vocal_separator_overlap,
+        )
 
     def separate(self, source: Path, output: Path, progress: Callable[[float, str], None] | None = None) -> Path:
         return self.separate_many([(source, output)], progress=progress)[0]
@@ -697,6 +703,24 @@ class UVR5Separator:
         step = chunk_seconds - overlap_seconds
         return 1 + int(math.ceil((duration - chunk_seconds) / step))
 
+    def _separate_roformer(self, items, progress):
+        from .model_pool import MODEL_POOL, resource_key
+
+        spec = self.spec
+        paths = [spec.model_path]
+        if spec.config_path:
+            paths.append(spec.config_path)
+        progress(0.0, "Roformer 人声分离：正在准备常驻模型")
+        engine = MODEL_POOL.get((resource_key(f"roformer-{spec.kind}", *paths), self.device),
+                                lambda: RoformerEngine(spec, self.device), device=self.device)
+        results = []
+        for index, (source, output) in enumerate(items):
+            def report(value, message):
+                progress((index + value) / len(items), f"{message}：文件 {index + 1}/{len(items)}")
+
+            results.append(engine.separate_file(source, output, progress=report, overlap=spec.overlap))
+        return results
+
     def separate_many(
         self,
         items: list[tuple[Path, Path]],
@@ -706,11 +730,13 @@ class UVR5Separator:
     ) -> list[Path]:
         if not items:
             return []
+        progress = progress or (lambda _value, _message: None)
+        if self.spec.kind != "uvr_vr":
+            return self._separate_roformer(items, progress)
         if chunk_seconds <= 0:
             raise ValueError("UVR 分块时长必须大于 0 秒")
         if overlap_seconds < 0 or overlap_seconds >= chunk_seconds:
             raise ValueError("UVR 重叠时长必须大于等于 0 且小于分块时长")
-        progress = progress or (lambda _value, _message: None)
         for source, _ in items:
             if is_effectively_silent(source):
                 raise ValueError(f"音频没有可分析的有效信号：{source.name}")
@@ -720,8 +746,10 @@ class UVR5Separator:
         from .model_pool import MODEL_POOL, resource_key
         from .uvr_memory import MemoryUVR
         progress(0.0, "UVR 分离：正在准备常驻模型")
-        engine = MODEL_POOL.get((resource_key('uvr-hp2', UVR_MODEL), self.device),
-            lambda: MemoryUVR(UVR_MODEL, self.device), device=self.device)
+        spec = self.spec
+        key = resource_key("uvr-hp3" if spec.is_hp3 else "uvr-hp2", spec.model_path)
+        engine = MODEL_POOL.get((key, self.device),
+            lambda: MemoryUVR(spec.model_path, self.device, is_hp3=spec.is_hp3), device=self.device)
         durations = [probe_duration(source) for source, _ in items]
         total = sum(self._chunk_count(value, chunk_seconds, overlap_seconds) for value in durations)
         completed = 0

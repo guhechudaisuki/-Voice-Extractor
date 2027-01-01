@@ -1,17 +1,19 @@
-"""The bundled HP2 separation algorithm with waveform input and stem output."""
+"""UVR5 4band_v2 separation with waveform input and stem output."""
 import logging
+from pathlib import Path
 
 import numpy as np
 import torch
 
 from .model_pool import ModelPool, adaptive_batch_size, cuda_with_fp32_retry, is_memory_error
+from .vocal_separator import load_separator_weights
 
 LOGGER = logging.getLogger(__name__)
 _HANN_WINDOWS = {}
 
 
 def _uvr_inference(X_spec, device, model, aggressiveness, data, *, batch_size=1, on_oom_batch=None):
-    """Run HP2 on independent, overlapping windows and join their cropped centers."""
+    """Run VR on independent, overlapping windows and join their cropped centers."""
     magnitude = np.abs(X_spec)
     phase = np.angle(X_spec)
     coef = magnitude.max() if magnitude.size else 0.0
@@ -54,7 +56,7 @@ def _uvr_inference(X_spec, device, model, aggressiveness, data, *, batch_size=1,
                 continue
             finally:
                 del X_mag_batch
-            step = ModelPool._halve_cuda_batch(len(windows), 'UVR5 HP2')
+            step = ModelPool._halve_cuda_batch(len(windows), 'UVR5 VR')
             if on_oom_batch is not None:
                 on_oom_batch(step)
         return np.concatenate(preds, axis=2)
@@ -138,11 +140,26 @@ def _cmb_spectrogram_to_wave(spec_m, mp, extra_bins_h, extra_bins, spec_utils):
 
 
 class MemoryUVR:
-    def __init__(self, model_path, device):
-        from vr import AudioPre
-        pre = AudioPre(agg=10, model_path=str(model_path), device=torch.device('cpu'),
-                       is_half=False, tta=False)
-        self.model, self.mp, self.data = pre.model, pre.mp, pre.data
+    def __init__(self, model_path, device, *, is_hp3=False):
+        from .config import UVR_ROOT
+
+        state = load_separator_weights(Path(model_path))
+        if any(key.startswith(("band_split.", "mask_estimators.")) for key in state):
+            raise ValueError("检测到 Roformer 权重，请为该 .pth 模型选择配套的 .yaml 配置文件")
+        from lib.lib_v5.model_param_init import ModelParameters
+        from lib.lib_v5.nets_61968KB import CascadedASPPNet
+
+        # Match the bundled AudioPre settings without reloading the checkpoint via pickle.
+        self.mp = ModelParameters(str(UVR_ROOT / "lib/lib_v5/modelparams/4band_v2.json"))
+        self.model = CascadedASPPNet(self.mp.param["bins"] * 2)
+        try:
+            self.model.load_state_dict(state, strict=True)
+        except (RuntimeError, ValueError, TypeError) as exc:
+            raise ValueError("该权重与 UVR5 VR 的 4band_v2 CascadedASPPNet 架构不兼容，"
+                             "请选择兼容的 .pth 模型") from exc
+        self.model.eval()
+        self.is_hp3 = is_hp3
+        self.data = dict(postprocess=False, tta=False, window_size=512, agg=10, high_end_process="mirroring")
         self.device = torch.device('cpu')
         self._pool_gpu_dtype = torch.float16
         self._uvr_batch_size = None
@@ -226,7 +243,7 @@ class MemoryUVR:
                 raise RuntimeError('UVR5 prediction/spectrum contains NaN/Inf')
             if self.data['postprocess']:
                 prediction = spec_utils.mask_silence(prediction, np.clip(magnitude - prediction, 0, np.inf))
-            vocals = spectrum - prediction * phase
+            vocals = prediction * phase if self.is_hp3 else spectrum - prediction * phase
             if not np.isfinite(vocals).all():
                 raise RuntimeError('UVR5 prediction/spectrum contains NaN/Inf')
             return vocals
@@ -234,11 +251,11 @@ class MemoryUVR:
         if self.device.type == 'cuda':
             try:
                 vocals, self._disable_cudnn = cuda_with_fp32_retry(
-                    infer_gpu, disable_cudnn=self._disable_cudnn, label='UVR5 HP2', logger=LOGGER)
+                    infer_gpu, disable_cudnn=self._disable_cudnn, label='UVR5 VR', logger=LOGGER)
             except RuntimeError as error:
                 if is_memory_error(error):
                     raise
-                LOGGER.warning('UVR5 HP2 禁用 cuDNN 后仍推理异常，永久切换至 FP32 CPU：%s', error)
+                LOGGER.warning('UVR5 VR 禁用 cuDNN 后仍推理异常，永久切换至 FP32 CPU：%s', error)
                 self.cpu_fallback()
                 self._force_cpu_fallback = True
         if self.device.type == 'cpu':

@@ -9,6 +9,7 @@ from ..filters import protect_pre_uvr_dialogue
 from ..media_cache import _atomic_copy, media_cache_dependencies
 from ..model_pool import cuda_vram_gb
 from ..model_store import file_sha256
+from ..vocal_separator import separator_cache_identity, separator_from_options
 from .export_timeline import attach_transcripts, normalize_candidate_punctuation
 from .identity_support import CrossEpisodeBank, guard_merged_selection
 from .s01_media import cleanup_work
@@ -53,7 +54,7 @@ def finish_episode(pipeline, verifier, feature_context, singing_detector, *, has
                 cleanup_work(root, output)
 
 
-def _separate_stems(pipeline, reference_items, target_item, model_sha256, progress):
+def _separate_stems(pipeline, reference_items, target_item, model_sha256, progress, *, separator_spec=None):
     from .s02_separation import SeparationInput, SeparationStage
 
     cache = getattr(pipeline, '_batch_ref_stem_cache', None)
@@ -75,7 +76,7 @@ def _separate_stems(pipeline, reference_items, target_item, model_sha256, progre
     if target_item is not None:
         items.append(target_item)
     if items:
-        SeparationStage().run(SeparationInput(items, pipeline.device, progress))
+        SeparationStage().run(SeparationInput(items, pipeline.device, progress, separator_spec))
     # Publish the untrimmed UVR bytes only after the entire separation stage succeeded.
     for key, destinations in pending.items():
         original = destinations[0]
@@ -293,13 +294,16 @@ class RunnerMethods:
         feature_context = common.ExitStack()
         try:
             progress(0.01, "检查本地模型")
+            separator_spec = separator_from_options(self.options)
+            separator_digest, _ = separator_cache_identity(separator_spec)
             normalized_refs, reference_durations, reference_precleaned = self._prepare_references(
-                references, paths, progress)
+                references, paths, progress, separator_spec=separator_spec)
             normalized_negative_groups, negative_duration_groups = (
                 self._prepare_negative_references(
                     negative_reference_groups,
                     paths,
                     progress,
+                    separator_spec=separator_spec,
                 )
             )
             from ..audio import is_effectively_silent
@@ -308,7 +312,8 @@ class RunnerMethods:
             source_sha = _source_sha256 or file_digest(target)
             cache_settings = {
                 **media_cache_dependencies(guide_for_tracks, use_singing=self.options.use_singing_detector,
-                                           use_overlap=self.options.use_overlap_detector),
+                                           use_overlap=self.options.use_overlap_detector,
+                                           vocal_separator_digest=separator_digest),
                 "overlap_threshold": self.options.overlap_threshold,
                 "audio_stream_index": audio_stream_index,
             }
@@ -357,7 +362,8 @@ class RunnerMethods:
                     if pre_singing_spans:
                         target_for_separator = common.mute_spans(
                             target_normalized, paths['singing_removed_target'], pre_singing_spans)
-                common.pad_for_separator(target_for_separator)
+                if separator_spec.kind == "uvr_vr":
+                    common.pad_for_separator(target_for_separator)
             self._stage_audit["source_duration_seconds"] = round(target_duration, 5)
             self._trace_spans('pre_uvr_singing_mask', pre_singing_spans)
             reference_stems = []
@@ -390,8 +396,8 @@ class RunnerMethods:
                 target_item = (target_for_separator, stem)
             try:
                 _separate_stems(
-                    self, reference_items, target_item, cache_settings["uvr_model_sha256"],
-                    lambda value, message: progress(0.16 + 0.24 * value, message))
+                    self, reference_items, target_item, separator_digest,
+                    lambda value, message: progress(0.16 + 0.24 * value, message), separator_spec=separator_spec)
             except ValueError as exc:
                 if (target_for_separator is None or "有效信号" not in str(exc)
                         or not is_effectively_silent(target_for_separator)):

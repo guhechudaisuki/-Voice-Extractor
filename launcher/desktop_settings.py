@@ -8,6 +8,7 @@ import tempfile
 
 from extractor.asr_backend import ASR_ENGINES, ASR_PRESETS
 from extractor.languages import normalize_stt_language
+from extractor.vocal_separator import VOCAL_SEPARATOR_OVERLAPS, VOCAL_SEPARATOR_PRESETS
 
 DEFAULT_SETTINGS: dict[str, object] = {
     "auto_next_on_rate": True,
@@ -25,6 +26,10 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "asr_engine": "whisper",
     "asr_model": "whisper_turbo",
     "asr_model_path": "",
+    "vocal_separator_model": "uvr_hp2",
+    "vocal_separator_path": "",
+    "vocal_separator_config_path": "",
+    "vocal_separator_overlap": 2,
     "asr_api_base_url": "",
     "asr_api_model": "",
     "asr_api_key": "",
@@ -108,6 +113,12 @@ def sanitize_settings(raw: dict | None) -> dict[str, object]:
         if model not in ASR_PRESETS:
             model = "whisper_turbo"
         engine = ASR_PRESETS[model]["engine"]
+    vocal_model = str(merged.get("vocal_separator_model") or "").strip()
+    if vocal_model not in (*VOCAL_SEPARATOR_PRESETS, "custom"):
+        vocal_model = DEFAULT_SETTINGS["vocal_separator_model"]
+    vocal_overlap = merged.get("vocal_separator_overlap")
+    if type(vocal_overlap) is not int or vocal_overlap not in VOCAL_SEPARATOR_OVERLAPS:
+        vocal_overlap = DEFAULT_SETTINGS["vocal_separator_overlap"]
     return {
         "use_diarization": use_diarization,
         "use_target_extract": use_diarization and bool(merged.get("use_target_extract", True)),
@@ -116,6 +127,10 @@ def sanitize_settings(raw: dict | None) -> dict[str, object]:
         "asr_engine": engine,
         "asr_model": model,
         "asr_model_path": str(merged.get("asr_model_path") or "").strip(),
+        "vocal_separator_model": vocal_model,
+        "vocal_separator_path": str(merged.get("vocal_separator_path") or "").strip(),
+        "vocal_separator_config_path": str(merged.get("vocal_separator_config_path") or "").strip(),
+        "vocal_separator_overlap": vocal_overlap,
         "asr_api_base_url": str(merged.get("asr_api_base_url") or "").strip(),
         "asr_api_model": str(merged.get("asr_api_model") or "").strip(),
         "asr_api_key": str(merged.get("asr_api_key") or "").strip(),

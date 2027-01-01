@@ -953,59 +953,65 @@ function _ensureBgImgListeners(imgEl) {
   });
 }
 
+export const DEFAULT_SETTINGS = {
+  theme: "dark",
+  accent_preset: "",
+  accent_color: APPEARANCE_DEFAULTS.accent_color,
+  wave_color: APPEARANCE_DEFAULTS.wave_color,
+  surface_tint: "",
+  backdrop_color: APPEARANCE_DEFAULTS.backdrop_color,
+  panel_color: "",
+  text_color: "",
+  bg_image: "",
+  has_bg_image: false,
+  bg_version: 0,
+  bg_enabled: false,
+  bg_opacity: APPEARANCE_DEFAULTS.bg_opacity,
+  panel_opacity: APPEARANCE_DEFAULTS.panel_opacity,
+  bg_blur: APPEARANCE_DEFAULTS.bg_blur,
+  bg_brightness: APPEARANCE_DEFAULTS.bg_brightness,
+  blind_mode: true,
+  auto_next_on_rate: true,
+  auto_jump_on_create: true,
+  review_show_bottom_transcript: false,
+  merge_audio_mode: "timeline",
+  check_updates_on_startup: true,
+  speaker_threshold: 0.68,
+  silence_min_seconds: 0.2,
+  silence_max_seconds: 0.85,
+  use_diarization: true,
+  use_target_extract: true,
+  use_stt: true,
+  stt_language: "auto",
+  asr_engine: "whisper",
+  asr_model: "whisper_turbo",
+  asr_model_path: "",
+  asr_api_base_url: "",
+  asr_api_model: "",
+  asr_api_key_set: false,
+  asr_api_key_masked: "",
+  vocal_separator_model: "uvr_hp2",
+  vocal_separator_path: "",
+  vocal_separator_config_path: "",
+  vocal_separator_overlap: 2,
+  use_llm_correction: false,
+  llm_base_url: "",
+  llm_model: "",
+  llm_api_key_set: false,
+  llm_api_key_masked: "",
+  use_overlap_detector: true,
+  use_singing_detector: true,
+  export_all_sentences: false,
+  export_video_clips: false,
+  export_sample_rate: 16000,
+  export_fade_ms: 30,
+  export_pad_ms: 50,
+  cleanup_work: false,
+};
+
 export const store = {
   bootstrap: null,
-  settings: {
-    theme: "dark",
-    accent_preset: "",
-    accent_color: APPEARANCE_DEFAULTS.accent_color,
-    wave_color: APPEARANCE_DEFAULTS.wave_color,
-    surface_tint: "",
-    backdrop_color: APPEARANCE_DEFAULTS.backdrop_color,
-    panel_color: "",
-    text_color: "",
-    bg_image: "",
-    has_bg_image: false,
-    bg_version: 0,
-    bg_enabled: false,
-    bg_opacity: APPEARANCE_DEFAULTS.bg_opacity,
-    panel_opacity: APPEARANCE_DEFAULTS.panel_opacity,
-    bg_blur: APPEARANCE_DEFAULTS.bg_blur,
-    bg_brightness: APPEARANCE_DEFAULTS.bg_brightness,
-    blind_mode: true,
-    auto_next_on_rate: true,
-    auto_jump_on_create: true,
-    review_show_bottom_transcript: false,
-    merge_audio_mode: "timeline",
-    check_updates_on_startup: true,
-    speaker_threshold: 0.68,
-    silence_min_seconds: 0.2,
-    silence_max_seconds: 0.85,
-    use_diarization: true,
-    use_target_extract: true,
-    use_stt: true,
-    stt_language: "auto",
-    asr_engine: "whisper",
-    asr_model: "whisper_turbo",
-    asr_model_path: "",
-    asr_api_base_url: "",
-    asr_api_model: "",
-    asr_api_key_set: false,
-    asr_api_key_masked: "",
-    use_llm_correction: false,
-    llm_base_url: "",
-    llm_model: "",
-    llm_api_key_set: false,
-    llm_api_key_masked: "",
-    use_overlap_detector: true,
-    use_singing_detector: true,
-    export_all_sentences: false,
-    export_video_clips: false,
-    export_sample_rate: 16000,
-    export_fade_ms: 30,
-    export_pad_ms: 50,
-    cleanup_work: false,
-  },
+  settings: { ...DEFAULT_SETTINGS },
   activeView: "extract",
   updateInfo: null,
   viewsReady: false,
@@ -1708,6 +1714,197 @@ export function renderCustomAsrEngineOptionsHtml(selectedEngine = "auto") {
   ).join("");
 }
 
+export const DEFAULT_VOCAL_SEPARATOR_MODELS = [
+  {
+    id: "uvr_hp2",
+    engine: "uvr_vr",
+    label: "UVR5 HP2（默认 / 极速）",
+    description: "默认内置人声分离模型，速度极快、显存占用低，归属「声纹切人」基础组件",
+    component_keys: ["uvr_model"],
+    own_component_keys: ["uvr_model"],
+    estimate_mb: 65,
+    default: true,
+    removable: false,
+    supports_overlap: false,
+    ready: false,
+    missing_keys: ["uvr_model"],
+    missing_mb: 65,
+  },
+  {
+    id: "bs_roformer_resurrection",
+    engine: "bs_roformer",
+    label: "BS-Roformer-Resurrection（强 BGM 推荐）",
+    description: "重 BGM 与嘈杂背景人声分离更干净，约需 1.5 GB 显存（按需下载）",
+    component_keys: ["bs_roformer_resurrection"],
+    own_component_keys: ["bs_roformer_resurrection"],
+    estimate_mb: 196,
+    default: false,
+    removable: true,
+    supports_overlap: true,
+    ready: false,
+    missing_keys: ["bs_roformer_resurrection"],
+    missing_mb: 196,
+  },
+  {
+    id: "mel_band_roformer_kim",
+    engine: "mel_band_roformer",
+    label: "MelBandRoformer Kim Vocal 2（高保真）",
+    description: "高频人声细节还原更自然、高保真，约需 1.7 GB 显存（按需下载）",
+    component_keys: ["mel_band_roformer_kim"],
+    own_component_keys: ["mel_band_roformer_kim"],
+    estimate_mb: 871,
+    default: false,
+    removable: true,
+    supports_overlap: true,
+    ready: false,
+    missing_keys: ["mel_band_roformer_kim"],
+    missing_mb: 871,
+  },
+];
+
+export function getVocalSeparatorModels(boot = store.bootstrap) {
+  const scan = boot?.inspection || {};
+  const raw =
+    Array.isArray(scan.vocal_separator_models) && scan.vocal_separator_models.length
+      ? scan.vocal_separator_models
+      : null;
+  const fallbackById = new Map(DEFAULT_VOCAL_SEPARATOR_MODELS.map((m) => [m.id, m]));
+  if (raw) {
+    return raw
+      .filter((m) => m && typeof m === "object" && m.id)
+      .map((m) => {
+        const fb = fallbackById.get(m.id) || {};
+        const compKeys = Array.isArray(m.component_keys) ? m.component_keys : fb.component_keys || [];
+        const ownKeys = Array.isArray(m.own_component_keys) ? m.own_component_keys : fb.own_component_keys || compKeys;
+        const estMb = Number(m.estimate_mb ?? fb.estimate_mb ?? 0);
+        const ready = Boolean(m.ready);
+        const missingKeys = Array.isArray(m.missing_keys) ? m.missing_keys : ready ? [] : [...compKeys];
+        return {
+          id: String(m.id),
+          engine: String(m.engine || fb.engine || "uvr_vr"),
+          label: String(m.label || fb.label || m.id),
+          description: String(m.description || fb.description || ""),
+          component_keys: compKeys,
+          own_component_keys: ownKeys,
+          estimate_mb: estMb,
+          default: Boolean(m.default ?? fb.default ?? false),
+          removable: Boolean(m.removable ?? fb.removable ?? false),
+          supports_overlap: Boolean(m.supports_overlap ?? fb.supports_overlap ?? false),
+          ready,
+          missing_keys: missingKeys,
+          missing_mb: Number(m.missing_mb ?? (ready ? 0 : estMb)),
+        };
+      });
+  }
+
+  const compRows = Array.isArray(scan.component_rows) ? scan.component_rows : [];
+  const compMap = new Map(compRows.map((r) => [r.key, r]));
+  return DEFAULT_VOCAL_SEPARATOR_MODELS.map((fb) => {
+    if (!compRows.length) return { ...fb };
+    const matchedRows = fb.component_keys.map((k) => compMap.get(k)).filter(Boolean);
+    if (matchedRows.length === 0) return { ...fb };
+    const missingKeys = fb.component_keys.filter((k) => {
+      const row = compMap.get(k);
+      return !row || !row.ready;
+    });
+    const missingMb = missingKeys.reduce((acc, k) => acc + Number(compMap.get(k)?.download_mb || 0), 0);
+    const ready = missingKeys.length === 0;
+    return {
+      ...fb,
+      ready,
+      missing_keys: missingKeys,
+      missing_mb: ready ? 0 : missingMb || fb.estimate_mb,
+    };
+  });
+}
+
+function _hasVocalSeparatorScanInfo(boot = store.bootstrap) {
+  const scan = boot?.inspection;
+  return Boolean(
+    scan &&
+      ((Array.isArray(scan.vocal_separator_models) && scan.vocal_separator_models.length > 0) ||
+        (Array.isArray(scan.component_rows) && scan.component_rows.length > 0))
+  );
+}
+
+export function resolveEffectiveVocalSeparatorModel(selectedModel, boot = store.bootstrap) {
+  const sel = String(selectedModel ?? "").trim();
+  if (sel === "custom") return "custom";
+  const models = getVocalSeparatorModels(boot);
+  const installed = models.filter((m) => m.ready === true);
+  if (sel && installed.some((m) => m.id === sel)) return sel;
+  if (!_hasVocalSeparatorScanInfo(boot) || installed.some((m) => m.id === "uvr_hp2")) return "uvr_hp2";
+  return installed[0]?.id || "uvr_hp2";
+}
+
+export function normalizeExtractVocalSeparatorModel(selectedModel, boot = store.bootstrap) {
+  const sel = String(selectedModel ?? "").trim();
+  if (sel === "custom") return "custom";
+  const models = getVocalSeparatorModels(boot);
+  if (sel && models.some((m) => m.id === sel)) return sel;
+  return resolveEffectiveVocalSeparatorModel(sel, boot);
+}
+
+export function vocalSeparatorSupportsOverlap(modelId, boot = store.bootstrap) {
+  const id = String(modelId ?? "").trim();
+  if (!id || id === "uvr_hp2") return false;
+  if (id === "custom") return true;
+  const matched = getVocalSeparatorModels(boot).find((m) => m.id === id);
+  if (matched && typeof matched.supports_overlap === "boolean") {
+    return matched.supports_overlap;
+  }
+  return id === "bs_roformer_resurrection" || id === "mel_band_roformer_kim";
+}
+
+export function renderInstalledVocalSeparatorOptionsHtml(selectedModel, boot = store.bootstrap) {
+  const sel = String(selectedModel ?? "").trim();
+  const models = getVocalSeparatorModels(boot);
+  const installed = models.filter((m) => m.ready === true);
+  const effective = resolveEffectiveVocalSeparatorModel(sel, boot);
+  const parts = [];
+
+  if (installed.length === 0) {
+    const hp2 = models.find((m) => m.id === "uvr_hp2") || DEFAULT_VOCAL_SEPARATOR_MODELS[0];
+    const placeholderLabel = _hasVocalSeparatorScanInfo(boot)
+      ? `${hp2.label}（未安装，提取时按需下载）`
+      : hp2.label;
+    parts.push(
+      `<option value="uvr_hp2" ${effective === "uvr_hp2" ? "selected" : ""}>${escapeHtml(placeholderLabel)}</option>`
+    );
+  } else {
+    for (const m of installed) {
+      parts.push(
+        `<option value="${escapeHtml(m.id)}" ${m.id === effective ? "selected" : ""}>${escapeHtml(m.label)}</option>`
+      );
+    }
+  }
+
+  parts.push(`<option value="custom" ${effective === "custom" ? "selected" : ""}>自定义本地模型…</option>`);
+  return parts.join("");
+}
+
+export function renderExtractVocalSeparatorOptionsHtml(selectedModel, boot = store.bootstrap) {
+  const models = getVocalSeparatorModels(boot);
+  const effective = normalizeExtractVocalSeparatorModel(selectedModel, boot);
+  const parts = [];
+
+  for (const m of models) {
+    const dlMb = Math.round(Number(m.missing_mb || m.estimate_mb || 0));
+    const displayLabel =
+      m.ready === true
+        ? m.label
+        : dlMb > 0
+          ? `${m.label}（未下载 · 约 ${dlMb} MB）`
+          : `${m.label}（未下载）`;
+    parts.push(
+      `<option value="${escapeHtml(m.id)}"${m.id === effective ? " selected" : ""}>${escapeHtml(displayLabel)}</option>`
+    );
+  }
+
+  parts.push(`<option value="custom"${effective === "custom" ? " selected" : ""}>自定义本地模型…</option>`);
+  return parts.join("");
+}
+
 export function getSttLanguages(boot = store.bootstrap) {
   const raw = Array.isArray(boot?.stt_languages) && boot.stt_languages.length ? boot.stt_languages : null;
   if (!raw) return DEFAULT_STT_LANGUAGES.map((item) => ({ ...item }));
@@ -1777,6 +1974,7 @@ export function calcGroupsDownloadStats(boot, selectedKeys, options = {}) {
   const compat = boot?.runtime_compat || scan.runtime_compat || null;
   const groups = getFeatureGroups(boot);
   const asrModelsList = getAsrModels(boot);
+  const vocalSepList = getVocalSeparatorModels(boot);
   const compRows = Array.isArray(scan.component_rows) ? scan.component_rows : [];
   const compMap = new Map(compRows.map((r) => [r.key, r]));
   const selectedSet = new Set(selectedKeys || []);
@@ -1789,10 +1987,18 @@ export function calcGroupsDownloadStats(boot, selectedKeys, options = {}) {
       ? asrModelsList.filter((m) => explicitAsrIds.has(m.id))
       : []
     : [];
+  const hasExplicitVocalSep =
+    Array.isArray(options?.vocalSeparatorModels) || options?.vocalSeparatorModels instanceof Set;
+  const explicitVocalSepIds = hasExplicitVocalSep
+    ? new Set(Array.from(options.vocalSeparatorModels).filter(Boolean))
+    : null;
+  const chosenVocalSepObjs = hasExplicitVocalSep
+    ? vocalSepList.filter((m) => explicitVocalSepIds.has(m.id))
+    : [];
   const nonSttChosenGroups = chosenGroups.filter((g) => g.key !== "stt");
   const sttEffectiveSelected = selectedSet.has("stt") && (!hasExplicitAsr || chosenAsrObjs.length > 0);
 
-  if (nonSttChosenGroups.length === 0 && !sttEffectiveSelected) {
+  if (nonSttChosenGroups.length === 0 && !sttEffectiveSelected && chosenVocalSepObjs.length === 0) {
     return {
       totalMb: 0,
       compMb: 0,
@@ -1809,6 +2015,10 @@ export function calcGroupsDownloadStats(boot, selectedKeys, options = {}) {
   for (const g of nonSttChosenGroups) {
     for (const ck of g.component_keys) uniqueCompKeys.add(ck);
     for (const mk of g.missing_keys) uniqueCompKeys.add(mk);
+  }
+  for (const m of chosenVocalSepObjs) {
+    for (const ck of m.component_keys) uniqueCompKeys.add(ck);
+    for (const mk of m.missing_keys) uniqueCompKeys.add(mk);
   }
   if (sttEffectiveSelected) {
     if (hasExplicitAsr) {
@@ -1849,9 +2059,31 @@ export function calcGroupsDownloadStats(boot, selectedKeys, options = {}) {
         }
       }
     }
+    // Fallback if a selected unready vocal separator model's keys are not yet present in component_rows
+    if (chosenVocalSepObjs.length > 0) {
+      for (const m of chosenVocalSepObjs) {
+        if (m.ready) continue;
+        const ownOrAll = m.own_component_keys.length ? m.own_component_keys : m.component_keys;
+        const knownInCompMap = ownOrAll.some((ck) => compMap.has(ck));
+        if (!knownInCompMap) {
+          compMb += Number(m.missing_mb || m.estimate_mb || 0);
+          for (const mk of m.missing_keys.length ? m.missing_keys : m.component_keys) {
+            if (!missingCompKeys.includes(mk)) missingCompKeys.push(mk);
+          }
+        }
+      }
+    }
   } else {
     for (const g of nonSttChosenGroups) {
       if (!g.ready) compMb += Number(g.own_missing_mb || 0);
+    }
+    for (const m of chosenVocalSepObjs) {
+      if (!m.ready) {
+        compMb += Number(m.missing_mb || m.estimate_mb || 0);
+        for (const mk of m.missing_keys.length ? m.missing_keys : m.component_keys) {
+          if (!missingCompKeys.includes(mk)) missingCompKeys.push(mk);
+        }
+      }
     }
     if (sttEffectiveSelected) {
       if (hasExplicitAsr) {
@@ -1872,6 +2104,7 @@ export function calcGroupsDownloadStats(boot, selectedKeys, options = {}) {
 
   const skipPythonRuntime =
     nonSttChosenGroups.length === 0 &&
+    chosenVocalSepObjs.length === 0 &&
     sttEffectiveSelected &&
     hasExplicitAsr &&
     chosenAsrObjs.length > 0 &&
@@ -1907,7 +2140,8 @@ export function calcGroupsDownloadStats(boot, selectedKeys, options = {}) {
     : hasExplicitAsr
     ? chosenAsrObjs.every((m) => m.ready)
     : Boolean(chosenGroups.find((g) => g.key === "stt")?.ready);
-  const allReady = nonSttReady && sttReady && missingCompKeys.length === 0 && runtimeMb === 0;
+  const vocalSepReady = chosenVocalSepObjs.every((m) => m.ready);
+  const allReady = nonSttReady && sttReady && vocalSepReady && missingCompKeys.length === 0 && runtimeMb === 0;
 
   return {
     totalMb,
@@ -1953,6 +2187,9 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
     const totalMbText = totalMb > 0 ? `预计下载约 ${totalMb} MB` : "按需下载";
     const compKeys = Array.isArray(installSpec.component_keys) ? installSpec.component_keys : [];
     const demandAsrModels = Array.isArray(installSpec.asr_models) ? installSpec.asr_models : null;
+    const demandVocalSepModels = Array.isArray(installSpec.vocal_separator_models)
+      ? installSpec.vocal_separator_models
+      : null;
 
     const rowsHtml = [
       missingRuntime
@@ -2090,6 +2327,9 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
               if (demandAsrModels && demandAsrModels.length > 0) {
                 installPayload.asr_models = demandAsrModels;
               }
+              if (demandVocalSepModels && demandVocalSepModels.length > 0) {
+                installPayload.vocal_separator_models = demandVocalSepModels;
+              }
               if (
                 compKeys.length === 0 &&
                 missingRuntime &&
@@ -2124,11 +2364,20 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
   const groups = getFeatureGroups(boot);
   const nonSttGroups = groups.filter((g) => g.key !== "stt");
   const asrModels = getAsrModels(boot);
+  const vocalSepModels = getVocalSeparatorModels(boot);
+  const optionalVocalSepModels = vocalSepModels.filter((m) => m.removable === true);
   const readyAsrCount = asrModels.filter((m) => m.ready).length;
+  const readyOptionalVocalSepCount = optionalVocalSepModels.filter((m) => m.ready).length;
   const allNonSttReady = nonSttGroups.every((g) => g.ready);
   const allAsrReady = asrModels.length > 0 && asrModels.every((m) => m.ready);
-  const hasAnyReadyModel = nonSttGroups.some((g) => g.ready) || readyAsrCount > 0;
-  const allEverythingReady = allNonSttReady && allAsrReady && Number(boot.inspection?.runtime_missing_mb || 0) <= 0;
+  const allOptionalVocalSepReady = optionalVocalSepModels.every((m) => m.ready);
+  const hasAnyReadyModel =
+    nonSttGroups.some((g) => g.ready) || readyAsrCount > 0 || readyOptionalVocalSepCount > 0;
+  const allEverythingReady =
+    allNonSttReady &&
+    allAsrReady &&
+    allOptionalVocalSepReady &&
+    Number(boot.inspection?.runtime_missing_mb || 0) <= 0;
 
   const compRows = Array.isArray(boot.inspection?.component_rows) ? boot.inspection.component_rows : [];
   const compMap = new Map(compRows.map((r) => [r.key, r]));
@@ -2144,11 +2393,100 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
   const selectedNewAsr = new Set(
     (_restoreSelection?.asr || []).filter((id) => asrModels.some((m) => m.id === id && !m.ready))
   );
+  const selectedNewVocalSep = new Set(
+    (_restoreSelection?.vocalSep || []).filter((id) => optionalVocalSepModels.some((m) => m.id === id && !m.ready))
+  );
 
   const captureSnapshot = () => ({
     groups: Array.from(selectedNewGroups),
     asr: Array.from(selectedNewAsr),
+    vocalSep: Array.from(selectedNewVocalSep),
   });
+
+  const openRemoveVocalSepConfirm = (model) => {
+    const restoreSnapshot = captureSnapshot();
+    const estMb = Math.round(Number(model.estimate_mb || 0));
+    let removing = false;
+    let confirmClosed = false;
+    let handledReturn = false;
+    modal.open({
+      title: "删除已安装的人声分离模型",
+      busyGuard: () => (removing ? "正在删除本地模型，请等待完成" : false),
+      bodyHtml: `
+        <p style="margin:0;color:var(--text-secondary);line-height:1.55;">
+          确认删除本地人声分离模型「<strong style="color:var(--text-primary);">${escapeHtml(model.label)}</strong>」？<br />
+          删除后预计可释放约 <span class="mono" style="color:var(--accent);">${estMb > 0 ? `${estMb} MB` : "若干"}</span> 磁盘空间；若当前默认使用此模型，将自动回退为 UVR5 HP2，后续随时可重新下载。
+        </p>
+      `,
+      footerButtons: [
+        {
+          id: "im-rm-cancel",
+          label: "取消",
+          className: "btn-ghost",
+          onClick: () => {
+            if (removing) return;
+            handledReturn = true;
+            openInstallModal(null, { onInstalled, _restoreSelection: restoreSnapshot });
+          },
+        },
+        {
+          id: "im-rm-confirm",
+          label: "确认删除",
+          className: "btn-danger",
+          onClick: async ({ footer, setLocked, button }) => {
+            if (removing) return;
+            removing = true;
+            setLocked(true, "正在删除本地模型，请等待完成");
+            const cancelBtn = footer?.querySelector("#im-rm-cancel");
+            button.disabled = true;
+            if (cancelBtn) cancelBtn.disabled = true;
+            button.textContent = "删除中…";
+            try {
+              const res = await api.post("/api/bootstrap/remove-vocal-separator", { model_id: model.id });
+              if (res?.inspection && store.bootstrap) {
+                store.bootstrap = { ...store.bootstrap, inspection: res.inspection };
+              }
+              if (res?.settings && typeof res.settings === "object") {
+                syncSettings(res.settings);
+              } else if (store.settings.vocal_separator_model === model.id) {
+                syncSettings({ vocal_separator_model: "uvr_hp2" });
+              }
+              const refreshed = await refreshBootstrap().catch(() => null);
+              if (refreshed?.settings && typeof refreshed.settings === "object") {
+                syncSettings(refreshed.settings);
+              }
+              const freed = Math.round(Number(res?.freed_mb ?? estMb ?? 0));
+              toast.success(
+                freed > 0
+                  ? `已删除「${model.label}」，释放约 ${freed} MB 磁盘空间`
+                  : `已删除「${model.label}」`
+              );
+              removing = false;
+              setLocked(false);
+              if (!confirmClosed) {
+                handledReturn = true;
+                openInstallModal(null, { onInstalled, _restoreSelection: restoreSnapshot });
+              }
+            } catch (err) {
+              removing = false;
+              setLocked(false);
+              button.disabled = false;
+              if (cancelBtn) cancelBtn.disabled = false;
+              button.textContent = "确认删除";
+              toast.error(`删除人声分离模型失败：${err.message}`);
+            }
+          },
+        },
+      ],
+      onClose: ({ reason } = {}) => {
+        confirmClosed = true;
+        if (!handledReturn && !removing && reason !== "replaced") {
+          handledReturn = true;
+          openInstallModal(null, { onInstalled, _restoreSelection: restoreSnapshot });
+        }
+      },
+    });
+  };
 
   const openRemoveAsrConfirm = (model) => {
     const restoreSnapshot = captureSnapshot();
@@ -2360,7 +2698,15 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
               if (res?.inspection && store.bootstrap) {
                 store.bootstrap = { ...store.bootstrap, inspection: res.inspection };
               }
-              await refreshBootstrap().catch(() => {});
+              if (res?.settings && typeof res.settings === "object") {
+                syncSettings(res.settings);
+              } else if (optionalVocalSepModels.some((m) => m.id === store.settings.vocal_separator_model)) {
+                syncSettings({ vocal_separator_model: "uvr_hp2" });
+              }
+              const refreshed = await refreshBootstrap().catch(() => null);
+              if (refreshed?.settings && typeof refreshed.settings === "object") {
+                syncSettings(refreshed.settings);
+              }
               const freed = Math.round(Number(res?.freed_mb || 0));
               toast.success(
                 freed > 0
@@ -2371,7 +2717,7 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
               setLocked(false);
               if (!confirmClosed) {
                 handledReturn = true;
-                openInstallModal(null, { onInstalled, _restoreSelection: { groups: [], asr: [] } });
+                openInstallModal(null, { onInstalled, _restoreSelection: { groups: [], asr: [], vocalSep: [] } });
               }
             } catch (err) {
               removing = false;
@@ -2395,10 +2741,10 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
   };
 
   const manualReasonText = allEverythingReady
-    ? "所有本地 AI 模型组件与语音识别模型均已就绪；可按需删除闲置模型释放磁盘空间。"
+    ? "所有本地 AI 模型组件、可选人声分离模型与语音识别模型均已就绪；可按需删除闲置模型释放磁盘空间。"
     : !hasAnyReadyModel
-    ? "当前为零模型纯审听工作台；按需勾选要安装的功能模块或语音识别模型即可补装。"
-    : "按需勾选要补充安装的功能模块或语音识别模型，已就绪项无需重复下载；已装模型可随时清理。";
+    ? "当前为零模型纯审听工作台；按需勾选要安装的功能模块、人声分离模型或语音识别模型即可补装。"
+    : "按需勾选要补充安装的功能模块、人声分离模型或语音识别模型，已就绪项无需重复下载；已装模型可随时清理。";
 
   const footerButtons = [];
   if (hasAnyReadyModel) {
@@ -2420,12 +2766,18 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
       className: "btn-primary",
       disabled: true,
       onClick: async ({ body, footer, close, setLocked, button }) => {
-        if (installing || (selectedNewGroups.size === 0 && selectedNewAsr.size === 0)) return;
+        if (installing || (selectedNewGroups.size === 0 && selectedNewAsr.size === 0 && selectedNewVocalSep.size === 0)) {
+          return;
+        }
         const chosenNonStt = nonSttGroups.map((g) => g.key).filter((k) => selectedNewGroups.has(k));
         const chosenAsr = asrModels.map((m) => m.id).filter((id) => selectedNewAsr.has(id));
-        if (!chosenNonStt.length && !chosenAsr.length) return;
+        const chosenVocalSep = optionalVocalSepModels.map((m) => m.id).filter((id) => selectedNewVocalSep.has(id));
+        if (!chosenNonStt.length && !chosenAsr.length && !chosenVocalSep.length) return;
         const chosenGroups = [...chosenNonStt, ...(chosenAsr.length ? ["stt"] : [])];
-        const stats = calcGroupsDownloadStats(boot, chosenGroups, { asrModels: chosenAsr });
+        const stats = calcGroupsDownloadStats(boot, chosenGroups, {
+          asrModels: chosenAsr,
+          vocalSeparatorModels: chosenVocalSep,
+        });
 
         installing = true;
         setLocked(true, "AI 模型组件正在安装中，请等待完成");
@@ -2434,9 +2786,13 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
         button.disabled = true;
         if (cancelBtn) cancelBtn.disabled = true;
         if (clearAllBtn) clearAllBtn.disabled = true;
-        body.querySelectorAll(".im-group-chk, .im-asr-chk, .im-group-remove-btn, .im-asr-remove-btn").forEach((el) => {
-          el.disabled = true;
-        });
+        body
+          .querySelectorAll(
+            ".im-group-chk, .im-asr-chk, .im-vocal-sep-chk, .im-group-remove-btn, .im-asr-remove-btn, .im-vocal-sep-remove-btn"
+          )
+          .forEach((el) => {
+            el.disabled = true;
+          });
 
         const progWrap = body.querySelector("#im-prog-wrap");
         const msgEl = body.querySelector("#im-prog-msg");
@@ -2460,7 +2816,11 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
             const m = asrModels.find((item) => item.id === el.dataset.asrId);
             if (m && !m.ready) el.disabled = false;
           });
-          body.querySelectorAll(".im-group-remove-btn, .im-asr-remove-btn").forEach((el) => {
+          body.querySelectorAll(".im-vocal-sep-chk").forEach((el) => {
+            const m = optionalVocalSepModels.find((item) => item.id === el.dataset.vocalSepId);
+            if (m && !m.ready) el.disabled = false;
+          });
+          body.querySelectorAll(".im-group-remove-btn, .im-asr-remove-btn, .im-vocal-sep-remove-btn").forEach((el) => {
             el.disabled = false;
           });
           syncManualSummary();
@@ -2535,6 +2895,7 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
             mode: "portable",
             selected_groups: chosenGroups,
             asr_models: chosenAsr,
+            vocal_separator_models: chosenVocalSep,
           };
           if (stats.missingCompKeys.length > 0) {
             installPayload.component_keys = stats.missingCompKeys;
@@ -2585,6 +2946,46 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
           })
           .join("")}
       </div>
+
+      ${
+        optionalVocalSepModels.length > 0
+          ? `<div class="im-asr-section" id="im-vocal-sep-section">
+        <div class="im-asr-head">
+          <span class="im-asr-title">可选人声分离模型（Roformer，按需下载）</span>
+          <span class="pill mono ${readyOptionalVocalSepCount > 0 ? "pill-success" : ""}">已装 ${readyOptionalVocalSepCount} / ${optionalVocalSepModels.length}</span>
+        </div>
+        <div class="feature-group-list im-asr-list" id="im-vocal-sep-list">
+          ${optionalVocalSepModels
+            .map((m) => {
+              const dlMb = Math.round(Number(m.missing_mb || m.estimate_mb || 0));
+              const estMb = Math.round(Number(m.estimate_mb || 0));
+              return `
+                <div class="feature-group-item im-asr-row ${m.ready ? "is-ready" : ""}" data-vocal-sep-row="${escapeHtml(m.id)}">
+                  <label class="feature-group-main">
+                    <input type="checkbox" class="im-vocal-sep-chk" data-vocal-sep-id="${escapeHtml(m.id)}" ${m.ready ? "checked disabled" : ""} />
+                    <div class="feature-group-info">
+                      <div class="asr-model-title-row">
+                        <span class="feature-group-title">${escapeHtml(m.label)}</span>
+                      </div>
+                      <span class="feature-group-desc">${escapeHtml(m.description)}${estMb > 0 ? ` · 约 ${estMb} MB` : ""}</span>
+                    </div>
+                  </label>
+                  <div class="asr-model-actions">
+                    ${
+                      m.ready
+                        ? `<span class="pill pill-success">已就绪</span>
+                           <button type="button" class="btn btn-xs btn-ghost im-asr-remove-btn im-vocal-sep-remove-btn" data-remove-vocal-sep="${escapeHtml(m.id)}" title="删除此模型释放约 ${estMb} MB 空间">删除</button>`
+                        : `<span class="pill pill-amber mono">${dlMb > 0 ? `待下载 ${dlMb} MB` : "待安装"}</span>`
+                    }
+                  </div>
+                </div>
+              `;
+            })
+            .join("")}
+        </div>
+      </div>`
+          : ""
+      }
 
       <div class="im-asr-section">
         <div class="im-asr-head">
@@ -2644,10 +3045,12 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
       const installBtn = footer?.querySelector("#im-install-btn");
       const readyGroupMap = new Map(nonSttGroups.map((g) => [g.key, g.ready]));
       const readyAsrMap = new Map(asrModels.map((m) => [m.id, m.ready]));
+      const readyVocalSepMap = new Map(optionalVocalSepModels.map((m) => [m.id, m.ready]));
 
       const syncManualSummary = () => {
         const chosenNonStt = nonSttGroups.map((g) => g.key).filter((k) => selectedNewGroups.has(k));
         const chosenAsr = asrModels.map((m) => m.id).filter((id) => selectedNewAsr.has(id));
+        const chosenVocalSep = optionalVocalSepModels.map((m) => m.id).filter((id) => selectedNewVocalSep.has(id));
         const chosenGroups = [...chosenNonStt, ...(chosenAsr.length ? ["stt"] : [])];
 
         body.querySelectorAll(".im-group-chk").forEach((el) => {
@@ -2666,10 +3069,21 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
           const row = el.closest("[data-asr-row]");
           if (row) row.classList.toggle("is-selected", !readyAsrMap.get(id) && selectedNewAsr.has(id));
         });
+        body.querySelectorAll(".im-vocal-sep-chk").forEach((el) => {
+          const id = el.dataset.vocalSepId;
+          if (!readyVocalSepMap.get(id)) {
+            el.checked = selectedNewVocalSep.has(id);
+          }
+          const row = el.closest("[data-vocal-sep-row]");
+          if (row) row.classList.toggle("is-selected", !readyVocalSepMap.get(id) && selectedNewVocalSep.has(id));
+        });
 
-        const stats = calcGroupsDownloadStats(boot, chosenGroups, { asrModels: chosenAsr });
+        const stats = calcGroupsDownloadStats(boot, chosenGroups, {
+          asrModels: chosenAsr,
+          vocalSeparatorModels: chosenVocalSep,
+        });
         if (allEverythingReady) {
-          if (noteEl) noteEl.textContent = `全部功能组与 ${asrModels.length} 个识别模型均已就绪`;
+          if (noteEl) noteEl.textContent = `全部功能组、可选人声分离模型与 ${asrModels.length} 个识别模型均已就绪`;
           if (mbEl) {
             mbEl.textContent = "无需下载";
             mbEl.className = "pill pill-success mono";
@@ -2681,8 +3095,8 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
           if (installBtn) installBtn.disabled = true;
           return;
         }
-        if (chosenNonStt.length === 0 && chosenAsr.length === 0) {
-          if (noteEl) noteEl.textContent = "勾选未安装的功能组或识别模型即可补装";
+        if (chosenNonStt.length === 0 && chosenAsr.length === 0 && chosenVocalSep.length === 0) {
+          if (noteEl) noteEl.textContent = "勾选未安装的功能组、人声分离模型或识别模型即可补装";
           if (mbEl) {
             mbEl.textContent = "0 MB";
             mbEl.className = "pill mono";
@@ -2696,6 +3110,7 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
         }
         const parts = [];
         if (chosenNonStt.length > 0) parts.push(`${chosenNonStt.length} 个功能组`);
+        if (chosenVocalSep.length > 0) parts.push(`${chosenVocalSep.length} 个人声分离模型`);
         if (chosenAsr.length > 0) parts.push(`${chosenAsr.length} 个识别模型`);
         const rtNote = stats.runtimeMb > 0 ? `（含运行环境约 ${stats.runtimeMb} MB）` : "";
         if (noteEl) noteEl.textContent = `已选 ${parts.join(" + ")}待安装${rtNote}`;
@@ -2739,6 +3154,27 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
         ev.stopPropagation();
         const group = nonSttGroups.find((g) => g.key === rmBtn.dataset.removeGroup);
         if (group) openRemoveGroupConfirm(group);
+      });
+
+      body.querySelector("#im-vocal-sep-list")?.addEventListener("change", (ev) => {
+        const chk = ev.target.closest(".im-vocal-sep-chk");
+        if (!chk || chk.disabled) return;
+        const id = chk.dataset.vocalSepId;
+        if (chk.checked) {
+          selectedNewVocalSep.add(id);
+        } else {
+          selectedNewVocalSep.delete(id);
+        }
+        syncManualSummary();
+      });
+
+      body.querySelector("#im-vocal-sep-list")?.addEventListener("click", (ev) => {
+        const rmBtn = ev.target.closest("[data-remove-vocal-sep]");
+        if (!rmBtn || rmBtn.disabled || installing) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        const model = optionalVocalSepModels.find((m) => m.id === rmBtn.dataset.removeVocalSep);
+        if (model) openRemoveVocalSepConfirm(model);
       });
 
       body.querySelector("#im-asr-list")?.addEventListener("change", (ev) => {
@@ -2908,6 +3344,7 @@ const _ctx = {
   switchView,
   refreshBootstrap,
   getBootstrapProbeSeq: () => _getBootstrapProbeSeq(),
+  DEFAULT_SETTINGS,
   getFeatureGroups,
   getAsrModels,
   CUSTOM_ASR_ENGINES,
@@ -2916,6 +3353,13 @@ const _ctx = {
   resolveEffectiveAsrModel,
   renderInstalledAsrModelOptionsHtml,
   renderCustomAsrEngineOptionsHtml,
+  DEFAULT_VOCAL_SEPARATOR_MODELS,
+  getVocalSeparatorModels,
+  resolveEffectiveVocalSeparatorModel,
+  normalizeExtractVocalSeparatorModel,
+  vocalSeparatorSupportsOverlap,
+  renderInstalledVocalSeparatorOptionsHtml,
+  renderExtractVocalSeparatorOptionsHtml,
   getSttLanguages,
   renderSttLanguageOptionsHtml,
   calcGroupsDownloadStats,

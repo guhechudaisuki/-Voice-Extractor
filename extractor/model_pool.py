@@ -444,7 +444,7 @@ class ModelPool:
                     cache.memory.clear()
                 for target in (value, getattr(value, 'model', None)):
                     for attr in ('_oom_batch_cap', '_oom_budget_samples', '_oom_sample_budget',
-                                 '_oom_frame_budget', '_uvr_batch_size'):
+                                 '_oom_frame_budget', '_uvr_batch_size', '_roformer_batch_size'):
                         if hasattr(target, attr):
                             setattr(target, attr, None)
                 if hasattr(value, '_oom_batch_reduced'):

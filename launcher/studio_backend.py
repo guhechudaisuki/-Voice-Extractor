@@ -50,6 +50,7 @@ from extractor.llm_correction import (
 )
 from extractor.subtitles import SUBTITLE_SUFFIXES, SubtitleGuide, discover_subtitle_for_target, discover_subtitles_for_target
 from extractor.types import TimeSpan, new_batch_id
+from extractor.vocal_separator import resolve_vocal_separator
 from extractor.whisper_vulkan import (
     WhisperVulkanServer, audio_file_to_wav16k_bytes, parse_verbose_json, resolve_ggml_model, resolve_vulkan_runtime,
 )
@@ -70,6 +71,7 @@ from launcher.corpus_worker import (
 )
 from launcher.desktop_bootstrap import (
     APP_VERSION, ASR_BY_ID, ASR_MODELS, BootstrapContext, COMPONENTS, FEATURE_GROUPS, InstallLayout, MODULE_PACKAGES,
+    VOCAL_SEPARATOR_BY_ID, VOCAL_SEPARATOR_MODELS, remove_vocal_separator_model as uninstall_vocal_separator_model,
     bundle_source_root, components_ready, remove_asr_model as uninstall_asr_model,
     remove_model_group as uninstall_model_group,
     CUDA_OFFICIAL_URL, PYTORCH_OFFICIAL_URL, PYTHON_DOWNLOAD_MB, PYTHON_PORTABLE_TORCH_MB,

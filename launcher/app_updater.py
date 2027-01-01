@@ -32,8 +32,8 @@ except ImportError:  # The portable worker may predate the generated release man
     REQUIRED_MODEL_FILES = ()
     RESOURCE_SHA256 = RESOURCE_URL = ""
 
-APP_VERSION = "1.4.3"
-APP_BUILD = 2027010102
+APP_VERSION = "1.4.4"
+APP_BUILD = 2027010103
 PACK_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 GITHUB_REPO = "guhechudaisuki/-Voice-Extractor"
 DEFAULT_MANIFEST_URLS: tuple[str, ...] = (
@@ -169,7 +169,8 @@ PROTECTED_RESOURCE_FILES: frozenset[str] = frozenset(
     }
 )
 REQUIRED_PROGRAM_FILES = (
-    "desktop_worker.py", "extractor/pipeline.py", "launcher/voice_extractor_desktop.py",
+    "desktop_worker.py", "extractor/pipeline.py", "extractor/vocal_separator.py",
+    "launcher/voice_extractor_desktop.py",
     "launcher/studio_backend.py", "launcher/studio_server.py", "launcher/studio_window.py",
     "launcher/studio_batches.py", "launcher/studio_corpus.py", "launcher/studio_edits.py",
     "launcher/studio_preferences.py", "launcher/studio_runtime.py", "launcher/studio_transcription.py",

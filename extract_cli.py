@@ -21,6 +21,7 @@ from extractor.config import OUTPUT_ROOT
 from extractor.languages import normalize_stt_language
 from extractor.pipeline import ExtractionPipeline, PipelineOptions
 from extractor.types import new_batch_id
+from extractor.vocal_separator import VOCAL_SEPARATOR_OVERLAPS, VOCAL_SEPARATOR_PRESETS
 from launcher.feedback import BatchFeedback
 
 
@@ -67,6 +68,12 @@ def main() -> int:
     parser.add_argument("--asr-engine", choices=ASR_ENGINES, default="auto")
     parser.add_argument("--asr-model", help="内置模型 ID 或本地模型目录")
     parser.add_argument("--asr-model-path", default="", help="指定本地模型目录，优先于预设")
+    parser.add_argument("--vocal-separator", choices=(*VOCAL_SEPARATOR_PRESETS, "custom"), default="uvr_hp2",
+                        help="人声分离模型，默认使用 UVR5 HP2")
+    parser.add_argument("--vocal-separator-path", default="", help="自定义人声分离权重文件，优先于预设")
+    parser.add_argument("--vocal-separator-config", default="", help="Roformer 配套 YAML，留空自动查找")
+    parser.add_argument("--vocal-overlap", type=int, choices=VOCAL_SEPARATOR_OVERLAPS, default=2,
+                        help="Roformer 重叠倍率，默认 2，UVR5 VR 忽略")
     parser.add_argument("--asr-api-base-url", default="")
     parser.add_argument("--asr-api-model", default="")
     parser.add_argument("--asr-api-key", default=os.environ.pop("VOICE_EXTRACT_ASR_API_KEY", ""),
@@ -99,6 +106,10 @@ def main() -> int:
             asr_engine=args.asr_engine,
             asr_model=args.asr_model or "",
             asr_model_path=args.asr_model_path,
+            vocal_separator_model=args.vocal_separator,
+            vocal_separator_path=args.vocal_separator_path,
+            vocal_separator_config_path=args.vocal_separator_config,
+            vocal_separator_overlap=args.vocal_overlap,
             use_llm_correction=args.llm_correct,
             speaker_threshold=args.threshold,
             silence_min_seconds=args.silence_min,

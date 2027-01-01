@@ -43,6 +43,14 @@ UVR_MODEL = (
     _configured_path("VOICE_EXTRACT_UVR_MODEL")
     or ASSET_ROOT / "models" / "uvr5" / "HP2_all_vocals.pth"
 )
+BS_ROFORMER_RESURRECTION_DIR = (
+    _configured_path("VOICE_EXTRACT_BS_ROFORMER_RESURRECTION_MODEL")
+    or ASSET_ROOT / "models" / "uvr5" / "bs_roformer_resurrection"
+)
+MEL_ROFORMER_KIM_DIR = (
+    _configured_path("VOICE_EXTRACT_MEL_ROFORMER_KIM_MODEL")
+    or ASSET_ROOT / "models" / "uvr5" / "mel_band_roformer_kim"
+)
 
 ASR_MODELS = (
     _configured_path("VOICE_EXTRACT_ASR_MODELS")
@@ -134,7 +142,12 @@ def ensure_local_assets(options: PipelineOptions | None = None) -> None:
         if options.use_diarization:
             required.update({"ERes2NetV2": SV_MODEL, "CAM++ speaker verifier": CAMPLUS_MODEL})
         if options.use_diarization or not options.use_stt:
-            required["UVR5 model"] = UVR_MODEL
+            from .vocal_separator import ensure_vocal_separator_assets
+
+            ensure_vocal_separator_assets(
+                getattr(options, "vocal_separator_model", "uvr_hp2"), getattr(options, "vocal_separator_path", ""),
+                getattr(options, "vocal_separator_config_path", ""), getattr(options, "vocal_separator_overlap", 2),
+            )
             if options.use_overlap_detector:
                 required["overlap detector"] = OVERLAP_MODEL
             if options.use_singing_detector:

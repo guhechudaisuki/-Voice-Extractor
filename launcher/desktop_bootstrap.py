@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 from urllib.parse import urlsplit
 
+from extractor.vocal_separator import VOCAL_SEPARATOR_PRESETS
 from launcher import app_updater
 from launcher.app_updater import APP_VERSION
 from launcher.portable_resources import (configure_embedded_paths, copy_if_missing, download,
@@ -52,6 +53,8 @@ MODULE_PACKAGES = PROFILES[PROFILE_CU118].module_packages
 
 COMPONENT_ENVIRONMENT_PATHS = {
     "uvr_model": ("VOICE_EXTRACT_UVR_MODEL",),
+    "bs_roformer_resurrection": ("VOICE_EXTRACT_BS_ROFORMER_RESURRECTION_MODEL",),
+    "mel_band_roformer_kim": ("VOICE_EXTRACT_MEL_ROFORMER_KIM_MODEL",),
     "sv_model": ("VOICE_EXTRACT_SV_MODEL",),
     "camplus_model": ("VOICE_EXTRACT_CAMPLUS_MODEL",),
     "wavlm_model": ("VOICE_EXTRACT_WAVLM_MODEL",),
@@ -113,6 +116,18 @@ class ComponentSpec:
     required_files: tuple[str, ...] = ()
 
 
+def _roformer_component(model_id, label, estimate_mb, repository, revision):
+    preset = VOCAL_SEPARATOR_PRESETS[model_id]
+    base = f"https://huggingface.co/{repository}/resolve/{revision}/"
+    files = [DirectFile(preset["weight_file"], base + preset["weight_file"] + "?download=true",
+                        preset["sha256"], expected_size=preset["weight_size"])]
+    if preset["config_file"]:
+        files.append(DirectFile(preset["config_file"], base + preset["config_file"] + "?download=true",
+                                preset["config_sha256"], expected_size=preset["config_size"]))
+    return ComponentSpec(preset["component_key"], label, f"models/uvr5/{model_id}", "direct", estimate_mb,
+                         tuple(files), check_file=preset["weight_file"], optional=True)
+
+
 COMPONENTS = (
     ComponentSpec(
         "uvr_model",
@@ -129,6 +144,10 @@ COMPONENTS = (
         ),
         check_file="HP2_all_vocals.pth",
     ),
+    _roformer_component("bs_roformer_resurrection", "BS-Roformer-Resurrection", 196,
+                        "pcunwa/BS-Roformer-Resurrection", "8fc1a62f765e3e738db8394d7e87e379acc4c675"),
+    _roformer_component("mel_band_roformer_kim", "MelBandRoformer Kim Vocal 2", 871,
+                        "KimberleyJSN/melbandroformer", "ac9b0614ab3cd7f77219e18ba494dfd93956c348"),
     ComponentSpec(
         "sv_model",
         "ERes2NetV2 声纹模型",
@@ -426,24 +445,47 @@ ASR_BY_ID = {model["id"]: model for model in ASR_MODELS}
 _DEFAULT_ASR = next(model for model in ASR_MODELS if model["default"])
 
 
+def _vocal_model(model_id, label, description):
+    preset = VOCAL_SEPARATOR_PRESETS[model_id]
+    spec = next(item for item in COMPONENTS if item.key == preset["component_key"])
+    return dict(id=model_id, engine=preset["engine"], label=label, description=description,
+                component_key=spec.key, component_keys=(spec.key,), own_component_keys=(spec.key,),
+                estimate_mb=spec.estimate_mb, default=model_id == "uvr_hp2", removable=spec.optional,
+                supports_overlap=preset["supports_overlap"], requires_python=True)
+
+
+VOCAL_SEPARATOR_MODELS = (
+    _vocal_model("uvr_hp2", "UVR5 HP2（默认 / 极速）", "默认模型，速度快、显存占用低"),
+    _vocal_model("bs_roformer_resurrection", "BS-Roformer-Resurrection（强 BGM 推荐）", "适合从较强的背景音乐中分离人声"),
+    _vocal_model("mel_band_roformer_kim", "MelBandRoformer Kim Vocal 2（高保真）", "适合保留人声高频和气声细节"),
+)
+VOCAL_SEPARATOR_BY_ID = {model["id"]: model for model in VOCAL_SEPARATOR_MODELS}
+
+
 def expand_selected_components(selected_groups: Iterable[str] | None = None,
                                component_keys: Iterable[str] | None = None,
-                               asr_models: Iterable[str] | None = None) -> tuple[str, ...] | None:
+                               asr_models: Iterable[str] | None = None,
+                               vocal_separator_models: Iterable[str] | None = None) -> tuple[str, ...] | None:
     models = tuple(asr_models or ())
-    if selected_groups is None and component_keys is None and not models:
+    vocal_models = tuple(vocal_separator_models or ())
+    if selected_groups is None and component_keys is None and not models and not vocal_models:
         return None
     selected = set(selected_groups or ())
     if "target_extract" in selected:
         selected.add("diarize")
     keys = set(component_keys or ())
     if models:
-        keys.difference_update(spec.key for spec in COMPONENTS if spec.optional)
+        keys.difference_update(key for model in ASR_MODELS for key in model["own_component_keys"])
     if "stt" in selected and not models:
         models = (_DEFAULT_ASR["id"],)
     for model_id in models:
         if not isinstance(model_id, str) or model_id not in ASR_BY_ID:
             raise ValueError(f"未知 ASR 模型：{model_id}")
         keys.update(ASR_BY_ID[model_id]["component_keys"])
+    for model_id in vocal_models:
+        if not isinstance(model_id, str) or model_id not in VOCAL_SEPARATOR_BY_ID:
+            raise ValueError(f"未知人声分离模型：{model_id}")
+        keys.update(VOCAL_SEPARATOR_BY_ID[model_id]["component_keys"])
     for group in FEATURE_GROUPS:
         if group.key != "stt" and group.key in selected:
             keys.update(group.component_keys)
@@ -461,11 +503,13 @@ def components_ready(assets) -> bool:
 
 def _model_status(assets):
     sizes = {spec.key: spec.estimate_mb for spec in COMPONENTS}
-    models = []
-    for model in ASR_MODELS:
+
+    def status(model):
         missing = [key for key in model["component_keys"] if key not in assets]
-        models.append(dict(model, ready=not missing, missing_keys=missing,
-                           missing_mb=sum(sizes[key] for key in missing)))
+        return dict(model, ready=not missing, missing_keys=missing, missing_mb=sum(sizes[key] for key in missing))
+
+    models = [status(model) for model in ASR_MODELS]
+    vocal_models = [status(model) for model in VOCAL_SEPARATOR_MODELS]
     stt = next((model for model in models if model["ready"]), _DEFAULT_ASR)
     groups = []
     for group in FEATURE_GROUPS:
@@ -479,7 +523,7 @@ def _model_status(assets):
         })
     required_missing = [spec for spec in COMPONENTS if spec.key not in assets
                         and (not spec.optional or spec.key in stt["component_keys"])]
-    return models, groups, required_missing
+    return models, vocal_models, groups, required_missing
 
 
 @dataclass
@@ -1348,6 +1392,16 @@ def remove_asr_model(install_root: Path, model_id: str) -> dict:
     return {**_remove_components(layout, keys), "model_id": model_id}
 
 
+def remove_vocal_separator_model(install_root: Path, model_id: str) -> dict:
+    model = VOCAL_SEPARATOR_BY_ID.get(model_id)
+    if not model:
+        raise ValueError("仅允许清理内置可选人声分离模型")
+    if not model["removable"]:
+        raise ValueError("UVR5 HP2 是默认人声分离模型，不能单独卸载")
+    layout = InstallLayout(install_root.expanduser().resolve())
+    return {**_remove_components(layout, set(model["own_component_keys"])), "model_id": model_id}
+
+
 def remove_model_group(install_root: Path, group_key: str) -> dict:
     if group_key not in {"diarize", "target_extract", "all_models"}:
         raise ValueError("未知模型组件组")
@@ -1372,7 +1426,7 @@ def quick_component_snapshot(install_root: Path, python: Path | None = None, *,
                              runtime_profile: str | None = None) -> dict[str, object]:
     layout = InstallLayout(install_root.expanduser().resolve())
     assets, _ = scan_assets(layout, None, quick=True)
-    asr_models, feature_groups, missing_specs = _model_status(assets)
+    asr_models, vocal_models, feature_groups, missing_specs = _model_status(assets)
     asset_paths = {key: str(path) for key, path in assets.items()}
     component_rows = [
         {
@@ -1408,6 +1462,7 @@ def quick_component_snapshot(install_root: Path, python: Path | None = None, *,
         "component_rows": component_rows,
         "feature_groups": feature_groups,
         "asr_models": asr_models,
+        "vocal_separator_models": vocal_models,
         "model_missing_mb": model_missing_mb,
         "has_py": has_py,
         "py_est_mb": py_est_mb,
@@ -2279,26 +2334,31 @@ def prepare_context(
     install_root: Path, preferred_python: Path | None, reporter: Reporter, *,
     selected_groups: Iterable[str] | None = None, component_keys: Iterable[str] | None = None,
     runtime_profile: str | None = None, asr_models: Iterable[str] | None = None,
+    vocal_separator_models: Iterable[str] | None = None,
 ) -> BootstrapContext:
     return _prepare_context(install_root, preferred_python, reporter, portable=False,
                             selected_groups=selected_groups, component_keys=component_keys,
-                            runtime_profile=runtime_profile, asr_models=asr_models)
+                            runtime_profile=runtime_profile, asr_models=asr_models,
+                            vocal_separator_models=vocal_separator_models)
 
 
 def prepare_portable_context(
     install_root: Path, reporter: Reporter, *, selected_groups: Iterable[str] | None = None,
     component_keys: Iterable[str] | None = None, runtime_profile: str | None = None,
     asr_models: Iterable[str] | None = None,
+    vocal_separator_models: Iterable[str] | None = None,
 ) -> BootstrapContext:
     return _prepare_context(install_root, None, reporter, portable=True,
                             selected_groups=selected_groups, component_keys=component_keys,
-                            runtime_profile=runtime_profile, asr_models=asr_models)
+                            runtime_profile=runtime_profile, asr_models=asr_models,
+                            vocal_separator_models=vocal_separator_models)
 
 
 def _prepare_context(install_root, preferred_python, reporter, *, portable, selected_groups, component_keys,
-                     runtime_profile: str | None = None, asr_models: Iterable[str] | None = None):
+                     runtime_profile: str | None = None, asr_models: Iterable[str] | None = None,
+                     vocal_separator_models: Iterable[str] | None = None):
     groups = tuple(selected_groups) if selected_groups is not None else None
-    target_keys = expand_selected_components(groups, component_keys, asr_models)
+    target_keys = expand_selected_components(groups, component_keys, asr_models, vocal_separator_models)
     zero_entry = groups == () and component_keys is None and not target_keys
     skip_runtime = zero_entry or python_free_selection(target_keys)
     layout = InstallLayout(install_root.expanduser().resolve())
@@ -2411,7 +2471,7 @@ def inspect_installation(
         tools["missing"].append("核心提取脚本")
     nvidia = inspect_nvidia_environment()
     runtime_compat = inspect_installed_runtime(layout.root, python, probe_result=selected_state, nvidia_info=nvidia)
-    asr_models, feature_groups, missing = _model_status(assets)
+    asr_models, vocal_models, feature_groups, missing = _model_status(assets)
     model_mb = missing_download_size_mb(missing)
     python_install_required = any_python is None or (
         getattr(sys, "frozen", False) and selected_state is None
@@ -2455,6 +2515,7 @@ def inspect_installation(
         "runtime_missing_mb": runtime_missing_mb,
         "feature_groups": feature_groups,
         "asr_models": asr_models,
+        "vocal_separator_models": vocal_models,
         "python_download_mb": PYTHON_DOWNLOAD_MB if python_install_required else 0,
         "python_installed_mb": PYTHON_INSTALLED_MB if python_install_required else 0,
         "ready": ready,

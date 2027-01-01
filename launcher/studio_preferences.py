@@ -10,6 +10,7 @@ import tempfile
 from urllib.parse import unquote
 
 from extractor.asr_backend import ASR_ENGINES, normalize_audio_transcriptions_url, validate_asr_api_config
+from extractor.vocal_separator import validate_vocal_separator
 from extractor.languages import normalize_stt_language
 from extractor.llm_correction import normalize_chat_completions_url
 from launcher.desktop_bootstrap import ASR_BY_ID, ASR_MODELS
@@ -354,6 +355,7 @@ class StudioPreferencesMixin:
                 if "stt_language" in changes:
                     updated["stt_language"] = normalize_stt_language(changes["stt_language"])
                 self._select_asr_options(updated, changes, stored)
+                validate_vocal_separator(updated["vocal_separator_model"], updated["vocal_separator_overlap"])
                 clean = sanitize_settings(updated)
                 if clean["llm_base_url"]:
                     normalize_chat_completions_url(clean["llm_base_url"])
@@ -361,7 +363,8 @@ class StudioPreferencesMixin:
                     normalize_audio_transcriptions_url(clean["asr_api_base_url"])
                 secrets = _api_secrets(clean)
                 if any(_contains_api_key(clean[field], secrets) for field in (
-                        "llm_base_url", "llm_model", "asr_api_base_url", "asr_api_model", "asr_model_path")):
+                        "llm_base_url", "llm_model", "asr_api_base_url", "asr_api_model", "asr_model_path",
+                        "vocal_separator_path", "vocal_separator_config_path")):
                     raise ValueError("接口地址、模型名称和路径不能包含 API Key")
                 _sb().save_settings(clean)
                 asr_changed = any(clean[name] != stored[name] for name in clean if name.startswith("asr_"))

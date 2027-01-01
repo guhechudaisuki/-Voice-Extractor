@@ -77,11 +77,12 @@ def _safe_digest(path: Path, missing_tag: str) -> str:
 
 
 def media_cache_dependencies(guide, *, use_singing: bool, use_overlap: bool,
-                             use_vad: bool = True) -> dict[str, str]:
+                             use_vad: bool = True, vocal_separator_digest: str | None = None) -> dict[str, str]:
     from .config import OVERLAP_MODEL, PANNS_LABELS, PANNS_MODEL, UVR_MODEL, VAD_MODEL
 
     return {
-        "uvr_model_sha256": _safe_digest(UVR_MODEL, "missing_uvr_model"),
+        "uvr_model_sha256": (_safe_digest(UVR_MODEL, "missing_uvr_model") if vocal_separator_digest is None
+                             else vocal_separator_digest),
         "subtitle_guard_sha256": _subtitle_guard_digest(guide) if use_singing else "",
         "vad_model_sha256": _safe_digest(VAD_MODEL / "model.pt", "missing_vad_model") if use_vad else "",
         "singing_model_sha256": hashlib.sha256(

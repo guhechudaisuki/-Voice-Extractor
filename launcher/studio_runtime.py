@@ -21,17 +21,19 @@ from extractor.languages import STT_LANGUAGE_CATALOG, normalize_stt_language
 from extractor.llm_correction import normalize_chat_completions_url
 from extractor.subtitles import SUBTITLE_SUFFIXES
 from extractor.types import new_batch_id
+from extractor.vocal_separator import validate_vocal_separator
 from launcher import corpus_worker
 from launcher.app_updater import APP_BUILD, format_bytes
 from launcher.desktop_bootstrap import (
     APP_VERSION, ASR_BY_ID, ASR_MODELS, COMPONENTS, FEATURE_GROUPS, InstallLayout, MODULE_PACKAGES,
+    VOCAL_SEPARATOR_BY_ID, VOCAL_SEPARATOR_MODELS,
     components_ready, CUDA_OFFICIAL_URL, PYTORCH_OFFICIAL_URL, PYTHON_DOWNLOAD_MB, PYTHON_PORTABLE_TORCH_MB,
     expand_selected_components, python_free_selection,
 )
 from launcher.desktop_settings import DEFAULT_SETTINGS
 from launcher.runtime_profile import PROFILE_CU118, PROFILE_CU128, runtime_driver_warning
 from launcher.studio_batches import _batch_access, _sb
-from launcher.studio_preferences import _api_secrets, _job_has_credentials
+from launcher.studio_preferences import _api_secrets, _contains_api_key, _job_has_credentials
 
 
 class _JobLimits(ctypes.Structure):
@@ -134,12 +136,16 @@ class StudioRuntimeMixin:
         root = _sb()._path(data.get("install_root") or self.install_root).resolve()
         mode = data.get("mode", "portable")
         runtime_profile = self._runtime_profile(data.get("runtime_profile")) if action == "install" else None
-        selection = {key: _sb()._list(data[key], key) for key in ("selected_groups", "component_keys", "asr_models")
-                     if action == "install" and key in data}
+        selection_keys = ("selected_groups", "component_keys", "asr_models", "vocal_separator_models")
+        selection = {key: _sb()._list(data[key], key) for key in selection_keys if action == "install" and key in data}
         models = selection.get("asr_models") or []
         if any(not isinstance(model_id, str) or model_id not in ASR_BY_ID for model_id in models):
             raise ValueError("未知 ASR 模型")
-        zero_entry = selection.get("selected_groups") == [] and "component_keys" not in selection and not models
+        vocal_models = selection.get("vocal_separator_models") or []
+        if any(not isinstance(model_id, str) or model_id not in VOCAL_SEPARATOR_BY_ID for model_id in vocal_models):
+            raise ValueError("未知人声分离模型")
+        zero_entry = (selection.get("selected_groups") == [] and "component_keys" not in selection
+                      and not models and not vocal_models)
         def run(report):
             if action == "scan":
                 inspection = _sb().inspect_installation(root, reporter=report)
@@ -168,7 +174,11 @@ class StudioRuntimeMixin:
                 else:
                     raise ValueError("未知安装方式")
                 inspection = _sb().inspect_installation(root, preferred_python=context.python, reporter=report)
-                self._select_installed_asr(context.assets, models[0] if len(models) == 1 else None)
+                asr_keys = {key for model in ASR_MODELS for key in model["own_component_keys"]}
+                requested_keys = set(selection.get("component_keys") or ())
+                if (not selection or "stt" in (selection.get("selected_groups") or ())
+                        or models or requested_keys & asr_keys):
+                    self._select_installed_asr(context.assets, models[0] if len(models) == 1 else None)
             # Expose simple JSON, including the human-readable missing component rows.
             scan = {k: v for k, v in inspection.items() if k != "missing"}
             scan["missing"] = [item.key for item in inspection.get("missing", [])]
@@ -212,6 +222,15 @@ class StudioRuntimeMixin:
             raise ValueError("未知 ASR 模型")
         return self._remove_models(_sb().uninstall_asr_model, model_id)
 
+    def remove_vocal_separator_model(self, data):
+        model_id = str(data.get("model_id") or "")
+        model = VOCAL_SEPARATOR_BY_ID.get(model_id)
+        if not model:
+            raise ValueError("未知人声分离模型")
+        if not model["removable"]:
+            raise ValueError("UVR5 HP2 是默认人声分离模型，不能单独卸载")
+        return self._remove_models(_sb().uninstall_vocal_separator_model, model_id)
+
     def remove_model_group(self, data):
         group_key = str(data.get("group_key") or "")
         if group_key not in {"diarize", "target_extract", "all_models"}:
@@ -230,14 +249,22 @@ class StudioRuntimeMixin:
             assets = {key: Path(value) for key, value in scan["assets"].items()}
             with self.lock:
                 inspection = {**scan, **self.inspection}
-                for key in ("assets", "missing", "component_rows", "feature_groups", "asr_models",
-                            "model_missing_mb", "ready"):
-                    inspection[key] = scan[key]
+                for field in ("assets", "missing", "component_rows", "feature_groups", "asr_models",
+                              "vocal_separator_models", "model_missing_mb", "ready"):
+                    inspection[field] = scan[field]
                 inspection["missing_mb"] = inspection["model_missing_mb"] + inspection["runtime_missing_mb"]
                 self.inspection = inspection
                 if self.context:
                     self.context.assets = assets
-                self._select_installed_asr(assets)
+                if key not in VOCAL_SEPARATOR_BY_ID:
+                    self._select_installed_asr(assets)
+                if key in VOCAL_SEPARATOR_BY_ID or key == "all_models":
+                    settings = _sb().load_settings()
+                    current = VOCAL_SEPARATOR_BY_ID.get(settings["vocal_separator_model"])
+                    if (current and current["removable"] and key in (current["id"], "all_models")
+                            and current["component_key"] not in assets):
+                        settings["vocal_separator_model"] = "uvr_hp2"
+                        _sb().save_settings(settings)
             return {**result, "inspection": inspection}
         finally:
             with self._stt_ready:
@@ -321,7 +348,9 @@ class StudioRuntimeMixin:
         excluded = {"blind_mode", "auto_next_on_rate", "auto_jump_on_create", "check_updates_on_startup",
                     "export_fade_ms", "export_pad_ms", "llm_base_url", "llm_model", "llm_api_key",
                     "asr_api_base_url", "asr_api_model", "asr_api_key"}
-        options = {key: prefs[key] for key in DEFAULT_SETTINGS if key not in excluded}
+        # Older checkpoints always used HP2, even if today's preferences select another model.
+        options = {key: default if resume and key.startswith("vocal_separator_") else prefs[key]
+                   for key, default in DEFAULT_SETTINGS.items() if key not in excluded}
         options["cluster_identity_mode"] = "enforce"
         extra = {"cluster_bootstrap", "cluster_bootstrap_max_rounds", "cluster_target_margin",
                  "cluster_keep_narration", "cluster_embedding_cache", "cluster_require_dominant",
@@ -333,6 +362,14 @@ class StudioRuntimeMixin:
         self._select_asr_options(options, supplied, prefs)
         if options["asr_model"] != "custom" or options["asr_engine"] == "openai_api":
             options["asr_model_path"] = ""
+        validate_vocal_separator(options["vocal_separator_model"], options["vocal_separator_overlap"])
+        for key in ("vocal_separator_path", "vocal_separator_config_path"):
+            if options["vocal_separator_model"] != "custom":
+                options[key] = ""
+            elif not isinstance(options[key], str) or _contains_api_key(options[key], _api_secrets(prefs)):
+                raise ValueError("人声分离模型及配置路径必须为字符串，且不能包含 API Key")
+            else:
+                options[key] = options[key].strip()
         for key in ("use_diarization", "use_target_extract", "use_stt"):
             options[key] = bool(options.get(key, True))
         options["use_target_extract"] = options["use_diarization"] and options["use_target_extract"]
@@ -424,6 +461,10 @@ class StudioRuntimeMixin:
             label = next(group.label for group in FEATURE_GROUPS if group.key == "stt")
             if label not in missing_groups:
                 missing_groups.append(label)
+        vocal_models = [model["id"] for model in VOCAL_SEPARATOR_MODELS
+                        if model["removable"] and model["component_key"] in missing_keys]
+        if vocal_models:
+            missing_groups.append("人声分离模型")
         install_keys = missing_keys or list(dict.fromkeys(required_component_keys))
         if runtime_mb and not missing_keys and python_free_selection(tuple(install_keys)):
             install_keys = []
@@ -432,6 +473,7 @@ class StudioRuntimeMixin:
                 "missing_components": [{"key": s.key, "label": s.label, "download_mb": s.estimate_mb}
                                        for s in missing_specs],
                 "component_keys": install_keys,
+                **({"vocal_separator_models": vocal_models} if vocal_models else {}),
                 "total_download_mb": runtime_mb + sum(s.estimate_mb for s in missing_specs), "reason": reason}
 
     def _asr_components(self, options, settings=None):
@@ -470,7 +512,14 @@ class StudioRuntimeMixin:
         if options["use_stt"]:
             required.extend(self._asr_components(options))
         if options["use_diarization"] or not options["use_stt"]:
-            required.append("uvr_model")
+            model = options.get("vocal_separator_model", "uvr_hp2")
+            overlap = options.get("vocal_separator_overlap", 2)
+            validate_vocal_separator(model, overlap)
+            if model == "custom":
+                _sb().resolve_vocal_separator(model, options.get("vocal_separator_path", ""),
+                                              options.get("vocal_separator_config_path", ""), overlap)
+            else:
+                required.extend(VOCAL_SEPARATOR_BY_ID[model]["component_keys"])
             if options.get("use_singing_detector", True):
                 required.append("panns_model")
             if options.get("use_overlap_detector", True):

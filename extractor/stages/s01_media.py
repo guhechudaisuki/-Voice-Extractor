@@ -30,6 +30,12 @@ def cleanup_work(root: common.Path, output: common.Path) -> None:
         common.LOGGER.warning("未清理工作目录 %s：%s", root, exc)
 
 
+def _reference_duration(path, separator_spec):
+    if separator_spec is not None and separator_spec.kind != "uvr_vr":
+        return common.probe_duration(path)
+    return common.pad_for_separator(path)
+
+
 class S01MediaMethods:
     def _job_paths(self, job_id: str, *, batch_dir: common.Path | None = None) -> dict[str, common.Path]:
         output = common.OUTPUT_ROOT / job_id
@@ -76,6 +82,7 @@ class S01MediaMethods:
         references: list[common.Path],
         paths: dict[str, common.Path],
         progress: common.ProgressCallback,
+        *, separator_spec=None,
     ) -> tuple[list[common.Path], list[float], list[bool]]:
         paths["normalized_refs"].mkdir(parents=True, exist_ok=True)
         normalized: list[common.Path] = []
@@ -91,7 +98,7 @@ class S01MediaMethods:
                 common.normalize_audio(reference, destination, sample_rate=44100, stereo=True)
                 precleaned.append(False)
             self._check_reference_signal(reference, destination)
-            durations.append(common.pad_for_separator(destination))
+            durations.append(_reference_duration(destination, separator_spec))
             normalized.append(destination)
             progress(0.04 + 0.08 * index / max(1, len(references)), f"规范化参考音频 {index}/{len(references)}")
         return normalized, durations, precleaned
@@ -101,6 +108,7 @@ class S01MediaMethods:
         reference_groups: list[list[common.Path]],
         paths: dict[str, common.Path],
         progress: common.ProgressCallback,
+        *, separator_spec=None,
     ) -> tuple[list[list[common.Path]], list[list[float]]]:
         normalized_groups: list[list[common.Path]] = []
         duration_groups: list[list[float]] = []
@@ -120,7 +128,7 @@ class S01MediaMethods:
                 else:
                     common.normalize_audio(reference, destination, sample_rate=44100, stereo=True)
                 self._check_reference_signal(reference, destination, negative=True)
-                durations.append(common.pad_for_separator(destination))
+                durations.append(_reference_duration(destination, separator_spec))
                 normalized.append(destination)
                 completed += 1
                 progress(

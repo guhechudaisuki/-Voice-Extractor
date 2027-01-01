@@ -252,8 +252,9 @@ def _content_options(options):
         normalized = common.asdict(common.PipelineOptions(**values))
     except (TypeError, ValueError, IndexError) as exc:
         raise ValueError(f"无法核对断点批次的提取选项：{exc}") from exc
-    if normalized["asr_model_path"]:
-        normalized["asr_model_path"] = str(Path(normalized["asr_model_path"]).expanduser().resolve())
+    for key in ("asr_model_path", "vocal_separator_path", "vocal_separator_config_path"):
+        if normalized[key]:
+            normalized[key] = str(Path(normalized[key]).expanduser().resolve())
     return normalized
 
 
@@ -334,6 +335,12 @@ class BatchCheckpoint:
 
         self.completed = list(saved.get("completed_indexes", ()))
         self.ready = bool(saved and archive_ready(saved))
+        use_uvr = (effective_filters or {}).get("use_uvr", options.use_diarization or not options.use_stt)
+        separator_fingerprint = ""
+        if use_uvr:
+            from ..vocal_separator import separator_cache_identity, separator_from_options
+
+            separator_fingerprint = separator_cache_identity(separator_from_options(options))[0]
         self.state = {
             "batch_id": self.directory.name, "mode": mode, "target_count": len(targets),
             "targets": paths(targets), "references": paths(references),
@@ -343,6 +350,7 @@ class BatchCheckpoint:
             "disabled_subtitles": sorted(paths(self.disabled)),
             "audio_tracks": {str(k): v for k, v in self.audio_tracks.items()},
             "options": common.asdict(options),
+            "vocal_separator_fingerprint": separator_fingerprint,
         }
         if effective_filters is not None:
             self.state["effective_filters"] = effective_filters
@@ -353,6 +361,9 @@ class BatchCheckpoint:
             self.state["target_roles"] = [{"name": r.name, "references": paths(r.references)} for r in roles]
             self.state["export_all_speakers"] = export_all
         if saved:
+            if ("vocal_separator_fingerprint" in saved
+                    and saved["vocal_separator_fingerprint"] != separator_fingerprint):
+                raise ValueError("断点批次的人声分离模型权重或配置内容已变更，拒绝混用已有结果")
             original, current = _content_options(saved["options"]), _content_options(self.state["options"])
             changed = [key for key in original if original[key] != current[key]]
             if saved.get("export_all_speakers", False) != export_all:

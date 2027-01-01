@@ -36,6 +36,8 @@ _PICK_TYPES = {
     "subtitle": ("字幕文件", SUBTITLE_SUFFIXES), "zip": ("ZIP 文件", {".zip"}),
     "image": ("背景图片", IMAGE_EXTENSIONS),
     "json": ("外观预设文件", {".json"}),
+    "vocal_model": ("人声分离模型权重", {".pth", ".ckpt", ".safetensors"}),
+    "yaml": ("模型配置文件", {".yaml", ".yml"}),
 }
 
 
@@ -293,6 +295,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             return {"closing": True}
         if path == "/api/bootstrap/remove-model":
             return backend.remove_asr_model(data)
+        if path == "/api/bootstrap/remove-vocal-separator":
+            return backend.remove_vocal_separator_model(data)
         if path == "/api/bootstrap/remove-group":
             return backend.remove_model_group(data)
         if path == "/api/asr/test":

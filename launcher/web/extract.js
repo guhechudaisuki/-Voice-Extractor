@@ -30,6 +30,12 @@ export function initExtractView(container, ctx) {
     resolveEffectiveAsrModel,
     renderInstalledAsrModelOptionsHtml,
     renderCustomAsrEngineOptionsHtml,
+    getVocalSeparatorModels,
+    resolveEffectiveVocalSeparatorModel,
+    normalizeExtractVocalSeparatorModel,
+    vocalSeparatorSupportsOverlap,
+    renderInstalledVocalSeparatorOptionsHtml,
+    renderExtractVocalSeparatorOptionsHtml,
     renderSttLanguageOptionsHtml,
     openInstallModal,
   } = ctx;
@@ -62,6 +68,10 @@ export function initExtractView(container, ctx) {
       asr_engine: store.settings.asr_engine || "auto",
       asr_model: store.settings.asr_model ?? "whisper_turbo",
       asr_model_path: store.settings.asr_model_path || "",
+      vocal_separator_model: store.settings.vocal_separator_model || "uvr_hp2",
+      vocal_separator_path: store.settings.vocal_separator_path || "",
+      vocal_separator_config_path: store.settings.vocal_separator_config_path || "",
+      vocal_separator_overlap: Number(store.settings.vocal_separator_overlap) === 4 ? 4 : 2,
       use_llm_correction: Boolean(store.settings.use_llm_correction),
       speaker_threshold: store.settings.speaker_threshold ?? 0.68,
       export_sample_rate: store.settings.export_sample_rate ?? 16000,
@@ -100,6 +110,9 @@ export function initExtractView(container, ctx) {
   const _normAsrModel = (v) => String(v ?? "").trim();
   const _normAsrEngine = (v) => String(v || "auto").trim() || "auto";
   const _normAsrPath = (v) => String(v || "");
+  const _normVocalSepModel = (v) => String(v || "uvr_hp2").trim() || "uvr_hp2";
+  const _normVocalSepPath = (v) => String(v || "");
+  const _normVocalSepOverlap = (v) => (Number(v) === 4 ? 4 : 2);
   const _normPathKey = (p) =>
     String(p || "")
       .trim()
@@ -115,6 +128,10 @@ export function initExtractView(container, ctx) {
     asr_model: _normAsrModel(store.settings.asr_model),
     asr_engine: _normAsrEngine(store.settings.asr_engine),
     asr_model_path: _normAsrPath(store.settings.asr_model_path),
+    vocal_separator_model: _normVocalSepModel(store.settings.vocal_separator_model),
+    vocal_separator_path: _normVocalSepPath(store.settings.vocal_separator_path),
+    vocal_separator_config_path: _normVocalSepPath(store.settings.vocal_separator_config_path),
+    vocal_separator_overlap: _normVocalSepOverlap(store.settings.vocal_separator_overlap),
     use_llm_correction: Boolean(store.settings.use_llm_correction),
     speaker_threshold: _normNum(store.settings.speaker_threshold, 0.68),
     export_sample_rate: _normNum(store.settings.export_sample_rate, 16000),
@@ -124,11 +141,30 @@ export function initExtractView(container, ctx) {
     cleanup_work: _normBool(store.settings.cleanup_work, false),
   };
 
-  function _syncPrefField(prefs, key, normalize, apply = null) {
+  // Tracks fields explicitly overridden on Extract view so global settings updates won't clobber them
+  const localDirtyFields = new Set();
+
+  function _setLocalOption(key, rawValue, normalize) {
+    const nextVal = normalize(rawValue);
+    state.options[key] = nextVal;
+    if (nextVal === lastSyncedPrefs[key]) {
+      localDirtyFields.delete(key);
+    } else {
+      localDirtyFields.add(key);
+    }
+  }
+
+  function _syncPrefField(prefs, key, normalize, apply = null, { preserveDirty = false } = {}) {
     if (!Object.prototype.hasOwnProperty.call(prefs, key) || prefs[key] === undefined) return false;
     const nextVal = normalize(prefs[key]);
     if (nextVal === lastSyncedPrefs[key]) return false;
     lastSyncedPrefs[key] = nextVal;
+    if (preserveDirty && localDirtyFields.has(key)) {
+      if (normalize(state.options[key]) === nextVal) {
+        localDirtyFields.delete(key);
+      }
+      return false;
+    }
     if (typeof apply === "function") {
       apply(nextVal);
     } else {
@@ -290,6 +326,42 @@ export function initExtractView(container, ctx) {
                 <input type="checkbox" id="opt-stt" />
                 <span>STT 台词识别</span>
               </label>
+            </div>
+            <div class="stt-subpanel" id="ext-vocal-sep-subpanel">
+              <div class="param-grid stt-subpanel-grid">
+                <div class="param-control" id="opt-vocal-sep-model-wrap">
+                  <div class="param-control-head" style="flex-wrap:wrap;gap:2px 6px;">
+                    <span>人声分离模型</span>
+                    <span class="muted" style="font-size:10.5px;">仅当前提取页生效（不改全局设置）</span>
+                  </div>
+                  <div class="asr-model-control-row">
+                    <select class="select select-sm" id="opt-vocal-sep-model"></select>
+                    <button class="btn btn-xs btn-ghost asr-manage-btn" id="opt-vocal-sep-manage-btn" type="button" title="安装或删除本地 AI / 人声分离模型">管理模型</button>
+                  </div>
+                </div>
+                <div class="param-control is-hidden" id="opt-vocal-sep-overlap-row">
+                  <div class="param-control-head">
+                    <span>重叠倍率 (Overlap)</span>
+                  </div>
+                  <select class="select select-sm" id="opt-vocal-sep-overlap">
+                    <option value="2">2（推荐，均衡）</option>
+                    <option value="4">4（更平滑，耗时翻倍）</option>
+                  </select>
+                </div>
+              </div>
+              <div class="stt-custom-panel is-hidden" id="ext-custom-vocal-sep-row">
+                <div class="stt-custom-local-row">
+                  <span class="stt-custom-label">权重文件</span>
+                  <input class="input input-sm mono" id="opt-vocal-sep-path" type="text" placeholder="本地 .pth / .ckpt / .safetensors 权重文件路径…" style="flex:1;min-width:0;" />
+                  <button class="btn btn-xs" id="btn-pick-vocal-sep-path" type="button">选择文件</button>
+                </div>
+                <div class="stt-custom-local-row">
+                  <span class="stt-custom-label">配置文件</span>
+                  <input class="input input-sm mono" id="opt-vocal-sep-config-path" type="text" placeholder="可选 .yaml（Roformer 留空自动匹配同目录；UVR5 无需填写）" style="flex:1;min-width:0;" />
+                  <button class="btn btn-xs" id="btn-pick-vocal-sep-config" type="button">选择配置</button>
+                </div>
+              </div>
+              <div class="stt-paraformer-hint is-hidden" id="ext-vocal-sep-hint"></div>
             </div>
             <div class="stt-subpanel" id="ext-stt-subpanel">
               <div class="param-grid stt-subpanel-grid">
@@ -666,6 +738,122 @@ export function initExtractView(container, ctx) {
       sttEl.closest(".pipeline-switch")?.classList.toggle("is-on", useStt);
     }
 
+    const boot = store.bootstrap || {};
+
+    // Compact Vocal Separator subpanel (kept visible & selectable in pure transcription mode too,
+    // because backend preprocesses with local separation weights when installed and skips otherwise)
+    const isPureStt = !useDiarize && useStt;
+    const vocalSepSubpanel = container.querySelector("#ext-vocal-sep-subpanel");
+    const vocalSepModelWrap = container.querySelector("#opt-vocal-sep-model-wrap");
+    const vocalSepModelSel = container.querySelector("#opt-vocal-sep-model");
+    const vocalSepManageBtn = container.querySelector("#opt-vocal-sep-manage-btn");
+    const vocalSepOverlapRow = container.querySelector("#opt-vocal-sep-overlap-row");
+    const vocalSepOverlapSel = container.querySelector("#opt-vocal-sep-overlap");
+    const customVocalSepRow = container.querySelector("#ext-custom-vocal-sep-row");
+    const vocalSepPathInput = container.querySelector("#opt-vocal-sep-path");
+    const pickVocalSepPathBtn = container.querySelector("#btn-pick-vocal-sep-path");
+    const vocalSepConfigInput = container.querySelector("#opt-vocal-sep-config-path");
+    const pickVocalSepConfigBtn = container.querySelector("#btn-pick-vocal-sep-config");
+    const vocalSepHintEl = container.querySelector("#ext-vocal-sep-hint");
+
+    const rawVocalSepModel = _normVocalSepModel(state.options.vocal_separator_model);
+    const effectiveVocalSepModel =
+      typeof normalizeExtractVocalSeparatorModel === "function"
+        ? normalizeExtractVocalSeparatorModel(rawVocalSepModel, boot)
+        : typeof resolveEffectiveVocalSeparatorModel === "function"
+          ? resolveEffectiveVocalSeparatorModel(rawVocalSepModel, boot)
+          : rawVocalSepModel;
+    if (effectiveVocalSepModel !== rawVocalSepModel) {
+      state.options.vocal_separator_model = effectiveVocalSepModel;
+      localDirtyFields.delete("vocal_separator_model");
+    } else {
+      state.options.vocal_separator_model = effectiveVocalSepModel;
+    }
+
+    const vocalSepModels = typeof getVocalSeparatorModels === "function" ? getVocalSeparatorModels(boot) : [];
+    const selectedVocalSepObj = vocalSepModels.find((m) => m.id === effectiveVocalSepModel) || null;
+    const isUninstalledVocalSep = Boolean(selectedVocalSepObj && selectedVocalSepObj.ready !== true);
+    const missingVocalSepMb = isUninstalledVocalSep
+      ? Math.round(Number(selectedVocalSepObj.missing_mb || selectedVocalSepObj.estimate_mb || 0))
+      : 0;
+
+    const supportsOverlap =
+      typeof vocalSeparatorSupportsOverlap === "function"
+        ? vocalSeparatorSupportsOverlap(effectiveVocalSepModel, boot)
+        : effectiveVocalSepModel !== "uvr_hp2";
+    const isCustomVocalSep = effectiveVocalSepModel === "custom";
+    const curOverlap = _normVocalSepOverlap(state.options.vocal_separator_overlap);
+    state.options.vocal_separator_overlap = curOverlap;
+
+    if (vocalSepSubpanel) {
+      vocalSepSubpanel.classList.remove("is-hidden");
+    }
+    if (vocalSepModelWrap) {
+      vocalSepModelWrap.style.gridColumn = supportsOverlap ? "" : "1 / -1";
+    }
+    if (vocalSepModelSel) {
+      if (typeof renderExtractVocalSeparatorOptionsHtml === "function") {
+        vocalSepModelSel.innerHTML = renderExtractVocalSeparatorOptionsHtml(effectiveVocalSepModel, boot);
+      } else if (typeof renderInstalledVocalSeparatorOptionsHtml === "function") {
+        vocalSepModelSel.innerHTML = renderInstalledVocalSeparatorOptionsHtml(effectiveVocalSepModel, boot);
+      }
+      vocalSepModelSel.value = effectiveVocalSepModel;
+      vocalSepModelSel.disabled = false;
+    }
+    if (vocalSepManageBtn) {
+      vocalSepManageBtn.disabled = false;
+    }
+    if (vocalSepOverlapRow) {
+      vocalSepOverlapRow.classList.toggle("is-hidden", !supportsOverlap);
+    }
+    if (vocalSepOverlapSel) {
+      vocalSepOverlapSel.value = String(curOverlap);
+      vocalSepOverlapSel.disabled = !supportsOverlap;
+    }
+    if (customVocalSepRow) {
+      customVocalSepRow.classList.toggle("is-hidden", !isCustomVocalSep);
+    }
+    if (vocalSepPathInput) {
+      if (document.activeElement !== vocalSepPathInput) {
+        vocalSepPathInput.value = String(state.options.vocal_separator_path || "");
+      }
+      vocalSepPathInput.disabled = !isCustomVocalSep;
+    }
+    if (pickVocalSepPathBtn) {
+      pickVocalSepPathBtn.disabled = !isCustomVocalSep;
+    }
+    if (vocalSepConfigInput) {
+      if (document.activeElement !== vocalSepConfigInput) {
+        vocalSepConfigInput.value = String(state.options.vocal_separator_config_path || "");
+      }
+      vocalSepConfigInput.disabled = !isCustomVocalSep;
+    }
+    if (pickVocalSepConfigBtn) {
+      pickVocalSepConfigBtn.disabled = !isCustomVocalSep;
+    }
+    if (vocalSepHintEl) {
+      const sepHints = [];
+      if (isPureStt) {
+        sepHints.push("可选（已装时先去伴奏再识别，未装自动跳过）");
+      } else if (isUninstalledVocalSep) {
+        sepHints.push(
+          missingVocalSepMb > 0
+            ? `该模型尚未下载，点击开始提取将自动提示按需下载（约 ${missingVocalSepMb} MB）`
+            : "该模型尚未下载，点击开始提取将自动提示按需下载"
+        );
+      }
+      if (effectiveVocalSepModel === "bs_roformer_resurrection") {
+        sepHints.push("BS-Roformer-Resurrection 对重 BGM 分离更干净，推理约需 1.5 GB 显存");
+      } else if (effectiveVocalSepModel === "mel_band_roformer_kim") {
+        sepHints.push("MelBandRoformer Kim Vocal 2 高频人声还原更自然，推理约需 1.7 GB 显存");
+      } else if (isCustomVocalSep) {
+        sepHints.push("支持 UVR5 4band_v2 (.pth) 及 BS/MelBand Roformer (.ckpt/.pth/.safetensors + 可选 .yaml)");
+      }
+      const sepHint = sepHints.join("；");
+      vocalSepHintEl.textContent = sepHint;
+      vocalSepHintEl.classList.toggle("is-hidden", !sepHint);
+    }
+
     // Compact STT subpanel (hidden & disabled when STT is turned off)
     const sttSubpanel = container.querySelector("#ext-stt-subpanel");
     const asrModelSel = container.querySelector("#opt-asr-model");
@@ -684,7 +872,6 @@ export function initExtractView(container, ctx) {
     const llmCorrectChk = container.querySelector("#opt-llm-correct");
     const llmWarnEl = container.querySelector("#ext-llm-unconfigured");
 
-    const boot = store.bootstrap || {};
     const rawAsrModel = String(state.options.asr_model ?? "").trim();
     const effectiveModel =
       typeof resolveEffectiveAsrModel === "function"
@@ -844,7 +1031,7 @@ export function initExtractView(container, ctx) {
         hintEl.textContent = "仅人声分离与切句";
         hintEl.className = "pill";
       } else if (!useDiarize && useStt) {
-        hintEl.textContent = "切句与台词识别";
+        hintEl.textContent = "纯转写（可选去伴奏）";
         hintEl.className = "pill pill-info";
       } else if (useDiarize && !useTarget) {
         hintEl.textContent = useStt ? "全人物声纹切分" : "全人物声纹切分（无台词）";
@@ -1692,6 +1879,28 @@ export function initExtractView(container, ctx) {
       const useDiarize = Boolean(state.options.use_diarization);
       const useTarget = Boolean(useDiarize && state.options.use_target_extract);
       const useStt = Boolean(state.options.use_stt);
+      const isPureStt = !useDiarize && useStt;
+      const selectedVocalSepModel =
+        typeof normalizeExtractVocalSeparatorModel === "function"
+          ? normalizeExtractVocalSeparatorModel(state.options.vocal_separator_model, store.bootstrap)
+          : _normVocalSepModel(state.options.vocal_separator_model);
+      const isCustomVocalSep = selectedVocalSepModel === "custom";
+      const selectedVocalSepPath = isCustomVocalSep ? String(state.options.vocal_separator_path || "").trim() : "";
+      const selectedVocalSepConfigPath = isCustomVocalSep
+        ? String(state.options.vocal_separator_config_path || "").trim()
+        : "";
+      const selectedVocalSepOverlap = _normVocalSepOverlap(state.options.vocal_separator_overlap);
+
+      if (isCustomVocalSep && !selectedVocalSepPath) {
+        toast.warn(
+          isPureStt
+            ? "已选择自定义人声分离模型，请先填写或选择本地权重文件，或切换回内置预设"
+            : "已选择自定义人声分离模型，请先填写或选择本地权重文件"
+        );
+        container.querySelector("#opt-vocal-sep-path")?.focus();
+        return;
+      }
+
       const selectedAsrModel = String(state.options.asr_model ?? "").trim();
       const resolvedAsrEngine =
         typeof resolveAsrEngine === "function"
@@ -1767,6 +1976,10 @@ export function initExtractView(container, ctx) {
           asr_engine: resolvedAsrEngine,
           asr_model: selectedAsrModel,
           asr_model_path: selectedAsrPath,
+          vocal_separator_model: selectedVocalSepModel,
+          vocal_separator_path: selectedVocalSepPath,
+          vocal_separator_config_path: selectedVocalSepConfigPath,
+          vocal_separator_overlap: selectedVocalSepOverlap,
           use_llm_correction: Boolean(useStt && state.options.use_llm_correction),
           export_video_clips: false,
           speaker_threshold: Number(state.options.speaker_threshold),
@@ -2287,6 +2500,71 @@ export function initExtractView(container, ctx) {
     updateSettings?.({ use_stt: state.options.use_stt }, { silent: true }).catch(() => {});
   });
 
+  // Compact Vocal Separator subpanel bindings (session-local override only; never writes global settings)
+  container.querySelector("#opt-vocal-sep-manage-btn")?.addEventListener("click", () => {
+    openInstallModal?.();
+  });
+
+  container.querySelector("#opt-vocal-sep-model").addEventListener("change", (ev) => {
+    const nextModel = String(ev.target.value || "").trim();
+    if (!nextModel) return;
+    _setLocalOption("vocal_separator_model", nextModel, _normVocalSepModel);
+    renderParams();
+  });
+
+  container.querySelector("#opt-vocal-sep-overlap").addEventListener("change", (ev) => {
+    _setLocalOption("vocal_separator_overlap", ev.target.value, _normVocalSepOverlap);
+    renderParams();
+  });
+
+  const optVocalSepPathEl = container.querySelector("#opt-vocal-sep-path");
+  optVocalSepPathEl.addEventListener("input", () => {
+    _setLocalOption("vocal_separator_path", optVocalSepPathEl.value, _normVocalSepPath);
+  });
+  optVocalSepPathEl.addEventListener("change", () => {
+    _setLocalOption("vocal_separator_path", String(optVocalSepPathEl.value || "").trim(), _normVocalSepPath);
+  });
+
+  container.querySelector("#btn-pick-vocal-sep-path").addEventListener("click", async () => {
+    try {
+      const picked = await api.post("/api/dialog/pick-files", {
+        kind: "vocal_model",
+        title: "选择人声分离模型权重",
+        multiple: false,
+      });
+      const chosenPath = Array.isArray(picked) ? picked[0] : typeof picked === "string" ? picked : "";
+      if (!chosenPath) return;
+      _setLocalOption("vocal_separator_path", chosenPath, _normVocalSepPath);
+      optVocalSepPathEl.value = chosenPath;
+    } catch (err) {
+      toast.error(`选择权重文件失败：${err.message}`);
+    }
+  });
+
+  const optVocalSepConfigEl = container.querySelector("#opt-vocal-sep-config-path");
+  optVocalSepConfigEl.addEventListener("input", () => {
+    _setLocalOption("vocal_separator_config_path", optVocalSepConfigEl.value, _normVocalSepPath);
+  });
+  optVocalSepConfigEl.addEventListener("change", () => {
+    _setLocalOption("vocal_separator_config_path", String(optVocalSepConfigEl.value || "").trim(), _normVocalSepPath);
+  });
+
+  container.querySelector("#btn-pick-vocal-sep-config").addEventListener("click", async () => {
+    try {
+      const picked = await api.post("/api/dialog/pick-files", {
+        kind: "yaml",
+        title: "选择 Roformer 模型配置文件 (.yaml)",
+        multiple: false,
+      });
+      const chosenPath = Array.isArray(picked) ? picked[0] : typeof picked === "string" ? picked : "";
+      if (!chosenPath) return;
+      _setLocalOption("vocal_separator_config_path", chosenPath, _normVocalSepPath);
+      optVocalSepConfigEl.value = chosenPath;
+    } catch (err) {
+      toast.error(`选择配置文件失败：${err.message}`);
+    }
+  });
+
   // Compact STT subpanel bindings
   container.querySelector("#opt-asr-manage-btn")?.addEventListener("click", () => {
     openInstallModal?.();
@@ -2564,6 +2842,10 @@ export function initExtractView(container, ctx) {
     _syncPrefField(prefs, "asr_model", _normAsrModel);
     _syncPrefField(prefs, "asr_engine", _normAsrEngine);
     _syncPrefField(prefs, "asr_model_path", _normAsrPath);
+    _syncPrefField(prefs, "vocal_separator_model", _normVocalSepModel, null, { preserveDirty: true });
+    _syncPrefField(prefs, "vocal_separator_path", _normVocalSepPath, null, { preserveDirty: true });
+    _syncPrefField(prefs, "vocal_separator_config_path", _normVocalSepPath, null, { preserveDirty: true });
+    _syncPrefField(prefs, "vocal_separator_overlap", _normVocalSepOverlap, null, { preserveDirty: true });
     _syncPrefField(prefs, "use_llm_correction", (v) => Boolean(v));
     _syncPrefField(prefs, "speaker_threshold", (v) => _normNum(v, lastSyncedPrefs.speaker_threshold));
     _syncPrefField(prefs, "export_sample_rate", (v) => _normNum(v, lastSyncedPrefs.export_sample_rate));

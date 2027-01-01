@@ -16,6 +16,7 @@ from .. import pipeline_common as common
 from ..audio import is_silent_waveform
 from ..filters import protect_pre_uvr_dialogue
 from ..media_cache import media_cache_dependencies
+from ..vocal_separator import separator_cache_identity, separator_from_options
 from . import discovery_clustering as discovery
 from .discovery_clustering import _DiscoveryGroup
 from .dual_track import _trim_cue_dead_silence_edges
@@ -28,6 +29,22 @@ from .s07_export import (
     BatchCheckpoint, _atomic_write_text, _check_directory, _sync_archive_transcripts, episode_directory,
     write_batch_archive,
 )
+
+
+def _batch_separator(options, use_vad):
+    if options.use_diarization or not options.use_stt:
+        return separator_from_options(options)
+    # STT-only jobs opportunistically use an installed separator, never require one.
+    if not use_vad:
+        return None
+    if options.vocal_separator_model == "uvr_hp2":
+        return separator_from_options(options) if common.UVR_MODEL.is_file() else None
+    try:
+        spec = separator_from_options(options)
+    except ValueError as exc:
+        common.LOGGER.warning("仅转写任务跳过不可用的自定义人声分离模型：%s", exc)
+        return None
+    return spec if spec.model_path.is_file() else None
 
 
 def _strict_zip(*sequences):
@@ -1457,6 +1474,7 @@ class MultiSpeakerMethods:
         shared_root: Path,
         vad_tools: common.FunASRTools,
         progress: common.ProgressCallback,
+        *, separator_spec=None,
     ) -> tuple[dict[str, tuple[list[Path], list[Path]]], list[list[Path]], list[list[Path]]]:
         """Normalize, UVR-separate, and VAD all target + exclusion refs ONCE per batch."""
         role_paths = {
@@ -1480,7 +1498,8 @@ class MultiSpeakerMethods:
                 "raw_reference_clips": role_paths["raw_reference_clips"] / role.name,
             }
             rdir["reference_stems"].mkdir(parents=True, exist_ok=True)
-            norm_refs, durs, precleaned = self._prepare_references(list(role.references), rdir, progress)
+            norm_refs, durs, precleaned = self._prepare_references(
+                list(role.references), rdir, progress, separator_spec=separator_spec)
             stems: list[Path] = []
             for idx, npath in enumerate(norm_refs, start=1):
                 sp = rdir["reference_stems"] / f"reference_{idx:03d}_vocals.wav"
@@ -1492,7 +1511,7 @@ class MultiSpeakerMethods:
             role_meta[role.name] = (norm_refs, durs, stems)
 
         norm_neg_groups, neg_dur_groups = self._prepare_negative_references(
-            [list(g) for g in negative_groups], role_paths, progress
+            [list(g) for g in negative_groups], role_paths, progress, separator_spec=separator_spec
         )
         neg_stems: list[list[Path]] = []
         for g_idx, grp in enumerate(norm_neg_groups, start=1):
@@ -1515,6 +1534,7 @@ class MultiSpeakerMethods:
                     separation_items,
                     self.device,
                     lambda value, message: progress(0.05 + 0.08 * value, f"参考音频分离：{message}"),
+                    separator_spec=separator_spec,
                 )
             )
 
@@ -1621,7 +1641,9 @@ class MultiSpeakerMethods:
         reserved_labels = {role.name.casefold() for role in role_specs}
         effective_export_all = diarize and bool(export_all_speakers or not role_specs)
         use_vad = diarize or not self.options.use_stt or (common.VAD_MODEL / "model.pt").is_file()
-        use_uvr = diarize or not self.options.use_stt or (use_vad and common.UVR_MODEL.is_file())
+        separator_spec = _batch_separator(self.options, use_vad)
+        use_uvr = separator_spec is not None
+        separator_digest = separator_cache_identity(separator_spec)[0] if use_uvr else ""
         use_singing = use_uvr and self.options.use_singing_detector and (
             diarize or (common.PANNS_MODEL.is_file() and PANNS_LABELS.is_file())
         )
@@ -1828,7 +1850,7 @@ class MultiSpeakerMethods:
             role_clips, neg_clips, raw_neg_clips = {}, [], []
             if (role_specs or negative_groups) and len(completed_indexes) < target_count:
                 role_clips, neg_clips, raw_neg_clips = self._prepare_shared_reference_clips(
-                    role_specs, negative_groups, shared_refs_root, vad_tools, progress
+                    role_specs, negative_groups, shared_refs_root, vad_tools, progress, separator_spec=separator_spec
                 )
                 if self.options.cluster_cross_episode_pool:
                     for role in role_specs:
@@ -1887,7 +1909,8 @@ class MultiSpeakerMethods:
                     source_sha = checkpoint.source_digest(target)
                     cache_settings = {
                         **media_cache_dependencies(guide_for_tracks, use_singing=use_singing,
-                                                   use_overlap=use_overlap, use_vad=use_vad),
+                                                   use_overlap=use_overlap, use_vad=use_vad,
+                                                   vocal_separator_digest=separator_digest),
                         "overlap_threshold": self.options.overlap_threshold,
                         "audio_stream_index": audio_stream_index,
                     }
@@ -1942,7 +1965,8 @@ class MultiSpeakerMethods:
                                     target_for_separator = common.mute_spans(
                                         target_normalized, paths["singing_removed_target"], pre_singing_spans
                                     )
-                            common.pad_for_separator(target_for_separator)
+                            if separator_spec.kind == "uvr_vr":
+                                common.pad_for_separator(target_for_separator)
                             try:
                                 from .s02_separation import SeparationInput, SeparationStage
                                 separated = SeparationStage().run(
@@ -1950,6 +1974,7 @@ class MultiSpeakerMethods:
                                         [(target_for_separator, paths["stems"] / "target_vocals.wav")],
                                         self.device,
                                         lambda v, m: report_ep(0.14 + 0.22 * v, m),
+                                        separator_spec=separator_spec,
                                     )
                                 )
                                 stem = separated[0]
@@ -1957,12 +1982,12 @@ class MultiSpeakerMethods:
                             except ValueError as exc:
                                 if "有效信号" not in str(exc):
                                     raise
-                                _complete_empty(target_index, target, f"UVR5 分离无有效信号：{exc}")
+                                _complete_empty(target_index, target, f"人声分离无有效信号：{exc}")
                                 continue
 
                     target_waveform = common.load_mono(stem, 16000)
                     if (use_uvr or target_duration <= 30) and is_silent_waveform(target_waveform):
-                        _complete_empty(target_index, target, "UVR5 干声全静音" if use_uvr else "短音频全静音")
+                        _complete_empty(target_index, target, "分离后干声全静音" if use_uvr else "短音频全静音")
                         continue
                     vad_inputs = [] if cache_data or not use_vad else list(dict.fromkeys((stem, raw_original)))
                     vad_map = vad_tools.vad_many(vad_inputs, progress=lambda v, m: report_ep(0.36 + 0.06 * v, m)) if vad_inputs else {}

@@ -1,6 +1,8 @@
 """Voice Extractor desktop entry: native WinForms + WebView2 Studio window."""
 from __future__ import annotations
 
+import importlib.abc
+import importlib.util
 import os
 import sys
 import time
@@ -13,6 +15,58 @@ if _LAUNCHER_DIR not in sys.path:
 _ROOT_DIR = str(Path(__file__).resolve().parent.parent)
 if _ROOT_DIR not in sys.path:
     sys.path.insert(0, _ROOT_DIR)
+
+
+class _ResourceExtractorFinder(importlib.abc.MetaPathFinder):
+    """Serve hot-updated `resource/extractor/` modules ahead of PyiFrozenImporter."""
+
+    _ve_resource_extractor = True
+
+    def __init__(self, extractor_dir: Path) -> None:
+        self.extractor_dir = extractor_dir.resolve()
+
+    def find_spec(self, fullname: str, path=None, target=None):
+        if fullname != "extractor" and not fullname.startswith("extractor."):
+            return None
+        parts = fullname.split(".")[1:]
+        try:
+            resolved = self.extractor_dir.joinpath(*parts).resolve()
+        except OSError:
+            return None
+        if not resolved.is_relative_to(self.extractor_dir):
+            return None
+        init_py = resolved / "__init__.py"
+        if init_py.is_file():
+            return importlib.util.spec_from_file_location(
+                fullname,
+                str(init_py),
+                submodule_search_locations=[str(resolved)],
+            )
+        mod_py = resolved.with_suffix(".py")
+        if parts and mod_py.is_file():
+            return importlib.util.spec_from_file_location(fullname, str(mod_py))
+        return None
+
+
+def _activate_resource_extractor() -> bool:
+    if not getattr(sys, "frozen", False):
+        return False
+    resource_dir = (Path(sys.executable).resolve().parent / "resource").resolve()
+    if Path(_ROOT_DIR).resolve() != resource_dir:
+        return False
+    extractor_dir = (resource_dir / "extractor").resolve()
+    if not (extractor_dir / "__init__.py").is_file():
+        return False
+    if any(getattr(finder, "_ve_resource_extractor", False) for finder in sys.meta_path):
+        return True
+    insert_at = 1 if sys.meta_path and type(sys.meta_path[0]).__name__ == "_VerifiedResourceLauncherFinder" else 0
+    sys.meta_path.insert(insert_at, _ResourceExtractorFinder(extractor_dir))
+    for loaded in [name for name in list(sys.modules) if name == "extractor" or name.startswith("extractor.")]:
+        sys.modules.pop(loaded, None)
+    return True
+
+
+_activate_resource_extractor()
 
 
 def _record_crash(exc_text: str) -> Path | None:

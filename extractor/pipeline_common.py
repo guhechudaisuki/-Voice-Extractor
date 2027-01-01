@@ -41,6 +41,7 @@ from .filters import OverlapDetector, SingingDetector
 from .model_pool import MODEL_POOL, pooled_encoder
 from .config import PANNS_MODEL, OVERLAP_MODEL, UVR_MODEL, VAD_MODEL
 from .asr_backend import ASR_ENGINES, ASR_PRESETS, detect_local_asr_engine
+from .vocal_separator import validate_vocal_separator
 from .extraction_guards import (
     VocalTractGeometryGuard,
     PitchRegisterGuard, SubtitleJoinGuard, carve_tainted_spans, subtitle_atomic_spans,
@@ -149,9 +150,16 @@ class PipelineOptions:
     asr_model: str = ""
     asr_model_path: str = ""
     use_llm_correction: bool = False
+    vocal_separator_model: str = "uvr_hp2"
+    vocal_separator_path: str = ""
+    vocal_separator_config_path: str = ""
+    vocal_separator_overlap: int = 2
 
     def __post_init__(self) -> None:
         self.branch_validation = False
+        if self.vocal_separator_path:
+            self.vocal_separator_model = "custom"
+        validate_vocal_separator(self.vocal_separator_model, self.vocal_separator_overlap)
         if self.asr_engine not in ASR_ENGINES:
             raise ValueError("未知 ASR 引擎")
         if self.asr_model_path:
