@@ -5119,22 +5119,6 @@ await check("自定义人声分离模型：默认设置、模型回退、overlap
   assert.match(zeroHtml, /value="uvr_hp2"[^>]*selected/);
   assert.match(zeroHtml, /未安装，提取时按需下载/);
   assert.match(zeroHtml, /<option value="custom"[^>]*>自定义本地模型…<\/option>$/);
-
-  // 提取页专用辅助函数：保留未下载的官方预设，不静默回退 uvr_hp2，并渲染全部官方预设及体积提示
-  assert.equal(app.normalizeExtractVocalSeparatorModel("bs_roformer_resurrection", null), "bs_roformer_resurrection");
-  assert.equal(app.normalizeExtractVocalSeparatorModel("mel_band_roformer_kim", partialBoot), "mel_band_roformer_kim");
-  assert.equal(app.normalizeExtractVocalSeparatorModel("custom", partialBoot), "custom");
-  assert.equal(app.normalizeExtractVocalSeparatorModel("", partialBoot), "uvr_hp2");
-  assert.equal(app.normalizeExtractVocalSeparatorModel("unknown_preset", roformerOnlyBoot), "bs_roformer_resurrection");
-
-  const extractHtml = app.renderExtractVocalSeparatorOptionsHtml("mel_band_roformer_kim", partialBoot);
-  assert.match(extractHtml, /<option value="uvr_hp2">UVR5 HP2（默认 \/ 极速）<\/option>/);
-  assert.match(extractHtml, /<option value="bs_roformer_resurrection">BS-Roformer-Resurrection（强 BGM 推荐）<\/option>/);
-  assert.match(
-    extractHtml,
-    /<option value="mel_band_roformer_kim" selected>MelBandRoformer Kim Vocal 2（高保真）（未下载 · 约 871 MB）<\/option>/
-  );
-  assert.match(extractHtml, /<option value="custom">自定义本地模型…<\/option>$/);
 });
 
 await check("自定义人声分离模型：独立勾选 Roformer 体积统计、安装提交与卸载回退", async () => {
@@ -5297,7 +5281,7 @@ await check("自定义人声分离模型：独立勾选 Roformer 体积统计、
   }
 });
 
-await check("自定义人声分离模型：设置页保存与选文件、提取页全预设按需下载、纯转写可见及临时覆盖不污染全局设置", async () => {
+await check("自定义人声分离模型：设置页保存与选文件、提取页仅列已装模型、纯转写可见及临时覆盖不污染全局设置", async () => {
   const readyBoot = {
     inspection: {
       asr_models: [
@@ -5501,7 +5485,7 @@ await check("自定义人声分离模型：设置页保存与选文件、提取�
   assert.equal(officialJob.options.vocal_separator_config_path, "");
   assert.equal(officialJob.options.vocal_separator_overlap, 4);
 
-  // 3) 提取页在仅装 HP2 时仍展示全部官方预设（含未下载项），显式选中未下载 Roformer 后透传给后端并触发按需安装弹窗
+  // 3) 提取页与 ASR 保持一致：仅列已下载的官方预设与自定义项，未下载 Roformer 不显示在下拉框，装完刷新后立即可选
   const hp2OnlyBoot = {
     inspection: {
       asr_models: [
@@ -5524,90 +5508,32 @@ await check("自定义人声分离模型：设置页保存与选文件、提取�
     vocal_separator_config_path: "",
     vocal_separator_overlap: 2,
   });
-  const demandModalCalls = [];
-  const origOpenInstallModal = demandH.ctx.openInstallModal;
-  demandH.ctx.openInstallModal = (spec, opts) => {
-    const handle = origOpenInstallModal(spec, opts);
-    demandModalCalls.push({ spec, opts, handle });
-    return handle;
+
+  const demandView = initExtractView(demandH.root, demandH.ctx);
+  const selectHtml = demandH.$("opt-vocal-sep-model").innerHTML;
+  assert.match(selectHtml, /value="uvr_hp2"[^>]*selected/);
+  assert.doesNotMatch(selectHtml, /bs_roformer_resurrection/);
+  assert.doesNotMatch(selectHtml, /mel_band_roformer_kim/);
+  assert.match(selectHtml, /<option value="custom"[^>]*>自定义本地模型…<\/option>$/);
+
+  // 通过管理模型安装 BS-Roformer 并刷新 bootstrap 后，提取页下拉立即展示且可选中
+  const installedBoot = {
+    inspection: {
+      ...hp2OnlyBoot.inspection,
+      vocal_separator_models: hp2OnlyBoot.inspection.vocal_separator_models.map((m) =>
+        m.id === "bs_roformer_resurrection" ? { ...m, ready: true, missing_keys: [], missing_mb: 0 } : m
+      ),
+    },
   };
-  let demandStartCount = 0;
-  demandH.routes.set("POST /api/jobs/start", () => {
-    demandStartCount += 1;
-    if (demandStartCount === 1) {
-      return {
-        started: false,
-        needs_install: true,
-        missing_runtime: false,
-        runtime_download_mb: 0,
-        missing_groups: ["人声分离模型"],
-        missing_components: [
-          { key: "bs_roformer_resurrection", label: "BS-Roformer-Resurrection（强 BGM 推荐）", download_mb: 196 },
-        ],
-        component_keys: ["bs_roformer_resurrection"],
-        vocal_separator_models: ["bs_roformer_resurrection"],
-        total_download_mb: 196,
-        reason: "所选人声分离模型尚未下载",
-      };
-    }
-    return { id: "job-vs-demand-ok" };
-  });
-
-  try {
-    const demandView = initExtractView(demandH.root, demandH.ctx);
-    const selectHtml = demandH.$("opt-vocal-sep-model").innerHTML;
-    assert.match(selectHtml, /<option value="uvr_hp2" selected>UVR5 HP2（默认 \/ 极速）<\/option>/);
-    assert.match(selectHtml, /<option value="bs_roformer_resurrection">BS-Roformer-Resurrection（强 BGM 推荐）（未下载 · 约 196 MB）<\/option>/);
-    assert.match(selectHtml, /<option value="mel_band_roformer_kim">MelBandRoformer Kim Vocal 2（高保真）（未下载 · 约 871 MB）<\/option>/);
-    assert.match(selectHtml, /<option value="custom">自定义本地模型…<\/option>$/);
-
-    demandH.$("opt-vocal-sep-model").value = "bs_roformer_resurrection";
-    await demandH.$("opt-vocal-sep-model").fire("change");
-    assert.equal(demandView.state.options.vocal_separator_model, "bs_roformer_resurrection");
-    assert.equal(demandH.$("opt-vocal-sep-model").value, "bs_roformer_resurrection");
-    assert.equal(demandH.$("opt-vocal-sep-overlap-row").classList.contains("is-hidden"), false);
-    assert.equal(demandH.$("ext-vocal-sep-hint").classList.contains("is-hidden"), false);
-    assert.match(demandH.$("ext-vocal-sep-hint").textContent, /尚未下载.*196 MB/);
-
-    await demandView.handleNativeDrop(["C:/media/bgm_heavy.mkv"], { zone: "targets" });
-    await demandH.$("btn-start-job").fire("click");
-    const firstStartReq = demandH.requests("POST /api/jobs/start")[0];
-    assert.ok(firstStartReq);
-    assert.equal(firstStartReq.options.vocal_separator_model, "bs_roformer_resurrection");
-    assert.equal(demandModalCalls.length, 1);
-    assert.equal(demandModalCalls[0].spec.needs_install, true);
-    assert.ok(demandModalCalls[0].handle);
-    assert.match(demandModalCalls[0].handle.body.innerHTML, /BS-Roformer-Resurrection/);
-    assert.match(demandModalCalls[0].handle.body.innerHTML, /196 MB/);
-    assert.equal(demandView.state.job.running, false);
-
-    // 模拟按需下载完成并刷新 bootstrap，随后自动续启提取仍保持 bs_roformer_resurrection
-    app.modal.close({ force: true });
-    const installedBoot = {
-      inspection: {
-        ...hp2OnlyBoot.inspection,
-        vocal_separator_models: hp2OnlyBoot.inspection.vocal_separator_models.map((m) =>
-          m.id === "bs_roformer_resurrection" ? { ...m, ready: true, missing_keys: [], missing_mb: 0 } : m
-        ),
-      },
-    };
-    demandH.ctx.store.bootstrap = installedBoot;
-    demandH.ctx.bus.emit("bootstrap:updated", installedBoot);
-    assert.equal(demandView.state.options.vocal_separator_model, "bs_roformer_resurrection");
-    assert.match(
-      demandH.$("opt-vocal-sep-model").innerHTML,
-      /<option value="bs_roformer_resurrection" selected>BS-Roformer-Resurrection（强 BGM 推荐）<\/option>/
-    );
-    assert.doesNotMatch(demandH.$("ext-vocal-sep-hint").textContent, /尚未下载/);
-
-    await demandModalCalls[0].opts.onInstalled();
-    const secondStartReq = demandH.requests("POST /api/jobs/start")[1];
-    assert.ok(secondStartReq);
-    assert.equal(secondStartReq.options.vocal_separator_model, "bs_roformer_resurrection");
-    assert.equal(demandView.state.job.running, true);
-  } finally {
-    app.modal.close({ force: true });
-  }
+  demandH.ctx.store.bootstrap = installedBoot;
+  demandH.ctx.bus.emit("bootstrap:updated", installedBoot);
+  const afterInstallHtml = demandH.$("opt-vocal-sep-model").innerHTML;
+  assert.match(afterInstallHtml, /value="bs_roformer_resurrection"/);
+  assert.doesNotMatch(afterInstallHtml, /mel_band_roformer_kim/);
+  demandH.$("opt-vocal-sep-model").value = "bs_roformer_resurrection";
+  await demandH.$("opt-vocal-sep-model").fire("change");
+  assert.equal(demandView.state.options.vocal_separator_model, "bs_roformer_resurrection");
+  assert.equal(demandH.$("opt-vocal-sep-overlap-row").classList.contains("is-hidden"), false);
 });
 
 console.log("前端回归检查通过，共 " + passed + " 项");

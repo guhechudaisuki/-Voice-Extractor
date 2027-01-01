@@ -32,10 +32,8 @@ export function initExtractView(container, ctx) {
     renderCustomAsrEngineOptionsHtml,
     getVocalSeparatorModels,
     resolveEffectiveVocalSeparatorModel,
-    normalizeExtractVocalSeparatorModel,
     vocalSeparatorSupportsOverlap,
     renderInstalledVocalSeparatorOptionsHtml,
-    renderExtractVocalSeparatorOptionsHtml,
     renderSttLanguageOptionsHtml,
     openInstallModal,
   } = ctx;
@@ -758,24 +756,15 @@ export function initExtractView(container, ctx) {
 
     const rawVocalSepModel = _normVocalSepModel(state.options.vocal_separator_model);
     const effectiveVocalSepModel =
-      typeof normalizeExtractVocalSeparatorModel === "function"
-        ? normalizeExtractVocalSeparatorModel(rawVocalSepModel, boot)
-        : typeof resolveEffectiveVocalSeparatorModel === "function"
-          ? resolveEffectiveVocalSeparatorModel(rawVocalSepModel, boot)
-          : rawVocalSepModel;
+      typeof resolveEffectiveVocalSeparatorModel === "function"
+        ? resolveEffectiveVocalSeparatorModel(rawVocalSepModel, boot)
+        : rawVocalSepModel;
     if (effectiveVocalSepModel !== rawVocalSepModel) {
       state.options.vocal_separator_model = effectiveVocalSepModel;
       localDirtyFields.delete("vocal_separator_model");
     } else {
       state.options.vocal_separator_model = effectiveVocalSepModel;
     }
-
-    const vocalSepModels = typeof getVocalSeparatorModels === "function" ? getVocalSeparatorModels(boot) : [];
-    const selectedVocalSepObj = vocalSepModels.find((m) => m.id === effectiveVocalSepModel) || null;
-    const isUninstalledVocalSep = Boolean(selectedVocalSepObj && selectedVocalSepObj.ready !== true);
-    const missingVocalSepMb = isUninstalledVocalSep
-      ? Math.round(Number(selectedVocalSepObj.missing_mb || selectedVocalSepObj.estimate_mb || 0))
-      : 0;
 
     const supportsOverlap =
       typeof vocalSeparatorSupportsOverlap === "function"
@@ -792,9 +781,7 @@ export function initExtractView(container, ctx) {
       vocalSepModelWrap.style.gridColumn = supportsOverlap ? "" : "1 / -1";
     }
     if (vocalSepModelSel) {
-      if (typeof renderExtractVocalSeparatorOptionsHtml === "function") {
-        vocalSepModelSel.innerHTML = renderExtractVocalSeparatorOptionsHtml(effectiveVocalSepModel, boot);
-      } else if (typeof renderInstalledVocalSeparatorOptionsHtml === "function") {
+      if (typeof renderInstalledVocalSeparatorOptionsHtml === "function") {
         vocalSepModelSel.innerHTML = renderInstalledVocalSeparatorOptionsHtml(effectiveVocalSepModel, boot);
       }
       vocalSepModelSel.value = effectiveVocalSepModel;
@@ -835,12 +822,6 @@ export function initExtractView(container, ctx) {
       const sepHints = [];
       if (isPureStt) {
         sepHints.push("可选（已装时先去伴奏再识别，未装自动跳过）");
-      } else if (isUninstalledVocalSep) {
-        sepHints.push(
-          missingVocalSepMb > 0
-            ? `该模型尚未下载，点击开始提取将自动提示按需下载（约 ${missingVocalSepMb} MB）`
-            : "该模型尚未下载，点击开始提取将自动提示按需下载"
-        );
       }
       if (effectiveVocalSepModel === "bs_roformer_resurrection") {
         sepHints.push("BS-Roformer-Resurrection 对重 BGM 分离更干净，推理约需 1.5 GB 显存");
@@ -1881,8 +1862,8 @@ export function initExtractView(container, ctx) {
       const useStt = Boolean(state.options.use_stt);
       const isPureStt = !useDiarize && useStt;
       const selectedVocalSepModel =
-        typeof normalizeExtractVocalSeparatorModel === "function"
-          ? normalizeExtractVocalSeparatorModel(state.options.vocal_separator_model, store.bootstrap)
+        typeof resolveEffectiveVocalSeparatorModel === "function"
+          ? resolveEffectiveVocalSeparatorModel(state.options.vocal_separator_model, store.bootstrap)
           : _normVocalSepModel(state.options.vocal_separator_model);
       const isCustomVocalSep = selectedVocalSepModel === "custom";
       const selectedVocalSepPath = isCustomVocalSep ? String(state.options.vocal_separator_path || "").trim() : "";

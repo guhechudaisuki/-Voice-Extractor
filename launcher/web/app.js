@@ -1837,14 +1837,6 @@ export function resolveEffectiveVocalSeparatorModel(selectedModel, boot = store.
   return installed[0]?.id || "uvr_hp2";
 }
 
-export function normalizeExtractVocalSeparatorModel(selectedModel, boot = store.bootstrap) {
-  const sel = String(selectedModel ?? "").trim();
-  if (sel === "custom") return "custom";
-  const models = getVocalSeparatorModels(boot);
-  if (sel && models.some((m) => m.id === sel)) return sel;
-  return resolveEffectiveVocalSeparatorModel(sel, boot);
-}
-
 export function vocalSeparatorSupportsOverlap(modelId, boot = store.bootstrap) {
   const id = String(modelId ?? "").trim();
   if (!id || id === "uvr_hp2") return false;
@@ -1880,28 +1872,6 @@ export function renderInstalledVocalSeparatorOptionsHtml(selectedModel, boot = s
   }
 
   parts.push(`<option value="custom" ${effective === "custom" ? "selected" : ""}>自定义本地模型…</option>`);
-  return parts.join("");
-}
-
-export function renderExtractVocalSeparatorOptionsHtml(selectedModel, boot = store.bootstrap) {
-  const models = getVocalSeparatorModels(boot);
-  const effective = normalizeExtractVocalSeparatorModel(selectedModel, boot);
-  const parts = [];
-
-  for (const m of models) {
-    const dlMb = Math.round(Number(m.missing_mb || m.estimate_mb || 0));
-    const displayLabel =
-      m.ready === true
-        ? m.label
-        : dlMb > 0
-          ? `${m.label}（未下载 · 约 ${dlMb} MB）`
-          : `${m.label}（未下载）`;
-    parts.push(
-      `<option value="${escapeHtml(m.id)}"${m.id === effective ? " selected" : ""}>${escapeHtml(displayLabel)}</option>`
-    );
-  }
-
-  parts.push(`<option value="custom"${effective === "custom" ? " selected" : ""}>自定义本地模型…</option>`);
   return parts.join("");
 }
 
@@ -3356,10 +3326,8 @@ const _ctx = {
   DEFAULT_VOCAL_SEPARATOR_MODELS,
   getVocalSeparatorModels,
   resolveEffectiveVocalSeparatorModel,
-  normalizeExtractVocalSeparatorModel,
   vocalSeparatorSupportsOverlap,
   renderInstalledVocalSeparatorOptionsHtml,
-  renderExtractVocalSeparatorOptionsHtml,
   getSttLanguages,
   renderSttLanguageOptionsHtml,
   calcGroupsDownloadStats,
